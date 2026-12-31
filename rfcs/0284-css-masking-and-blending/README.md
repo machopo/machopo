@@ -137,10 +137,11 @@ Vello 的混色看不到 tile 的底色（用 GPU 或 CPU 畫都是，2026-12-31
 ### Viz 的混色
 
 - `protocol::viz::BlendMode` 加 16 種：規範的 15 種，和 `plus-lighter`。
-- **怎麼畫**：先把底下那一塊複製成 texture，shader 讀它、算出混好的顏色，再照平常的 src-over 疊上去。`backdrop-filter` 已經有複製底的這一段。`plus-lighter` 用 GPU 固定的相加就好，不用複製。算式在 `details.md`。
+- **怎麼畫**：先把底下那一塊複製成 texture，shader 讀它、算出混好的顏色，再照平常的 src-over 疊上去。`backdrop-filter` 已經有複製底的這一段。`plus-lighter` 和 `screen` 用 GPU 固定的算式就好，不用複製。算式在 `details.md`。
 - **代價**：只有混色跨 layer 時才有，每個 frame 多一次那麼大的複製。
 - **邊界的檢查**：root pass 裡不能混色，否則別的 process 的 iframe 會混到外面那一頁的顏色上。現在的檢查（`RootBlendMode`）已經擋掉 `SrcOver` 以外的全部，新的模式自動包括在內；多加一條：新的模式只能用在畫 render pass 的 quad。正常的頁面碰不到這兩條，因為混色一定在根元素那一組的 render surface 裡。
-- **時間不隨顏色變**：shader 的算式用 `select`，不依顏色走不同的分支。2017 年有人量混色的時間，讀出跨來源的 iframe 的像素【照記憶，動工時找出處】。
+- **畫不下時少的是效果，不是整頁**：頁面那一組是最後一個 pass，超過 Viz 給每個 client 的面積時會先丟掉它。compositor 自己先算好，放不下的 render surface 畫進外面的 pass（`details.md` 的「render surface 的面積」）。
+- **時間不隨顏色變**：shader 的算式用 `select`，不依顏色走不同的分支。2017 年有人量混色的時間，讀出跨來源的 iframe 的像素（[CVE-2017-15417](https://portswigger.net/daily-swig/a-dangerous-blend-side-channel-attack-exploits-css-vulnerability)，Chrome 63 修好）。
 
 ### 跨 layer 的遮罩
 
@@ -184,7 +185,7 @@ Vello 的混色看不到 tile 的底色（用 GPU 或 CPU 畫都是，2026-12-31
 - **同一件事有兩套畫法**，結果可能差一點，要靠測試守住。`opacity`、`filter` 和 `clip-path` 現在就是這樣。
 - **畫進 tile 的遮罩**：碰到的 tile 多幾次換畫的目標。用 GPU 時一個 tile 從 0.65 ms 變成 1.1 到 1.8 ms，和遮罩有幾個關係不大。例外是好幾層又用亮度的遮罩：一個 tile 有 200 個時 5.6 ms，很少見。用 CPU 時照數量增加，400 個是 1.4 ms（沒有遮罩時 0.4 ms）。
 - **跨 layer 的遮罩**多一個和元素一樣大的 layer，也就多那麼多 tile 的記憶體。
-- **混色跨 layer 時，整頁的內容要先畫進一個 render surface**，多一張和視窗一樣大的 texture。用得到的只有頁面有混色、又有捲動容器或影片時。
+- **混色跨 layer 時，整頁的內容要先畫進一個 render surface**，多一張和視窗一樣大的 texture，每個 frame 多約 0.5 ms（M4，2560×1664）。用得到的只有頁面有混色、又有捲動容器或影片時。
 - **`mask: url(#id)` 在 G2 之前是錯的**：看得到，但沒有遮罩。
 
 ## 理由和其他做法
@@ -229,13 +230,11 @@ Chromium 的 `main`（`74e0e48f`，2026-12-30 讀的原始碼）：
 
 4. **`<html>` 有效果時，canvas 的背景一律畫進根元素那一組**：有 `opacity`、`filter`、`clip-path`、`mask` 或混色時都是，照 Blink。理由：規則只有一條，混色混得到頁面的背景，`html { filter: invert(1) }` 這類寫法也套得到，還少兩條限制。代價：這種頁面要多一張整頁大小的暫存圖（Chrome 也是），其他頁面不受影響。不選只在頁面用到混色時才改：`filter` 那種情形還是錯的，而且同一頁會因為多了一個混色的元素，底色就變樣。不選先不改：直接疊在頁面底色上的混色會沒有效果，而那是常見的用法。
 
+5. **`screen` 也用 GPU 固定的混色**，和 `plus-lighter` 一樣不複製底；其他 14 種複製底、用 shader 算。理由：乘過 alpha 的 `S + D − S·D` 就是規範的算式，結果一樣，Skia 也這樣做；固定的那條路因為 `plus-lighter` 本來就要有，`screen` 只是多一個設定。省下的時間：和視窗一樣大的元素約 0.8 ms，很多個小元素時每個約 0.17 ms（`details.md` 的「複製底要多少時間」）。不選全部複製底：少一種情形要顧，但每個 `screen` 都多一次用不到的複製。
+
 ## 待決定
 
-第 3 段之前的都定了。這一題寫了 2026-12-30 的看法，還沒確認。
-
-第 4 段之前：
-
-1. **Viz 怎麼混**：A. 複製底、shader 算（`plus-lighter` 除外）；B. `screen` 也用固定的混色，少一次複製。看法：A，少一條路；`screen` 真的常用到再加。
+沒有了。
 
 ## 之後的可能
 

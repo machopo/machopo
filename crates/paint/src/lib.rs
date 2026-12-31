@@ -1576,7 +1576,7 @@ impl PrePaint {
         // Fixed to its frame's viewport: it hangs where the frame's
         // content hangs before that viewport's scroll, and its offset
         // is from the viewport's origin, as
-        // layout laid it out against the `LayoutView`.
+        // layout laid it out against the `LayoutView`, whose effect it is in.
         let (
             parent,
             parent_scroll,
@@ -1585,7 +1585,10 @@ impl PrePaint {
             extends_3d_context,
             sorting_context_id,
         ) = if fragment.fixed_to_viewport {
-            let mut state = context.fixed;
+            let mut state = PropertyTreeState {
+                effect: parent.effect,
+                ..context.fixed
+            };
             if context.frame.is_none() {
                 // The main frame: the compositor scrolls its viewport with
                 // no node here, so the layer carries the word instead.
@@ -1789,11 +1792,14 @@ impl PrePaint {
             || style.has_blend_mode()
             || style.will_change(WillChangeEffects::BACKDROP_ROOT);
         // What is mixed in it is mixed with what it has (Blink's
-        // `NeedsEffect`). Not in the root element of the outermost document:
-        // there is nothing under that but the base color, which nothing is
-        // mixed with (compositing 1, "the page group").
-        let is_page = fragment.role == BoxRole::RootElement && context.frame.is_none();
-        let isolates = fragment.isolates() && !is_page;
+        // `NeedsEffect`), as is what is in the view of the outermost document
+        // (the root element, a top layer's; a child frame's has its
+        // `FrameEffect`). Under those two there is nothing but the base
+        // color, which nothing is mixed with (compositing 1, "the page
+        // group"): no painting them as groups.
+        let is_view = fragment.role == BoxRole::LayoutView;
+        let is_page = (is_view || fragment.role == BoxRole::RootElement) && context.frame.is_none();
+        let has_mixed = fragment.isolates() || is_view && is_page && fragment.blends_below;
         // Not a part of it shows before all the images of its mask are there
         // or won't be (Blink's `MaskWaitForAllImages`).
         let mask_is_loading = style.mask_is_loading(self.device_scale_factor);
@@ -1811,7 +1817,7 @@ impl PrePaint {
             (filter, None)
         };
         let mut mask = None;
-        if is_backdrop_root || isolates {
+        if is_backdrop_root || has_mixed {
             let bounds = backdrop_filter
                 .is_some()
                 .then(|| border_rrect(fragment, offset, self.device_scale_factor));
@@ -1826,7 +1832,7 @@ impl PrePaint {
                     opacity: if hidden_by_mask { 0.0 } else { style.opacity },
                     filter,
                     blend_mode: blend_mode(style.rare.mix_blend_mode),
-                    isolated: style.has_mask() || isolates,
+                    isolated: style.has_mask() || has_mixed && !is_page,
                     masked: style.has_mask(),
                     backdrop_filter,
                     backdrop_filter_bounds: bounds,

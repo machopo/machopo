@@ -632,6 +632,33 @@ pub enum BlendMode {
     /// What is under it kept only as much as the quad covers it (`kDstIn`):
     /// a mask layer's, last in the render surface of a `clip-path`.
     DstIn,
+    // The rest are `mix-blend-mode`'s (compositing 1 and 2), only a quad's
+    // that draws a render pass ([`Self::mixes`]).
+    /// Added to it, up to 1 (`kPlus`, CSS's `plus-lighter`).
+    Plus,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl BlendMode {
+    /// Whether it is one of `mix-blend-mode`'s, which mix the colors of a
+    /// quad with those under it.
+    pub fn mixes(self) -> bool {
+        !matches!(self, Self::SrcOver | Self::DstIn)
+    }
 }
 
 /// `viz::DrawQuad` material.
@@ -1120,6 +1147,23 @@ pub struct VizInit {
 /// The most render passes a frame may have (Viz draws the last).
 pub const MAX_RENDER_PASSES: usize = 1024;
 
+/// The most a client's frame's passes other than its root may cover
+/// together, in its root pass's areas ([`pass_area`]): Viz draws none past
+/// that. Viz's own cap on what a client makes it draw offscreen: its GPU is
+/// every client's, and Chromium's only ends its process and starts it again
+/// when it runs out. A page's compositor makes passes no larger than what is
+/// seen (a render surface is clipped to it), and few deep; it draws those past
+/// the cap into the ones around them.
+pub const MAX_RENDER_PASS_AREAS: f64 = 8.0;
+
+/// The area a pass of `output_rect` covers: infinite for one of infinity
+/// (which no budget takes), none for one of NaN or of no size (which draws
+/// nothing). Exact for whole pixels, for a compositor and Viz to add up to the
+/// same.
+pub fn pass_area(output_rect: RectF) -> f64 {
+    f64::from(output_rect.width.max(0.0)) * f64::from(output_rect.height.max(0.0))
+}
+
 /// The most resources a frame may have: as many shared images as a client
 /// process may have in Viz (more, and some draw nothing). A compositor's
 /// frame has a tile with pixels one, and it keeps no more of those than
@@ -1168,8 +1212,12 @@ pub enum InvalidFrameSinkMsg {
     /// A quad of the root pass blended other than over what is under it:
     /// a client's root pass may be merged into the pass embedding it, where
     /// a mask would cut away what the embedder drew (a mask layer is in a
-    /// render surface of its own).
+    /// render surface of its own), and a `mix-blend-mode` would be with the
+    /// embedder's colors, which are none of the client's to know.
     RootBlendMode,
+    /// A quad with a `mix-blend-mode` that doesn't draw a render pass: what
+    /// is mixed is a group, drawn whole first.
+    MixedQuad,
     /// A quad drawing a render pass that isn't before its own in the list
     /// (none of that id, itself, or one after it: Chromium's
     /// `ResolvedFrameData` refuses a frame so, which also keeps a pass from
@@ -1282,8 +1330,12 @@ impl CompositorFrame {
                 return Err(InvalidFrameSinkMsg::RenderPassNotDrawnBefore);
             }
             for quad in &pass.quad_list {
-                if quad.shared_quad_state >= pass.shared_quad_state_list.len() {
+                let Some(state) = pass.shared_quad_state_list.get(quad.shared_quad_state) else {
                     return Err(InvalidFrameSinkMsg::SharedQuadStateOutOfRange);
+                };
+                if state.blend_mode.mixes() && !matches!(quad.material, Material::RenderPass { .. })
+                {
+                    return Err(InvalidFrameSinkMsg::MixedQuad);
                 }
                 match quad.material {
                     Material::RenderPass { render_pass_id } => {
@@ -2932,6 +2984,44 @@ mod tests {
         };
         assert_eq!(masked(false).check(false), Ok(()));
         refused(&masked(true), InvalidFrameSinkMsg::RootBlendMode);
+    }
+
+    /// What has a `mix-blend-mode` is a render pass, drawn in one that isn't
+    /// the root: from the root's, how it comes out would tell of the
+    /// embedder's colors.
+    #[test]
+    fn what_is_mixed_is_a_pass_drawn_in_one_not_the_root() {
+        // Passes 2 and 3 before the root, 2 mixed in 3 or in the root.
+        let mixed = |in_root: bool, material: Material, blend_mode: BlendMode| {
+            let mut frame = page();
+            frame.render_pass_list.insert(0, pass_of(2, 1, Vec::new()));
+            frame.render_pass_list.insert(1, pass_of(3, 1, Vec::new()));
+            let at = if in_root { 2 } else { 1 };
+            let pass = &mut frame.render_pass_list[at];
+            pass.shared_quad_state_list.push(SharedQuadState {
+                blend_mode,
+                ..SharedQuadState::default()
+            });
+            pass.quad_list.push(DrawQuad {
+                rect: RectF::new(0.0, 0.0, 1.0, 1.0),
+                shared_quad_state: pass.shared_quad_state_list.len() - 1,
+                material,
+            });
+            frame
+        };
+        let pass = Material::RenderPass {
+            render_pass_id: RenderPassId(2),
+        };
+        let color = Material::SolidColor {
+            color: Color::WHITE,
+        };
+        for mode in [BlendMode::Plus, BlendMode::Multiply, BlendMode::Luminosity] {
+            assert_eq!(mixed(false, pass, mode).check(false), Ok(()));
+            refused(&mixed(true, pass, mode), InvalidFrameSinkMsg::RootBlendMode);
+            refused(&mixed(false, color, mode), InvalidFrameSinkMsg::MixedQuad);
+        }
+        let mask = mixed(false, color, BlendMode::DstIn);
+        assert_eq!(mask.check(false), Ok(()));
     }
 
     /// A pass's filters are so many at most, of numbers Viz can draw with:

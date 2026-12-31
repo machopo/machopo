@@ -530,18 +530,6 @@ pub fn layerize_with(
     layers
 }
 
-/// For each effect, whether it is handed to the compositor (Blink's
-/// effects `Layerizer::DecompositeEffect` doesn't paint into a layer): one
-/// whose chunks are in two layers or more, which only the compositor can
-/// draw as a group, or in a remote frame's (a surface, with no effect painted
-/// in), and its mask with it; and one with a filter whose output clip isn't
-/// around its layer's clip (a scroller's layer, of a filter on the scroller):
-/// painted in, it would be cut by the clips the compositor puts on the layer,
-/// where it spreads past them (Blink doesn't decomposite an effect its layer's
-/// state can't be upcast to, `PropertyTreeState::CanUpcastWith`). Those
-/// around one handed are handed too, so what is handed runs from the root:
-/// they have its chunks, and their own in another layer (painted outside
-/// the scroller whose layer it is in) if any.
 /// Marks the nearest non-root ancestor Backdrop Root (Filter Effects Level 2
 /// §4.1) for every active `backdrop-filter` effect on `effect`'s chain.
 fn mark_backdrop_roots(trees: &PropertyTrees, mut effect: EffectNodeId, roots: &mut [bool]) {
@@ -560,14 +548,31 @@ fn mark_backdrop_roots(trees: &PropertyTrees, mut effect: EffectNodeId, roots: &
     }
 }
 
+/// For each effect, whether it is handed to the compositor (Blink's
+/// effects `Layerizer::DecompositeEffect` doesn't paint into a layer): one
+/// whose chunks are in two layers or more, which only the compositor can
+/// draw as a group, or in a remote frame's (a surface, with no effect painted
+/// in), and its mask with it; and one with a filter whose output clip isn't
+/// around its layer's clip (a scroller's layer, of a filter on the scroller):
+/// painted in, it would be cut by the clips the compositor puts on the layer,
+/// where it spreads past them (Blink doesn't decomposite an effect its layer's
+/// state can't be upcast to, `PropertyTreeState::CanUpcastWith`); and one with
+/// a `mix-blend-mode`, if what its group has before it isn't all painted into
+/// its layer, for that to be what it is mixed with. Those around one handed
+/// are handed too, so what is handed runs from the root: they have its chunks,
+/// and their own in another layer (painted outside the scroller whose layer it
+/// is in) if any.
 fn handed_effects(
     artifact: &PaintArtifact,
     trees: &PropertyTrees,
     layers: &[PendingLayer],
 ) -> Vec<bool> {
-    let mut first: Vec<Option<usize>> = vec![None; trees.effect.len()];
     let mut handed = vec![false; trees.effect.len()];
-    let mut backdrop_roots = vec![false; trees.effect.len()];
+    // The layer what is painted in each effect starts in; and whether what is
+    // so far is in others too, or will be: a layer is split at those handed
+    // ([`split_at_effects`]).
+    let mut first: Vec<Option<usize>> = vec![None; trees.effect.len()];
+    let mut apart = vec![false; trees.effect.len()];
     // Each mask painted, and the effect it masks.
     let masks: Vec<(EffectNodeId, EffectNodeId)> = artifact
         .chunks
@@ -585,53 +590,36 @@ fn handed_effects(
     for (index, layer) in layers.iter().enumerate() {
         let layer_clips = trees.clip_chain(layer.clip(trees));
         for chunk in &artifact.chunks[layer.chunks.clone()] {
-            mark_backdrop_roots(trees, chunk.state.effect, &mut backdrop_roots);
             let mut effect = chunk.state.effect;
             while let Some(parent) = trees.effect[effect.0].parent {
                 let node = &trees.effect[effect.0];
-                if node.opacity < 1.0 || node.filter.is_some() || masked[effect.0] {
-                    match first[effect.0] {
-                        None => first[effect.0] = Some(index),
-                        Some(at) if at != index => handed[effect.0] = true,
-                        Some(_) => {}
-                    }
-                    if layer.foreign.is_some() {
-                        handed[effect.0] = true;
-                    }
-                }
-                if node.backdrop_filter.is_some() {
-                    handed[effect.0] = true;
-                }
-                if node.filter.is_some()
+                apart[effect.0] |= *first[effect.0].get_or_insert(index) != index;
+                let is_group =
+                    node.opacity < 1.0 || node.filter.is_some() || masked[effect.0] || node.mixes();
+                // Its group's are yet without this chunk; those of the same
+                // effect after it find its group as it did.
+                let is_mixed_with_others = node.mixes()
+                    && first[parent.0].is_some_and(|at| at != index || apart[parent.0]);
+                let is_cut = node.filter.is_some()
                     && (layer.perspective.is_some()
-                        || !trees.clip_chain(node.output_clip).starts_with(&layer_clips))
+                        || !trees.clip_chain(node.output_clip).starts_with(&layer_clips));
+                if is_group && (apart[effect.0] || layer.foreign.is_some())
+                    || node.backdrop_filter.is_some()
+                    || is_mixed_with_others
+                    || is_cut
                 {
-                    handed[effect.0] = true;
+                    let mut around = effect;
+                    while !handed[around.0]
+                        && let Some(parent) = trees.effect[around.0].parent
+                    {
+                        handed[around.0] = true;
+                        apart[parent.0] = true;
+                        around = parent;
+                    }
                 }
                 effect = parent;
             }
         }
-    }
-    for (slot, is_root) in handed.iter_mut().zip(backdrop_roots) {
-        *slot |= is_root;
-    }
-    // Keep `handed` prefix-closed without assuming parent indices precede child
-    // indices (incremental pre-paint reuses freed effect slots).
-    for index in 1..trees.effect.len() {
-        if !handed[index] {
-            continue;
-        }
-        let mut parent = trees.effect[index].parent;
-        while let Some(p) = parent {
-            if p.0 == 0 || handed[p.0] {
-                break;
-            }
-            handed[p.0] = true;
-            parent = trees.effect[p.0].parent;
-        }
-    }
-    if let Some(root) = handed.first_mut() {
-        *root = false;
     }
     for (mask, effect) in masks {
         handed[mask.0] = handed[effect.0];
@@ -717,9 +705,11 @@ fn split_at_effects(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompositedEffect {
     Effect(EffectNodeId),
-    /// A Backdrop Root promoted to an unconditional render surface because a
-    /// descendant draws an active `backdrop-filter` (Filter Effects Level 2 §4.1).
-    BackdropRoot(EffectNodeId),
+    /// One that is a render surface because something in it takes what is
+    /// under that out of it (cc's `kBackdropScope`): the Backdrop Root of an
+    /// active `backdrop-filter` (Filter Effects Level 2 §4.1), or the group of
+    /// what has a `mix-blend-mode`.
+    BackdropScope(EffectNodeId),
     /// One with a mask, which is the last layer in it.
     Masked(EffectNodeId),
     /// The mask of one with a `backdrop-filter`, a render surface of its own:
@@ -737,6 +727,11 @@ pub enum CompositedEffect {
     /// mask layer of its paths last in it (`kClipPath`, Blink's
     /// `EmitClipMaskLayer`).
     ClipPath(ClipNodeId),
+    /// A render surface that has the effect's `mix-blend-mode` in its place,
+    /// right in the effect's group: around those synthesized between the two,
+    /// in which the effect would be mixed with nothing (Blink gives the mode
+    /// to the outermost of those).
+    Mixed(EffectNodeId),
     /// A render surface flattening a nested 3D rendering context onto its
     /// enclosing flat leaf's 3D plane (`transform`) inside an outer 3D
     /// rendering context, with `clip` applied outside the flattened surface.
@@ -788,20 +783,25 @@ pub fn composited_effects(
             grouped[parent.0] = trees.common_clip(grouped[parent.0], grouped[index]);
         }
     }
-    let mut backdrop_roots = vec![false; trees.effect.len()];
+    let mut scopes = vec![false; trees.effect.len()];
     let mut masked = vec![false; trees.effect.len()];
     for layer in layers {
-        mark_backdrop_roots(trees, layer.effect, &mut backdrop_roots);
+        mark_backdrop_roots(trees, layer.effect, &mut scopes);
         if let Some(effect) = layer.masks(trees) {
             masked[effect.0] = true;
+        }
+    }
+    for (node, _) in trees.effect.iter().zip(&handed).filter(|(_, h)| **h) {
+        if let Some(group) = node.parent.filter(|_| node.mixes()) {
+            scopes[group.0] = true;
         }
     }
     let entry = |effect: EffectNodeId| {
         let node = &trees.effect[effect.0];
         if node.filter.is_some() || node.backdrop_filter.is_some() {
             CompositedEffect::Effect(effect)
-        } else if backdrop_roots[effect.0] {
-            CompositedEffect::BackdropRoot(effect)
+        } else if scopes[effect.0] {
+            CompositedEffect::BackdropScope(effect)
         } else if masked[effect.0] {
             CompositedEffect::Masked(effect)
         } else {
@@ -816,13 +816,7 @@ pub fn composited_effects(
         // for them to be in the same one.
         let before = all.last().map_or(&[][..], |before| &before[..]);
         let shared = effects.iter().enumerate().rev().find_map(|(at, effect)| {
-            let handed = matches!(
-                effect,
-                CompositedEffect::Effect(_)
-                    | CompositedEffect::BackdropRoot(_)
-                    | CompositedEffect::Masked(_)
-            );
-            if !handed || !is_render_surface(trees, *effect) {
+            if effect.handed().is_none() || !is_render_surface(trees, *effect) {
                 return None;
             }
             let there = before.iter().position(|e| e == effect)?;
@@ -830,6 +824,26 @@ pub fn composited_effects(
         });
         if let Some((at, around)) = shared {
             effects.splice(..=at, around.iter().copied());
+        }
+        // What was synthesized between one that is mixed and its group.
+        let mut group = None;
+        let mut at = 0;
+        while let Some(effect) = effects.get(at).copied() {
+            if let Some(mixed) = effect.handed() {
+                let inside = group.map_or(0, |at: usize| at.saturating_add(1));
+                let mixed = trees.effect[mixed.0]
+                    .mixes()
+                    .then_some(CompositedEffect::Mixed(mixed));
+                if let Some(mixed) = mixed
+                    && inside != at
+                    && effects.get(inside) != Some(&mixed)
+                {
+                    effects.insert(inside, mixed);
+                    at = at.saturating_add(1);
+                }
+                group = Some(at);
+            }
+            at = at.saturating_add(1);
         }
         // A mask's end with the effect it masks, or with its own in that:
         // whatever is around it is around that too.
@@ -843,6 +857,23 @@ pub fn composited_effects(
         all.push(effects);
     }
     all
+}
+
+impl CompositedEffect {
+    /// The effect handed to the compositor that it is, if it is one, not
+    /// synthesized (a mask with a render surface of its own is in the one it
+    /// masks).
+    pub fn handed(self) -> Option<EffectNodeId> {
+        match self {
+            Self::Effect(e) | Self::BackdropScope(e) | Self::Masked(e) => Some(e),
+            Self::BackdropMask(_)
+            | Self::AxisAlignment(_)
+            | Self::RoundedCorner(_)
+            | Self::ClipPath(_)
+            | Self::Mixed(_)
+            | Self::Flatten3d(..) => None,
+        }
+    }
 }
 
 /// What a layer's clips and effects are, from the outside in.
@@ -860,15 +891,17 @@ enum Space {
 }
 
 /// Whether `effect` is sure to be a render surface: a synthesized effect's, a
-/// filter's, a backdrop-filter's, a mask's, or a promoted Backdrop Root's (an
-/// opacity's alone the compositor may drop).
+/// filter's, a backdrop-filter's, a `mix-blend-mode`'s, a mask's, or that of
+/// what is around one that takes what is under it (an opacity's alone the
+/// compositor may drop).
 fn is_render_surface(trees: &PropertyTrees, effect: CompositedEffect) -> bool {
     match effect {
         CompositedEffect::Effect(e) => {
             let node = &trees.effect[e.0];
-            node.filter.is_some() || node.backdrop_filter.is_some()
+            node.filter.is_some() || node.backdrop_filter.is_some() || node.mixes()
         }
-        CompositedEffect::BackdropRoot(_)
+        CompositedEffect::BackdropScope(_)
+        | CompositedEffect::Mixed(_)
         | CompositedEffect::Masked(_)
         | CompositedEffect::BackdropMask(_)
         | CompositedEffect::AxisAlignment(_)
@@ -980,7 +1013,8 @@ fn layer_effects(
     }
     let space_of = |effect: CompositedEffect| match effect {
         CompositedEffect::Effect(e)
-        | CompositedEffect::BackdropRoot(e)
+        | CompositedEffect::BackdropScope(e)
+        | CompositedEffect::Mixed(e)
         | CompositedEffect::Masked(e)
         | CompositedEffect::BackdropMask(e) => trees.effect[e.0].transform,
         CompositedEffect::AxisAlignment(c)

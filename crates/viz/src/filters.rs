@@ -64,6 +64,7 @@ pub(crate) const MAX_QUAD_MATRICES: usize = 8;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct QuadMatrices {
+    /// Its `y` and `z`: [`Self::over_backdrop`]'s.
     count: [u32; 4],
     m: [[[f32; 4]; 5]; MAX_QUAD_MATRICES],
 }
@@ -93,6 +94,14 @@ impl QuadMatrices {
             matrices.count[0] = filters.len() as u32;
         }
         Some(matrices)
+    }
+
+    /// Those, for a quad that is mixed with what its target has: the
+    /// texture that was copied to starts at the target's pixel (`x`, `y`).
+    pub(crate) fn over_backdrop(mut self, x: u32, y: u32) -> Self {
+        self.count[1] = x;
+        self.count[2] = y;
+        self
     }
 }
 
@@ -393,6 +402,8 @@ pub(crate) struct FilterTextures {
     free: Vec<UploadedResource>,
     /// This frame's.
     taken: Vec<UploadedResource>,
+    /// This frame's, which it takes again.
+    again: Vec<UploadedResource>,
     /// How many were made, for the tests.
     #[cfg(test)]
     pub(crate) made: usize,
@@ -405,8 +416,12 @@ impl FilterTextures {
         context: &crate::gpu_context::GpuContext,
         size: Size,
     ) -> UploadedResource {
-        let texture = match self.free.iter().position(|t| t.size == size) {
-            Some(at) => self.free.swap_remove(at),
+        let of_size = |kept: &mut Vec<UploadedResource>| {
+            let at = kept.iter().position(|t| t.size == size)?;
+            Some(kept.swap_remove(at))
+        };
+        let texture = match of_size(&mut self.again).or_else(|| of_size(&mut self.free)) {
+            Some(texture) => texture,
             None => {
                 #[cfg(test)]
                 {
@@ -419,10 +434,26 @@ impl FilterTextures {
         texture
     }
 
+    /// `texture`, the last taken, has been drawn from for the last time: what
+    /// the frame draws next may be into it, as the GPU does one after the
+    /// other.
+    pub(crate) fn drawn_from(&mut self, texture: &UploadedResource) {
+        if let Some(last) = self.taken.pop_if(|last| last.texture == texture.texture) {
+            self.again.push(last);
+        }
+    }
+
+    /// The sizes of those the last frame took.
+    #[cfg(test)]
+    pub(crate) fn sizes(&self) -> Vec<Size> {
+        self.free.iter().map(|texture| texture.size).collect()
+    }
+
     /// The frame drawn: what it took is what the next takes from; what it
     /// didn't is let go.
     pub(crate) fn end_frame(&mut self) {
         self.free = std::mem::take(&mut self.taken);
+        self.free.append(&mut self.again);
     }
 }
 

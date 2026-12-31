@@ -664,8 +664,8 @@ impl DisplayItemList {
     /// the one state op to have a rect, where there is something to clear.
     pub fn push(&mut self, op: PaintOp, visual_rect: Option<RectF>) {
         assert!(!self.finalized, "DisplayItemList is finalized");
-        if let Some(r) = visual_rect.filter(|_| !is_state_op(&op)) {
-            self.push_bounds(r);
+        if !is_state_op(&op) {
+            self.push_bounds(visual_rect.unwrap_or(EVERYWHERE));
         }
         self.visual_rects.push(match visual_rect {
             Some(r) => r,
@@ -817,6 +817,7 @@ impl DisplayItemList {
         &self.visual_rects
     }
 
+    /// What its ops draw on, at most: the union of their visual rects.
     pub fn bounds(&self) -> RectF {
         self.bounds
     }
@@ -1078,6 +1079,16 @@ mod tests {
         list.finalize();
         assert_eq!(list.bounds(), RectF::new(10.0, 0.0, 50.0, 20.0));
         assert_eq!(list.ops().len(), 3);
+
+        // One that draws everywhere has no rect.
+        let mut list = DisplayItemList::new();
+        list.push_op(PaintOp::DrawColor {
+            color: Color::BLACK,
+            blend_mode: BlendMode::SrcOver,
+        });
+        list.finalize();
+        let everywhere = RectF::new(-1e6, -1e6, 2e6, 2e6);
+        assert_eq!(list.bounds().intersect(&everywhere), everywhere);
     }
 
     #[test]

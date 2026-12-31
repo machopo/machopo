@@ -159,7 +159,9 @@ pub struct EffectNode {
     pub blend_mode: BlendMode,
     /// Whether what is in it is a group of its own even at full opacity
     /// with no filter: a blend mode in it is with what the group has, not
-    /// with what is under that.
+    /// with what is under that. The outermost document's node isn't, in which
+    /// that is the same (there is nothing under it): it is only for the
+    /// compositor to draw the document as a group.
     pub isolated: bool,
     /// Whether it has a mask, the last thing painted in it.
     pub masked: bool,
@@ -178,6 +180,14 @@ pub struct EffectNode {
     /// (`OutputClip`): what was painted under it is in clips of its own.
     pub transform: TransformNodeId,
     pub output_clip: ClipNodeId,
+}
+
+impl EffectNode {
+    /// Whether it is mixed with what is under it in its parent, its group
+    /// (`mix-blend-mode`; a mask isn't).
+    pub fn mixes(&self) -> bool {
+        !matches!(self.blend_mode, BlendMode::SrcOver | BlendMode::DstIn)
+    }
 }
 
 /// A scroll container (`blink::ScrollPaintPropertyNode`): what scrolling

@@ -1,0 +1,7 @@
+html { background: #fff }
+body { margin: 0; height: 2000px }
+.stripes { height: 400px; background: linear-gradient(#036 50%, #fc9 50%) 0 0 / 10px 60px }
+.bar { left: 0; width: 500px; height: 60px; font: 40px/60px Ahem; color: #fff; mix-blend-mode: difference }
+.bar b { background: #0f0 }
+.after { position: absolute; left: 20px; top: 190px; width: 300px; height: 80px; background: #f80;
+  mix-blend-mode: multiply }

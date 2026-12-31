@@ -183,6 +183,8 @@ pub(crate) struct GpuContext {
     pub(crate) linear_sampler: wgpu::Sampler,
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
+    /// Of the quads mixed with a copy of what is there.
+    mix_layout: wgpu::PipelineLayout,
     /// A video's quads' fragment shader and layout, made when one is first
     /// drawn: few pages have any.
     video_shader: OnceLock<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
@@ -222,6 +224,61 @@ pub(crate) const QUAD_UNIFORM_SIZE: u64 =
 
 const _: () =
     assert!(std::mem::size_of::<crate::video::VideoUniform>() as u64 <= QUAD_UNIFORM_SIZE);
+
+/// How a quad is combined with what is there, both of them premultiplied.
+enum Blending {
+    /// By the GPU itself.
+    Fixed(wgpu::BlendState),
+    /// By the quads' shader (`fs_mix`), from a copy of what is there: its
+    /// `mix_mode`.
+    Mixed(f64),
+}
+
+impl Blending {
+    fn of(blend: BlendMode) -> Self {
+        use wgpu::{BlendComponent, BlendFactor, BlendOperation, BlendState};
+        let add = |src_factor, dst_factor| BlendComponent {
+            src_factor,
+            dst_factor,
+            operation: BlendOperation::Add,
+        };
+        let both = |component| BlendState {
+            color: component,
+            alpha: component,
+        };
+        match blend {
+            BlendMode::SrcOver => Self::Fixed(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            // What is there times the quad's alpha.
+            BlendMode::DstIn => Self::Fixed(both(add(BlendFactor::Zero, BlendFactor::SrcAlpha))),
+            // The texture keeps no more than 1.
+            BlendMode::Plus => Self::Fixed(both(add(BlendFactor::One, BlendFactor::One))),
+            // `s + d - s * d`, which is so of premultiplied colors too.
+            BlendMode::Screen => Self::Fixed(BlendState {
+                color: add(BlendFactor::One, BlendFactor::OneMinusSrc),
+                alpha: add(BlendFactor::One, BlendFactor::OneMinusSrcAlpha),
+            }),
+            BlendMode::Multiply => Self::Mixed(0.0),
+            BlendMode::Overlay => Self::Mixed(1.0),
+            BlendMode::Darken => Self::Mixed(2.0),
+            BlendMode::Lighten => Self::Mixed(3.0),
+            BlendMode::ColorDodge => Self::Mixed(4.0),
+            BlendMode::ColorBurn => Self::Mixed(5.0),
+            BlendMode::HardLight => Self::Mixed(6.0),
+            BlendMode::SoftLight => Self::Mixed(7.0),
+            BlendMode::Difference => Self::Mixed(8.0),
+            BlendMode::Exclusion => Self::Mixed(9.0),
+            BlendMode::Hue => Self::Mixed(10.0),
+            BlendMode::Saturation => Self::Mixed(11.0),
+            BlendMode::Color => Self::Mixed(12.0),
+            BlendMode::Luminosity => Self::Mixed(13.0),
+        }
+    }
+}
+
+/// Whether a quad blended so is drawn from a copy of what is there.
+pub(crate) fn needs_backdrop(blend: BlendMode) -> bool {
+    matches!(Blending::of(blend), Blending::Mixed(_))
+}
 
 /// The quads' shader, whole.
 pub(crate) fn quad_shader() -> String {
@@ -766,6 +823,17 @@ impl GpuContext {
             bind_group_layouts: &[Some(&bind_group_layout), Some(&uniforms_layout)],
             immediate_size: 0,
         });
+        // The last: what the quad's target has, copied, that it is mixed
+        // with.
+        let mix_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("viz mixed quad layout"),
+            bind_group_layouts: &[
+                Some(&bind_group_layout),
+                Some(&uniforms_layout),
+                Some(&bind_group_layout),
+            ],
+            immediate_size: 0,
+        });
         // Each quad's starts at a multiple of the device's alignment for a
         // uniform's offset (256 at most, by WebGPU).
         let uniform_stride = QUAD_UNIFORM_SIZE.next_multiple_of(
@@ -823,6 +891,7 @@ impl GpuContext {
             linear_sampler,
             shader,
             pipeline_layout,
+            mix_layout,
             video_shader: OnceLock::new(),
             plane_pipelines: OnceLock::new(),
             converter_pipelines: OnceLock::new(),
@@ -880,34 +949,28 @@ impl GpuContext {
     }
 
     /// The pipeline of the quads drawn by `shader`, for drawing to
-    /// `format`, combined with what is there by `blend`: over it
-    /// (premultiplied), or keeping it as much as a quad covers it (`DstIn`:
-    /// what is there times the quad's alpha).
+    /// `format`, combined with what is there by `blend`: by the GPU itself,
+    /// or over it, already mixed by the shader with a copy of it (a pass's
+    /// quads only: `shader` is `Color`).
     pub(crate) fn pipeline(
         &self,
         format: wgpu::TextureFormat,
         shader: QuadShader,
         blend: BlendMode,
     ) -> wgpu::RenderPipeline {
-        let blend_state = match blend {
-            BlendMode::SrcOver => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-            BlendMode::DstIn => {
-                let keep = wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::SrcAlpha,
-                    operation: wgpu::BlendOperation::Add,
-                };
-                wgpu::BlendState {
-                    color: keep,
-                    alpha: keep,
-                }
-            }
+        let (blend_state, mix_mode) = match Blending::of(blend) {
+            Blending::Fixed(state) => (state, None),
+            Blending::Mixed(mode) => (wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING, Some(mode)),
         };
+        let constants = mix_mode.map(|mode| [("mix_mode", mode)]);
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         pipelines
             .entry((format, shader, blend))
             .or_insert_with(|| {
                 let (fragment, entry_point, layout) = match shader {
+                    QuadShader::Color if constants.is_some() => {
+                        (&self.shader, "fs_mix", &self.mix_layout)
+                    }
                     QuadShader::Color => (&self.shader, "fs_main", &self.pipeline_layout),
                     QuadShader::Unpremultiplied => {
                         (&self.shader, "fs_unpremultiplied", &self.pipeline_layout)
@@ -953,7 +1016,10 @@ impl GpuContext {
                         fragment: Some(wgpu::FragmentState {
                             module: fragment,
                             entry_point: Some(entry_point),
-                            compilation_options: Default::default(),
+                            compilation_options: wgpu::PipelineCompilationOptions {
+                                constants: constants.as_ref().map_or(&[], |c| &c[..]),
+                                ..Default::default()
+                            },
                             targets: &[Some(wgpu::ColorTargetState {
                                 format,
                                 blend: Some(blend_state),

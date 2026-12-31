@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html class="reftest-wait">
+<title>The bar where it comes to be, painted with the page</title>
+<link rel="stylesheet" href="resources/blend-fixed.css">
+<style>
+  #bar { position: absolute; top: 150px }
+</style>
+<div class="stripes"></div>
+<div id="bar" class="bar"><b>X</b></div>
+<div class="after"></div>
+<script src="../invalidation/after-frames.js"></script>
+<script>afterFrames(() => scrollTo(0, 130));</script>
+</html>

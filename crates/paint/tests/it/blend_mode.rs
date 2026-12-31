@@ -2,14 +2,15 @@
 //! canvas, among them), and `background-blend-mode`.
 
 use std::collections::HashMap;
+use std::slice::from_ref;
 use std::sync::Arc;
 
 use compositor_paint::{BlendMode, DisplayItemList, PaintOp};
 use gfx::{Color, NodeId, PointF, RectF, SizeF, Transform};
 use layout::BoxFragment;
 use paint::{
-    ChildFrames, DisplayItem, DisplayItemKind, EffectNode, PaintArtifact, PrePaint,
-    PropertyTreeState,
+    ChildFrames, CompositedEffect, DisplayItem, DisplayItemKind, EffectNode, PaintArtifact,
+    PendingLayer, PrePaint, PropertyTreeState,
 };
 
 use crate::page::{Frames, lay_out};
@@ -93,11 +94,41 @@ impl Painted {
         effects.map(|e| (e.blend_mode, e.isolated)).collect()
     }
 
+    fn layers(&self) -> Vec<PendingLayer> {
+        let document = layout::document_size(&self.view);
+        paint::layerize(&self.artifact, &self.pre.trees, document)
+    }
+
     /// The document's layer's display list.
     fn list(&self) -> DisplayItemList {
-        let document = layout::document_size(&self.view);
-        paint::layerize(&self.artifact, &self.pre.trees, document)[0]
-            .display_list(&self.artifact, &self.pre.trees)
+        self.layers()[0].display_list(&self.artifact, &self.pre.trees)
+    }
+
+    /// For each layer, the effects the compositor draws it in, the outermost
+    /// first, and what it plays of its own (no groups of a layer's own for
+    /// what is the compositor's).
+    fn composited(&self) -> Vec<(String, Vec<Op>)> {
+        let trees = &self.pre.trees;
+        let layers = self.layers();
+        let name = |effect: &CompositedEffect| match *effect {
+            CompositedEffect::Mixed(e) => format!("around {:?}", trees.effect[e.0].blend_mode),
+            CompositedEffect::RoundedCorner(_) => "rounded".into(),
+            CompositedEffect::ClipPath(_) => "clip-path".into(),
+            CompositedEffect::AxisAlignment(_) => "axis".into(),
+            CompositedEffect::BackdropScope(e) if trees.effect[e.0].mixes() => {
+                format!("scope {:?}", trees.effect[e.0].blend_mode)
+            }
+            CompositedEffect::BackdropScope(_) => "scope".into(),
+            CompositedEffect::Effect(e) => format!("{:?}", trees.effect[e.0].blend_mode),
+            effect => format!("{effect:?}"),
+        };
+        let effects = paint::composited_effects(trees, &layers);
+        let drawn = layers.iter().zip(effects).map(|(layer, effects)| {
+            let names: Vec<_> = effects.iter().map(name).collect();
+            let list = layer.display_list(&self.artifact, trees);
+            (names.join(" > "), played(list.ops()))
+        });
+        drawn.collect()
     }
 }
 
@@ -171,6 +202,8 @@ fn played(ops: &[PaintOp]) -> Vec<Op> {
 }
 
 const OVER: BlendMode = BlendMode::SrcOver;
+/// The page's effect, for the compositor alone: no group to paint.
+const PAGE: (BlendMode, bool) = (OVER, false);
 
 /// What a box with `mix-blend-mode` and all in it draw is put together, then
 /// mixed with what is under it, with its opacity and its filter at once.
@@ -182,8 +215,9 @@ fn a_mixed_box_is_a_layer_put_back_with_its_mode() {
              <p class=b style='background: lime'></p></div>"
         ));
         let state = painted.state("b", DisplayItemKind::BoxDecorationBackground);
-        let effects = painted.effects(state);
-        assert!(effects.iter().all(|effect| effect.is_backdrop_root));
+        if let [effect, page] = painted.effects(state)[..] {
+            assert!(effect.is_backdrop_root && !page.is_backdrop_root);
+        }
         (played(painted.list().ops()), painted.groups("b"))
     };
     let whole = |alpha| {
@@ -194,7 +228,8 @@ fn a_mixed_box_is_a_layer_put_back_with_its_mode() {
             Op::End,
         ]
     };
-    assert_eq!(of(""), (whole(1.0), vec![(BlendMode::Multiply, false)]));
+    let groups = vec![(BlendMode::Multiply, false), PAGE];
+    assert_eq!(of(""), (whole(1.0), groups));
     assert_eq!(of("opacity: 0.5").0, whole(0.5));
     assert_eq!(of("filter: blur(1px)").0, whole(1.0));
     assert_eq!(of("mix-blend-mode: normal").0.len(), 2);
@@ -222,7 +257,8 @@ fn each_mode_is_its_own() {
         ("plus-lighter", BlendMode::Plus),
     ] {
         let html = format!("<div class=b id=b style='mix-blend-mode: {name}'></div>");
-        assert_eq!(Painted::new(&html).groups("b"), [(mode, false)], "{name}");
+        let groups = Painted::new(&html).groups("b");
+        assert_eq!(groups, [(mode, false), PAGE], "{name}");
     }
 }
 
@@ -282,6 +318,240 @@ fn what_is_mixed_in_the_page_is_mixed_with_its_canvas() {
             "{style}"
         );
     }
+}
+
+/// A scroller, a layer: 100x50 of its own background, lime in it. It is
+/// painted with what is mixed, in the page's order.
+const SCROLLER: &str = "<div class=b style='overflow: scroll; position: relative'>\
+     <div style='height: 500px; background: lime'></div></div>";
+
+/// What is mixed is the compositor's to mix, with the group it is in, if what
+/// that has before it isn't all in its layer. Else it is painted.
+#[test]
+fn what_is_mixed_with_other_layers_is_the_compositors() {
+    let hue = "<div class=b style='mix-blend-mode: hue; background: blue'></div>";
+    let of = |html: String| {
+        let canvas = "<style>html { background: white }</style>";
+        Painted::new(&format!("{canvas}{html}")).composited()
+    };
+    let white = Op::Fill(Color::WHITE, OVER);
+    let red = Op::Fill(RED, OVER);
+    let blue = Op::Fill(BLUE, OVER);
+    let lime = Op::Fill(LIME, OVER);
+    let painted_in = |ops: Vec<Op>| {
+        let mut group = vec![Op::Group(1.0, BlendMode::Hue)];
+        group.extend(ops);
+        group.push(Op::End);
+        group
+    };
+    let layer = |effects: &str, ops: &[&[Op]]| (effects.to_owned(), ops.concat());
+
+    // After a scroller. The document's layer has nothing then.
+    let page = [
+        layer("", &[]),
+        layer("scope", &[&[white.clone(), red.clone()]]),
+        layer("scope", &[from_ref(&lime)]),
+        layer("scope > Hue", &[from_ref(&blue)]),
+    ];
+    assert_eq!(of(format!("{SCROLLER}{hue}")), page);
+    // Before it, all that it is mixed with is in its layer.
+    let mixed = painted_in(vec![blue.clone()]);
+    assert_eq!(
+        of(format!("{hue}{SCROLLER}")),
+        [
+            layer("", &[from_ref(&white), &mixed, from_ref(&red)]),
+            layer("", &[from_ref(&lime)]),
+        ]
+    );
+    // In a group all in a layer, whatever is before that.
+    let isolated = "<div class=b style='isolation: isolate'>";
+    let in_group = of(format!("{SCROLLER}{isolated}{hue}</div>"));
+    let last = layer(
+        "",
+        &[&[Op::Group(1.0, OVER), red.clone()], &mixed, &[Op::End]],
+    );
+    assert_eq!(in_group.last(), Some(&last));
+    assert_eq!(in_group.len(), 3);
+    // The first in its group is mixed with nothing.
+    let first = of(format!(
+        "{SCROLLER}<div style='isolation: isolate'>{hue}</div>"
+    ));
+    assert_eq!(
+        first.last(),
+        Some(&layer("", &[&[Op::Group(1.0, OVER)], &mixed, &[Op::End]]))
+    );
+
+    // With layers in it, first or not.
+    let around = "<div class=b style='mix-blend-mode: hue; background: blue'>";
+    let scroller = of(format!("{around}{SCROLLER}</div>"));
+    assert_eq!(
+        scroller,
+        [
+            layer("", &[]),
+            layer("scope", &[from_ref(&white)]),
+            layer("scope > Hue", &[&[blue.clone(), red.clone()]]),
+            layer("scope > Hue", &[from_ref(&lime)]),
+        ]
+    );
+
+    // The first in a scroller of its group's, whose background isn't in that
+    // layer.
+    let in_scroller = of(SCROLLER
+        .replace("relative'", "relative; isolation: isolate'")
+        .replace("background: lime", "background: blue; mix-blend-mode: hue"));
+    assert_eq!(
+        in_scroller,
+        [
+            layer("", &[from_ref(&white)]),
+            layer("scope", &[from_ref(&red)]),
+            layer("scope > Hue", &[from_ref(&blue)]),
+        ]
+    );
+
+    // What is after one that is the compositor's is in another layer.
+    let two = of(format!("{SCROLLER}{hue}{hue}"));
+    assert_eq!(two[..4], page);
+    assert_eq!(two[4..], page[3..]);
+    // One whose layer is split by another effect of the compositor's.
+    let glass = "<div class=b style='backdrop-filter: blur(1px)'></div>";
+    let after = of(format!("{glass}{hue}"));
+    let effects: Vec<_> = after.iter().map(|(effects, _)| &effects[..]).collect();
+    assert_eq!(effects, ["", "scope", "scope > SrcOver", "scope > Hue"]);
+    // One that ends in its group, before: nothing of that is split.
+    let before = of(format!("{hue}{glass}"));
+    let effects: Vec<_> = before.iter().map(|(effects, _)| &effects[..]).collect();
+    assert_eq!(effects, ["", "SrcOver", "SrcOver > SrcOver"]);
+    let own = painted_in(vec![blue]);
+    assert_eq!(before[1].1, [&[white][..], &own].concat());
+}
+
+/// One mixed in one that is mixed: each with its own group.
+#[test]
+fn what_is_mixed_in_what_is_mixed_is_in_its_group() {
+    let html = format!(
+        "{SCROLLER}<div class=b style='mix-blend-mode: hue'>{SCROLLER}\
+           <div class=b style='mix-blend-mode: screen'></div></div>"
+    );
+    let layers = Painted::new(&html).composited();
+    let effects: Vec<_> = layers.iter().map(|(effects, _)| &effects[..]).collect();
+    assert_eq!(
+        effects,
+        [
+            "",
+            "scope",
+            "scope",
+            "scope > scope Hue",
+            "scope > scope Hue",
+            "scope > scope Hue > Screen",
+        ]
+    );
+    // The inner one alone: the outer has all it is over in its layer.
+    let html = format!(
+        "<div class=b style='mix-blend-mode: hue'>{SCROLLER}\
+           <div class=b style='mix-blend-mode: screen'></div></div>"
+    );
+    let layers = Painted::new(&html).composited();
+    assert_eq!(layers.last().unwrap().0, "scope > scope Hue > Screen");
+}
+
+/// What the clips around a layer need an effect of their own for, between
+/// what is mixed and its group, would keep the two apart: the mode is on one
+/// around those. What isn't mixed there is in others.
+#[test]
+fn what_is_mixed_in_a_clips_effect_is_mixed_around_that() {
+    let effects = |around: &str, inner: &str, scrollers: usize| {
+        let scroller = "<div style='overflow: scroll; border-radius: 5px; height: 40px'>\
+             <div style='height: 500px; background: lime'></div></div>";
+        let html = format!(
+            "<div style='{around}'>{SCROLLER}<div style='{inner}'>{}</div></div>",
+            scroller.repeat(scrollers)
+        );
+        let layers = Painted::new(&html).composited();
+        let effects = layers.into_iter().map(|(effects, _)| effects);
+        effects.collect::<Vec<_>>()
+    };
+    let hue = "mix-blend-mode: hue";
+    let rounded = "overflow: hidden; border-radius: 9px; position: relative";
+    let around = "scope > around Hue > rounded > Hue";
+    assert_eq!(effects(rounded, hue, 1), ["", "scope", "scope", around]);
+    let apart = "position: relative";
+    assert_eq!(effects(rounded, apart, 1), ["", "", "rounded"]);
+    // Its layers are all in one, mixed once, as the first of them has it: with
+    // none around it for what is painted before the scroller.
+    assert_eq!(
+        effects(rounded, hue, 2),
+        ["", "scope", "scope", around, around]
+    );
+    let with_own = format!("{hue}; background: blue");
+    assert_eq!(
+        effects(rounded, &with_own, 1),
+        ["", "scope", "scope", "scope > Hue", "scope > Hue > rounded"]
+    );
+    // Turned, it is what the scroller's clip is drawn in, straight there.
+    let turned = format!("{hue}; transform: rotate(9deg)");
+    assert_eq!(
+        effects(apart, &turned, 1),
+        ["", "scope", "scope", "scope > Hue"]
+    );
+    // In a group that isn't the page's, inside it.
+    let path = "clip-path: polygon(0 0, 100px 0, 50px 90px)";
+    assert_eq!(
+        effects(path, hue, 1),
+        [
+            "",
+            "scope",
+            "scope > clip-path",
+            "scope > around Hue > clip-path > Hue",
+        ]
+    );
+}
+
+/// In the root element's own group, and in a child frame's document.
+#[test]
+fn what_is_mixed_with_layers_is_in_its_documents_group() {
+    let hue = "<div class=b style='mix-blend-mode: hue'></div>";
+    let faded = Painted::new(&format!(
+        "<style>html {{ opacity: 0.5 }}</style>{SCROLLER}{hue}"
+    ));
+    let effects: Vec<_> = faded.composited().into_iter().map(|(e, _)| e).collect();
+    assert_eq!(effects, ["", "scope", "scope", "scope > Hue"]);
+
+    let mut frames = Frames::new();
+    let page = frames.lay_out(
+        &format!("{STYLE}<iframe id=f style='border: 0; width: 200px; height: 100px'></iframe>"),
+        VIEWPORT,
+    );
+    let painted = frames.paint(page, &format!("{STYLE}{SCROLLER}{hue}"));
+    let effects: Vec<_> = painted.composited().into_iter().map(|(e, _)| e).collect();
+    let last = effects.last().unwrap();
+    assert!(last.ends_with("scope > Hue"), "{effects:?}");
+    // The page itself has nothing mixed in it: no effect.
+    assert_eq!(
+        painted
+            .pre
+            .trees
+            .effect_chain(painted.layers().last().unwrap().effect)
+            .len(),
+        2,
+        "{effects:?}"
+    );
+}
+
+/// What is mixed in the top layer is with the page, all of it, and with the
+/// `::backdrop`, a fixed box.
+#[test]
+fn what_is_mixed_in_the_top_layer_is_mixed_with_the_page() {
+    let html =
+        format!("{STYLE}{SCROLLER}<dialog open id=top style='mix-blend-mode: hue'></dialog>");
+    let mut page = crate::page::Page::with(&html, |cx, document| {
+        let dialog = crate::page::find(cx, document, "top");
+        cx.add_to_top_layer(document, dialog);
+    });
+    let view = page.lay_out(VIEWPORT);
+    let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+    let painted = Painted::of(view, page.ids(), pre);
+    let effects: Vec<_> = painted.composited().into_iter().map(|(e, _)| e).collect();
+    assert_eq!(effects, ["", "scope", "scope", "scope", "scope > Hue"]);
 }
 
 /// The canvas's background is in the root element's group, whatever makes it
@@ -473,7 +743,7 @@ fn background(style: &str) -> Vec<(DisplayItemKind, RectF, Op)> {
     let of_background = items.filter(|item| item.kind != DisplayItemKind::Text);
     of_background
         .map(|item| {
-            let mut ops = played(std::slice::from_ref(&item.op));
+            let mut ops = played(from_ref(&item.op));
             (item.kind, item.visual_rect, ops.remove(0))
         })
         .collect()
@@ -544,7 +814,7 @@ fn a_background_with_nothing_mixed_is_drawn_as_it_is() {
     let all = r(0.0, 0.0, 100.0, 50.0);
     let image = (DECORATION, all, Op::Image(OVER));
     let bottom = background(&format!("background: {G}; background-blend-mode: hue"));
-    assert_eq!(bottom, std::slice::from_ref(&image));
+    assert_eq!(bottom, from_ref(&image));
     let bottom = background(&format!(
         "background: {G}, {G}; background-blend-mode: normal, hue"
     ));

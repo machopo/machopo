@@ -444,6 +444,42 @@ pub(crate) fn scroll_node(node: &paint::ScrollNode) -> ScrollNode {
     }
 }
 
+/// How the compositor puts an effect's render surface on what is under it: by
+/// the effect's `mix-blend-mode`, else over it (paint's own modes, for
+/// backgrounds and masks, are none of an effect handed to it).
+fn blend_mode(mode: compositor_paint::BlendMode) -> BlendMode {
+    use compositor_paint::BlendMode as Paint;
+    match mode {
+        Paint::Plus => BlendMode::Plus,
+        Paint::Multiply => BlendMode::Multiply,
+        Paint::Screen => BlendMode::Screen,
+        Paint::Overlay => BlendMode::Overlay,
+        Paint::Darken => BlendMode::Darken,
+        Paint::Lighten => BlendMode::Lighten,
+        Paint::ColorDodge => BlendMode::ColorDodge,
+        Paint::ColorBurn => BlendMode::ColorBurn,
+        Paint::HardLight => BlendMode::HardLight,
+        Paint::SoftLight => BlendMode::SoftLight,
+        Paint::Difference => BlendMode::Difference,
+        Paint::Exclusion => BlendMode::Exclusion,
+        Paint::Hue => BlendMode::Hue,
+        Paint::Saturation => BlendMode::Saturation,
+        Paint::Color => BlendMode::Color,
+        Paint::Luminosity => BlendMode::Luminosity,
+        Paint::SrcOver
+        | Paint::Clear
+        | Paint::Src
+        | Paint::DstOver
+        | Paint::SrcIn
+        | Paint::DstIn
+        | Paint::SrcOut
+        | Paint::DstOut
+        | Paint::SrcATop
+        | Paint::DstATop
+        | Paint::Xor => BlendMode::SrcOver,
+    }
+}
+
 /// `PropertyTreeManager`: paint's nodes into the compositor's, only those
 /// the layers and the scroll tree are under, each once.
 struct PropertyTreeManager<'a> {
@@ -693,6 +729,14 @@ impl<'a> PropertyTreeManager<'a> {
         self.effect_run.truncate(common);
         let paint = self.paint;
         for &effect in chain.get(common..).unwrap_or_default() {
+            // The mode of an effect handed, unless one around it has it.
+            let blend_mode = effect.handed().map_or(BlendMode::SrcOver, |id| {
+                if chain.contains(&paint::CompositedEffect::Mixed(id)) {
+                    BlendMode::SrcOver
+                } else {
+                    blend_mode(paint.effect[id.0].blend_mode)
+                }
+            });
             let parent = self
                 .effect_run
                 .last()
@@ -710,16 +754,19 @@ impl<'a> PropertyTreeManager<'a> {
                         backdrop_filter_bounds: node.backdrop_filter_bounds,
                         // `backdrop-filter` and `filter` always create a render
                         // surface; plain `opacity` only when controlling two or more.
+                        blend_mode,
                         render_surface_reason: if node.backdrop_filter.is_some() {
                             Some(RenderSurfaceReason::BackdropFilter)
                         } else if node.filter.is_some() {
                             Some(RenderSurfaceReason::Filter)
+                        } else if node.mixes() {
+                            Some(RenderSurfaceReason::BlendMode)
                         } else {
                             (node.opacity < 1.0).then_some(RenderSurfaceReason::Opacity)
                         },
                     }
                 }
-                paint::CompositedEffect::BackdropRoot(id)
+                paint::CompositedEffect::BackdropScope(id)
                 | paint::CompositedEffect::Masked(id)
                 | paint::CompositedEffect::BackdropMask(id) => {
                     let node = &paint.effect[id.0];
@@ -731,12 +778,13 @@ impl<'a> PropertyTreeManager<'a> {
                         filter: None,
                         backdrop_filter: None,
                         backdrop_filter_bounds: None,
+                        blend_mode,
                         render_surface_reason: Some(match effect {
                             paint::CompositedEffect::Masked(_) => RenderSurfaceReason::Mask,
                             paint::CompositedEffect::BackdropMask(_) => {
                                 RenderSurfaceReason::BackdropMask
                             }
-                            _ => RenderSurfaceReason::BackdropRoot,
+                            _ => RenderSurfaceReason::BackdropScope,
                         }),
                     }
                 }
@@ -751,7 +799,24 @@ impl<'a> PropertyTreeManager<'a> {
                         filter: None,
                         backdrop_filter: None,
                         backdrop_filter_bounds: None,
+                        blend_mode,
                         render_surface_reason: Some(RenderSurfaceReason::ClipAxisAlignment),
+                    }
+                }
+                // As its group is, in it.
+                paint::CompositedEffect::Mixed(id) => {
+                    let node = &paint.effect[id.0];
+                    let group = &paint.effect[node.parent.expect("the root isn't mixed").0];
+                    EffectNode {
+                        parent: Some(parent),
+                        transform: self.transform(group.transform),
+                        clip: self.clip(group.output_clip),
+                        opacity: 1.0,
+                        filter: None,
+                        backdrop_filter: None,
+                        backdrop_filter_bounds: None,
+                        blend_mode: self::blend_mode(node.blend_mode),
+                        render_surface_reason: Some(RenderSurfaceReason::BlendMode),
                     }
                 }
                 // Its quad cut to the clip's bounds; its mask layer, last in
@@ -764,6 +829,7 @@ impl<'a> PropertyTreeManager<'a> {
                     filter: None,
                     backdrop_filter: None,
                     backdrop_filter_bounds: None,
+                    blend_mode,
                     render_surface_reason: Some(RenderSurfaceReason::ClipPath),
                 },
                 // Its quad cut to the clip.
@@ -775,6 +841,7 @@ impl<'a> PropertyTreeManager<'a> {
                     filter: None,
                     backdrop_filter: None,
                     backdrop_filter_bounds: None,
+                    blend_mode,
                     render_surface_reason: Some(RenderSurfaceReason::RoundedCorner),
                 },
                 // Flattens a nested 3D rendering context onto its enclosing flat
@@ -787,15 +854,13 @@ impl<'a> PropertyTreeManager<'a> {
                     filter: None,
                     backdrop_filter: None,
                     backdrop_filter_bounds: None,
+                    blend_mode,
                     render_surface_reason: Some(RenderSurfaceReason::Flatten3d),
                 },
             };
             let id = EffectNodeId(self.out.effect.len());
             self.out.effect.push(node);
-            if let paint::CompositedEffect::Effect(paint_id)
-            | paint::CompositedEffect::BackdropRoot(paint_id)
-            | paint::CompositedEffect::Masked(paint_id) = effect
-            {
+            if let Some(paint_id) = effect.handed() {
                 self.effect_map.entry(paint_id).or_insert(id);
             }
             self.effect_run.push((effect, id));
@@ -1313,14 +1378,14 @@ mod tests {
         );
         let [_, outer, mid, bf] = &trees.effect[..] else {
             panic!(
-                "expected root, clip-path effect, opacity BackdropRoot, combined backdrop-filter: {:?}",
+                "expected root, clip-path effect, opacity BackdropScope, combined backdrop-filter: {:?}",
                 trees.effect
             );
         };
         assert_eq!(outer.render_surface_reason, None);
         assert_eq!(
             mid.render_surface_reason,
-            Some(RenderSurfaceReason::BackdropRoot)
+            Some(RenderSurfaceReason::BackdropScope)
         );
         assert_eq!(mid.opacity, 0.6);
         assert_eq!(
@@ -1347,6 +1412,91 @@ mod tests {
                     && l.bounds == SizeF::new(0.0, 0.0)),
             "empty backdrop-filter element retains a zero-sized picture layer: {layers:?}"
         );
+    }
+
+    /// What is mixed with other layers is mixed by the compositor: its
+    /// effect has the mode, and a render surface, as its group has.
+    #[test]
+    fn what_is_mixed_with_other_layers_has_its_mode() {
+        use BlendMode as Viz;
+        use compositor::RenderSurfaceReason as Reason;
+        let of = |style: &str| {
+            let html = format!(
+                "<style>html, body {{ margin: 0 }} \
+                 .s {{ position: relative; height: 50px; overflow: auto; width: 100px }}\
+                 .t {{ height: 300px; background: green }}</style>\
+                 <div><div class=s><div class=t></div></div>\
+                   <div style='{style}'><div class=s style='border-radius: 9px'>\
+                     <div class=t></div></div></div></div>"
+            );
+            let (_, trees) = compose(&mut PaintArtifactCompositor::default(), &html);
+            let effects = trees.effect.into_iter().skip(1);
+            effects.collect::<Vec<EffectNode>>()
+        };
+        let nodes = |effects: &[EffectNode]| {
+            let nodes = effects.iter();
+            nodes
+                .map(|e| (e.parent.unwrap().0, e.blend_mode, e.render_surface_reason))
+                .collect::<Vec<_>>()
+        };
+        let page = (0, Viz::SrcOver, Some(Reason::BackdropScope));
+        for (name, mode) in [
+            ("multiply", Viz::Multiply),
+            ("screen", Viz::Screen),
+            ("overlay", Viz::Overlay),
+            ("darken", Viz::Darken),
+            ("lighten", Viz::Lighten),
+            ("color-dodge", Viz::ColorDodge),
+            ("color-burn", Viz::ColorBurn),
+            ("hard-light", Viz::HardLight),
+            ("soft-light", Viz::SoftLight),
+            ("difference", Viz::Difference),
+            ("exclusion", Viz::Exclusion),
+            ("hue", Viz::Hue),
+            ("saturation", Viz::Saturation),
+            ("color", Viz::Color),
+            ("luminosity", Viz::Luminosity),
+            ("plus-lighter", Viz::Plus),
+        ] {
+            assert_eq!(
+                nodes(&of(&format!("mix-blend-mode: {name}"))),
+                [page, (1, mode, Some(Reason::BlendMode))],
+                "{name}"
+            );
+        }
+        // Whatever else its render surface is for.
+        for (style, reason) in [
+            ("filter: blur(1px)", Reason::Filter),
+            ("backdrop-filter: blur(1px)", Reason::BackdropFilter),
+            ("mask: linear-gradient(red, red)", Reason::Mask),
+        ] {
+            let mixed = of(&format!("mix-blend-mode: hue; opacity: 0.5; {style}"));
+            assert_eq!(
+                nodes(&mixed)[..2],
+                [page, (1, Viz::Hue, Some(reason))],
+                "{style}"
+            );
+            assert_eq!(mixed[1].opacity, 0.5);
+        }
+        // The outermost has it, of those between the two, in the space and
+        // the clip of the group.
+        let path = "clip-path: polygon(0 0, 90px 0, 9px 90px); transform: translate(5px)";
+        let effects = of(&format!("mix-blend-mode: hue; opacity: 0.5; {path}"));
+        assert_eq!(
+            nodes(&effects),
+            [
+                page,
+                (1, Viz::Hue, Some(Reason::BlendMode)),
+                (2, Viz::SrcOver, Some(Reason::ClipPath)),
+                (3, Viz::SrcOver, Some(Reason::BlendMode)),
+            ]
+        );
+        let [group, outer, path, own] = &effects[..] else {
+            unreachable!()
+        };
+        assert_eq!((outer.transform, outer.clip), (group.transform, group.clip));
+        assert_ne!(path.transform, group.transform);
+        assert_eq!((outer.opacity, own.opacity), (1.0, 0.5));
     }
 
     /// A path clip around layers is the compositor's: an effect

@@ -2020,7 +2020,7 @@ fn backdrop_filter_with_zero_size_root_or_visibility_hidden_emits_no_active_filt
         effects
             .iter()
             .flatten()
-            .any(|e| matches!(e, paint::CompositedEffect::BackdropRoot(_))),
+            .any(|e| matches!(e, paint::CompositedEffect::BackdropScope(_))),
         "visibility: hidden backdrop-filter box still acts as a Backdrop Root: {effects:?}"
     );
 }
@@ -2078,7 +2078,7 @@ fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
         plain_effects
             .iter()
             .flatten()
-            .all(|e| !matches!(e, paint::CompositedEffect::BackdropRoot(_))),
+            .all(|e| !matches!(e, paint::CompositedEffect::BackdropScope(_))),
         "isolation: isolate and triggers without a backdrop-filter descendant must not promote: {plain_effects:?}"
     );
     assert!(
@@ -2115,11 +2115,11 @@ fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
         let promoted = effects
             .iter()
             .flatten()
-            .filter(|e| matches!(e, paint::CompositedEffect::BackdropRoot(_)))
+            .filter(|e| matches!(e, paint::CompositedEffect::BackdropScope(_)))
             .count();
         assert_eq!(
             promoted, 1,
-            "expected BackdropRoot for `{trigger}`: {effects:?}"
+            "expected BackdropScope for `{trigger}`: {effects:?}"
         );
     }
 
@@ -2149,14 +2149,14 @@ fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
     assert_eq!(
         chain.len(),
         3,
-        "outer effect, inner BackdropRoot, backdrop-filter: {chain:?}"
+        "outer effect, inner BackdropScope, backdrop-filter: {chain:?}"
     );
     assert!(matches!(chain[0], paint::CompositedEffect::Effect(_)));
     match chain[1] {
-        paint::CompositedEffect::BackdropRoot(id) => {
+        paint::CompositedEffect::BackdropScope(id) => {
             assert_eq!(nested.pre.trees.effect[id.0].opacity, 0.5);
         }
-        other => panic!("expected inner opacity node promoted to BackdropRoot, got {other:?}"),
+        other => panic!("expected inner opacity node promoted to BackdropScope, got {other:?}"),
     }
     assert!(matches!(chain[2], paint::CompositedEffect::Effect(_)));
 
@@ -2213,7 +2213,7 @@ fn backdrop_root_promotes_only_nearest_ancestor_with_backdrop_descendant() {
         let promoted = effects
             .iter()
             .flatten()
-            .filter(|e| matches!(e, paint::CompositedEffect::BackdropRoot(_)))
+            .filter(|e| matches!(e, paint::CompositedEffect::BackdropScope(_)))
             .count();
         assert_eq!(
             promoted, expected_promoted,

@@ -19,8 +19,8 @@ use base::SequenceNumber;
 use gfx::{Color, RRectF, RectF, Size, Transform};
 use protocol::viz::{
     BlendMode, ChildProcessId, CompositorFrame, CompositorRenderPass, DrawQuad, EmbedToken,
-    FrameSinkId, LocalSurfaceId, Material, RenderPassId, ResourceId, SharedQuadState, SurfaceId,
-    SurfaceRange, TransferableResource, VideoStreamId,
+    FrameSinkId, LocalSurfaceId, MAX_RENDER_PASS_AREAS, Material, RenderPassId, ResourceId,
+    SharedQuadState, SurfaceId, SurfaceRange, TransferableResource, VideoStreamId, pass_area,
 };
 use protocol::webgl::WebGlContextId;
 
@@ -620,14 +620,6 @@ impl AggregatedFrame<'_> {
     }
 }
 
-/// The most a client's frame's passes other than its root may cover
-/// together, in its root pass's areas: Viz's own cap on what a client makes
-/// it draw offscreen (its GPU is the browser's, where Chromium's is a
-/// process of its own, which ends and is started again when it runs out). A
-/// page's compositor makes passes no larger than what is seen (a render
-/// surface is clipped to it), and few deep.
-const PASS_AREA_PER_ROOT: f32 = 8.0;
-
 /// Chromium's `kOpacityEpsilon`: a surface embedded this close to opaque is
 /// merged.
 const OPACITY_EPSILON: f32 = 0.001;
@@ -701,8 +693,8 @@ struct Output<'a> {
     /// embedded twice at the same size) is drawn again, not copied again.
     used_pass_ids: HashMap<PassKey, RenderPassId>,
     /// The area each client's passes may still cover this time
-    /// ([`PASS_AREA_PER_ROOT`]).
-    budgets: HashMap<FrameSinkId, f32>,
+    /// ([`MAX_RENDER_PASS_AREAS`]).
+    budgets: HashMap<FrameSinkId, f64>,
     /// Next globally unique non-zero `sorting_context_id` handed out to
     /// isolate each surface/pass's 3D rendering contexts during aggregation.
     next_sorting_context_id: u32,
@@ -747,7 +739,7 @@ impl<'a> Output<'a> {
     }
 
     /// Takes `area` from `sink`'s budget, if it has that much left.
-    fn charge(&mut self, sink: FrameSinkId, area: f32) -> bool {
+    fn charge(&mut self, sink: FrameSinkId, area: f64) -> bool {
         match self.budgets.get_mut(&sink) {
             Some(left) if area <= *left => {
                 *left -= area;
@@ -804,12 +796,6 @@ impl Embedding {
         opacity: 1.0,
         sorting_context_id: 0,
     };
-}
-
-/// The area `rect` covers: infinite for one of infinity (which no budget
-/// takes), none for one of NaN or of no size (which draws nothing).
-fn area(rect: RectF) -> f32 {
-    rect.width.max(0.0) * rect.height.max(0.0)
 }
 
 /// Whether `root` directly draws an earlier render pass of `frame` carrying
@@ -937,7 +923,7 @@ impl SurfaceAggregator {
     }
 
     /// Copies `surface`, from `sink`: its passes but the root as passes of
-    /// their own (up to its budget, [`PASS_AREA_PER_ROOT`]), and its root
+    /// their own (up to its budget, [`MAX_RENDER_PASS_AREAS`]), and its root
     /// pass into `into` under `embedding`. `path`: the sinks being copied,
     /// to stop a surface embedding itself.
     #[expect(
@@ -961,7 +947,7 @@ impl SurfaceAggregator {
         };
         out.budgets
             .entry(sink)
-            .or_insert_with(|| area(root_pass.output_rect) * PASS_AREA_PER_ROOT);
+            .or_insert_with(|| pass_area(root_pass.output_rect) * MAX_RENDER_PASS_AREAS);
         // Its passes as aggregated, by its own ids.
         let mut passes: HashMap<RenderPassId, RenderPassId> = HashMap::new();
         for pass in others {
@@ -977,7 +963,7 @@ impl SurfaceAggregator {
                 },
                 None => None,
             };
-            if !out.charge(sink, area(pass.output_rect)) {
+            if !out.charge(sink, pass_area(pass.output_rect)) {
                 tracing::debug!(?sink, id = ?pass.id, "a render pass past its client's cap");
                 continue;
             }
@@ -1328,7 +1314,7 @@ impl SurfaceAggregator {
         if let Some(&id) = out.used_pass_ids.get(&key) {
             return Some((id, output_rect));
         }
-        if !out.charge(embedder, area(output_rect)) {
+        if !out.charge(embedder, pass_area(output_rect)) {
             tracing::debug!(
                 ?embedder,
                 ?child_sink,
@@ -4108,7 +4094,7 @@ mod tests {
         assert_eq!(mask.backdrop_mask, None);
         assert_eq!(pass_drawn(root.quad_list[0].material), masked.id);
 
-        let past = RectF::new(0.0, 0.0, 8.0, 8.0 * PASS_AREA_PER_ROOT + 1.0);
+        let past = RectF::new(0.0, 0.0, 8.0, 8.0 * MAX_RENDER_PASS_AREAS as f32 + 1.0);
         submit(&mut manager, TAB, masked_by(past));
         let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
         let [root] = &aggregated.render_pass_list[..] else {

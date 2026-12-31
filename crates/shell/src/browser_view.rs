@@ -4567,6 +4567,7 @@ fn push_opacity(
         filter: None,
         backdrop_filter: None,
         backdrop_filter_bounds: None,
+        blend_mode: protocol::viz::BlendMode::SrcOver,
         render_surface_reason,
     });
     effect

@@ -45,7 +45,9 @@ use crate::filters::{
     BackdropUniform, BackdropVertex, EdgeMode, FilterPipelines, FilterTextures, QuadMatrices,
     filter_outset, quad_matrices_at,
 };
-use crate::gpu_context::{GpuContext, GpuError, QUAD_UNIFORM_SIZE, RENDER_PASS_FORMAT, UPLOADED};
+use crate::gpu_context::{
+    GpuContext, GpuError, QUAD_UNIFORM_SIZE, RENDER_PASS_FORMAT, UPLOADED, needs_backdrop,
+};
 use crate::gpu_raster::GpuRaster;
 use crate::surface_aggregator::AggregatedFrame;
 use crate::video::{PlaneConfig, UploadedVideo, VideoPicture};
@@ -109,15 +111,15 @@ fn vs_main(
 @group(0) @binding(1) var quad_sampler: sampler;
 
 // The color matrices a quad drawing a pass multiplies in (`QuadMatrices`):
-// the first `count.x` of `m`, in order; none for other quads.
+// the first `count.x` of `m`, in order; none for other quads. `count.yz`:
+// the pixel `backdrop_texture` starts at.
 struct QuadMatrices {
     count: vec4<u32>,
     m: array<array<vec4<f32>, 5>, 8>,
 }
 @group(1) @binding(0) var<uniform> quad_matrices: QuadMatrices;
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+fn quad_color(in: VsOut) -> vec4<f32> {
     // Texture and color are both premultiplied.
     let coverage = quad_coverage(in.position.xy, in.clip, in.clip_rx, in.clip_ry, in.edges);
     // What is sampled through the matrices before the quad's opacity, as
@@ -127,6 +129,113 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         sampled = color_matrix(sampled, quad_matrices.m[i]);
     }
     return sampled * in.color * coverage;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return quad_color(in);
+}
+
+// What the target has where the quad is, before it.
+@group(2) @binding(0) var backdrop_texture: texture_2d<f32>;
+
+// How the quad is mixed with it (`Blending::Mixed`).
+override mix_mode: u32 = 0u;
+
+// Less than any difference of colors of 8 bits that aren't the same.
+const NEAR_ZERO: f32 = 0.00001;
+
+// The blend functions of compositing 1 (section 9), of colors that aren't
+// premultiplied: `b` what is there, `s` the quad's. A page may mix with what
+// is another site's, and time how long the frame takes: they do the same
+// whatever the colors, with `select` and no branches.
+
+fn hard_light(b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * s - 1.0;
+    return select(b + t - b * t, b * 2.0 * s, s <= vec3<f32>(0.5));
+}
+
+fn color_dodge(b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+    return min(b / max(1.0 - s, vec3<f32>(NEAR_ZERO)), vec3<f32>(1.0));
+}
+
+fn color_burn(b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+    return 1.0 - min((1.0 - b) / max(s, vec3<f32>(NEAR_ZERO)), vec3<f32>(1.0));
+}
+
+fn soft_light(b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+    let d = select(sqrt(b), ((16.0 * b - 12.0) * b + 4.0) * b, b <= vec3<f32>(0.25));
+    return select(
+        b + (2.0 * s - 1.0) * (d - b),
+        b - (1.0 - 2.0 * s) * b * (1.0 - b),
+        s <= vec3<f32>(0.5),
+    );
+}
+
+fn lum(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.3, 0.59, 0.11));
+}
+
+fn least(c: vec3<f32>) -> f32 {
+    return min(c.r, min(c.g, c.b));
+}
+
+fn most(c: vec3<f32>) -> f32 {
+    return max(c.r, max(c.g, c.b));
+}
+
+// `SetLum`, with its `ClipColor`.
+fn set_lum(color: vec3<f32>, l: f32) -> vec3<f32> {
+    let c = color + (l - lum(color));
+    let n = least(c);
+    let x = most(c);
+    let up = select(c, l + (c - l) * l / max(l - n, NEAR_ZERO), n < 0.0);
+    return select(up, l + (up - l) * (1.0 - l) / max(x - l, NEAR_ZERO), x > 1.0);
+}
+
+// `SetSat`: its least 0, its most `s`, the one between them as far between
+// as it was.
+fn set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
+    return (c - least(c)) * s / max(most(c) - least(c), NEAR_ZERO);
+}
+
+fn sat(c: vec3<f32>) -> f32 {
+    return most(c) - least(c);
+}
+
+fn mix_colors(b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+    switch mix_mode {
+        case 0u: { return b * s; }
+        case 1u: { return hard_light(s, b); }
+        case 2u: { return min(b, s); }
+        case 3u: { return max(b, s); }
+        case 4u: { return color_dodge(b, s); }
+        case 5u: { return color_burn(b, s); }
+        case 6u: { return hard_light(b, s); }
+        case 7u: { return soft_light(b, s); }
+        case 8u: { return abs(b - s); }
+        case 9u: { return b + s - 2.0 * b * s; }
+        case 10u: { return set_lum(set_sat(s, sat(b)), lum(b)); }
+        case 11u: { return set_lum(set_sat(b, sat(s)), lum(b)); }
+        case 12u: { return set_lum(s, lum(b)); }
+        default: { return set_lum(b, lum(s)); }
+    }
+}
+
+fn unpremultiplied(c: vec4<f32>) -> vec3<f32> {
+    return min(c.rgb / max(c.a, NEAR_ZERO), vec3<f32>(1.0));
+}
+
+// Mixed only as much as there is something to mix with; the pipeline then
+// puts it over that.
+@fragment
+fn fs_mix(in: VsOut) -> @location(0) vec4<f32> {
+    let color = quad_color(in);
+    let at = vec2<i32>(in.position.xy) - vec2<i32>(quad_matrices.count.yz);
+    let backdrop = textureLoad(backdrop_texture, at, 0);
+    let s = unpremultiplied(color);
+    let mixed = mix(s, mix_colors(unpremultiplied(backdrop), s), backdrop.a);
+    return vec4<f32>(mixed * color.a, color.a);
 }
 
 @fragment
@@ -1236,6 +1345,22 @@ struct DrawCmd {
     /// matrices it multiplies in (0: none), or a video's own.
     uniform: u32,
     blend: BlendMode,
+    /// The pixels of its target a copy of which its shader mixes it with
+    /// ([`needs_backdrop`]).
+    backdrop: Option<(u32, u32, u32, u32)>,
+}
+
+impl DrawCmd {
+    /// The command, which draws in `shown` of the pass's `content` at most,
+    /// with what it is mixed with, if a shader does that. `None` if none of
+    /// it is seen.
+    fn mixed_in(mut self, shown: RectF, content: (u32, u32, u32, u32)) -> Option<Self> {
+        if needs_backdrop(self.blend) {
+            let (right, bottom) = (shown.right(), shown.bottom());
+            self.backdrop = Some(clamp_pixel_rect(shown.x, shown.y, right, bottom, content)?);
+        }
+        Some(self)
+    }
 }
 
 /// What the frame's quads are drawn by besides their vertices, each in the
@@ -1279,6 +1404,17 @@ impl QuadUniforms {
         self.bytes.resize(end, 0);
         index
     }
+
+    /// The color matrices `uniform`, for a quad mixed with what is at
+    /// `backdrop` of its target.
+    fn over_backdrop(&mut self, uniform: u32, backdrop: (u32, u32, u32, u32)) -> u32 {
+        let matrices = usize::try_from(uniform)
+            .ok()
+            .and_then(|index| index.checked_mul(self.stride))
+            .and_then(|at| self.bytes.get(at..)?.get(..size_of::<QuadMatrices>()))
+            .map_or(QuadMatrices::NONE, bytemuck::pod_read_unaligned);
+        self.push(&matrices.over_backdrop(backdrop.0, backdrop.1))
+    }
 }
 
 /// What the frame's quads are drawn from, on the GPU.
@@ -1291,13 +1427,16 @@ struct QuadBuffers {
 
 /// Where the quads of an open render pass are drawn.
 #[derive(Clone, Copy)]
-struct QuadTarget {
+struct QuadTarget<'a> {
     format: wgpu::TextureFormat,
     /// All of it, for a quad with no scissor.
     full: (u32, u32, u32, u32),
-    /// Whether a mask is drawn: not in the root, whose quads are all over
-    /// what is there.
-    allow_mask: bool,
+    /// Whether a mask or what is mixed is drawn: not in the root, whose quads
+    /// are all over what is there.
+    allow_blend: bool,
+    /// The copy of what is there that the quad is mixed with
+    /// ([`DrawCmd::backdrop`]).
+    backdrop: Option<&'a UploadedResource>,
 }
 
 /// What the quads drawn so far have set in an open render pass, which the
@@ -1353,7 +1492,8 @@ struct BackdropMask {
 }
 
 /// Offscreen grouping used when drawing a `backdrop-filter` pass quad with
-/// `0 < opacity < 1`, with the element's own `filters` or with a mask: the
+/// `0 < opacity < 1`, with the element's own `filters`, with a mask or with a
+/// blend mode that mixes it with what is under it: the
 /// filtered backdrop and unfiltered child foreground compose at full opacity
 /// first, then `fg_filters` (if any), `mask` and `opacity` apply to the
 /// composite once.
@@ -1678,7 +1818,7 @@ fn build_backdrop_draw<'a>(
         let place = place.as_ref()?;
         let shown = place.shown();
         let _ = clamp_pixel_rect(shown.x, shown.y, shown.right(), shown.bottom(), vis_rect)?;
-        if sqs.opacity >= 1.0 {
+        if sqs.opacity >= 1.0 && !sqs.blend_mode.mixes() {
             let backdrop =
                 backdrop_into(place, (0.0, 0.0), target_size, vis_rect, sqs.rounded_clip)?;
             return Some(BackdropDraw {
@@ -1823,7 +1963,8 @@ fn build_backdrop_draw<'a>(
         [sqs.opacity; 4],
         QuadUniforms::NO_MATRICES,
         sqs.blend_mode,
-    )?;
+    )?
+    .mixed_in(dst, content_limit)?;
     Some(BackdropDraw {
         backdrop,
         group: Some(BackdropGroup {
@@ -1836,17 +1977,14 @@ fn build_backdrop_draw<'a>(
     })
 }
 
-/// What `target` has where `backdrop` is, drawn so far, through its
-/// filters.
-fn filtered_backdrop(
+/// What `target` has at `rect`, drawn so far.
+fn snapshot(
     context: &GpuContext,
-    pipelines: &FilterPipelines,
     textures: &mut FilterTextures,
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::Texture,
-    backdrop: &BackdropSource<'_>,
-) -> Option<UploadedResource> {
-    let (x, y, width, height) = backdrop.snapshot;
+    (x, y, width, height): (u32, u32, u32, u32),
+) -> UploadedResource {
     let snapshot = textures.take(context, Size::new(width, height));
     encoder.copy_texture_to_texture(
         wgpu::TexelCopyTextureInfo {
@@ -1867,6 +2005,20 @@ fn filtered_backdrop(
             depth_or_array_layers: 1,
         },
     );
+    snapshot
+}
+
+/// What `target` has where `backdrop` is, drawn so far, through its
+/// filters.
+fn filtered_backdrop(
+    context: &GpuContext,
+    pipelines: &FilterPipelines,
+    textures: &mut FilterTextures,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    backdrop: &BackdropSource<'_>,
+) -> Option<UploadedResource> {
+    let snapshot = snapshot(context, textures, encoder, target, backdrop.snapshot);
     if backdrop.pass_filters.is_empty() {
         return Some(snapshot);
     }
@@ -2030,6 +2182,7 @@ fn push_projected_ring(
         vertex_count,
         uniform,
         blend,
+        backdrop: None,
     })
 }
 
@@ -2983,15 +3136,28 @@ impl WgpuRenderer {
             let target = QuadTarget {
                 format,
                 full: (0, 0, target.size.width, target.size.height),
-                allow_mask: id.is_some(),
+                allow_blend: id.is_some(),
+                backdrop: None,
             };
             let mut cleared = false;
             let mut cursor = 0_usize;
             while cursor < steps.len() {
-                match steps.get(cursor) {
+                // What is drawn alone, over what is there.
+                let (cmd, source) = match steps.get(cursor) {
+                    Some(PassStep::Quad(cmd)) if cmd.backdrop.is_some() => {
+                        cursor = cursor.saturating_add(1);
+                        if !cleared {
+                            cleared = true;
+                            let load = wgpu::LoadOp::Clear(clear);
+                            drop(begin_color_pass(&mut encoder, label, view, load));
+                        }
+                        (cmd, None)
+                    }
                     Some(PassStep::Quad(_)) => {
                         let start = cursor;
-                        while matches!(steps.get(cursor), Some(PassStep::Quad(_))) {
+                        while let Some(PassStep::Quad(cmd)) = steps.get(cursor)
+                            && cmd.backdrop.is_none()
+                        {
                             cursor = cursor.saturating_add(1);
                         }
                         let load = if cleared {
@@ -3023,6 +3189,7 @@ impl WgpuRenderer {
                             };
                             self.encode_quad(&mut pass, cmd, None, target, &buffers, &mut bound);
                         }
+                        continue;
                     }
                     Some(PassStep::Backdrop(bd)) => {
                         cursor = cursor.saturating_add(1);
@@ -3086,7 +3253,8 @@ impl WgpuRenderer {
                         let group_target = QuadTarget {
                             format: RENDER_PASS_FORMAT,
                             full: (0, 0, group.size.width, group.size.height),
-                            allow_mask: false,
+                            allow_blend: false,
+                            backdrop: None,
                         };
                         if let Some((backdrop, filtered)) = &behind
                             && pipelines
@@ -3173,25 +3341,36 @@ impl WgpuRenderer {
                                 &mask.keep,
                                 Some(&mask_tex),
                                 QuadTarget {
-                                    allow_mask: true,
+                                    allow_blend: true,
                                     ..group_target
                                 },
                                 &buffers,
                                 &mut QuadsBound::default(),
                             );
                         }
-                        let mut bpass =
-                            begin_color_pass(&mut encoder, label, view, wgpu::LoadOp::Load);
-                        self.encode_quad(
-                            &mut bpass,
-                            &group.blit,
-                            Some(&final_tex),
-                            target,
-                            &buffers,
-                            &mut QuadsBound::default(),
-                        );
+                        (&group.blit, Some(final_tex))
                     }
                     None => break,
+                };
+                let backdrop = cmd.backdrop.filter(|_| target.allow_blend).map(|at| {
+                    let textures = &mut self.filter_textures;
+                    snapshot(&self.context, textures, &mut encoder, target_tex, at)
+                });
+                let mut pass = begin_color_pass(&mut encoder, label, view, wgpu::LoadOp::Load);
+                self.encode_quad(
+                    &mut pass,
+                    cmd,
+                    source.as_ref(),
+                    QuadTarget {
+                        backdrop: backdrop.as_ref(),
+                        ..target
+                    },
+                    &buffers,
+                    &mut QuadsBound::default(),
+                );
+                drop(pass);
+                if let Some(backdrop) = &backdrop {
+                    self.filter_textures.drawn_from(backdrop);
                 }
             }
             if !cleared {
@@ -3254,7 +3433,8 @@ impl WgpuRenderer {
             let root_target = QuadTarget {
                 format: texture.format(),
                 full: (0, 0, size.width, size.height),
-                allow_mask: false,
+                allow_blend: false,
+                backdrop: None,
             };
             self.encode_quad(
                 &mut pass,
@@ -3296,7 +3476,11 @@ impl WgpuRenderer {
         bound: &mut QuadsBound,
     ) {
         let (x, y, w, h) = cmd.scissor.unwrap_or(target.full);
-        if w == 0 || h == 0 || (cmd.blend != BlendMode::SrcOver && !target.allow_mask) {
+        if w == 0
+            || h == 0
+            || (cmd.blend != BlendMode::SrcOver && !target.allow_blend)
+            || needs_backdrop(cmd.blend) != target.backdrop.is_some()
+        {
             return;
         }
         let texture = match (override_texture, cmd.source) {
@@ -3332,6 +3516,9 @@ impl WgpuRenderer {
         }
         pass.set_scissor_rect(x, y, w, h);
         pass.set_bind_group(0, bind_group, &[]);
+        if let Some(backdrop) = target.backdrop {
+            pass.set_bind_group(2, &backdrop.bind_group, &[]);
+        }
         if bound.uniform != Some(cmd.uniform) {
             let Some(offset) = cmd.uniform.checked_mul(buffers.stride) else {
                 return;
@@ -3381,6 +3568,17 @@ impl WgpuRenderer {
         let mut steps = Vec::new();
         // Into the target's pixels: what is drawn, clipped and rounded.
         let (dx, dy) = (-target.origin.x, -target.origin.y);
+        // Where a quad is drawn at most, its edges anti-aliased in the pixels
+        // around it.
+        let shown = |item: &ResolvedQuad<'_>| {
+            let rect = item.sqs.quad_to_target_transform.map_rect(item.rect);
+            let rect = rect.inset(-1.0);
+            let rect = item
+                .sqs
+                .clip_rect
+                .map_or(rect, |clip| rect.intersect(&clip));
+            rect.offset(dx, dy)
+        };
         let content_limit = (0, 0, target.content_size.width, target.content_size.height);
 
         let mut resolve = |quad: &DrawQuad, sqs: SharedQuadState| -> Option<ResolvedQuad<'a>> {
@@ -3522,7 +3720,9 @@ impl WgpuRenderer {
                     item.color,
                     item.uniform,
                     item.sqs.blend_mode,
-                ) {
+                )
+                .and_then(|cmd| cmd.mixed_in(shown(&item), content_limit))
+                {
                     steps.push(PassStep::Quad(cmd));
                 }
                 continue;
@@ -3622,7 +3822,9 @@ impl WgpuRenderer {
                     item.color,
                     item.uniform,
                     item.sqs.blend_mode,
-                ) {
+                )
+                .and_then(|cmd| cmd.mixed_in(shown(item), content_limit))
+                {
                     steps.push(PassStep::Quad(cmd));
                 }
             };
@@ -3634,6 +3836,17 @@ impl WgpuRenderer {
             } else {
                 let tree = BspTree::new(polygons);
                 tree.traverse_back_to_front(|poly| emit(poly, &mut steps, vertices));
+            }
+        }
+        for step in &mut steps {
+            let cmd = match step {
+                PassStep::Quad(cmd) => Some(cmd),
+                PassStep::Backdrop(draw) => draw.group.as_mut().map(|group| &mut group.blit),
+            };
+            if let Some(cmd) = cmd
+                && let Some(backdrop) = cmd.backdrop
+            {
+                cmd.uniform = uniforms.over_backdrop(cmd.uniform, backdrop);
             }
         }
         steps
@@ -4187,6 +4400,7 @@ pub(crate) mod drawing_tests {
     use super::*;
     use crate::Display;
 
+    mod blending;
     pub(crate) mod video;
 
     pub(crate) const SINK: FrameSinkId = FrameSinkId {

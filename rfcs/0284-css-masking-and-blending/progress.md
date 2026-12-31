@@ -9,7 +9,7 @@
 | 1. 遮罩，在同一層 | ✅ | 2026-12-31 |
 | 2. 遮罩，跨 layer | ✅ | 2026-12-31 |
 | 3. 混色，在同一層 | ✅ | 2026-12-31 |
-| 4. 混色，跨 layer | | |
+| 4. 混色，跨 layer | ✅ | 2026-12-31 |
 
 ## 驗收
 
@@ -39,6 +39,13 @@
 | | 根元素的 `opacity`、`filter`、`clip-path`、`mask` 也套在 canvas 的背景上，背景不跟著它的 `transform` | 同上的 `the_canvas_is_in`、`the_root_elements_mask`，`test.py wpt css/compositing/root-element-opacity.html`、`css/css-masking/clip-path/clip-path-document-element.html` |
 | | 模式變了時重畫；`IntersectionObserver` 的 `isVisible` 是假的，只是一組時不算 | `cargo test -p paint --test it what_is_mixed_otherwise`、`what_distorts` |
 | | 混色的元素只在它畫得到的 tile 裡跑 | `cargo test -p compositor_paint` |
+| 混色，跨 layer | 底不全在自己的 layer 裡、或自己分在幾個 layer 裡的，交給 compositor；都在同一層的照舊畫進 tile | `cargo test -p paint --test it blend_mode::what_is_mixed` |
+| | 元素和它那一組中間有合成的圓角、轉過的裁切、`clip-path` 時照樣混得到底；iframe 的文件裡、top layer 的盒子也是 | 同上 |
+| | 16 種模式的算式：半透明的、透明的底、轉過的邊、疊在一起的、裡面還有一組的，和規範差 1 以內 | `cargo test -p viz --lib blending::` |
+| | 混色只在畫 render pass 的 quad 上、不在 root 的 pass 裡，不然是壞訊息；compositor 不會送出這種 | `cargo test -p protocol --lib what_is_mixed`，`cargo test -p compositor --lib a_blend_mode_is_on` |
+| | 同一層的和跨 layer 的看起來一樣，16 種各一次 | `test.py reftest effects/blend-modes-scroller.html` |
+| | 固定在上方的標題列，頁面在它底下捲過去時照新的底混 | `test.py reftest effects/blend-fixed-scrolled.html` |
+| | render surface 超過 Viz 給的面積時，看得到內容，不是整頁變白 | `cargo test -p compositor --lib a_render_surface_is_as_big`、`render_surfaces_past_vizs_area` |
 | 在視窗裡 | 對比字、疊印的三色、雙色調的圖、SVG；拿掉模式、拿掉 `isolation` | `test.py scenarios blend-mode`（看截圖） |
 | | 換顏色的圖示、兩邊淡出、漸層的框、照亮度的遮罩、捲動的清單、漸漸不模糊的玻璃；拿掉再加回來 | `test.py scenarios mask`（看截圖） |
 
@@ -169,3 +176,38 @@ Linux 和 Windows 沒有跑過。真視窗的情境沒有跑，也還沒有人�
 - 兩條是多餘的程式，刪掉了：top layer 的盒子本來就不會出現在別的盒子的 out-of-flow 裡；最底下那一層的模式本來就沒有人用。
 
 改完剩 53 條，都抓到。
+
+### 第 4 段（2026-12-31，macOS，Apple M4）
+
+Linux 和 Windows 沒有跑過。
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace`（分兩半同時跑） | 12,494 個通過、1 個失敗、13 個略過。失敗的是第 1 段寫的 `ui` 那一個，`main` 上也是 |
+| clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 全過 |
+| `test.py scenarios`，全部 | 204 次都過。`blend-mode` 的對比字和它的底現在在兩個 layer 裡（示範頁拿掉了那裡的 `isolation: isolate`），截圖看過，和第 3 段的一樣 |
+| `test.py reftest`；`effects/` 再用 GPU 畫頁面（`--gpu-raster`）跑一次 | 177 個都和預期一樣（新的兩個在裡面）；`effects/` 的 29 個也是 |
+| WPT 清單裡的 `css/compositing`、`css-masking`、`filter-effects`、`css-backgrounds`、`css-images`、`css-position`、`css-will-change`、`css-conditional`、`css-transforms`、`svg` | 失敗的只有第 1 段記的兩份 `filter-effects`；比預期好的是第 3 段記的那十份 |
+| `test.py browser fuzz`，五個各 5 分鐘 | 沒有找到問題 |
+| `test.py boundary` 和 `--explore 20` | 84 個情境都照預期，20 個新的種子都過 |
+| `test.py scenarios --window`，全部 | 150 個裡 149 個過，`blend-mode` 和 `mask` 在裡面，截圖看過，顏色和沒有視窗時一樣；automation pipe 的視窗測試也過。沒過的是 `fullscreen`，和混色無關（見下面） |
+| 真視窗，人看（`ci` profile，臨時的一頁） | 五樣的混色都正常：固定的標題列、捲動的清單上的字、影片上的色紙、WebGL 上的字、轉動的框 |
+| 臨時的一頁，沒有視窗的截圖 | 固定的標題列捲過影片、WebGL 和色塊時照新的底反過來；影片和 WebGL 上的混色、轉動的混色都對 |
+
+**WPT**：`css/compositing/mix-blend-mode/` 從 39 份變成 41 份整份過，多的兩份是底在捲動容器裡的（`mix-blend-mode-parent-element-overflow-scroll.html` 和 `-blended-position-fixed.html`），`.ini` 刪掉了。剩下沒過的十份是第 3 段寫的原因。用 GPU 畫 tile 跑 `css/compositing` 和 `css-masking`（420 份）：`css/compositing` 都和預期一樣，`css-masking` 有 15 份只差 1 階、一到三個像素，和第 3 段一樣。
+
+**找到、修好的**：
+
+- **整頁變白**：新的 reftest（16 種模式各一個捲動容器）抓到的。render surface 加起來超過 Viz 給一個 client 的面積時，Viz 丟掉最後的 pass，也就是整頁那一個。現在 render surface 只到畫得到的地方那麼大，還是超過時 compositor 把放不下的畫進外面的（`details.md` 的「render surface 的面積」）。盒子很大的 `backdrop-filter` 也因此看得到內容了，原本連內容一起不見。
+- **`position: fixed` 的盒子在 root 的 effect 裡**：由 `LayoutView` 擺的 fixed 盒子（top layer 的、`::backdrop`）拿到的是 root 的 effect，不是頁面那一組，所以它和頁面混不到。跟著它在 fragment tree 裡的 parent 走就對了。
+
+**查過、沒有動的**：`fullscreen` 在真視窗裡有時不過，都停在同一步：按 Escape 離開全螢幕之後，馬上再按「Enter fullscreen」沒有反應。頁面寫「Exited fullscreen.」時視窗還是全螢幕那麼大，macOS 的動畫做完才縮回去；失敗時的截圖就是 2940×1846 的。照這樣推，按鈕的位置是用縮回去之前的排版算的，按下去時已經不在那裡。第 3 段的版本也會：兩個版本交替各跑 30 次，它失敗 2 次，這一段的失敗 3 次；全部加起來是 55 次裡 2 次和 60 次裡 8 次，差別還說不準。沒有視窗時（視窗不會動）每次都過。
+
+**同一層和跨 layer 差多少**：reftest 那一頁（800×600）用 GPU 畫 tile 時，差 1 階的有約 12,000 個像素，2 到 4 階的 85 個；用 CPU 畫時多很多，約 104,000 個，其中 3 階以上的約 2,300 個，最多 7 階。CPU 的 raster 用整數算，Viz 用浮點數算；`color-burn` 和 `color-dodge` 的除數接近 0、`hue` 這類的飽和度接近 0 時，差 1 階的輸入會被放大，所以那一頁的顏色避開 0 和 1 附近。
+
+**mutation test**（`mutants-4.toml`，在另外複製的兩份上跑）：第一次 47 條裡有 6 條沒抓到。
+
+- 五條的測試不夠，補了：那一組的背景在外面的 layer、混色的元素在捲動容器裡時，也要交出去；轉過的混色元素裡的捲動容器，不多合成一個 render surface；同一個混色元素的第二個 layer 不會再混一次；沒有範圍的畫圖指令（`DrawColor`）當成哪裡都畫得到；root 的 pass 裡不混的，也不複製底（視窗的 texture 不一定能複製）。
+- 一條是多餘的條件，刪掉了：「只在元素的第一個 chunk 檢查底」。同一個 effect 後面的 chunk 看到的那一組和第一個一樣。
+
+改完剩 46 條，都抓到。`handed_effects` 整個重寫過，所以前幾段的規則（遮罩、`opacity`、別的 process 的 iframe、`backdrop-filter`、被 layer 裁掉的 filter，和 iframe 的文件自成一組）也各弄壞一次，多 7 條，也都抓到。

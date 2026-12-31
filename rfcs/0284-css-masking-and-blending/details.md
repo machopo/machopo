@@ -77,6 +77,25 @@ Chromium 的說法都是 2026-12-30 從它的 `main`（`74e0e48f`）讀的原始
 
 根元素那一組的情形：`<body>` 裡有一個捲動容器，後面一個 `mix-blend-mode` 的標題。標題的底跨了 layer，所以標題和根元素那一組都交給 compositor，整頁先畫進根元素的 render surface，再疊到白底上。沒有捲動容器時全部在同一個 tile 的場景裡，不多開暫存的圖。
 
+**做的時候多出來的**（第 4 段）：
+
+- **第 2 條的「前面的東西」看兩件事**：那一組第一個 chunk 在別的 layer，或那一組裡已經有別的 effect 要交出去。後者會把 layer 在它的邊界切開，前面的東西就不在同一個 layer 了。chunk 照畫的順序走一次就夠，不用再回頭。
+- **那一組（G）一定要有 render surface**，叫 `BackdropScope`（cc 的 `kBackdropScope`）。Backdrop Root 要的是同一件事，所以共用，原本叫 `BackdropRoot`。
+- **合成的 effect 夾在中間時**：E 外面有圓角、轉過的裁切或 `clip-path` 時，`composited_effects` 在 G 和 E 之間合成 render surface。混色留在 E 上的話，E 在那個 render surface 裡是唯一的東西，什麼都混不到。所以在最外面多加一個 `Mixed(E)` 帶著模式，E 自己照 `SrcOver`。Blink 是把模式放在合成的最外面那一個上；這裡另外加一個，因為合成的 effect 可能是好幾個元素共用的。
+- **整頁那一組在 `LayoutView` 上**，不在根元素上：top layer 的盒子（`<dialog>`、`::backdrop`）是根元素的兄弟，也要混得到頁面。它只給 compositor 用（`isolated` 是假的），畫進 tile 時不多開暫存的圖。
+- **直接在 root 的 pass 裡的照 `SrcOver`**：底下只有視窗的白色，規範說混不到；Viz 也不收。
+
+## render surface 的面積
+
+Viz 給每個 client 一個上限：root 以外的 pass 加起來最多是 root 的 8 倍面積，超過的不畫，照順序，後面的先丟。第 4 段之前很少碰到，碰到了也只少一塊。現在頁面自己那一組是最後一個 pass，丟掉它就是**整頁變白**：16 種模式各一個捲動容器的測試頁（33 個 render surface）就這樣。
+
+兩件事一起改：
+
+- **render surface 只到畫得到的地方那麼大**。原本照 layer 的 tile 算，layer 的範圍對齊到 256 的格子，80×80 的盒子要 512×256 的 pass。改成和 display list 的範圍取交集。
+- **compositor 自己守住上限**（`PassBudget::area`）：先照平常畫一次、把面積加起來；沒有超過就是它，幾乎每一頁都是。超過時重畫一次，從後面的元素開始，放不下的畫進外面的 pass：看得到，但沒有效果。畫裡面的東西之前先替外面那一個留一個視窗的面積，所以放棄的是裡面的小的，不是整頁。數目超過 1,024 個時本來就這樣做。
+
+Chromium 沒有這個上限，它的 GPU process 用完記憶體時結束再開。
+
 ## Viz 的算式
 
 規範（compositing-1 的 5.8.1 和 10）的混色和疊合合在一起：
@@ -88,11 +107,25 @@ co  = αs·Cs' + αb·Cb·(1 - αs)         再照 src-over 疊
 
 `Cs`、`Cb` 是沒有乘 alpha 的顏色，`B` 是那一種模式的函式。第二行就是平常的 src-over，所以 shader 只要輸出 `αs·Cs'` 和 `αs`，用現有的 `PREMULTIPLIED_ALPHA_BLENDING` 就好，不必另外的 pipeline 狀態。`opacity`、抗鋸齒的邊只改 `αs`，自然是對的。
 
-`plus-lighter` 不是混色，是另一種疊合：兩邊乘過 alpha 的顏色相加、夾在 1 以內。GPU 固定的 `One, One` 就是它，8-bit 的 texture 會自己夾。
+`plus-lighter` 不是混色，是另一種疊合：兩邊乘過 alpha 的顏色相加、夾在 1 以內。GPU 固定的 `One, One` 就是它，8-bit 的 texture 會自己夾。`screen` 的 `S + D − S·D` 對乘過 alpha 的顏色也成立，用 `One, OneMinusSrc`。
 
-底的複製：`backdrop-filter` 現在做的是「結束 pass、複製、再開 pass」。混色照用，範圍是那個 quad 在畫面上看得到的地方。底有轉過或縮放時，shader 照 quad 在目標裡的像素位置讀底，不用管 transform。
+底的複製：`backdrop-filter` 現在做的是「結束 pass、複製、再開 pass」。混色照用，範圍是那個 quad 在畫面上看得到的地方。底有轉過或縮放時，shader 照 quad 在目標裡的像素位置讀底，不用管 transform。複製的 texture 一畫完就還回去，同一個 frame 裡一樣大的下一個接著用，所以很多個小元素不會多出很多張。
 
 一個 frame 畫壞一塊時（damage），混色不移動像素，不用像 `backdrop-filter` 那樣把範圍放大。
+
+### 複製底要多少時間
+
+2026-12-31，macOS（Apple M4），`ci` profile：一個暫時的測試（沒有留在 repo）用 `WgpuRenderer` 畫 2560×1664 的一頁（40 塊單色的 tile，上面是混色的元素），每種 200 個 frame，等 GPU 做完，取中位數。混色的元素用 `backdrop-filter: invert` 代替，走的是同一段「結束 pass、複製、再開 pass」。
+
+| 混色的元素 | 沒有根元素那一組 | 有那一組，不複製 | 有那一組，也複製 |
+| --- | --- | --- | --- |
+| 頂列，2560×160 | 0.68 ms | 1.17 ms | 1.13 ms |
+| 半個視窗，1280×832 | 0.74 ms | 1.19 ms | 1.27 ms |
+| 整個視窗 | 0.99 ms | 1.25 ms | 2.03 ms |
+| 8 個 300×200 | 1.09 ms | 1.43 ms | 2.77 ms |
+
+- 一個元素時，除了和視窗一樣大的，看不出差別。
+- 很多個時每個約多 0.17 ms，因為每一個都要結束 pass 再開一次。前後相連、沒有疊到的可以共用一次複製，真的碰到再做。
 
 ## 遮罩的 property
 

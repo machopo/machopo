@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html class="reftest-wait">
+<title>A fixed bar is mixed with what the page has under it as it scrolls, and what is painted after it with both (WPT has one in a page that isn't scrolled)</title>
+<link rel="match" href="blend-fixed-scrolled-ref.html">
+<!-- What `multiply` comes to is rounded to 8 bits by the shader or by raster. -->
+<meta name="fuzzy" content="maxDifference=0-1;totalPixels=0-20000">
+<link rel="stylesheet" href="resources/blend-fixed.css">
+<style>
+  #bar { position: fixed; top: 20px }
+</style>
+<div class="stripes"></div>
+<div id="bar" class="bar"><b>X</b></div>
+<div class="after"></div>
+<script src="../invalidation/after-frames.js"></script>
+<script>afterFrames(() => scrollTo(0, 130));</script>
+</html>

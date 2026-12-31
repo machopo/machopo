@@ -1,0 +1,17 @@
+/* A cell a mode: what is mixed over what is under it, `.s`, whose content is
+   taller where it is a scroller. */
+html { background: #ddd }
+body { margin: 0; width: 800px }
+.cell { position: relative; float: left; width: 90px; height: 60px; margin: 5px }
+.s { position: relative; width: 80px; height: 50px }
+/* What is seen of it is the same at any height. */
+.s > div { height: 50px;
+  background: linear-gradient(90deg, #f00, #ff0, #0f0, rgba(0, 255, 255, 0.5), #00f, #f0f) }
+.m { position: absolute; left: 10px; top: 10px; width: 80px; height: 45px;
+  /* No channel near 0 or 1, by which `color-burn` and `color-dodge` divide: a
+     level apart there is many in what they come to. */
+  background: linear-gradient(#555, #b63, rgba(60, 180, 200, 0.6), #aaa) }
+.isolated { isolation: isolate }
+.filtered { filter: hue-rotate(90deg); opacity: 0.7 }
+.path { clip-path: polygon(0 0, 100% 0, 50% 100%) }
+.path .s { left: 0; top: 0 }

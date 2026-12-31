@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html>
+<title>Each blend mode mixes with the content of a scroller, a layer of its own, as it does with what is painted in its layer: in the page's group and in others, with a filter, clipped to a path, and one in another (WPT has a mode or two over a scroller)</title>
+<link rel="match" href="blend-modes-scroller-ref.html">
+<!-- Mixed by a shader from what was drawn before, of 8 bits, the reference by raster: a level or
+     two apart, times what `color-burn` and `color-dodge` divide by. -->
+<meta name="fuzzy" content="maxDifference=0-8;totalPixels=0-110000">
+<link rel="stylesheet" href="resources/blend-modes.css">
+<style>
+  .s { overflow: auto }
+  .s > div { height: 200px }
+</style>
+<body>
+<script src="resources/blend-modes.js"></script>
+</body>
+</html>

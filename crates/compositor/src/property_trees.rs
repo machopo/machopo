@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use compositor_paint::ImageFilter;
 use gfx::{PointF, RRectF, RectF, SizeF, Transform};
+use protocol::viz::BlendMode;
 
 use crate::ScrollNode;
 use crate::proxy_impl::InputAttribution;
@@ -69,9 +70,14 @@ pub enum RenderSurfaceReason {
     /// A `backdrop-filter`, which Viz applies to pixels behind the surface
     /// before compositing its foreground (cc's `kBackdropFilter`).
     BackdropFilter,
-    /// An ancestor Backdrop Root (Filter Effects Level 2 §4.1) forced to stay
-    /// isolated because a descendant carries an active `backdrop-filter`.
-    BackdropRoot,
+    /// What is under something in it that takes it is only what is in it
+    /// (cc's `kBackdropScope`): the Backdrop Root (Filter Effects Level 2
+    /// §4.1) of an active `backdrop-filter`, or the group of what has a
+    /// [`EffectNode::blend_mode`].
+    BackdropScope,
+    /// A blend mode, which mixes what the render surface drew with what is
+    /// under it (cc's `kBlendMode`).
+    BlendMode,
     /// A path clip (Blink's synthetic effect, `kClipPath`): the effect's
     /// `clip`, whose bounds the render surface's quad is cut to, its paths
     /// a mask layer's, drawn last in it.
@@ -112,6 +118,10 @@ pub struct EffectNode {
     /// Element border box (including `border-radius`) in `transform`'s CSS px
     /// space limiting `backdrop_filter` (cc's `backdrop_filter_bounds`).
     pub backdrop_filter_bounds: Option<RRectF>,
+    /// How its render surface is put on what is under it (cc's
+    /// `blend_mode`): over it, or mixed with it (`mix-blend-mode`), which it
+    /// has a render surface for and is in one for.
+    pub blend_mode: BlendMode,
     pub render_surface_reason: Option<RenderSurfaceReason>,
 }
 
@@ -396,6 +406,7 @@ impl Default for PropertyTrees {
                 filter: None,
                 backdrop_filter: None,
                 backdrop_filter_bounds: None,
+                blend_mode: BlendMode::SrcOver,
                 render_surface_reason: None,
             }],
             scroll: Vec::new(),

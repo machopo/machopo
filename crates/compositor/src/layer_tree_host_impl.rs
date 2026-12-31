@@ -13,8 +13,8 @@ use protocol::viz::{
     BlendMode, CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad,
     FilterOperation, HitTestFlags, HitTestRegion, HitTestRegionList, LocalSurfaceId,
     MAX_ACTIVATION_DEADLINE_IN_FRAMES, MAX_ACTIVATION_DEPENDENCIES, MAX_HIT_TEST_REGIONS,
-    MAX_VIDEO_STREAMS, Material, RenderPassId, ResourceFormat, ResourceId, SharedImage,
-    SharedQuadState, SurfaceId, TransferableResource, VideoStreamId,
+    MAX_RENDER_PASS_AREAS, MAX_VIDEO_STREAMS, Material, RenderPassId, ResourceFormat, ResourceId,
+    SharedImage, SharedQuadState, SurfaceId, TransferableResource, VideoStreamId, pass_area,
 };
 use raster::PlaybackParams;
 
@@ -3890,22 +3890,41 @@ impl LayerTreeHostImpl {
                 }
             }
         }
+        let own = (root.quads.len(), root.states.len());
+        let whole = pass_area(viewport);
+        let most = whole * MAX_RENDER_PASS_AREAS;
         let mut budget = PassBudget {
             remaining: protocol::viz::MAX_RENDER_PASSES.saturating_sub(1),
+            area: f64::INFINITY,
+            whole,
             flattened: 0,
         };
-        drawing.draw_group(
-            0,
-            &Target::root(scale, scroll),
-            &mut root,
-            &mut passes,
-            &mut budget,
-            &mut resources,
-        );
+        let mut draw = |budget: &mut PassBudget| {
+            root.quads.truncate(own.0);
+            root.states.truncate(own.1);
+            root.activation = ActivationSync::default();
+            passes.clear();
+            resources.clear();
+            let target = Target::root(scale, scroll);
+            drawing.draw_group(0, &target, &mut root, &mut passes, budget, &mut resources);
+            let areas = passes.iter().map(|pass| pass_area(pass.output_rect));
+            areas.sum::<f64>()
+        };
+        // Past what Viz draws, which would leave out the last passes, those
+        // that have the others in them: again, within it.
+        let unlimited = budget;
+        if draw(&mut budget) > most {
+            budget = PassBudget {
+                area: most,
+                ..unlimited
+            };
+            draw(&mut budget);
+        }
         if budget.flattened > 0 {
             tracing::warn!(
                 flattened = budget.flattened,
                 limit = protocol::viz::MAX_RENDER_PASSES,
+                areas = MAX_RENDER_PASS_AREAS,
                 "compositor: render pass limit reached; flattened excess surfaces into parent pass"
             );
         }
@@ -4614,11 +4633,28 @@ impl ActivationSync {
 }
 
 /// Remaining sub-pass slots before hitting [`protocol::viz::MAX_RENDER_PASSES`]
-/// (one slot is always reserved for the root pass).
+/// (one slot is always reserved for the root pass), and what they may cover
+/// before [`MAX_RENDER_PASS_AREAS`]: infinite in a frame not known to be past
+/// that.
 #[derive(Clone, Copy)]
 struct PassBudget {
     remaining: usize,
+    area: f64,
+    /// The viewport's, which a pass covers at most, but for what a filter
+    /// adds: set apart for one until what is in it is drawn, for the passes in
+    /// it to leave it that.
+    whole: f64,
     flattened: usize,
+}
+
+impl PassBudget {
+    /// What is left with `passes` more passes that cover `area`, if they are
+    /// within it.
+    fn take(mut self, passes: usize, area: f64) -> Option<Self> {
+        self.remaining = self.remaining.checked_sub(passes)?;
+        self.area -= area;
+        (self.area >= 0.0).then_some(self)
+    }
 }
 
 /// A pass's quads (front to back), their states, and activation dependencies
@@ -5092,9 +5128,9 @@ impl Drawing<'_> {
 
     /// Draws `index` and all its descendant surfaces inline into `parent`'s
     /// pass (`target`, `out`) without allocating any render pass. Used once a
-    /// frame exhausts its [`protocol::viz::MAX_RENDER_PASSES`] budget:
-    /// per-surface effects (`filter`, `backdrop-filter`, mask) degrade while
-    /// visible layers keep their transforms, clips, opacity, and paint order.
+    /// frame exhausts its [`PassBudget`]: per-surface effects (`filter`,
+    /// `backdrop-filter`, mask, blend mode) degrade while visible layers keep
+    /// their transforms, clips, opacity, and paint order.
     fn draw_group_flattened(
         &self,
         index: usize,
@@ -5563,7 +5599,15 @@ impl Drawing<'_> {
                 material,
             });
         }
-        covered.map(|covered| (map_rect(&to_target, covered), clip_rect))
+        // What it paints on, a layer's bounds being up to a tile larger to each
+        // side: a render surface is as big as what is in it. Not a mask's,
+        // which clears all it is over.
+        let painted = scale_rect(layer.layer.display_list.bounds(), contents_scale).enclosing();
+        let covered = match properties.blend_mode {
+            BlendMode::DstIn => covered?,
+            _ => covered?.intersect(&painted),
+        };
+        Some((map_rect(&to_target, covered), clip_rect))
     }
 
     /// Draws the render surface of group `index` (in `parent`, drawn from
@@ -5572,9 +5616,8 @@ impl Drawing<'_> {
     /// `target`'s pixels, and the scissor it is cut to there.
     ///
     /// Off-screen or empty surfaces are culled and release their reserved pass
-    /// slot; once [`protocol::viz::MAX_RENDER_PASSES`] is reached, overflowing
-    /// surfaces flatten inline into `parent`'s pass instead of exceeding Viz's
-    /// limit.
+    /// slot; once the [`PassBudget`] is spent, overflowing surfaces flatten
+    /// inline into `parent`'s pass instead of exceeding Viz's limits.
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors draw_group threading passes, budget, and resources cleanly"
@@ -5599,16 +5642,22 @@ impl Drawing<'_> {
             Item::Surface(child) if self.is_backdrop_mask(child) => Some(child),
             _ => None,
         });
-        let own_passes = if mask.is_some() { 2 } else { 1 };
-        let Some(next_remaining) = budget.remaining.checked_sub(own_passes) else {
+        let (own_passes, set_apart) = match mask {
+            Some(_) => (2, 2.0 * budget.whole),
+            None => (1, budget.whole),
+        };
+        let flatten = |budget: &mut PassBudget, out: &mut PassQuads, resources: &mut Vec<_>| {
             budget.flattened = budget.flattened.saturating_add(1);
             let rect = self.draw_group_flattened(index, parent, target, out, resources);
-            return (!rect.is_empty()).then_some((rect, None));
+            (!rect.is_empty()).then_some((rect, None))
+        };
+        let Some(next) = budget.take(own_passes, set_apart) else {
+            return flatten(budget, out, resources);
         };
         let budget_before = *budget;
         let passes_before = passes.len();
         let resources_before = resources.len();
-        budget.remaining = next_remaining;
+        *budget = next;
         let mut drawn = PassQuads::default();
         let content = self.draw_group(index, &surface, &mut drawn, passes, budget, resources);
         // What its filter draws, past what was drawn too (cc's render
@@ -5764,6 +5813,15 @@ impl Drawing<'_> {
             *budget = budget_before;
             return None;
         }
+        budget.area += set_apart;
+        let of_mask = mask.and_then(|(_, rect)| rect).map_or(0.0, pass_area);
+        let Some(next) = budget.take(0, pass_area(output_rect) + of_mask) else {
+            passes.truncate(passes_before);
+            resources.truncate(resources_before);
+            *budget = budget_before;
+            return flatten(budget, out, resources);
+        };
+        *budget = next;
         let backdrop_mask = mask.and_then(|(id, output_rect)| {
             let output_rect = output_rect?;
             passes.push(CompositorRenderPass {
@@ -5819,7 +5877,12 @@ impl Drawing<'_> {
                 * effect
                     .parent
                     .map_or(1.0, |p| self.opacity_between(p, parent.effect)),
-            blend_mode: BlendMode::SrcOver,
+            // Nothing is under it to mix it with in the root's pass.
+            blend_mode: if parent.effect == EffectNodeId::default() {
+                BlendMode::SrcOver
+            } else {
+                effect.blend_mode
+            },
             sorting_context_id,
         });
         out.quads.push(DrawQuad {
@@ -10198,6 +10261,7 @@ mod tests {
             filter: None,
             backdrop_filter: None,
             backdrop_filter_bounds: None,
+            blend_mode: protocol::viz::BlendMode::SrcOver,
             render_surface_reason: reason,
         }
     }
@@ -10236,8 +10300,14 @@ mod tests {
 
     /// `layers` drawn on a 200 x 200 viewport, under `trees`: the frame.
     fn drawn(trees: PropertyTrees, layers: Vec<PictureLayer>) -> CompositorFrame {
+        drawn_in(200, trees, layers)
+    }
+
+    /// The same on a viewport of `side` x `side`.
+    fn drawn_in(side: u32, trees: PropertyTrees, layers: Vec<PictureLayer>) -> CompositorFrame {
         let (mut host, frames) = host();
-        viewport(&mut host);
+        let size = Size::new(side, side);
+        host.set_viewport_rect_and_scale(size, 1.0, LocalSurfaceId::default());
         host.set_layers(layers, trees);
         host.composite();
         frames.lock().unwrap().last().unwrap().clone()
@@ -10754,7 +10824,7 @@ mod tests {
         trees.effect.push(effect(
             0,
             0.5,
-            Some(crate::RenderSurfaceReason::BackdropRoot),
+            Some(crate::RenderSurfaceReason::BackdropScope),
         ));
         let layers = vec![layer_in(&mut trees, 1, 0.0, 1, Color::rgb(255, 0, 0))];
         let frame = drawn(trees, layers);
@@ -10764,10 +10834,61 @@ mod tests {
             .quad_list
             .iter()
             .find(|q| pass_drawn(q).is_some())
-            .expect("BackdropRoot quad in root pass");
+            .expect("BackdropScope quad in root pass");
         assert_eq!(
             root.shared_quad_state_list[quad.shared_quad_state].opacity,
             0.5
+        );
+    }
+
+    /// What an effect with a blend mode drew is mixed with what is under it
+    /// in its group, in which it is a pass drawn at once, one layer or not. In
+    /// the root's, which Viz doesn't take one in, it is drawn over.
+    #[test]
+    fn a_blend_mode_is_on_the_quad_of_its_render_surface() {
+        use crate::RenderSurfaceReason as Reason;
+        use protocol::viz::BlendMode;
+        let mut trees = PropertyTrees::default();
+        trees
+            .effect
+            .push(effect(0, 1.0, Some(Reason::BackdropScope)));
+        for parent in [1, 0] {
+            trees.effect.push(crate::EffectNode {
+                blend_mode: BlendMode::Hue,
+                ..effect(parent, 0.5, Some(Reason::BlendMode))
+            });
+        }
+        let red = Color::rgb(255, 0, 0);
+        let layers = vec![
+            layer_in(&mut trees, 1, 0.0, 1, red),
+            layer_in(&mut trees, 2, 20.0, 2, red),
+            layer_in(&mut trees, 3, 40.0, 3, red),
+        ];
+        let frame = drawn(trees, layers);
+        assert_eq!(frame.check(false), Ok(()));
+        // For each pass, the quads that draw one, front to back.
+        let drawn: Vec<Vec<_>> = frame
+            .render_pass_list
+            .iter()
+            .map(|pass| {
+                let quads = pass.quad_list.iter().filter(|q| pass_drawn(q).is_some());
+                let state =
+                    |q: &protocol::viz::DrawQuad| pass.shared_quad_state_list[q.shared_quad_state];
+                quads
+                    .map(state)
+                    .map(|s| (s.blend_mode, s.opacity))
+                    .collect()
+            })
+            .collect();
+        let over = BlendMode::SrcOver;
+        assert_eq!(
+            drawn,
+            [
+                vec![],
+                vec![],
+                vec![(BlendMode::Hue, 0.5)],
+                vec![(over, 0.5), (over, 1.0)]
+            ]
         );
     }
 
@@ -10871,15 +10992,18 @@ mod tests {
     /// than it reaches) has no pass; one of a sigma whose reach is past an
     /// f32's still draws what is in it: seen everywhere (a rect grown by
     /// an infinity, its far edges NaNs, which the intersections with it
-    /// pass over), in a space only moved or turned.
+    /// pass over), in a space only moved or turned; and one whose pass is too
+    /// large for Viz to draw in this viewport, without it.
     #[test]
     fn a_filter_draws_what_is_seen_through_it() {
         use compositor_paint::ImageFilter;
-        let passes = |sigma: f32, x: f32| {
+        // The largest pass, 16384 x 16384, is an eighth of the areas of it.
+        let large = 5800;
+        let passes = |viewport: u32, sigma: f32, x: f32| {
             let mut trees = PropertyTrees::default();
             trees.effect.push(filtered(ImageFilter::Blur { sigma }));
             let layers = vec![layer_in(&mut trees, 1, x, 1, Color::rgb(0, 128, 0))];
-            let frame = drawn(trees, layers);
+            let frame = drawn_in(viewport, trees, layers);
             let tiles = frame
                 .render_pass_list
                 .iter()
@@ -10888,10 +11012,11 @@ mod tests {
                 .count();
             (frame.render_pass_list.len(), tiles)
         };
-        assert_eq!(passes(1.0, 300.0), (1, 0));
-        let (count, tiles) = passes(f32::MAX, 0.0);
+        assert_eq!(passes(200, 1.0, 300.0), (1, 0));
+        let (count, tiles) = passes(large, f32::MAX, 0.0);
         assert_eq!(count, 2);
         assert!(tiles > 0);
+        assert_eq!(passes(200, f32::MAX, 0.0), (1, tiles));
         // In a turned space too (its corners mapped, where an infinity
         // times nothing is a NaN).
         let mut trees = PropertyTrees::default();
@@ -10908,7 +11033,7 @@ mod tests {
             ..filtered(ImageFilter::Blur { sigma: f32::MAX })
         });
         let layers = vec![layer_in(&mut trees, 1, 0.0, 1, Color::rgb(0, 128, 0))];
-        let frame = drawn(trees, layers);
+        let frame = drawn_in(large, trees, layers);
         let tiles = frame
             .render_pass_list
             .iter()
@@ -10916,6 +11041,7 @@ mod tests {
             .filter(|quad| pass_drawn(quad).is_none())
             .count();
         assert!(tiles > 0, "{frame:?}");
+        assert_eq!(frame.render_pass_list.len(), 2);
     }
 
     /// What a filter spreads into view counts as seen for the tile memory:
@@ -11480,6 +11606,7 @@ mod tests {
             filter: None,
             backdrop_filter: None,
             backdrop_filter_bounds: None,
+            blend_mode: protocol::viz::BlendMode::SrcOver,
             render_surface_reason: None,
         });
         let singular_tx = TransformNodeId(trees.transform.len());
@@ -11743,6 +11870,7 @@ mod tests {
             filter: None,
             backdrop_filter: None,
             backdrop_filter_bounds: None,
+            blend_mode: protocol::viz::BlendMode::SrcOver,
             render_surface_reason: None,
         });
         let pass_effect = EffectNodeId(trees.effect.len());
@@ -11754,6 +11882,7 @@ mod tests {
             filter: None,
             backdrop_filter: None,
             backdrop_filter_bounds: None,
+            blend_mode: protocol::viz::BlendMode::SrcOver,
             render_surface_reason: Some(RenderSurfaceReason::ClipAxisAlignment),
         });
 
@@ -12235,6 +12364,7 @@ mod tests {
             filter: None,
             backdrop_filter: None,
             backdrop_filter_bounds: None,
+            blend_mode: protocol::viz::BlendMode::SrcOver,
             render_surface_reason: Some(Opacity),
         });
         let layer = |id: u32, color: Color| PictureLayer {
@@ -12352,6 +12482,7 @@ mod tests {
             filter: None,
             backdrop_filter: None,
             backdrop_filter_bounds: None,
+            blend_mode: protocol::viz::BlendMode::SrcOver,
             render_surface_reason: Some(Flatten3d),
         });
         // Same-context surface (e.g. ClipPath/opacity) at Node 2 (ctx = 1):
@@ -12366,6 +12497,7 @@ mod tests {
             filter: None,
             backdrop_filter: None,
             backdrop_filter_bounds: None,
+            blend_mode: protocol::viz::BlendMode::SrcOver,
             render_surface_reason: Some(crate::RenderSurfaceReason::ClipPath),
         });
 
@@ -12742,6 +12874,78 @@ mod tests {
                 Material::SolidColor { color } if color == Color::rgb(220, 180, 30)
             )
         }));
+    }
+
+    /// The passes of a frame cover no more than Viz draws: past that, those
+    /// at the back are drawn into what is around them, without their effects,
+    /// not left out; and not the one all are in, which is made last.
+    #[test]
+    fn render_surfaces_past_vizs_area_flatten_into_the_one_around() {
+        use crate::RenderSurfaceReason as Reason;
+        use protocol::viz::{BlendMode, MAX_RENDER_PASS_AREAS, pass_area};
+        let of = |count: u32| {
+            let mut trees = PropertyTrees::default();
+            let scope = effect(0, 1.0, Some(Reason::BackdropScope));
+            trees.effect.push(scope);
+            let layers: Vec<_> = (0..count)
+                .map(|i| {
+                    trees.effect.push(crate::EffectNode {
+                        blend_mode: BlendMode::Hue,
+                        ..effect(1, 1.0, Some(Reason::BlendMode))
+                    });
+                    let at = trees.effect.len() - 1;
+                    let layer = layer_in(&mut trees, i + 1, 0.0, at, Color::rgb(255, 0, 0));
+                    let whole = solid(200.0, 200.0, Color::rgb(255, 0, 0));
+                    PictureLayer {
+                        bounds: SizeF::new(200.0, 200.0),
+                        display_list: whole,
+                        ..layer
+                    }
+                })
+                .collect();
+            let frame = drawn(trees, layers);
+            let (root, others) = frame.render_pass_list.split_last().unwrap();
+            let areas: f64 = others.iter().map(|p| pass_area(p.output_rect)).sum();
+            assert!(areas <= pass_area(root.output_rect) * MAX_RENDER_PASS_AREAS);
+            let scope = others.last().unwrap();
+            assert_eq!(pass_drawn(&root.quad_list[0]), Some(scope.id));
+            // Front to back: the passes, then what has none.
+            let drawn: Vec<_> = scope.quad_list.iter().map(pass_drawn).collect();
+            let passes = drawn.iter().take_while(|id| id.is_some()).count();
+            assert!(drawn[passes..].iter().all(Option::is_none));
+            let modes = states(scope).into_iter().map(|state| state.blend_mode);
+            let mixed = modes.filter(|mode| *mode == BlendMode::Hue).count();
+            assert_eq!(mixed, passes);
+            (passes, drawn.len() - passes)
+        };
+        assert_eq!(of(7), (7, 0));
+        let (passes, tiles) = of(9);
+        assert_eq!(passes, 7);
+        // Two layers' tiles.
+        assert!(tiles > 0 && tiles % 2 == 0, "{tiles}");
+    }
+
+    /// A render surface is as big as what its layers paint, which is less than
+    /// their tiles.
+    #[test]
+    fn a_render_surface_is_as_big_as_what_is_painted() {
+        let mut trees = PropertyTrees::default();
+        let filter = compositor_paint::ImageFilter::Blur { sigma: 0.0 };
+        trees.effect.push(filtered(filter));
+        let layer = layer_in(&mut trees, 1, 10.0, 1, Color::WHITE);
+        let mut list = DisplayItemList::new();
+        list.push_op(PaintOp::DrawRect {
+            rect: RectF::new(20.5, 30.0, 10.0, 5.0),
+            flags: PaintFlags::fill(Color::rgb(255, 0, 0)),
+        });
+        list.finalize();
+        let layers = vec![PictureLayer {
+            display_list: Arc::new(list),
+            ..layer
+        }];
+        let frame = drawn(trees, layers);
+        let output = frame.render_pass_list[0].output_rect;
+        assert_eq!(output, RectF::new(30.0, 30.0, 11.0, 5.0));
     }
 
     #[test]
