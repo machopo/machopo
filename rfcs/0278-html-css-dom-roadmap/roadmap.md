@@ -114,7 +114,7 @@
 - **B3**：現在只有行有斷點的記號，block 沒有：每種 layout 都要能「從這裡接著排」。Blink 是整個 layout 重寫（LayoutNG）才做到的，machopo 要先做 block 和 inline 的原型。之後的列印也用它。
 - **B4**：flex、grid 由 taffy 排，在裡面分段要改 fork 還是整個 item 不分。
 - **B10**：taffy 沒有 subgrid，要在 fork 裡加還是等上游；fork 要盡量小。
-- **B11**：RFC 0282 做完「只重畫 tile 裡有變的部分」之後，先量移動時重畫要花多少，再決定值不值得做；動畫要不要也在 compositor 上跑（現在 JS 一忙就停住，Chrome 的 `transform` 和 `opacity` 不會）；很多元素寫了 `will-change` 時，記憶體怎麼限制。
+- **B11**：RFC 0282 做完「只重畫 tile 裡有變的部分」之後，先量移動時重畫要花多少，再決定值不值得做；動畫要不要也在 compositor 上跑（現在 JS 一忙就停住，Chrome 的 `transform` 和 `opacity` 不會）；很多元素寫了 `will-change` 時，記憶體怎麼限制；合併不重疊的 layer 時拿整段內容的外框比（Chromium），還是一個一個圖元比（Firefox）：前者對一般網站有用（Stripe 22 → 14 層），對畫布前後的文字幾乎沒用（[RFC 0290](../0290-canvas-on-the-gpu/README.md) 的 `details.md`「頁面被切成很多層」）。
 
 ## 里程碑
 
