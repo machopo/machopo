@@ -1,27 +1,27 @@
 # RFC 0284：`mask` 和混色
 
 - 開始日期：2026-12-30
-- 狀態：🚧 已排程：2026-12-31
-- 細節：`details.md`；進度：`progress.md`
+- 狀態：✅ 已完成：2026-12-31（macOS；Windows 和 Linux 沒有編過、跑過）
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 C3。
 
 ## 摘要
 
-支援 CSS 的 `mask`（用圖片或漸層決定元素哪裡看得到）和混色（`mix-blend-mode`、`background-blend-mode`：元素的顏色和底下的顏色怎麼混）。內容都在同一個 layer 裡時直接畫進 tile；跨好幾個 layer（裡面有捲動容器、影片、別的 process 的 iframe）時由 compositor 和 Viz 畫。這是 Chromium 的分法，也是 machopo 的 `opacity` 和 `filter` 現在的分法。
+支援 CSS 的 `mask`（用圖片或漸層決定元素哪裡看得到）和混色（`mix-blend-mode`、`background-blend-mode`：元素的顏色和底下的顏色怎麼混）。內容都在同一個 layer 裡時直接畫進 tile；跨好幾個 layer（裡面有捲動容器、影片、別的 process 的 iframe）時由 compositor 和 Viz 畫。這是 Chromium 的分法，也是 machopo 的 `opacity` 和 `filter` 的分法。
 
 ## 動機
 
-這兩個現在都不認得，宣告被丟掉，所以畫面是錯的，不只是少了裝飾：
+做之前這兩個都不認得，宣告被丟掉，所以畫面是錯的，不只是少了裝飾：
 
-- **圖示變成一塊色塊**：`mask: url(icon.svg); background: currentColor` 是讓圖示跟著文字變色的常見寫法。沒有遮罩，就只剩一個實心的方塊。
-- **邊緣不會淡出**：捲動區塊的上下、跑馬燈的左右常用 `mask-image: linear-gradient(…)`。
+- **圖示變成一塊色塊**：`mask: url(icon.svg); background: currentColor` 是讓圖示跟著文字變色的常見寫法。沒有遮罩時只剩一個實心的方塊。
+- **邊緣沒有淡出**：捲動區塊的上下、跑馬燈的左右常用 `mask-image: linear-gradient(…)`。
 - **漸層的邊框變成一整塊漸層**：`mask-composite: exclude` 挖掉中間的寫法。
-- **疊在照片上的字和色塊**：`mix-blend-mode` 沒有作用時，會整塊蓋住照片。
+- **疊在照片上的字和色塊**：`mix-blend-mode` 沒有作用，整塊蓋住照片。
 
 使用率（RFC 0278 的 `details.md`）：`mask-image` 32%、`mask` 25%、`mask-composite` 15%、`mix-blend-mode` 12%、`background-blend-mode` 4%。
 
-後面的 RFC 也在等它：路線圖的 G2（SVG 的 `<mask>` 和 `<filter>`）用它的遮罩，C6（有盒子的 inline 元素）和 B5（View Transitions）用它的 `mix-blend-mode`。
+後面的 RFC 也用得到它：路線圖的 G2（SVG 的 `<mask>` 和 `<filter>`）用它的遮罩，C6（有盒子的 inline 元素）和 B5（View Transitions）用它的 `mix-blend-mode`。
 
 目標：
 
@@ -31,17 +31,17 @@
 
 **不在範圍內**：
 
-- **SVG 的 `<mask>`**：`mask: url(#id)` 指到它的、SVG 裡面的元素的 `mask`、`mask-type`，都是 G2。在那之前怎麼處理，見「指到 `<mask>` 的 `url()`」。
+- **SVG 的 `<mask>`**：`mask: url(#id)` 指到它的、SVG 裡面的元素的 `mask`、`mask-type`，都是 G2。在那之前的樣子，見「指到 `<mask>` 的 `url()`」。
 - **`mask-border` 和 `-webkit-mask-box-image`**：路線圖定了不做。
-- **非 atomic 的 inline 元素**（`<span>`）：machopo 的 inline 元素沒有盒子，這兩個在上面沒有作用；`opacity`、`filter` 現在也是。C6 一起做。
+- **非 atomic 的 inline 元素**（`<span>`）：machopo 的 inline 元素沒有盒子，這兩個在上面沒有作用；`opacity`、`filter` 也是。C6 一起做。
 - **在 compositor 上跑的動畫**：`mask-position`、`mask-size` 的動畫照其他 property 在 main thread 跑。
 
-要解決的 `docs/limitations.md` 裡的限制：
+解決了 `docs/limitations.md` 的這些限制：
 
-- `filter` 那一條：「也沒有 `mix-blend-mode`（`isolation` 因此只影響 stacking context）」，和「根元素的 `filter` 和 `opacity` 不套在畫在 canvas 上的背景上」。
-- `clip`、`clip-path` 那一條：「根元素的 `clip-path` 不裁 canvas 的背景」。
-- `backdrop-filter` 那一條：`mix-blend-mode`、`mask` 還不是 Backdrop Root。
-- property 白名單那一條：`background-blend-mode`。
+- 沒有 `mix-blend-mode`、`background-blend-mode`，`isolation` 只影響 stacking context。
+- 根元素的 `opacity`、`filter` 和 `clip-path` 不套在 canvas 的背景上。
+- `mix-blend-mode` 和 `mask` 不是 Backdrop Root。
+- 盒子很大的 `backdrop-filter`（超過 Viz 給的面積）連內容一起不見：現在看得到內容，只是沒有效果。
 
 ## 設計概要
 
@@ -72,7 +72,7 @@
 | 混色的元素，和它要混的底都在同一個 layer | raster，畫進 tile（用 GPU 或 CPU） | `SaveLayer(Multiply)`（或其他模式）、內容 |
 | 其他 | compositor 和 Viz | render surface；遮罩是裡面最後一個 layer（`DstIn`），混色由 Viz 的 shader 算 |
 
-判斷放在現有的 `layerize::handed_effects`：`opacity` 和 `filter` 已經這樣分了。混色多一個條件：不只看自己，還要看底。同一組裡在它前面的東西如果在別的 layer，raster 就看不到，要交出去（Blink 的 `PaintArtifactCompositor::DecompositeEffect` 也是這個條件）。
+判斷在 `layerize::handed_effects`，和 `opacity`、`filter` 一起。混色多一個條件：不只看自己，還要看底。同一組裡在它前面的東西不是都在它的 layer 裡時，raster 看不到，要交出去（Blink 的 `PaintArtifactCompositor::DecompositeEffect` 也是這個條件）。細節在 `details.md` 的「混色要交給 compositor 的條件」。
 
 為什麼兩條路都要，見「已決定的事項」第 1 條。
 
@@ -80,7 +80,7 @@
 
 ### Effect node
 
-`paint` 的 `EffectNode` 多一個 `blend_mode`，和「裡面要自成一組」的旗標：
+`paint` 的 `EffectNode` 有 `blend_mode`，和「裡面要自成一組」的旗標（`isolated`）：
 
 ```text
 Effect（opacity、backdrop-filter、blend_mode：mix-blend-mode）
@@ -94,37 +94,37 @@ Effect（opacity、backdrop-filter、blend_mode：mix-blend-mode）
 
 - **遮罩**是元素自己的 effect 底下的另一個 effect，畫在元素所有的內容之後（Blink 的 `PaintPhase::kMask`）。每一層都沒有圖可以畫時也要有這個 effect 和一個空的 item，內容才會全部看不見。
 - **內容不另外裁到遮罩的範圍**（Blink 的 `MaskClip`）：範圍外的本來就會被 `DstIn` 清掉，而暫存的圖 Vello 自己會縮到內容那麼大。多一個 clip 的話，轉過的盒子邊緣會淡兩次，點擊也要另外避開它，因為遮罩不影響點擊。跨 layer 時也不加：compositor 把 render surface 縮到 mask layer 那麼大（見「跨 layer 的遮罩」）。
-- **每個 tile 只畫碰得到的遮罩**：`DstIn` 會清掉它沒畫到的地方，所以 display list 現在當成它哪裡都畫得到，每個 tile 都要跑一次。頁面有幾百個遮罩時就是幾百乘以 tile 的數目。改成只到元素的內容畫得到的範圍：`chunks_to_display_list` 走到遮罩時，前面的內容都走過了，範圍已經知道。
+- **每個 tile 只畫碰得到的遮罩**：`DstIn` 會清掉它沒畫到的地方，display list 不知道範圍時只能當成它哪裡都畫得到，每個 tile 都要跑一次；頁面有幾百個遮罩時就是幾百乘以 tile 的數目。所以遮罩的範圍寫明是元素的內容畫得到的地方：`chunks_to_display_list` 走到遮罩時，前面的內容都走過了，範圍已經知道。
 - **自成一組**：底下有混色、而且中間沒有別的 stacking context 擋著的那個 stacking context，要有自己的 effect，混色才不會混到外面。`layout` 建 fragment 時由子節點合起來記一個旗標（`BoxFragment::blends_below`），和 `stacked_below` 放在一起。out-of-flow 的盒子算在它 parent 那邊，不算在 containing block 那邊；top layer 的算在頁面。SVG 裡的 `<g>` 也一樣，有 `opacity`、`filter`、`clip-path` 這些時才是一組。沒有混色的頁面不會多出 effect。
-- **Backdrop Root、`transform-style` 的壓平、stacking context、`IntersectionObserver` 的扭曲判斷**：各在一個現有的函式裡加上這兩個。
+- **Backdrop Root、`transform-style` 的壓平、stacking context、`IntersectionObserver` 的扭曲判斷**：各有一個函式，都算進這兩個。
 
 ### 遮罩的值和畫法
 
 - 遮罩的一層和背景的一層幾乎一樣（Blink 兩個共用 `FillLayer`），所以 `computed_style` 的 `BackgroundLayer`、`paint` 的 `background::layer_paint`（擺放、重複、漸層、`image-set()`）直接共用。遮罩多的是 `mask-composite`、`mask-mode` 和 `no-clip`。
 - 清單放在 rare 的那一塊，沒有遮罩的元素只多一個指標。
-- **好幾層**：從最底下畫起，每一層照 `mask-composite` 和底下的合：`add` 是 `SrcOver`、`subtract` 是 `SrcOut`、`intersect` 是 `SrcIn`、`exclude` 是 `Xor`。raster 已經有這些模式（canvas 在用）。最底下那一層直接畫；`subtract` 和 `intersect` 會清掉沒畫到的地方，要包成一個 `SaveLayer`，不能直接拿那個模式畫一筆：Vello 的 GPU 那一半沒有這種畫法，整個 tile 會退回 CPU。
+- **好幾層**：從最底下畫起，每一層照 `mask-composite` 和底下的合：`add` 是 `SrcOver`、`subtract` 是 `SrcOut`、`intersect` 是 `SrcIn`、`exclude` 是 `Xor`。這些模式 raster 本來就有（canvas 在用）。最底下那一層直接畫；`subtract` 和 `intersect` 會清掉沒畫到的地方，要包成一個 `SaveLayer`，不能直接拿那個模式畫一筆：Vello 的 GPU 那一半沒有這種畫法，整個 tile 會退回 CPU。
 - **`mask-mode: luminance`**：先塗黑再畫圖，用顏色矩陣把亮度換成 alpha。塗黑是因為規範要亮度乘上 alpha。
 - **`-webkit-` 的別名**：照 Chrome 當成同一個 property。`-webkit-mask-composite` 另外收舊的關鍵字（`source-out`、`xor`……），因為網站常兩種都寫，舊的寫在後面時不能把新的蓋成錯的。
 
 ### 遮罩的圖
 
-- `StyleEngine` 的 `note_images_of` 加上遮罩的圖。`ImageUse` 多一種 `Mask`（原本打算用 `Painted`）：它走 CORS，而且到了或失敗時除了重畫還要重走 pre-paint，因為在那之前 effect 的 opacity 是 0。
-- 一份文件的樣式圖片現在只用 URL 找（`StyleImages::images`）。同一個 URL 可能又是背景（不走 CORS）又是遮罩（走 CORS），所以鍵要加上 CORS 的模式。`dom` 的圖片快取的鍵已經有了。
+- `StyleEngine` 的 `note_images_of` 也記遮罩的圖，`ImageUse` 是 `Mask`，不和背景共用 `Painted`：它走 CORS，而且到了或失敗時除了重畫還要重走 pre-paint，因為在那之前 effect 的 opacity 是 0。
+- 一份文件的樣式圖片用 URL 和 CORS 的模式找（`StyleImages::images`）：同一個 URL 可能又是背景（不走 CORS）又是遮罩（走 CORS），是兩張圖。`dom` 的圖片快取的鍵本來就有。
 
 ### 指到 `<mask>` 的 `url()`
 
-`mask` 也是 SVG 的屬性：設計工具匯出的 SVG 常有 `<g mask="url(#a)">`。照規範，指到的東西不能用時元素就看不見。所以只做一半的話，現在看得到的圖會整個消失。G2 之前（「已決定的事項」第 2 條）：
+`mask` 也是 SVG 的屬性：設計工具匯出的 SVG 常有 `<g mask="url(#a)">`。照規範，指到的東西不能用時元素就看不見。所以只做一半的話，本來看得到的圖會整個消失。G2 之前（「已決定的事項」第 2 條）：
 
-- `url()` 指到同一份文件的（`#id`），那一層當成 `none`；沒有別的層時就是沒有遮罩，和現在的畫面一樣。
+- `url()` 指到同一份文件的（`#id`），那一層當成 `none`；沒有別的層時就是沒有遮罩，和做之前的畫面一樣。
 - SVG 裡面的元素的 `mask` 不畫，`mix-blend-mode` 有作用。最外面的 `<svg>` 和一般的盒子一樣，兩個都有。
 
 ### 混色和頁面的底
 
-Chrome 把畫面分成兩層：最底下是白色，上面是根元素那一組，canvas 的背景畫在這一組裡。混色的元素混得到頁面的背景，混不到最底下的白色。
+Chrome 把畫面分成兩層：最底下是白色，上面是整頁那一組，canvas 的背景畫在這一組裡。混色的元素混得到頁面的背景，混不到最底下的白色。整頁那一組在 `LayoutView` 上，不在根元素上：top layer 的盒子（`<dialog>`、`::backdrop`）是根元素的兄弟，也要混得到頁面。
 
-照 Blink，canvas 的背景畫在根元素的 effect 和 clip 裡，但不跟著它的 `transform`（背景鋪滿整個 canvas）。根元素的 `opacity`、`filter`、`clip-path`、`mask` 因此也套得到背景，上面兩條限制就一起解決。根元素的遮罩要連背景一起遮，所以它的範圍從背景的 item 算起；背景會跟著頁面變大，所以有遮罩的根元素每次都重畫，不沿用上次的。
+照 Blink，canvas 的背景畫在根元素的 effect 和 clip 裡，不跟著它的 `transform`（背景鋪滿整個 canvas）。根元素的 `opacity`、`filter`、`clip-path`、`mask` 因此也套得到背景。根元素的遮罩要連背景一起遮，所以它的範圍從背景的 item 算起；背景會跟著頁面變大，所以有遮罩的根元素每次都重畫，不沿用上次的。
 
-Vello 的混色看不到 tile 的底色（用 GPU 或 CPU 畫都是，2026-12-31 每一種模式各試過一次），剛好等於「混不到最底下的白色」。所以整頁在同一個 layer 時，不用為了根元素這一組多開一層暫存的圖。會看到底的只有兩種，各自成一組：iframe 的文件（底下是外面那一頁），和 SVG 圖（底下是用它的元素）。
+Vello 的混色看不到 tile 的底色（用 GPU 或 CPU 畫都是，2026-12-31 每一種模式各試過一次），剛好等於「混不到最底下的白色」。所以整頁在同一個 layer 時，不用為了這一組多開一層暫存的圖。會看到底的只有兩種，各自成一組：iframe 的文件（底下是外面那一頁），和 SVG 圖（底下是用它的元素）。
 
 ### 背景圖層的混色
 
@@ -136,10 +136,10 @@ Vello 的混色看不到 tile 的底色（用 GPU 或 CPU 畫都是，2026-12-31
 
 ### Viz 的混色
 
-- `protocol::viz::BlendMode` 加 16 種：規範的 15 種，和 `plus-lighter`。
-- **怎麼畫**：先把底下那一塊複製成 texture，shader 讀它、算出混好的顏色，再照平常的 src-over 疊上去。`backdrop-filter` 已經有複製底的這一段。`plus-lighter` 和 `screen` 用 GPU 固定的算式就好，不用複製。算式在 `details.md`。
+- `protocol::viz::BlendMode` 有 16 種混色：規範的 15 種，和 `plus-lighter`。
+- **怎麼畫**：先把底下那一塊複製成 texture，shader 讀它、算出混好的顏色，再照平常的 src-over 疊上去。複製底的那一段和 `backdrop-filter` 共用。`plus-lighter` 和 `screen` 用 GPU 固定的算式，不用複製。算式在 `details.md`。
 - **代價**：只有混色跨 layer 時才有，每個 frame 多一次那麼大的複製。
-- **邊界的檢查**：root pass 裡不能混色，否則別的 process 的 iframe 會混到外面那一頁的顏色上。現在的檢查（`RootBlendMode`）已經擋掉 `SrcOver` 以外的全部，新的模式自動包括在內；多加一條：新的模式只能用在畫 render pass 的 quad。正常的頁面碰不到這兩條，因為混色一定在根元素那一組的 render surface 裡。
+- **邊界的檢查**：root pass 裡不能混色，否則別的 process 的 iframe 會混到外面那一頁的顏色上。`RootBlendMode` 擋掉 `SrcOver` 以外的全部；另外一條是混色只能用在畫 render pass 的 quad（`MixedQuad`）。正常的頁面碰不到這兩條，因為混色一定在整頁那一組的 render surface 裡，直接在 root pass 裡的由 compositor 換成 `SrcOver`。
 - **畫不下時少的是效果，不是整頁**：頁面那一組是最後一個 pass，超過 Viz 給每個 client 的面積時會先丟掉它。compositor 自己先算好，放不下的 render surface 畫進外面的 pass（`details.md` 的「render surface 的面積」）。
 - **時間不隨顏色變**：shader 的算式用 `select`，不依顏色走不同的分支。2017 年有人量混色的時間，讀出跨來源的 iframe 的像素（[CVE-2017-15417](https://portswigger.net/daily-swig/a-dangerous-blend-side-channel-attack-exploits-css-vulnerability)，Chrome 63 修好）。
 
@@ -148,7 +148,7 @@ Vello 的混色看不到 tile 的底色（用 GPU 或 CPU 畫都是，2026-12-31
 - **誰交出去**：`handed_effects` 把有遮罩的 effect 和 `opacity` 小於 1 的一樣看，裡面的東西在兩個以上的 layer、或有影片這類不在 tile 裡的，就交給 compositor。它的 `Mask` 一起交，遮罩自己成為一個 layer（`PendingLayer::mask`）。
 - **遮罩的 layer 在元素自己的空間**、和遮罩一樣大，不管前面的 layer 在哪個捲動容器裡，所以裡面捲動時遮罩不動、不用重畫。
 - **一定有 render surface**（`RenderSurfaceReason::Mask`）：遮罩的 layer 用 `DstIn` 畫在裡面最後一個，只會清掉它自己的 quad 畫到的地方。外面的它清不掉，所以 render surface 只到遮罩的 layer 那麼大；遮罩是空的就整組不畫。
-- **同一個遮罩遮的 layer 要在同一個 render surface 裡**：元素外面有圓角、裡面的捲動容器也有圓角時，`composited_effects` 只幫後面那個 layer 在遮罩外面多合成一個 effect，兩個 layer 就會分到兩個 render surface。改成外面合成的 effect 都照第一個 layer 的。
+- **同一個遮罩遮的 layer 要在同一個 render surface 裡**：元素外面有圓角、裡面的捲動容器也有圓角時，如果只幫後面那個 layer 在遮罩外面多合成一個 effect，兩個 layer 就會分到兩個 render surface。所以 `composited_effects` 讓外面合成的 effect 都照第一個 layer 的。
 
 ### 有遮罩的 `backdrop-filter`
 
@@ -160,14 +160,15 @@ Vello 的混色看不到 tile 的底色（用 GPU 或 CPU 畫都是，2026-12-31
 
 ### 測試
 
-- **WPT**：`css/css-masking/`（`clip-path` 以外的）和 `css/compositing/` 整個加進清單。現在 265 個檔案整份過的有 63 個（`details.md` 的「做之前的 WPT」）；沒過的逐個寫原因。
-- **`raster`**：`one_of_everything_is_drawn` 加上遮罩（每一種 `mask-composite`、亮度），用 GPU 和 CPU 各畫一次比對。
-- **兩條路要一樣**：同一個遮罩和每一種混色，同一層畫一次、加一個捲動容器逼它交給 compositor 再畫一次，比像素。raster 用整數算、Viz 用浮點數算，會差多少做的時候量，寫成測試的上限。
+驗收的項目和指令在 `progress.md`。
+
+- **WPT**：`css/compositing/` 整個、`css/css-masking/` 裡過的都在清單裡；沒過的逐份看過，原因在 `progress.md` 和各自的 `.ini`。
+- **`raster`**：`one_of_everything_is_drawn` 有遮罩（每一種 `mask-composite`、亮度），用 GPU 和 CPU 各畫一次比對。
+- **兩條路要一樣**：每一種混色同一層畫一次、加一個捲動容器逼它交給 compositor 再畫一次，比像素（`effects/blend-modes-scroller.html`）。raster 用整數算、Viz 用浮點數算，所以會差一點，差多少在 `progress.md`。
 - **`viz` 的單元測試**：每一種模式對著規範的算式；半透明的底、透明的底、抗鋸齒的邊。
-- **`protocol`**：root pass 裡的、不是 render pass 的 quad 上的，都是壞訊息；`test.py browser fuzz` 會走到。
+- **`protocol`**：root pass 裡的、不是畫 render pass 的 quad 上的，都是壞訊息。
 - **`paint`**：誰交出去、誰留在 tile；只改遮罩時重畫；圖下載前、後、失敗；沒有用到的頁面 effect node 的數目不變。
-- **情境和 `about:demo`**：四種常見的寫法，捲動之後截圖；和 Chrome for Testing 比畫面。
-- **mutation test** 照 `docs/testing.md`。
+- **情境和 `about:demo`**：`mask` 和 `blend-mode` 兩份，常見的寫法、捲動之後、拿掉再加回來。
 
 ### 分階段
 
@@ -178,11 +179,11 @@ Vello 的混色看不到 tile 的底色（用 GPU 或 CPU 畫都是，2026-12-31
 
 遮罩先做，因為用的人多，沒有它時畫面也錯得比較多。
 
-**第 1 段等 [RFC 0282](../0282-tiles-on-the-gpu/README.md)（tile 用 GPU 畫）進 `main` 才開始**（使用者 2026-12-30 決定）：兩份都改 `raster`、`compositor`、`viz` 和 `protocol`，先做的話遮罩和混色要寫兩次。它 2026-12-31 進了 `main`，照它的畫法重看過這份設計：分法不變，改的是 effect node 的兩點和 `mask-composite` 的畫法。
+第 1 段等 [RFC 0282](../0282-tiles-on-the-gpu/README.md)（tile 用 GPU 畫）進 `main` 才開始（使用者 2026-12-30 決定）：兩份都改 `raster`、`compositor`、`viz` 和 `protocol`，先做的話遮罩和混色要寫兩次。
 
 ## 缺點
 
-- **同一件事有兩套畫法**，結果可能差一點，要靠測試守住。`opacity`、`filter` 和 `clip-path` 現在就是這樣。
+- **同一件事有兩套畫法**，結果可能差一點，要靠測試守住。`opacity`、`filter` 和 `clip-path` 也是這樣。
 - **畫進 tile 的遮罩**：碰到的 tile 多幾次換畫的目標。用 GPU 時一個 tile 從 0.65 ms 變成 1.1 到 1.8 ms，和遮罩有幾個關係不大。例外是好幾層又用亮度的遮罩：一個 tile 有 200 個時 5.6 ms，很少見。用 CPU 時照數量增加，400 個是 1.4 ms（沒有遮罩時 0.4 ms）。
 - **跨 layer 的遮罩**多一個和元素一樣大的 layer，也就多那麼多 tile 的記憶體。
 - **混色跨 layer 時，整頁的內容要先畫進一個 render surface**，多一張和視窗一樣大的 texture，每個 frame 多約 0.5 ms（M4，2560×1664）。用得到的只有頁面有混色、又有捲動容器或影片時。
@@ -202,7 +203,7 @@ Vello 的混色看不到 tile 的底色（用 GPU 或 CPU 畫都是，2026-12-31
 - **只用 GPU 固定的混色**：不用複製底。但大部分的模式要同時用到兩邊的顏色和 alpha，固定的算式寫不出來，只做得到 `screen` 和 `plus-lighter`。
 - **讓 shader 直接讀正在畫的 texture**（framebuffer fetch）：Apple 的 GPU 有，但不是每個平台都有，得留複製的那一條當後備。
 
-**不做**：這是 M1 裡少數讓常見的網站看起來壞掉的東西，後面還有三份在等。
+**不做**：這是 M1 裡少數讓常見的網站看起來壞掉的東西，後面還有三份要用。
 
 ## 先例
 
@@ -215,7 +216,7 @@ Chromium 的 `main`（`74e0e48f`，2026-12-30 讀的原始碼）：
 
 不照做的：Chromium 的混色由 Skia 做，machopo 的 Viz 自己寫 shader。
 
-[RFC 0280](../0280-css-paint-gaps/README.md) 的漸層字已經用過「`SaveLayer` 加 `DstIn`」。`clip-path` 跨 layer 時的 mask layer（`renderer` 的 `compositing::mask_layer`）是第 2 段的範本。
+[RFC 0280](../0280-css-paint-gaps/README.md) 的漸層字已經用過「`SaveLayer` 加 `DstIn`」。跨 layer 的遮罩照 `clip-path` 的 mask layer（`renderer` 的 `compositing::mask_layer`）做。
 
 ## 已決定的事項
 
@@ -231,10 +232,6 @@ Chromium 的 `main`（`74e0e48f`，2026-12-30 讀的原始碼）：
 4. **`<html>` 有效果時，canvas 的背景一律畫進根元素那一組**：有 `opacity`、`filter`、`clip-path`、`mask` 或混色時都是，照 Blink。理由：規則只有一條，混色混得到頁面的背景，`html { filter: invert(1) }` 這類寫法也套得到，還少兩條限制。代價：這種頁面要多一張整頁大小的暫存圖（Chrome 也是），其他頁面不受影響。不選只在頁面用到混色時才改：`filter` 那種情形還是錯的，而且同一頁會因為多了一個混色的元素，底色就變樣。不選先不改：直接疊在頁面底色上的混色會沒有效果，而那是常見的用法。
 
 5. **`screen` 也用 GPU 固定的混色**，和 `plus-lighter` 一樣不複製底；其他 14 種複製底、用 shader 算。理由：乘過 alpha 的 `S + D − S·D` 就是規範的算式，結果一樣，Skia 也這樣做；固定的那條路因為 `plus-lighter` 本來就要有，`screen` 只是多一個設定。省下的時間：和視窗一樣大的元素約 0.8 ms，很多個小元素時每個約 0.17 ms（`details.md` 的「複製底要多少時間」）。不選全部複製底：少一種情形要顧，但每個 `screen` 都多一次用不到的複製。
-
-## 待決定
-
-沒有了。
 
 ## 之後的可能
 

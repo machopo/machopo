@@ -19,7 +19,7 @@
 | C1：[RFC 0280](../0280-css-paint-gaps/README.md)，做完 2026-12-29 | 繪圖的小件 | `background-clip: text` 和它的 `-webkit-` 別名、`conic-gradient()`、`border-image` 畫出來、`list-style-image`、`content: url()` 和替代文字、`image-rendering`、`text-decoration-skip-ink`、`-webkit-text-stroke`、`background-attachment: fixed` | M | — | `css`、`computed_style`、`paint`、`raster` |
 | C2：[RFC 0285](../0285-css-value-gaps/README.md)，做完 2026-12-30 | 值的小件 | `env()`、`will-change`（containing block、stacking context 和 `@supports`）、`grid` shorthand、`safe`／`unsafe`、`float: inline-start`、只要收下的（`touch-action`、`print-color-adjust`） | S–M | — | `css`、`computed_style`、`style_resolver`、`layout` |
 | C8：[RFC 0283](../0283-css-import/README.md)，做完 2026-12-30 | `@import` | 載入（擋住 render、循環、重複的只抓一次）、`layer()`、`supports()`、media 條件、`scope()`、`CSSImportRule`；CSP 和 CORS 照 `<link>` 的 | S–M | — | `css`、`style`、`dom`、`dom_api`、`renderer` |
-| C3：[RFC 0284](../0284-css-masking-and-blending/README.md)，草稿 | `mask` 和混色 | `mask` 的全部 longhand（圖片、漸層、`mask-composite`、`mask-mode`）、`mask-border` 不做；`mix-blend-mode`、`background-blend-mode`、和 `isolation` 接起來 | M | 等 [RFC 0282](../0282-tiles-on-the-gpu/README.md) 進 `main` | `css`、`paint`、`compositor`、`viz`、`raster`、`protocol` |
+| C3：[RFC 0284](../0284-css-masking-and-blending/README.md)，做完 2026-12-31 | `mask` 和混色 | `mask` 的全部 longhand（圖片、漸層、`mask-composite`、`mask-mode`）、`mask-border` 不做；`mix-blend-mode`、`background-blend-mode`、和 `isolation` 接起來 | M | — | `css`、`paint`、`compositor`、`viz`、`raster`、`protocol` |
 | H1：[RFC 0288](../0288-elements-in-name-only/README.md)，做完 2026-12-31 | 只有名字的 HTML 元素 | `<details>` 和 `<summary>`（`HTMLDetailsElement`、`name` 的互斥、`toggle`、`::details-content`）、`<fieldset>` 和 `<legend>` 的排版、`<progress>` 和 `<meter>` 的外觀、圖片的 `alt` 和破圖的圖示、`hidden=until-found` | M | — | `dom`、`dom_api`、`style`、`layout`、`paint` |
 | C4 | 捲軸和捲動的邊界 | `scrollbar-width`、`scrollbar-color`、`scrollbar-gutter`、`::-webkit-scrollbar`、`overscroll-behavior`、`scroll-margin`、`scroll-padding`、`overflow-clip-margin` | S–M | — | `css`、`layout`、`paint`、`compositor` |
 | C9 | 文字和控制項的小件 | `text-wrap-style`、`text-align-last`、`text-align: match-parent`、`line-break`、`quotes` 和 `open-quote`、`field-sizing`、`accent-color`、字型的 `size-adjust` 和度量的 override | M | — | `css`、`computed_style`、`style_resolver`、`layout`、`text`、`paint` |
@@ -85,7 +85,7 @@
 - **C2**：定好了，在 [RFC 0285](../0285-css-value-gaps/README.md) 的「已決定的事項」。
 - **C9**：斷行由 parley 做，`text-wrap-style` 的 `balance` 和 `pretty` 在它外面試幾種寬度，還是改它；`accent-color` 用在哪些控制項。
 - **C10**：`zoom` 影響每一個長度，在 computed style 套還是 layout 套；script 讀到的尺寸是放大之前還是之後的。
-- **C3**：選項和看法在 [RFC 0284](../0284-css-masking-and-blending/README.md) 的「待決定」。
+- **C3**：做完了，誰畫、Viz 怎麼混在 [RFC 0284](../0284-css-masking-and-blending/README.md) 的「已決定的事項」。
 - **C8**：做完了，誰擁有匯入的 sheet 在 [RFC 0283](../0283-css-import/README.md) 的「已決定的事項」。
 - **H1**：做完了，在 [RFC 0288](../0288-elements-in-name-only/README.md) 的「已決定的事項」。
 - **C4**：`::-webkit-scrollbar` 做到哪裡：只認寬度和顏色，還是整套 pseudo-element 都能放樣式；和 `scrollbar-width` 同時寫時誰贏（Chrome 是標準的贏【照記憶】）。
@@ -148,7 +148,7 @@ B11
 - **三條線可以同時做**，也可以交給不同的機器：CSS 線動 `css`、`computed_style`、`style_resolver`、`paint`；HTML 線動 `dom`、`dom_api` 的元素和 `layout` 的 SVG；DOM 線動 `net`、`protocol`、`dom_api` 的 API。
 - **一條線裡一次一份**：CSS 線的每一份都改同樣的幾個檔案。
 - **真的相依的**：
-  - C3 最多人等：G2 用它的遮罩，C6 和 B5 用它的 `mix-blend-mode`。它和 G2、B5 等的 WebGL（RFC 0277）在 2026-12-30 做完了，但等 [RFC 0282](../0282-tiles-on-the-gpu/README.md) 進 `main` 才開始（使用者 2026-12-30 決定）：兩份都改 `raster`、`compositor`、`viz` 和 `protocol`，那一份還要換掉 tile 的畫法。
+  - C3 最多人用：G2 用它的遮罩，C6 和 B5 用它的 `mix-blend-mode`。它 2026-12-31 做完了，這三份不用再等它。
   - C5 用 C4 的 `scroll-margin`、`scroll-padding`；B8 用 C7 的 `animation-composition`；D4 接 D1 的 timeline。
   - H4 等對話框（RFC 0276）。
   - B1 和 B3 都改每一種 layout，不能同時做。先 B1：分段的斷點記在 block 方向上，先有邏輯座標就不用寫兩次。

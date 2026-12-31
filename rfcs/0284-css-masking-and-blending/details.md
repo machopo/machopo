@@ -26,7 +26,7 @@ Chromium 的說法都是 2026-12-30 從它的 `main`（`74e0e48f`）讀的原始
 - 過的 reftest 有一些只是剛好：測試頁和參考頁都沒有遮罩，看起來就一樣。
 - `compositing/` 這一層沒過的，有 7 個是根元素的背景（`root-element-opacity.html`、`root-element-filter.html`、`root-element-background-image-transparency-001.html` 到 `-004.html`、`root-element-background-margin-opacity.html`），也就是「混色和頁面的底」那一段。
 - `opacity-and-transform-animation-crash.html` 逾時：它呼叫 `document.execCommand`，machopo 沒有。
-- 做完之後預計還是不過的：`mask-svg-content/`、`mask-image-url-local-mask.html` 和 `mask-image-url-remote-mask.html`（G2）、`mask-border-*`（不做）、`mask-image-ib-split*.html` 和 `mask-image-inline-sliced-1.html`（C6）。
+- 做完之後的數字在 `progress.md`。還是不過的主要是 SVG 的 `<mask>`（G2）、`mask-border-*`（不做）和 inline 元素的（C6）。
 
 ## 誰畫：三種做法
 
@@ -70,28 +70,26 @@ Chromium 的說法都是 2026-12-30 從它的 `main`（`74e0e48f`）讀的原始
 照 `DecompositeEffect`。混色的元素 E 在一組 G 裡（G 是離它最近的、自成一組的 effect）：
 
 1. E 裡面的東西跨 layer，或有影片這類不在 tile 裡的：交出去（和 `opacity` 一樣）。
-2. G 裡畫在 E 前面的東西，不是全部都在 E 的那個 layer：交出去。
+2. G 裡畫在 E 前面的東西，不是全部都在 E 的那個 layer：交出去。看兩件事：G 的第一個 chunk 在別的 layer，或 G 裡已經有別的 effect 要交出去（它會把 layer 在自己的邊界切開）。chunk 照畫的順序走一次就夠，不用再回頭。
 3. 前面什麼都沒有：不用交，混不到東西就等於沒有混。
 
-交出去時 G 也一起交（`handed_effects` 本來就會把外面的都標上）。遮罩不看底，只要第 1 條。
+交出去時 G 也一起交（`handed_effects` 把外面的都標上）。遮罩不看底，只要第 1 條。
 
-根元素那一組的情形：`<body>` 裡有一個捲動容器，後面一個 `mix-blend-mode` 的標題。標題的底跨了 layer，所以標題和根元素那一組都交給 compositor，整頁先畫進根元素的 render surface，再疊到白底上。沒有捲動容器時全部在同一個 tile 的場景裡，不多開暫存的圖。
+**G 一定要有 render surface**，叫 `BackdropScope`（cc 的 `kBackdropScope`）。Backdrop Root 要的是同一件事，兩個共用。
 
-**做的時候多出來的**（第 4 段）：
+**合成的 effect 夾在中間時**：E 外面有圓角、轉過的裁切或 `clip-path` 時，`composited_effects` 在 G 和 E 之間合成 render surface。混色留在 E 上的話，E 在那個 render surface 裡是唯一的東西，什麼都混不到。所以在最外面多加一個 `Mixed(E)` 帶著模式，E 自己照 `SrcOver`。Blink 是把模式放在合成的最外面那一個上；這裡另外加一個，因為合成的 effect 可能是好幾個元素共用的。
 
-- **第 2 條的「前面的東西」看兩件事**：那一組第一個 chunk 在別的 layer，或那一組裡已經有別的 effect 要交出去。後者會把 layer 在它的邊界切開，前面的東西就不在同一個 layer 了。chunk 照畫的順序走一次就夠，不用再回頭。
-- **那一組（G）一定要有 render surface**，叫 `BackdropScope`（cc 的 `kBackdropScope`）。Backdrop Root 要的是同一件事，所以共用，原本叫 `BackdropRoot`。
-- **合成的 effect 夾在中間時**：E 外面有圓角、轉過的裁切或 `clip-path` 時，`composited_effects` 在 G 和 E 之間合成 render surface。混色留在 E 上的話，E 在那個 render surface 裡是唯一的東西，什麼都混不到。所以在最外面多加一個 `Mixed(E)` 帶著模式，E 自己照 `SrcOver`。Blink 是把模式放在合成的最外面那一個上；這裡另外加一個，因為合成的 effect 可能是好幾個元素共用的。
-- **整頁那一組在 `LayoutView` 上**，不在根元素上：top layer 的盒子（`<dialog>`、`::backdrop`）是根元素的兄弟，也要混得到頁面。它只給 compositor 用（`isolated` 是假的），畫進 tile 時不多開暫存的圖。
-- **直接在 root 的 pass 裡的照 `SrcOver`**：底下只有視窗的白色，規範說混不到；Viz 也不收。
+**整頁那一組**：`<body>` 裡有一個捲動容器，後面一個 `mix-blend-mode` 的標題。標題的底跨了 layer，所以標題和整頁那一組都交給 compositor，整頁先畫進自己的 render surface，再疊到白底上。沒有捲動容器時全部在同一個 tile 的場景裡，不多開暫存的圖：`LayoutView` 的那個 effect node 只給 compositor 用（`isolated` 是假的）。
+
+**直接在 root 的 pass 裡的照 `SrcOver`**：底下只有視窗的白色，規範說混不到；Viz 也不收。
 
 ## render surface 的面積
 
-Viz 給每個 client 一個上限：root 以外的 pass 加起來最多是 root 的 8 倍面積，超過的不畫，照順序，後面的先丟。第 4 段之前很少碰到，碰到了也只少一塊。現在頁面自己那一組是最後一個 pass，丟掉它就是**整頁變白**：16 種模式各一個捲動容器的測試頁（33 個 render surface）就這樣。
+Viz 給每個 client 一個上限：root 以外的 pass 加起來最多是 root 的 8 倍面積，超過的不畫，照順序，後面的先丟。沒有混色時很少碰到，碰到了也只少一塊。有混色時整頁那一組是最後一個 pass，丟掉它就是**整頁變白**：16 種模式各一個捲動容器的測試頁（33 個 render surface）一開始就這樣。
 
-兩件事一起改：
+所以做兩件事：
 
-- **render surface 只到畫得到的地方那麼大**。原本照 layer 的 tile 算，layer 的範圍對齊到 256 的格子，80×80 的盒子要 512×256 的 pass。改成和 display list 的範圍取交集。
+- **render surface 只到畫得到的地方那麼大**。只照 layer 的 tile 算的話，layer 的範圍對齊到 256 的格子，80×80 的盒子要 512×256 的 pass；所以再和 display list 的範圍取交集。
 - **compositor 自己守住上限**（`PassBudget::area`）：先照平常畫一次、把面積加起來；沒有超過就是它，幾乎每一頁都是。超過時重畫一次，從後面的元素開始，放不下的畫進外面的 pass：看得到，但沒有效果。畫裡面的東西之前先替外面那一個留一個視窗的面積，所以放棄的是裡面的小的，不是整頁。數目超過 1,024 個時本來就這樣做。
 
 Chromium 沒有這個上限，它的 GPU process 用完記憶體時結束再開。
@@ -109,7 +107,7 @@ co  = αs·Cs' + αb·Cb·(1 - αs)         再照 src-over 疊
 
 `plus-lighter` 不是混色，是另一種疊合：兩邊乘過 alpha 的顏色相加、夾在 1 以內。GPU 固定的 `One, One` 就是它，8-bit 的 texture 會自己夾。`screen` 的 `S + D − S·D` 對乘過 alpha 的顏色也成立，用 `One, OneMinusSrc`。
 
-底的複製：`backdrop-filter` 現在做的是「結束 pass、複製、再開 pass」。混色照用，範圍是那個 quad 在畫面上看得到的地方。底有轉過或縮放時，shader 照 quad 在目標裡的像素位置讀底，不用管 transform。複製的 texture 一畫完就還回去，同一個 frame 裡一樣大的下一個接著用，所以很多個小元素不會多出很多張。
+底的複製和 `backdrop-filter` 共用一段：結束 pass、複製、再開 pass。範圍是那個 quad 在畫面上看得到的地方。底有轉過或縮放時，shader 照 quad 在目標裡的像素位置讀底，不用管 transform。複製的 texture 一畫完就還回去，同一個 frame 裡一樣大的下一個接著用，所以很多個小元素不會多出很多張。
 
 一個 frame 畫壞一塊時（damage），混色不移動像素，不用像 `backdrop-filter` 那樣把範圍放大。
 
@@ -141,20 +139,20 @@ co  = αs·Cs' + αb·Cb·(1 - αs)         再照 src-over 疊
 
 `-webkit-mask`、`-webkit-mask-image`、`-webkit-mask-size`、`-webkit-mask-repeat`、`-webkit-mask-origin`、`-webkit-mask-clip`、`-webkit-mask-composite`、`-webkit-mask-position` 都是別名。只有兩個收的值不同：
 
-- `-webkit-mask-origin`、`-webkit-mask-clip` 另外收 `border`、`padding`、`content`，`-webkit-mask-clip` 還收 `text`（`ConsumePrefixedBackgroundBox`）。`text` 和漸層字的遮罩是同一種，可以共用。
+- `-webkit-mask-origin`、`-webkit-mask-clip` 另外收 `border`、`padding`、`content`，`-webkit-mask-clip` 還收 `text`（`ConsumePrefixedBackgroundBox`）。`text` 和漸層字的遮罩是同一種，共用。
 - `-webkit-mask-composite` 收的是另一組：`clear`、`copy`、`source-over`、`source-in`、`source-out`、`source-atop`、`destination-*`、`xor`、`plus-lighter`（`ConsumePrefixedMaskComposite`）。
 
 可以插值的：`mask-position`、`mask-size`（清單照背景的規則）；其他的一格一格換。
 
 ## 遮罩的圖還沒到
 
-Chromium 的 `UpdateEffect`：有任何一張遮罩的圖還在下載，那個元素的 effect 的 opacity 就是 0；全部到了或失敗了才畫，失敗的當成全透明。machopo 的 `StyleImage` 本來就分「還在下載」和「失敗」，圖到了會讓用它的元素重畫（`StyleImages::settle`）；這裡還要讓 pre-paint 重走那個元素，因為 effect 變了。
+Chromium 的 `UpdateEffect`：有任何一張遮罩的圖還在下載，那個元素的 effect 的 opacity 就是 0；全部到了或失敗了才畫，失敗的當成全透明。machopo 的 `StyleImage` 本來就分「還在下載」和「失敗」，圖到了會讓用它的元素重畫（`StyleImages::settle`）；遮罩的圖還讓 pre-paint 重走那個元素，因為 effect 變了。
 
-## 要跟著改的地方
+## 跟著改的地方
 
-- **stacking context**：`ComputedStyle::is_stacking_context` 加上兩個；`forces_flat_transform_style` 也是（註解已經寫著等它們）。
+- **stacking context**：`ComputedStyle::is_stacking_context` 算進兩個；`forces_flat_transform_style` 也是。
 - **Backdrop Root**：pre-paint 的 `is_backdrop_root`。
-- **`IntersectionObserver` v2**：`Mapper::distorted` 加上混色和遮罩。
+- **`IntersectionObserver` v2**：`Mapper::distorted` 認得混色和遮罩。
 - **cull rect**：遮罩和混色都不移動像素，不用改。
 - **ink**：遮罩只會讓元素畫得更少，不用改；`mask-clip: no-clip` 也不會畫到盒子原本畫得到的範圍外面。
 - **每個 tile 是不是單一顏色的判斷**（`color_if_solid_in_rect`）：不用改，遇到 `SaveLayer` 本來就說不是。
