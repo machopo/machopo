@@ -106,11 +106,29 @@ impl CalcValues {
     /// length that a leaf goes by is a `calc()`: with those resolved, as taffy
     /// would. For one whose content is measured with the whole box tree, which
     /// taffy can't ask for their values meanwhile ([`none_left`]).
+    #[inline]
     pub(crate) fn resolved_for_leaf(
         &self,
         style: &taffy::Style,
         parent: taffy::Size<Option<f32>>,
     ) -> Option<Box<taffy::Style>> {
+        let is_calc = |size: &taffy::Size<taffy::Dimension>| {
+            size.width.into_raw().is_plain_calc() | size.height.into_raw().is_plain_calc()
+        };
+        let any = any_in_rect(&style.padding)
+            | is_calc(&style.size)
+            | is_calc(&style.min_size)
+            | is_calc(&style.max_size);
+        any.then(|| self.resolve_for_leaf(style, parent))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_for_leaf(
+        &self,
+        style: &taffy::Style,
+        parent: taffy::Size<Option<f32>>,
+    ) -> Box<taffy::Style> {
         let taffy::Style {
             padding,
             size,
@@ -118,15 +136,7 @@ impl CalcValues {
             max_size,
             ..
         } = style;
-        let paddings = [padding.left, padding.right, padding.top, padding.bottom];
         let sizes = [size, min_size, max_size];
-        if !paddings.iter().any(|p| p.into_raw().is_plain_calc())
-            && !sizes.iter().any(|size| {
-                size.width.into_raw().is_plain_calc() || size.height.into_raw().is_plain_calc()
-            })
-        {
-            return None;
-        }
         let calc = |handle, basis| self.resolve(handle, basis);
         let length = |size: taffy::Dimension, basis| match size.maybe_resolve(basis, calc) {
             Some(length) if size.into_raw().is_plain_calc() => taffy::Dimension::length(length),
@@ -143,8 +153,15 @@ impl CalcValues {
             .resolve_or_zero(parent.width, calc)
             .map(taffy::LengthPercentage::length);
         [resolved.size, resolved.min_size, resolved.max_size] = sizes.map(lengths);
-        Some(resolved)
+        resolved
     }
+}
+
+/// Whether any of `sides` is a `calc()`.
+#[inline]
+pub(crate) fn any_in_rect(sides: &taffy::Rect<taffy::LengthPercentage>) -> bool {
+    let is_calc = |side: taffy::LengthPercentage| side.into_raw().is_plain_calc();
+    is_calc(sides.left) | is_calc(sides.right) | is_calc(sides.top) | is_calc(sides.bottom)
 }
 
 /// What taffy asks for the values of the `calc()`s of a style with, where

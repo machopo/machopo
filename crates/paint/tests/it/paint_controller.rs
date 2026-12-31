@@ -670,6 +670,20 @@ fn a_progress_bars_value_paints_it_again() {
     assert_eq!(page.paint().repainted(), alone);
 }
 
+/// One without a native look has a part that is as long as its value: that is
+/// painted again, not the bar.
+#[test]
+fn a_progress_bars_value_without_a_native_look_is_its_parts() {
+    let mut page = Page::with_shadow_trees(
+        "<progress id=p value=0.5 style='appearance: none; background: blue'></progress>",
+    );
+    let id = page.id("p");
+    let painted =
+        page.change(|cx, document| cx.set_attribute(find(cx, document, "p"), "value", "0.25"));
+    let repainted = painted.repainted();
+    assert!(!repainted.is_empty() && !repainted.contains(&Some(id)));
+}
+
 /// A fieldset's border goes around its legend, wherever that is, though the
 /// fieldset's own style and size are the same. (Each paint is checked against
 /// one from scratch.)

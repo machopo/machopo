@@ -33,7 +33,7 @@ use dom::{Cx, LayoutTreeFlags, LocalToken, NameId, NodeKind, NodeRef, QualifiedN
 use crate::control::{self, ControlElement};
 use crate::counters::Part;
 use crate::fieldset;
-use crate::fragment::ControlState;
+use crate::fragment::{ControlState, RareBox};
 
 use crate::inline::{InlineItem, Owner, TextLine};
 use crate::replaced::{ImageState, MARKER_PADDING, Replaced};
@@ -74,12 +74,20 @@ fn control_state<'gc>(
         hovered: dom.is_hovered(element),
         pressed: dom.is_active(element),
         focused: dom.is_focused(host),
-        position: if style.effective_appearance == EffectiveAppearance::ProgressBar {
-            dom.progress_position(host).unwrap_or(0.0)
-        } else {
-            0.0
-        },
     })
+}
+
+/// The position of `element` in `style`, if it is a `<progress>` with a native
+/// look, which shows it, and it is known.
+fn native_progress<'gc>(
+    dom: &Cx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    style: &ComputedStyle,
+) -> Option<RareBox> {
+    (style.effective_appearance == EffectiveAppearance::ProgressBar)
+        .then(|| dom.progress_position(element))
+        .flatten()
+        .map(RareBox::ProgressBar)
 }
 
 /// Whether `element` is atomic even when its `display` is `inline`: a form
@@ -1142,9 +1150,21 @@ impl BoxTree {
             let Some(&index) = self.elements.get(&dom.node_id(node)) else {
                 continue;
             };
-            let state = control_state(dom, node, &self.boxes[index].style);
-            if self.boxes[index].control_state != state {
-                self.boxes[index].control_state = state;
+            let b = &mut self.boxes[index];
+            let state = control_state(dom, node, &b.style);
+            // Where a fieldset's legend is, layout says.
+            let position = match b.rare.as_deref() {
+                Some(RareBox::Legend(_)) => None,
+                old => {
+                    let new = native_progress(dom, node, &b.style);
+                    (new.as_ref() != old).then_some(new)
+                }
+            };
+            if b.control_state != state || position.is_some() {
+                b.control_state = state;
+                if let Some(position) = position {
+                    b.rare = position.map(Arc::new);
+                }
                 self.mark_needs_fragment(index);
                 changed = changed.saturating_add(1);
             }
@@ -2103,6 +2123,7 @@ impl BoxTree {
         self.note_svg_client(id, lookups);
         layout_box.span = table::span(cx.dom.dom, element);
         layout_box.control_state = control_state(dom, element, &style);
+        layout_box.rare = native_progress(dom, element, &style).map(Arc::new);
         layout_box.slider_ratio = control::slider_ratio(control(dom, element));
         // Its taffy style sized as its parent's `set_content` makes it.
         let own = control::Control::of(control(dom, element), &style, cx.text);

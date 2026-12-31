@@ -462,7 +462,8 @@ fn progress_bar(
     let width = f64::from(rect.width * scale).round();
     let (start, length) = match animation {
         None => {
-            let length = (width * state.position).trunc();
+            let position = fragment.progress_position().unwrap_or(0.0);
+            let length = (width * position).trunc();
             (0.0, if length > 0.0 { length.max(2.0) } else { 0.0 })
         }
         Some(progress) => {

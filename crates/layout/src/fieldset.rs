@@ -29,7 +29,7 @@ use crate::logical::{
     BoxStrut, LogicalOffset, LogicalSize, PhysicalSide, WritingModeConverter, start_sides,
 };
 use crate::{
-    BoxRole, BoxTree, Child, ContentContext, LayoutBox, LayoutDriver, LegendOnBorder,
+    BoxRole, BoxTree, Child, ContentContext, LayoutBox, LayoutDriver, LegendOnBorder, RareBox,
     applied_containment, content_box_inset, definite_height, physical_sides, physical_size, table,
     taffy_direction, visible_overflow,
 };
@@ -515,7 +515,7 @@ impl BoxTree {
         self.place(parts.legend, legend_at, size, &legend.edge);
 
         let border = fieldset.border;
-        self.boxes[index].legend_on_border = Some(Arc::new(LegendOnBorder {
+        self.boxes[index].rare = Some(Arc::new(RareBox::Legend(LegendOnBorder {
             border_start: legend.border_start,
             cutout: RectF::new(
                 at.x,
@@ -523,7 +523,7 @@ impl BoxTree {
                 legend.size.width,
                 border.top + legend.past_border,
             ),
-        }));
+        })));
         let start = BoxStrut::from_physical(physical_sides(border), writing_direction);
         let at = converter.to_physical_offset(
             LogicalOffset::new(start.inline_start, start.block_start + legend.past_border),

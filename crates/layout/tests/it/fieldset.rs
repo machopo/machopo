@@ -640,7 +640,7 @@ fn a_change_reaches_the_box_with_the_contents() {
 fn the_border_goes_by_the_legend_it_has() {
     let mut page = page("<fieldset id=f><p></p><legend id=l></legend></fieldset>");
     let on_border = |laid: &Laid| {
-        let legend = laid.fragment("f").legend_on_border.as_deref();
+        let legend = laid.fragment("f").legend_on_border();
         legend.map(|legend| (legend.border_start, legend.cutout))
     };
     let usual = Some((8.0, r(14.0, 0.0, 60.0, 20.0)));
@@ -673,6 +673,12 @@ fn the_border_goes_by_the_legend_it_has() {
     let laid = set(&mut page, "f", "style", "content-visibility: hidden");
     assert_eq!(on_border(&laid), None);
     assert_eq!(on_border(&set(&mut page, "f", "style", "")), usual);
+    // Its states, and a look that lays nothing out, leave it there.
+    assert_eq!(
+        on_border(&set(&mut page, "f", "style", "color: red")),
+        usual
+    );
+    assert_eq!(on_border(&set(&mut page, "f", "disabled", "")), usual);
 }
 
 #[test]

@@ -122,8 +122,8 @@ pub use control::empty_caret_metrics;
 pub use fragment::{
     AtomicInline, BoxFragment, BoxRole, CollapsedBorder, CollapsedBorders, ControlState, FontRun,
     FragmentLink, InlineBoxFragment, InlineContents, InlineLines, LegendOnBorder, LineEnd,
-    LineEndKind, LineFragment, OutOfFlowPlace, RunFont, TEXT_STROKE_MITER_LIMIT, TableColumn,
-    TextCluster, TextFragment,
+    LineEndKind, LineFragment, OutOfFlowPlace, RareBox, RunFont, TEXT_STROKE_MITER_LIMIT,
+    TableColumn, TextCluster, TextFragment,
 };
 pub use geometry::{
     BoxQuads, Geometry, Quad, ScrollOffsets, border_quads, bounding_rect, box_perspective,
@@ -499,9 +499,10 @@ struct LayoutBox {
     collapsed_border: Option<Sides<f32>>,
     /// A table's collapsed borders where its last layout put them.
     collapsed_borders: Option<Arc<CollapsedBorders>>,
-    /// Where a fieldset's rendered legend is on its border, as its last layout
-    /// with one put it.
-    legend_on_border: Option<Arc<LegendOnBorder>>,
+    /// What only a few boxes have: a fieldset, where its rendered legend is, as
+    /// its last layout with one put it; a progress bar, its position, as the
+    /// DOM last had it.
+    rare: Option<Arc<RareBox>>,
     /// For a box with a native look, the states it shows, as the DOM last
     /// had them.
     control_state: Option<ControlState>,
@@ -627,7 +628,7 @@ impl LayoutBox {
             webkit_box_item: false,
             collapsed_border: None,
             collapsed_borders: None,
-            legend_on_border: None,
+            rare: None,
             control_state: None,
             slider_ratio: None,
             background_inside_border: false,
@@ -2207,12 +2208,16 @@ impl BoxTree {
         } else {
             Vec::new()
         };
-        // One laid out with a legend it no longer has, or shows, keeps what it
-        // says.
-        let legend_on_border = self
-            .fieldset_parts(usize::from(id))
-            .filter(|_| !self.boxes[usize::from(id)].style.skips_contents())
-            .and_then(|_| self.boxes[usize::from(id)].legend_on_border.clone());
+        let b = &self.boxes[usize::from(id)];
+        let rare = b.rare.as_ref().filter(|rare| match ***rare {
+            // One laid out with a legend it no longer has, or shows, keeps
+            // what it says.
+            RareBox::Legend(_) => {
+                !b.style.skips_contents() && self.fieldset_parts(usize::from(id)).is_some()
+            }
+            RareBox::ProgressBar(_) => true,
+        });
+        let rare = rare.cloned();
         let b = &mut self.boxes[usize::from(id)];
         let size = SizeF::new(b.layout.size.width, b.layout.size.height);
         let mut fragment = BoxFragment {
@@ -2276,7 +2281,7 @@ impl BoxTree {
             border_collapsed: b.collapsed_border.is_some(),
             background_inside_border: b.background_inside_border,
             collapsed_borders: b.collapsed_borders.clone(),
-            legend_on_border,
+            rare,
             control_state: b.control_state,
             is_inner_editor: b.is_inner_editor,
             style: b.style.clone(),
@@ -2600,9 +2605,7 @@ trait LayoutOps: LayoutDriver + Sized {
                 .map(|baseline| inset.top + baseline);
             let border = style
                 .border
-                .resolve_or_zero(inputs.parent_size.width, |handle, basis| {
-                    self.resolve_calc_value(handle, basis)
-                });
+                .resolve_or_zero(inputs.parent_size.width, |_, _| 0.0);
             output.oof_positioning_area = Some(OofPositioningArea {
                 size: taffy::Size {
                     width: (output.size.width - border.left - border.right).max(0.0),
@@ -4445,9 +4448,17 @@ fn content_box_inset(
     parent_width: Option<f32>,
     calcs: &CalcValues,
 ) -> taffy::Rect<f32> {
-    let calc = |handle, basis| calcs.resolve(handle, basis);
-    let padding = style.padding.resolve_or_zero(parent_width, calc);
-    let border = style.border.resolve_or_zero(parent_width, calc);
+    // Asked for every box each time it is measured, and hardly any has a
+    // calc(): taffy's resolving is inlined, and short, without one.
+    let padding = if calc::any_in_rect(&style.padding) {
+        style
+            .padding
+            .resolve_or_zero(parent_width, |handle, basis| calcs.resolve(handle, basis))
+    } else {
+        style.padding.resolve_or_zero(parent_width, |_, _| 0.0)
+    };
+    // Its widths are lengths.
+    let border = style.border.resolve_or_zero(parent_width, |_, _| 0.0);
     taffy::Rect {
         left: padding.left + border.left,
         right: padding.right + border.right,
@@ -6705,7 +6716,7 @@ mod reach_tests {
             border_collapsed: false,
             background_inside_border: false,
             collapsed_borders: None,
-            legend_on_border: None,
+            rare: None,
             control_state: None,
             is_inner_editor: false,
         })

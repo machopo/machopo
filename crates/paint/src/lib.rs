@@ -3363,7 +3363,7 @@ impl Painter<'_> {
                 };
                 let start = self.artifact.items.len();
                 self.border(node, style, &area, geometry.radii, state);
-                if let Some(legend) = &fragment.legend_on_border {
+                if let Some(legend) = fragment.legend_on_border() {
                     let cutout = legend
                         .cutout
                         .offset(properties.offset.x, properties.offset.y);

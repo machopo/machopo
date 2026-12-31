@@ -177,8 +177,8 @@ pub struct BoxFragment {
     /// A table's collapsed borders, which it paints after its cells'
     /// backgrounds.
     pub collapsed_borders: Option<Arc<CollapsedBorders>>,
-    /// Where a fieldset's rendered legend is on its border.
-    pub legend_on_border: Option<Arc<LegendOnBorder>>,
+    /// What only a few boxes have.
+    pub rare: Option<Arc<RareBox>>,
     /// For a box with a native look, the states it shows.
     pub control_state: Option<ControlState>,
     /// Whether this fragment is a text control's UA shadow inner editor, which
@@ -186,6 +186,17 @@ pub struct BoxFragment {
     /// trailing caret remains visible when scrolled to the end (Blink's
     /// `kCaretWidth`).
     pub is_inner_editor: bool,
+}
+
+/// What only a few boxes have, and none two of: kept apart, for the others,
+/// made and copied by the thousand, not to be larger for it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RareBox {
+    /// Where a fieldset's rendered legend is on its border.
+    Legend(LegendOnBorder),
+    /// The position of a progress bar with a native look, if it is known
+    /// (`Cx::progress_position`).
+    ProgressBar(f64),
 }
 
 /// What a rendered legend makes of its fieldset's decoration (HTML, "The
@@ -206,7 +217,7 @@ pub struct LegendOnBorder {
 /// paint): a part of a control's UA shadow tree (its clear button, its
 /// slider thumb) is checked, disabled or read-only as its control, hovered
 /// and pressed as itself.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ControlState {
     pub checked: bool,
     pub indeterminate: bool,
@@ -215,9 +226,6 @@ pub struct ControlState {
     pub hovered: bool,
     pub pressed: bool,
     pub focused: bool,
-    /// A progress bar's position (`Cx::progress_position`): 0 for an
-    /// `indeterminate` one, and for another control.
-    pub position: f64,
 }
 
 /// A table's collapsed borders as its layout resolved and placed them
@@ -1486,6 +1494,24 @@ pub(crate) fn stacked_below(children: &[FragmentLink], out_of_flow: &[OutOfFlowP
 }
 
 impl BoxFragment {
+    /// Where the box's rendered legend is on its border, if it is a
+    /// fieldset's and has one.
+    pub fn legend_on_border(&self) -> Option<&LegendOnBorder> {
+        match self.rare.as_deref()? {
+            RareBox::Legend(legend) => Some(legend),
+            RareBox::ProgressBar(_) => None,
+        }
+    }
+
+    /// The position of the progress bar the box is, if it is one with a
+    /// native look and its position is known.
+    pub fn progress_position(&self) -> Option<f64> {
+        match self.rare.as_deref()? {
+            RareBox::ProgressBar(position) => Some(*position),
+            RareBox::Legend(_) => None,
+        }
+    }
+
     /// The box that scrolls, or clips, what is in this one by its element's
     /// `overflow`: itself, but for a fieldset with a rendered legend, whose
     /// other contents' box does (Blink's `Element::GetLayoutBoxForScrolling`).

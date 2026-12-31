@@ -220,6 +220,40 @@ fn in_a_box_clamped_to_its_lines() {
     assert_eq!(l["given"].height, 99.0);
 }
 
+/// One side's, or one size's, counts though no other is a `calc()`.
+#[test]
+fn on_one_side_alone() {
+    // Each is 5% of 200 and 10.
+    for (property, width, height) in [
+        ("padding-left", 70.0, 40.0),
+        ("padding-right", 70.0, 40.0),
+        ("padding-top", 50.0, 60.0),
+        ("padding-bottom", 50.0, 60.0),
+        ("width", 20.0, 40.0),
+        ("height", 50.0, 20.0),
+        ("max-width", 20.0, 40.0),
+        ("max-height", 50.0, 20.0),
+    ] {
+        for text in ["X", ""] {
+            let l = lay_out(&format!(
+                "<div style='width: 200px; height: 200px; font: 10px/10px Ahem'>
+                   <div id=a style='width: 50px; height: 40px; {property}: calc(10px + 5%)'>\
+                   {text}</div></div>"
+            ));
+            let got = (l["a"].width, l["a"].height);
+            assert_eq!(got, (width, height), "{property} {text:?}");
+        }
+    }
+    for (property, width, height) in [("min-width", 20.0, 5.0), ("min-height", 5.0, 20.0)] {
+        let l = lay_out(&format!(
+            "<div style='width: 200px; height: 200px; font: 10px/10px Ahem'>
+               <div id=a style='width: 5px; height: 5px; {property}: calc(10px + 5%)'>X</div></div>"
+        ));
+        let got = (l["a"].width, l["a"].height);
+        assert_eq!(got, (width, height), "{property}");
+    }
+}
+
 #[test]
 fn mixed_math_functions_in_flex_grid_table_and_replaced() {
     let l = lay_out(
