@@ -14,7 +14,7 @@
 | 2a. `<fieldset>` 和 `<legend>` 的盒子和排版 | ✅ | 2026-12-31 |
 | 2b. `<fieldset>` 的邊框：UA 樣式、斷開的地方、背景 | ✅ | 2026-12-31 |
 | 2c. `<fieldset>` 的捲動：內容盒子捲，legend 不動 | ✅ | 2026-12-31 |
-| 2d. WPT 的清單、情境、`about:demo`、文件，整段的檢查 | ⬜ | |
+| 2d. WPT 的清單、情境、`about:demo`、文件，整段的檢查 | ✅ | 2026-12-31 |
 | 3. `<progress>` 和 `<meter>` | ⬜ | |
 | 4. 載入失敗的圖片 | ⬜ | |
 
@@ -43,6 +43,9 @@
 | 2c：哪個盒子捲、捲動範圍、`sticky`、scroll anchor、baseline、改了 `overflow` 之後 | `cargo test -p layout --test it`（`fieldset::`、`sticky::`、`scroll_anchor::`） |
 | 2c：捲了之後畫在哪裡、滾輪由 compositor 捲 | `cargo test -p paint --test it`（`fieldset::`、`hit_test::the_region`） |
 | 2c：script 和滾輪捲、拖曳到邊緣時捲、DevTools 的 box model、巢狀一千層 | `cargo test -p renderer --lib scroll::`；`cargo test -p shell --test it`（`clipboard::a_drag_over`、`devtools_overlay::nodes_have_box_models`、`geometry::a_thousand_levels_deep`） |
+| 2b：legend 移動、變高、不見時，邊框重畫 | `cargo test -p paint --test it paint_controller::a_fieldsets_legend` |
+| 2d：在 `about:demo` 移動 legend、捲動內容 | `python3 scripts/test.py scenarios fieldset` |
+| 2d：WPT 的目錄和零散的檔案 | `python3 scripts/test.py wpt html/rendering/non-replaced-elements/the-fieldset-and-legend-elements html/semantics/forms/the-fieldset-element html/semantics/forms/the-legend-element` |
 | 2a：`legend.align` | `cargo test -p dom_js --test it html_elements::` |
 | 1e：WPT 的清單和標記 | `python3 scripts/test.py wpt css/css-lists/ css/CSS2/lists/ css/CSS2/generated-content/ css/css-pseudo/ html/rendering/non-replaced-elements/lists/ html/rendering/the-details-element/` |
 
@@ -195,7 +198,7 @@
 
 **WPT**（檔名有 `fieldset` 或 `legend` 的，和 2b 同一批）：109/126 變成 113/126 個檔案，298/345 個子測試，要捲動的 4 個都過了。清單裡原本有的測試（16 個目錄，4184 個）有一個退步：`intersection-ratio-with-fractional-bounds-2.html`。那是 1e 造成的，1e 沒有跑到這個目錄：清單標記成了一個盒子，`IntersectionObserver` 把它算進清單項目的大小。`::before` 和 `::after` 的盒子原本就有同樣的錯，另外一個 commit 一起修了，那個目錄的 152 個測試都過。
 
-**`shell` 的測試抓到的**：巢狀一千層的盒子讓 renderer 的 main thread 用完 stack。`<fieldset>` 的程式被 inline 進每層都呼叫的函式，每層的 stack 從不到 4 KiB 變成 6 KiB。搬到不 inline 的函式（`set_fieldset`），一千層有 legend 的 `<fieldset>` 也過了，加進同一個測試。
+**`shell` 的測試抓到的**：巢狀一千層的盒子讓 renderer 的 main thread 用完 stack。`<fieldset>` 的程式被 inline 進每層都呼叫的函式，每層用掉 6 KiB 的 stack。搬到不 inline 的函式（`set_fieldset`）之後是 4 KiB，一千層有 legend 的 `<fieldset>` 也過了，加進同一個測試。2a 和 2b 之後沒有跑 `shell` 的測試，所以到這裡才看到。
 
 **mutation test**（`mutants-2c.toml`）：第一輪 33 條抓到 31 條。
 
@@ -205,3 +208,11 @@
 寫紀錄時多找到兩處照元素比對捲動節點、認不出內容盒子的（滾輪落在哪個捲動容器），改了並補了測試和 mutant。最後 35 條都抓到。
 
 **整套測試**：`layout`、`paint`、`renderer`、`dom_js`、`shell` 通過，clippy 和八項 `sanity.py` 通過。
+
+### 2d（2026-12-31，同一台）
+
+**WPT 的清單**：加了 `the-fieldset-and-legend-elements`、`the-fieldset-element` 兩個目錄和 11 個零散的檔案。第一個目錄有 9 個檔案沒過，原因寫在各自的 `.ini`（`display: ruby` 4 個、`writing-mode` 2 個、多欄 1 個、Chrome 也過不了的 2 個）。
+
+**情境的截圖抓到的**：legend 換了位置，邊框的缺口留在原處。paint 比對「盒子畫的東西變了沒有」時沒有比 legend 的位置，`<fieldset>` 自己的樣式和大小都沒變就沿用舊的。這是 2b 漏的，另外一個 commit 修了，補了測試和一條 mutant（抓到）；`docs/architecture.md` 的那張清單也寫明存在 fragment 上的東西一樣要比。
+
+**整段的檢查**：`cargo test --workspace` 通過（12135 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。清單裡的 WPT 跑了 10 個目錄（2604 個），沒有退步；情境 `demo-*`、`details`、`fieldset` 都過。

@@ -2147,6 +2147,17 @@ html/rendering/non-replaced-elements/tables/table-bordercolor-default.html
 html/rendering/non-replaced-elements/tables/table-rules-computed-style.html
 html/rendering/non-replaced-elements/tables/table-valign-baseline-ascii-case-insensitive.html
 
+# `<fieldset>` and its `<legend>`: the legend on the border, the gap in it,
+# the box around the rest, which scrolls.
+html/rendering/non-replaced-elements/the-fieldset-and-legend-elements/
+css/css-backgrounds/fieldset-inset-shadow.html
+css/css-flexbox/flexbox-basic-fieldset-horiz-001.xhtml
+css/css-flexbox/flexbox-basic-fieldset-vert-001.xhtml
+css/css-grid/fieldset-first-line-crash.html
+css/css-position/position-absolute-fieldset.html
+css/css-sizing/calc-margins-fieldset-content.html
+css/css-sizing/calc-margins-fieldset-legend.html
+
 # Layout read by script: of the 1133 testharness.js tests in `css/` that use
 # `check-layout-th.js` (layout read through `offset*` and the like), those
 # that pass whole, as regression tests (with the others' expectations, every
@@ -2658,7 +2669,8 @@ html/semantics/forms/the-label-element/label-attributes.sub.html
 html/semantics/forms/the-label-element/labelable-elements.html
 html/semantics/forms/the-label-element/labels-live-attribute-changes.html
 html/semantics/forms/the-label-element/labels-live-label-removal.html
-html/semantics/forms/the-fieldset-element/HTMLFieldSetElement.html
+html/semantics/forms/the-fieldset-element/
+html/semantics/forms/the-input-element/input-disabled-fieldset-dynamic.html
 html/semantics/forms/the-legend-element/HTMLLegendElement.html
 html/semantics/forms/the-legend-element/legend-form.html
 html/semantics/forms/the-datalist-element/datalistoptions.html
@@ -4983,8 +4995,7 @@ css/css-overflow/overflow-clip-y-visible-x-svg.html
 
 # `-webkit-line-clamp` (css/css-overflow/line-clamp, the `webkit-line-clamp-*`
 # ones: not the standard `line-clamp`, which machopo hasn't), `-webkit-box`
-# (compat; not `webkit-box-rtl-flex`, which needs `direction`,
-# `webkit-box-fieldset`, which needs fieldset's layout, nor
+# (compat; not `webkit-box-rtl-flex`, which needs `direction`, nor
 # `webkit-box-blockify`, which Chrome fails too) and `flow-root`.
 css/css-overflow/line-clamp/webkit-line-clamp-001.html
 css/css-overflow/line-clamp/webkit-line-clamp-002.html
@@ -5047,6 +5058,7 @@ css/css-overflow/line-clamp/webkit-line-clamp-with-max-height.html
 compat/webkit-box-align-001.html
 compat/webkit-box-clamp-bottom-border.html
 compat/webkit-box-clamp-visibility-change.html
+compat/webkit-box-fieldset.html
 compat/webkit-box-horizontal-reverse-variants.html
 compat/webkit-box-horizontal-rtl-variants.html
 compat/webkit-box-ignores-flex-wrap.tentative.html
@@ -6183,7 +6195,9 @@ css/css-flexbox/baseline-outside-flex-item.html
 css/css-flexbox/css-box-justify-content.html
 css/css-flexbox/display-flex-001.htm
 css/css-flexbox/empty-flex-box-and-margin-collapsing.html
+css/css-flexbox/fieldset-as-item-dynamic.html
 css/css-flexbox/fieldset-as-item-overflow.html
+css/css-flexbox/fieldset-baseline-alignment.html
 css/css-flexbox/fit-content-item-001.html
 css/css-flexbox/flex-001.htm
 css/css-flexbox/flex-002.htm

@@ -2670,6 +2670,44 @@
         hidden.addEventListener("beforematch", () => setTimeout(update));
       })();
     </script>
+    <style>
+      #fieldset-demo fieldset { width: 320px; }
+      #demo-legend-moves { margin-top: 8px; border: 4px solid #1a73e8; border-radius: 8px;
+                           background-color: #e8f0fe; }
+      #demo-legend-moves legend { padding: 2px 8px; border: 1px solid #1a73e8;
+                                  background-color: #ffffff; }
+      #demo-legend-stays { margin-top: 8px; height: 60px; overflow: auto; }
+      #demo-legend-stays p { margin: 0 0 8px; }
+    </style>
+    <div class="script" id="fieldset-demo">
+      <p>Groups: the first <code>&lt;legend&gt;</code> in a <code>&lt;fieldset&gt;</code> sits on
+         its border, which has a gap for it. A click on the button puts the second one's legend at
+         the next place (<code>justify-self</code>). The third scrolls: its legend stays.</p>
+      <fieldset><legend>As it is</legend>Its border is a groove.</fieldset>
+      <fieldset id="demo-legend-moves"><legend>A legend</legend><button
+        id="demo-move-legend">Move it</button></fieldset>
+      <fieldset id="demo-legend-stays"><legend id="demo-staying">It stays</legend>
+        <p>One.</p><p>Two.</p><p>Three.</p><p>Four.</p><p>Five.</p></fieldset>
+      <p id="fieldset-note">The legend is at the start.</p>
+    </div>
+    <script>
+      (() => {
+        const note = document.getElementById("fieldset-note");
+        const legend = document.querySelector("#demo-legend-moves legend");
+        const places = ["start", "center", "end"];
+        document.getElementById("demo-move-legend").addEventListener("click", () => {
+          places.push(places.shift());
+          legend.style.justifySelf = places[0];
+          note.textContent = `The legend is at the ${places[0]}.`;
+        });
+        const scrolling = document.getElementById("demo-legend-stays");
+        const staying = document.getElementById("demo-staying");
+        const top = () => staying.getBoundingClientRect().y - scrolling.getBoundingClientRect().y;
+        scrolling.addEventListener("scroll", () => {
+          note.textContent = `Scrolled ${scrolling.scrollTop}px; the legend moved ${top()}px.`;
+        });
+      })();
+    </script>
     <div class="script form-demo" id="text-editing-demo">
       <p>Text control editing: <code>&lt;input type="email"&gt;</code> and
          <code>&lt;input type="number"&gt;</code> (including <code>validity.badInput</code>

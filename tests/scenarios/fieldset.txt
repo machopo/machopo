@@ -1,0 +1,19 @@
+# Fieldsets, on about:demo: the border has a gap where the legend is, wherever
+# it is put (`justify-self`), and what is below the legend scrolls while the
+# legend stays. How they look is checked in the screenshots.
+navigate about:demo
+wait-loaded
+scroll-to #fieldset-demo
+screenshot start
+capture start
+click #demo-move-legend
+wait-text #fieldset-note "The legend is at the center."
+expect-differs start #demo-legend-moves
+screenshot center
+click #demo-move-legend
+wait-text #fieldset-note "The legend is at the end."
+capture unscrolled
+wheel #demo-legend-stays 0 40
+wait-text #fieldset-note "Scrolled 40px; the legend moved 0px."
+expect-differs unscrolled #demo-legend-stays
+screenshot scrolled
