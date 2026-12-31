@@ -2,7 +2,9 @@
 //! goes on the border and what it leaves the rest of the contents, and that
 //! they stay so as the document changes.
 
-use gfx::PointF;
+use computed_style::{Overflow, ScrollBehavior};
+use gfx::{PointF, SizeF};
+use layout::{BoxFragment, BoxRole};
 
 use crate::page::{Laid, Page, find, html, lay_out, r};
 
@@ -708,4 +710,171 @@ fn positioned_contents_follow_the_fieldset_becoming_their_container() {
     assert_eq!(laid.rect("a").y, 70.0);
     let laid = set(&mut page, "f", "style", "margin-top: 50px");
     assert_eq!(laid.rect("a").y, 0.0);
+}
+
+/// The box `id`'s contents scroll in, and where it is in `id`'s.
+fn scroller<'a>(laid: &'a Laid, id: &str) -> (&'a BoxFragment, PointF) {
+    laid.fragment(id).scroller_and_offset()
+}
+
+#[test]
+fn what_is_below_the_legend_scrolls() {
+    let laid = laid(
+        "<fieldset id=f style='min-width: 0; height: 40px; overflow: hidden scroll;
+                  scroll-behavior: smooth; border-radius: 9px'>
+           <legend id=l></legend><p id=a style='width: 300px; height: 90px'></p></fieldset>",
+    );
+    let id = laid.node("f");
+    let (port, at) = scroller(&laid, "f");
+    // Inside the border, from the legend's end down.
+    assert_eq!(
+        (at, port.size),
+        (PointF::new(4.0, 20.0), SizeF::new(220.0, 34.0))
+    );
+    assert_eq!(port.scroll_element(), Some(id));
+    let style = &port.style;
+    assert_eq!(
+        (style.overflow_x, style.overflow_y),
+        (Overflow::Hidden, Overflow::Scroll)
+    );
+    assert_eq!(style.rare.scroll_behavior, ScrollBehavior::Smooth);
+    let fieldset = laid.fragment("f");
+    assert_eq!(style.rare.border_radius, fieldset.style.rare.border_radius);
+    // Not the box around both.
+    assert_eq!(fieldset.scroll_element(), None);
+    assert_eq!(fieldset.style.overflow_y, Overflow::Visible);
+    // The element's, though: 300 and 90 in the padding.
+    let size = layout::scroll_size(&laid.view, id);
+    assert_eq!(size, Some(SizeF::new(320.0, 100.0)));
+
+    // Without a legend it is its own box that does.
+    let laid = self::laid("<fieldset id=f style='overflow: auto'><p></p></fieldset>");
+    let (port, at) = scroller(&laid, "f");
+    assert_eq!((port.role, at), (BoxRole::Other, PointF::new(0.0, 0.0)));
+    assert_eq!(port.scroll_element(), Some(laid.node("f")));
+}
+
+#[test]
+fn the_legend_stays_as_the_rest_scrolls() {
+    let page = page(
+        "<fieldset id=f style='height: 40px; overflow: auto'><legend id=l></legend>
+           <p id=a style='height: 90px'></p></fieldset>
+         <fieldset id=g><legend></legend></fieldset>",
+    );
+    let view = page.view();
+    let scroll = [(page.id("f"), PointF::new(3.0, 30.0))]
+        .into_iter()
+        .collect();
+    let sticky = Default::default();
+    let geometry = page
+        .tree
+        .geometry(&view, PointF::new(0.0, 0.0), &scroll, &sticky);
+    let rect = |id| geometry.client_rects(page.id(id))[0];
+    assert_eq!(rect("l"), r(14.0, 0.0, 60.0, 20.0));
+    assert_eq!(rect("a"), r(11.0, -5.0, 200.0, 90.0));
+    let offset = |id| {
+        geometry
+            .element_box(page.id(id))
+            .unwrap()
+            .block
+            .unwrap()
+            .scroll
+    };
+    assert_eq!(offset("f"), Some(PointF::new(3.0, 30.0)));
+    assert_eq!(offset("g"), None);
+    let walked = layout::element_box(&view, &scroll, &sticky, page.id("f"));
+    assert_eq!(walked, geometry.element_box(page.id("f")));
+}
+
+#[test]
+fn a_change_of_overflow_reaches_the_box_that_scrolls() {
+    let mut page = page(
+        "<fieldset id=f><legend id=l></legend>
+           XXXXXXXXXXXXXXX</fieldset>",
+    );
+    let scrolls = |laid: &Laid| {
+        let (port, _) = scroller(laid, "f");
+        (port.role, port.scroll_element().is_some())
+    };
+    let laid = page.lay_out();
+    let content = BoxRole::FieldsetContent(laid.node("f"));
+    assert_eq!(scrolls(&laid), (content, false));
+    let base = "min-width: 0; white-space: nowrap; font: 20px/20px Ahem;";
+    let mut to = |style: &str| set(&mut page, "f", "style", &format!("{base}{style}"));
+    assert_eq!(scrolls(&to("overflow: auto")), (content, true));
+    // Its text ends with an ellipsis.
+    let runs = |laid: &Laid| scroller(laid, "f").0.lines[0].runs.len();
+    let cut = to("overflow: hidden; text-overflow: ellipsis");
+    assert_eq!(scrolls(&cut), (content, true));
+    assert_eq!((runs(&cut), runs(&to("overflow: hidden"))), (2, 1));
+    // Only the box with the contents has what changed.
+    for behavior in ["smooth", "auto"] {
+        let laid = to(&format!("overflow: hidden; scroll-behavior: {behavior}"));
+        let smooth = scroller(&laid, "f").0.style.rare.scroll_behavior == ScrollBehavior::Smooth;
+        assert_eq!(smooth, behavior == "smooth");
+    }
+    assert_eq!(scrolls(&to("")), (content, false));
+    to("overflow: auto");
+    page.change(|cx, document| {
+        let legend = find(cx, document, "l");
+        cx.remove(legend);
+    });
+    assert_eq!(scrolls(&page.lay_out()), (BoxRole::Other, true));
+}
+
+#[test]
+fn a_scrolling_fieldset_is_a_scrolling_item() {
+    // It shrinks past its contents, as one without a legend does.
+    for legend in ["", "<legend></legend>"] {
+        let laid = laid(&format!(
+            "<div style='display: flex; width: 50px'>
+               <fieldset id=a style='width: auto; min-width: auto; overflow: auto'>{legend}
+                 <p style='width: 200px'></p></fieldset></div>
+             <div style='display: flex; width: 50px'>
+               <fieldset id=b style='width: auto; min-width: auto; overflow: clip'>{legend}
+                 <p style='width: 200px'></p></fieldset></div>"
+        ));
+        assert_eq!(laid.rect("a").width, 50.0, "{legend}");
+        assert_eq!(laid.rect("b").width, 228.0, "{legend}");
+    }
+    // Nor is the height its ratio gives it at least theirs.
+    let laid = laid(
+        "<fieldset id=f style='aspect-ratio: 10; overflow: hidden'><legend></legend>
+           <p style='height: 90px'></p></fieldset>",
+    );
+    assert_eq!(laid.rect("f").height, 38.0);
+}
+
+/// The flex container around it is laid out again when it starts to scroll, and
+/// when it no longer does.
+#[test]
+fn a_fieldset_that_starts_to_scroll_may_shrink() {
+    let mut page = page(
+        "<div style='display: flex; width: 50px'><fieldset id=f><legend></legend>
+           <p style='width: 200px'></p></fieldset></div>",
+    );
+    for (overflow, width) in [("auto", 50.0), ("visible", 228.0), ("hidden", 50.0)] {
+        let style = format!("width: auto; min-width: auto; overflow: {overflow}");
+        let laid = set(&mut page, "f", "style", &style);
+        assert_eq!(laid.rect("f").width, width, "{overflow}");
+    }
+}
+
+/// On a line, a scrolling fieldset's baseline is its contents', as Blink's and
+/// Gecko's is.
+#[test]
+fn a_scrolling_fieldset_sits_on_its_contents_baseline() {
+    for display in ["inline-block", "inline-flex"] {
+        for overflow in ["visible", "auto", "clip"] {
+            let laid = laid(&format!(
+                "<div id=d style='font: 20px/20px Ahem'>
+                   <fieldset id=f style='display: {display}; overflow: {overflow}'>
+                     <legend></legend>X</fieldset><i id=i style='display: inline-block;
+                     width: 1px; height: 50px'></i></div>"
+            ));
+            // Ahem's is 16 down its 20.
+            let baseline = laid.rect("i").bottom() - laid.rect("f").y;
+            assert_eq!(baseline, 25.0 + 16.0, "{display} {overflow}");
+        }
+    }
 }

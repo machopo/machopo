@@ -1179,8 +1179,23 @@ fn box_style(
     })
 }
 
-/// `style` with `overflow: visible`, for the element whose `overflow` went
-/// to the viewport.
+/// A box's `overflow` as taffy has it. A scroll container establishes a block
+/// formatting context, and a flex item's automatic minimum size is 0; a `clip`
+/// axis neither (taffy's `Clip` isn't a scroll container).
+fn taffy_overflow(style: &ComputedStyle) -> taffy::Point<taffy::Overflow> {
+    let axis = |overflow| match overflow {
+        Overflow::Visible => taffy::Overflow::Visible,
+        Overflow::Clip => taffy::Overflow::Clip,
+        Overflow::Hidden | Overflow::Auto | Overflow::Scroll => taffy::Overflow::Hidden,
+    };
+    taffy::Point {
+        x: axis(style.overflow_x),
+        y: axis(style.overflow_y),
+    }
+}
+
+/// `style` with `overflow: visible`, for an element whose `overflow` went to
+/// the viewport, or to the box with a fieldset's contents.
 fn visible_overflow(style: &ComputedStyle) -> Arc<ComputedStyle> {
     Arc::new(ComputedStyle {
         overflow_x: Overflow::Visible,
@@ -3808,7 +3823,11 @@ impl BoxTree {
             {
                 return None;
             }
-            let baseline = if child.style.clips_overflow() {
+            // A fieldset's contents have theirs, though they scroll, as Blink
+            // has it.
+            let baseline = if child.style.clips_overflow()
+                && !matches!(child.role, BoxRole::FieldsetContent(_))
+            {
                 Some(child.layout.size.height + child.layout.margin.bottom)
             } else {
                 self.last_baseline(usize::from(id))
@@ -5552,20 +5571,7 @@ fn taffy_style(style: &ComputedStyle, calcs: &CalcValues) -> taffy::Style {
             bottom: lp(&style.surround.padding.bottom),
             left: lp(&style.surround.padding.left),
         },
-        // A scroll container establishes a block formatting context, and
-        // a flex item's automatic minimum size is 0; a `clip` axis neither
-        // (taffy's `Clip` isn't a scroll container).
-        overflow: {
-            let axis = |overflow| match overflow {
-                Overflow::Visible => taffy::Overflow::Visible,
-                Overflow::Clip => taffy::Overflow::Clip,
-                Overflow::Hidden | Overflow::Auto | Overflow::Scroll => taffy::Overflow::Hidden,
-            };
-            taffy::Point {
-                x: axis(style.overflow_x),
-                y: axis(style.overflow_y),
-            }
-        },
+        overflow: taffy_overflow(style),
         border: border_rect(style.border.width),
         ..taffy::Style::DEFAULT
     };
@@ -6132,7 +6138,9 @@ macro_rules! impl_layout_driver_traits {
                 // A fieldset's contents are contained in their own box, with
                 // which they scroll, if the fieldset is what contains them.
                 let container = match b.parent {
-                    Some(fieldset) if b.role == BoxRole::FieldsetContent => &boxes[fieldset],
+                    Some(fieldset) if matches!(b.role, BoxRole::FieldsetContent(_)) => {
+                        &boxes[fieldset]
+                    }
                     _ => b,
                 };
                 let root = container.role == BoxRole::RootElement;

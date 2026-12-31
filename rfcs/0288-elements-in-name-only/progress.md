@@ -13,7 +13,7 @@
 | 1e. 三角形和清單的符號畫成圖形 | ✅ | 2026-12-31 |
 | 2a. `<fieldset>` 和 `<legend>` 的盒子和排版 | ✅ | 2026-12-31 |
 | 2b. `<fieldset>` 的邊框：UA 樣式、斷開的地方、背景 | ✅ | 2026-12-31 |
-| 2c. `<fieldset>` 的捲動：內容盒子捲，legend 不動 | ⬜ | |
+| 2c. `<fieldset>` 的捲動：內容盒子捲，legend 不動 | ✅ | 2026-12-31 |
 | 2d. WPT 的清單、情境、`about:demo`、文件，整段的檢查 | ⬜ | |
 | 3. `<progress>` 和 `<meter>` | ⬜ | |
 | 4. 載入失敗的圖片 | ⬜ | |
@@ -40,6 +40,9 @@
 | 1e：畫成什麼形狀、對齊 device pixel、顏色、`rtl` 的方向 | `cargo test -p paint --test it symbols::` |
 | 2a：哪個是 legend、放在哪裡、內容從哪裡開始、寬高、flex 和 grid、絕對定位、baseline、改了之後 | `cargo test -p layout --test it fieldset::` |
 | 2b：邊框、背景和陰影從哪裡開始，邊框在哪裡斷開 | `cargo test -p paint --test it fieldset::`、`cargo test -p layout --test it fieldset::the_border` |
+| 2c：哪個盒子捲、捲動範圍、`sticky`、scroll anchor、baseline、改了 `overflow` 之後 | `cargo test -p layout --test it`（`fieldset::`、`sticky::`、`scroll_anchor::`） |
+| 2c：捲了之後畫在哪裡、滾輪由 compositor 捲 | `cargo test -p paint --test it`（`fieldset::`、`hit_test::the_region`） |
+| 2c：script 和滾輪捲、拖曳到邊緣時捲、DevTools 的 box model、巢狀一千層 | `cargo test -p renderer --lib scroll::`；`cargo test -p shell --test it`（`clipboard::a_drag_over`、`devtools_overlay::nodes_have_box_models`、`geometry::a_thousand_levels_deep`） |
 | 2a：`legend.align` | `cargo test -p dom_js --test it html_elements::` |
 | 1e：WPT 的清單和標記 | `python3 scripts/test.py wpt css/css-lists/ css/CSS2/lists/ css/CSS2/generated-content/ css/css-pseudo/ html/rendering/non-replaced-elements/lists/ html/rendering/the-details-element/` |
 
@@ -183,3 +186,22 @@
 清單裡原本有的測試（16 個目錄，4625 個）沒有退步；machopo 的 reftest 170 個都過。途中有一個退步，修好了：`content-visibility-fieldset-size.html`，內容藏著時 legend 也藏著，邊框不該有缺口。
 
 **mutation test**（`mutants-2b.toml`）：第一輪 18 條抓到 17 條，漏掉的一條是測試不夠（邊框比 legend 厚、legend 在中線下面時，邊框不動），補上之後抓到。
+
+### 2c（2026-12-31，同一台）
+
+**拿 Chrome 160 比對**：17 種捲動的 `<fieldset>` 的數字（`scrollTop`、`scrollWidth`、`clientHeight`、`getBoundingClientRect()`）、裡面 `sticky` 和絕對定位的元素、24 張圖。除了 `text-overflow`（`details.md`）和 Chrome 的捲軸佔 15px，都一樣。
+
+**順便看到的**（一般的盒子也這樣，和 `<fieldset>` 無關，沒有改）：不是捲動容器的盒子，`scrollWidth` 和 `scrollHeight` 多算了結尾的 padding；行內元素的 `position: sticky` 不會黏住。
+
+**WPT**（檔名有 `fieldset` 或 `legend` 的，和 2b 同一批）：109/126 變成 113/126 個檔案，298/345 個子測試，要捲動的 4 個都過了。清單裡原本有的測試（16 個目錄，4184 個）有一個退步：`intersection-ratio-with-fractional-bounds-2.html`。那是 1e 造成的，1e 沒有跑到這個目錄：清單標記成了一個盒子，`IntersectionObserver` 把它算進清單項目的大小。`::before` 和 `::after` 的盒子原本就有同樣的錯，另外一個 commit 一起修了，那個目錄的 152 個測試都過。
+
+**`shell` 的測試抓到的**：巢狀一千層的盒子讓 renderer 的 main thread 用完 stack。`<fieldset>` 的程式被 inline 進每層都呼叫的函式，每層的 stack 從不到 4 KiB 變成 6 KiB。搬到不 inline 的函式（`set_fieldset`），一千層有 legend 的 `<fieldset>` 也過了，加進同一個測試。
+
+**mutation test**（`mutants-2c.toml`）：第一輪 33 條抓到 31 條。
+
+- 一條是測試不夠：`overflow` 改了，外層的 flex 要重新排。補上了。
+- 一條弄壞的才是對的：`<fieldset>` 自己不捲時，裡面 `sticky` 的元素照 Chrome 只在內容盒子裡動。改了程式，補了測試。
+
+寫紀錄時多找到兩處照元素比對捲動節點、認不出內容盒子的（滾輪落在哪個捲動容器），改了並補了測試和 mutant。最後 35 條都抓到。
+
+**整套測試**：`layout`、`paint`、`renderer`、`dom_js`、`shell` 通過，clippy 和八項 `sanity.py` 通過。

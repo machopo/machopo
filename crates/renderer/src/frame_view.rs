@@ -3666,19 +3666,13 @@ impl FrameView {
     /// with more than its padding box to show (Blink's
     /// `LayoutBox::IsUserScrollable`).
     pub(crate) fn is_user_scrollable(&self, element: NodeId) -> bool {
-        let Some(found) = self.element_box(element) else {
+        let (Some(tree), Some(view)) = (self.box_tree.as_ref(), self.fragment.as_ref()) else {
             return false;
         };
-        let Some(block) = found.block.filter(|block| block.scroll.is_some()) else {
-            return false;
-        };
-        let Some(size) = self.scroll_size(element) else {
-            return false;
-        };
-        let border = found.border_box;
-        let width = border.width - block.border[1] - block.border[3];
-        let height = border.height - block.border[0] - block.border[2];
-        size.width > width || size.height > height
+        scroll::scroller_of(tree, view, element).is_some_and(|scroller| {
+            let (all, port) = (scroller.node.bounds, scroller.node.container_bounds);
+            all.width > port.width || all.height > port.height
+        })
     }
 
     /// The boxes of text `text`'s data from `start` to `end`, CSS px of the
@@ -5708,7 +5702,8 @@ impl dom_api::FrameLayout for Frame {
                 let Some(frag) = box_tree.fragment_of(root_frag, el_id) else {
                     continue;
                 };
-                let Some((_, mut scroller)) = scroll::scroll_container(frag) else {
+                let (port, port_at) = frag.scroller_and_offset();
+                let Some((_, mut scroller)) = scroll::scroll_container(port) else {
                     continue;
                 };
                 if frag.is_inner_editor {
@@ -5720,14 +5715,10 @@ impl dom_api::FrameLayout for Frame {
                 let Some(el_box) = view.element_box(el_id) else {
                     continue;
                 };
-                let Some(block) = el_box.block else {
-                    continue;
-                };
-                let left = el_box.border_box.x + block.border[3];
-                let top = el_box.border_box.y + block.border[0];
-                let right = el_box.border_box.x + el_box.border_box.width - block.border[1];
-                let bottom = el_box.border_box.y + el_box.border_box.height - block.border[2];
-                (scroller, (left, top, right, bottom))
+                let left = el_box.border_box.x + port_at.x + port.border.left;
+                let top = el_box.border_box.y + port_at.y + port.border.top;
+                let size = scroller.node.container_bounds;
+                (scroller, (left, top, left + size.width, top + size.height))
             };
             let (left, top, right, bottom) = padding_box;
             let dx = if scroller.node.user_scrollable_horizontal {

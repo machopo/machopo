@@ -192,16 +192,13 @@ fn viewport_port(layout_view: &BoxFragment, viewport: RectF) -> Scrollport<'_> {
 }
 
 /// Scroll container `element`'s scrollport if `fragment`, placed at
-/// `place`, is its box.
+/// `place`, is the box that scrolls it.
 fn port_of<'a>(
     fragment: &'a BoxFragment,
     place: &Place,
     element: NodeId,
 ) -> Option<Scrollport<'a>> {
-    if fragment.node != Some(element)
-        || fragment.pseudo.is_some()
-        || !fragment.style.is_scroll_container()
-    {
+    if fragment.scroll_element() != Some(element) || fragment.pseudo.is_some() {
         return None;
     }
     let (b, size) = (&fragment.border, fragment.size);
@@ -219,8 +216,9 @@ fn port_of<'a>(
     })
 }
 
-/// `scrollport` of `element` down `path` (its box's, `BoxTree::path`):
-/// each fragment on the way placed as the walk places it.
+/// `scrollport` of `element` down `path` (its box's, `BoxTree::path`), and to
+/// the box in that one that scrolls, if it isn't it: each fragment on the way
+/// placed as the walk places it.
 fn port_on<'a>(
     layout_view: &'a BoxFragment,
     path: &[u32],
@@ -230,9 +228,17 @@ fn port_on<'a>(
 ) -> Option<Scrollport<'a>> {
     let (mut fragment, mut offset, mut to_root) =
         (layout_view, PointF::new(0.0, 0.0), Space::IDENTITY);
-    for &child in path {
+    let mut path = path.iter();
+    loop {
+        let child = match path.next() {
+            Some(&child) => usize::try_from(child).ok()?,
+            None => match fragment.scroller_child() {
+                Some(child) => child,
+                None => break,
+            },
+        };
         let place = Place::of(fragment, offset, to_root, scroll, sticky);
-        let child = fragment.children.get(usize::try_from(child).ok()?)?;
+        let child = fragment.children.get(child)?;
         offset = PointF::new(
             place.offset.x + child.offset.x,
             place.offset.y + child.offset.y,
@@ -262,7 +268,7 @@ pub fn scroll_containers_in_tree_order(
             let path = tree.own_path(layout_view, element)?;
             let scrolls = tree
                 .fragment_of(layout_view, element)
-                .is_some_and(|fragment| fragment.style.is_scroll_container());
+                .is_some_and(|fragment| fragment.scroller().scroll_element().is_some());
             scrolls.then_some((path, element))
         })
         .collect();

@@ -2611,7 +2611,7 @@ impl<V: WalkVisitor> Walker<'_, V> {
         );
         let container = properties
             .scroll
-            .filter(|s| fragment.node == Some(self.pre.trees.scroll(*s).element));
+            .filter(|s| fragment.scroll_element() == Some(self.pre.trees.scroll(*s).element));
         self.found(Target {
             text: None,
             rect: RRectF::new(

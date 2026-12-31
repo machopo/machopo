@@ -1121,14 +1121,12 @@ fn in_lines(fragment: &BoxFragment, target: NodeId) -> Option<RectF> {
         .reduce(|a, b| a.union(&b))
 }
 
-/// The element and its scroller if `fragment` is a scroll container: its
-/// padding box over its scrollable overflow, from its origin. The one
-/// whose `overflow` went to the viewport isn't: layout made its own
-/// `visible`.
+/// The element whose `overflow` it is and its scroller if `fragment` is a
+/// scroll container: its padding box over its scrollable overflow, from its
+/// origin. The one whose `overflow` went to the viewport isn't: layout made its
+/// own `visible`.
 pub(crate) fn scroll_container(fragment: &BoxFragment) -> Option<(NodeId, Scroller)> {
-    if !fragment.style.is_scroll_container() {
-        return None;
-    }
+    let element = fragment.scroll_element()?;
     let b = &fragment.border;
     let port = SizeF::new(
         fragment.size.width - b.left - b.right,
@@ -1142,13 +1140,13 @@ pub(crate) fn scroll_container(fragment: &BoxFragment) -> Option<(NodeId, Scroll
         user_scrollable_vertical: fragment.style.overflow_y.user_scrollable(),
     };
     let origin = PointF::new(-overflow.x, -overflow.y);
-    Some((fragment.node?, Scroller { node, origin }))
+    Some((element, Scroller { node, origin }))
 }
 
-/// `element`'s scroller, if its own box is a scroll container in `view`,
-/// `tree`'s last layout.
-fn scroller_of(tree: &BoxTree, view: &BoxFragment, element: NodeId) -> Option<Scroller> {
-    let (_, scroller) = scroll_container(tree.fragment_of(view, element)?)?;
+/// `element`'s scroller, if its own box, or the one in it that scrolls for it,
+/// is a scroll container in `view`, `tree`'s last layout.
+pub(crate) fn scroller_of(tree: &BoxTree, view: &BoxFragment, element: NodeId) -> Option<Scroller> {
+    let (_, scroller) = scroll_container(tree.fragment_of(view, element)?.scroller())?;
     Some(scroller)
 }
 
@@ -1168,7 +1166,7 @@ fn container_scroller_and_behavior(
     target: NodeId,
 ) -> Option<(Scroller, ScrollBehavior)> {
     if fragment.node == Some(target) {
-        let (_, scroller) = scroll_container(fragment)?;
+        let (_, scroller) = scroll_container(fragment.scroller())?;
         return Some((scroller, fragment.style.rare.scroll_behavior));
     }
     for child in &fragment.children {
@@ -1782,6 +1780,66 @@ mod tests {
         );
         assert_eq!(state.containers[&box_], PointF::new(0.0, 30.0));
         assert_eq!(state.viewport, PointF::new(30.0, 0.0));
+    }
+
+    /// A fieldset with a legend scrolls the box below the legend, however it is
+    /// scrolled, by its own offset and `scroll-behavior`.
+    #[test]
+    fn a_fieldset_scrolls_what_is_below_its_legend() {
+        // The port is 30px, from the 20px legend's end down.
+        let (tree, view, ids) = lay_out_tree(
+            "<style>html, body { margin: 0 }
+               fieldset { margin: 0; border: 4px solid; padding: 0; width: 100px; height: 46px;
+                          overflow: auto; scroll-behavior: smooth }
+               legend { padding: 0; width: 40px; height: 20px }</style>
+             <fieldset id=box><legend id=legend></legend><div style='height: 200px'></div>
+               <div id=target style='height: 10px'></div></fieldset>
+             <div style='height: 950px'></div>",
+        );
+        let size = layout::document_size(&view);
+        let box_ = ids["box"];
+        let mut state = laid_out(size, Default::default());
+        wheel(&mut state, &view, (20.0, 30.0), 5000.0);
+        assert_eq!(state.containers[&box_].y, 180.0);
+        state.containers.insert(box_, PointF::new(0.0, 5000.0));
+        state.clamp(&tree, &view);
+        assert_eq!(state.containers[&box_].y, 180.0);
+        assert!(state.scroll_to(&view, Some(box_), PointF::new(0.0, 50.0)));
+        assert_eq!(state.containers[&box_].y, 50.0);
+        let delta = [(compositing::element_id(box_), PointF::new(0.0, 7.0))];
+        state.apply_compositor_delta(&view, PointF::new(0.0, 0.0), &delta);
+        assert_eq!(state.containers[&box_].y, 57.0);
+        // Over the legend a wheel is the page's.
+        let mut state = laid_out(size, Default::default());
+        wheel(&mut state, &view, (20.0, 10.0), 40.0);
+        assert!(!state.containers.contains_key(&box_));
+        assert_eq!(state.viewport.y, 40.0);
+
+        let mut state = laid_out(size, Default::default());
+        let nearest = ScrollIntoViewParams {
+            block: ScrollAlignment::Nearest,
+            inline: ScrollAlignment::Nearest,
+            nearest_only: false,
+            behavior: ScrollBehaviorOption::Instant,
+        };
+        let rect = state.scroll_into_view(&view, ids["target"], None, nearest);
+        assert_eq!(state.containers[&box_].y, 180.0);
+        assert_eq!(rect, Some(RectF::new(4.0, 40.0, 100.0, 10.0)));
+        let mut state = laid_out(size, Default::default());
+        assert!(
+            state
+                .scroll_into_view(&view, ids["legend"], None, nearest)
+                .is_some()
+        );
+        assert!(!state.containers.contains_key(&box_));
+        // As its `scroll-behavior` says.
+        let auto = ScrollIntoViewParams {
+            behavior: ScrollBehaviorOption::Auto,
+            ..nearest
+        };
+        state.scroll_into_view(&view, ids["target"], None, auto);
+        let to = state.active_smooth_target(Some(box_));
+        assert_eq!(to, Some(PointF::new(0.0, 180.0)));
     }
 
     #[test]

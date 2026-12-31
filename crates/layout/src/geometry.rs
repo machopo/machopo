@@ -117,10 +117,11 @@ pub(crate) fn step(
     // A scroll container's content (its lines and children) moves by its
     // offset. The element whose `overflow` went to the viewport has
     // `visible` here: the viewport's offset is the root's.
-    if let Some(node) = fragment.node
-        && fragment.style.is_scroll_container()
-    {
-        let at = scroll.get(&node).copied().unwrap_or(PointF::new(0.0, 0.0));
+    if let Some(element) = fragment.scroll_element() {
+        let at = scroll
+            .get(&element)
+            .copied()
+            .unwrap_or(PointF::new(0.0, 0.0));
         contents.to_root = contents
             .to_root
             .then(&Transform::translate(f64::from(-at.x), f64::from(-at.y)));
@@ -866,7 +867,7 @@ fn box_in(
             fragment.size.width,
             fragment.size.height,
         );
-        let scroll = fragment.style.is_scroll_container().then(|| {
+        let scroll = fragment.scroller().scroll_element().map(|element| {
             scroll
                 .get(&element)
                 .copied()
@@ -923,7 +924,7 @@ pub fn scroll_size(layout_view: &BoxFragment, element: NodeId) -> Option<SizeF> 
             .find_map(|child| find(&child.fragment, element))
     }
     let fragment = find(layout_view, element)?;
-    Some(crate::scrollable_overflow(fragment).size())
+    Some(crate::scrollable_overflow(fragment.scroller()).size())
 }
 
 /// The used value of each of `fragment`'s insets (top, right, bottom,
@@ -1716,7 +1717,7 @@ impl<'a> Geometry<'a> {
                     Some(&*child.fragment)
                 })?;
                 (fragment.node == Some(element) && fragment.pseudo.is_none())
-                    .then(|| crate::scrollable_overflow(fragment).size())
+                    .then(|| crate::scrollable_overflow(fragment.scroller()).size())
             })
     }
 

@@ -218,3 +218,97 @@ fn the_background_shows_in_the_gap() {
     assert_eq!(background(""), r(2.0, 2.0, 236.0, 50.0));
     assert_eq!(background("<legend></legend>"), r(0.0, 8.0, 240.0, 46.0));
 }
+
+/// Its contents under a legend are clipped, inside its corners, and scroll in
+/// the box below the legend; the legend, and a `local` background, don't.
+#[test]
+fn what_is_below_the_legend_scrolls_and_the_legend_does_not() {
+    let html = format!(
+        "{STYLE}<fieldset id=f style='background: red local; border-radius: 9px; overflow: auto'>
+           <legend id=l style='background: lime'></legend>
+           <p id=a style='margin: 0; height: 90px; background: blue'></p></fieldset>"
+    );
+    let (view, ids) = crate::page::lay_out(&html, SizeF::new(800.0, 600.0));
+    let scrolled = [(ids["f"], PointF::new(0.0, 10.0))].into_iter().collect();
+    let pre = paint::pre_paint(&view, &scrolled, 1.0);
+    let nodes: Vec<_> = pre.trees.scroll.iter().flatten().collect();
+    let [node] = nodes[..] else {
+        panic!("{nodes:?}");
+    };
+    assert_eq!(node.element, ids["f"]);
+    // 4 and 46 and 4 high, less the legend's 20 and the border below.
+    let port = r(4.0, 20.0, 232.0, 30.0);
+    assert_eq!((node.container, node.border_box), (port, port));
+    assert_eq!(node.contents, SizeF::new(232.0, 90.0));
+    let clip = &pre.trees.clip[node.overflow_clip.0];
+    assert_eq!(clip.rect, Some(port));
+    assert_eq!(clip.radii, [SizeF::new(9.0, 9.0); 4]);
+
+    // Where each is, and whether the clip cuts it.
+    let at = |id: &str| paint::element_bounds(&view, &pre, ids[id]);
+    assert_eq!(at("l"), Some(r(20.0, 0.0, 60.0, 20.0)));
+    assert_eq!(at("a"), Some(r(20.0, 10.0, 200.0, 90.0)));
+    let hit = |x, y| {
+        let hit = paint::hit_test(&view, &pre, PointF::new(x, y));
+        let id = ids.iter().find(|(_, id)| Some(**id) == hit.node);
+        (id.map(|(name, _)| name.as_str()), hit.scroll.is_some())
+    };
+    assert_eq!(hit(30.0, 15.0), (Some("l"), false));
+    assert_eq!(hit(30.0, 25.0), (Some("a"), true));
+    // Its padding scrolls it, its border and what shows beside the legend don't.
+    assert_eq!(hit(10.0, 40.0), (Some("f"), true));
+    assert_eq!(hit(2.0, 40.0), (Some("f"), false));
+    assert_eq!(hit(100.0, 15.0), (Some("f"), false));
+
+    // The background is where the border is, not in what scrolls.
+    let document = layout::document_size(&view);
+    let artifact = paint::paint(&view, &pre, document, &(), &mut Default::default());
+    let under = artifact.chunks.iter().find(|chunk| {
+        artifact.items[chunk.items.clone()].iter().any(|item| {
+            matches!(&item.op, PaintOp::DrawRRect { flags, .. } if *flags == PaintFlags::fill(RED))
+        })
+    });
+    let state = under.expect("a background").state;
+    assert_ne!(state.transform, node.scroll_translation);
+    assert_ne!(state.clip, node.overflow_clip);
+}
+
+/// The box a fieldset scrolls in is no element's, but keeps its nodes as what is
+/// in it changes; and each fieldset's has its own.
+#[test]
+fn the_box_that_scrolls_keeps_its_nodes() {
+    let html = ["a", "b"].map(|id| {
+        format!(
+            "<fieldset style='overflow: auto; contain: paint'><legend></legend>
+               <p id={id} style='height: 90px'></p></fieldset>"
+        )
+    });
+    let mut page = crate::page::Page::new(&format!("{STYLE}{}", html.concat()));
+    let viewport = SizeF::new(800.0, 600.0);
+    let mut previous = None;
+    let mut nodes = Vec::new();
+    for height in [70, 80] {
+        page.change(|cx, document| {
+            for id in ["a", "b"] {
+                let p = crate::page::find(cx, document, id);
+                cx.set_attribute(p, "style", &format!("height: {height}px"));
+            }
+        });
+        let view = page.tree.layout(viewport, &mut page.text);
+        let (scroll, sticky, frames) = Default::default();
+        let at = PointF::new(0.0, 0.0);
+        let pre = paint::pre_paint_frame_tree(&view, &scroll, &sticky, &frames, 1.0, at, previous);
+        let scrolls = pre.trees.scroll.iter().enumerate();
+        nodes.push(
+            scrolls
+                .filter_map(|(id, node)| {
+                    let node = node.as_ref()?;
+                    Some((id, node.scroll_translation, node.overflow_clip))
+                })
+                .collect::<Vec<_>>(),
+        );
+        previous = Some(pre);
+    }
+    assert_eq!(nodes[0].len(), 2);
+    assert_eq!(nodes[0], nodes[1]);
+}

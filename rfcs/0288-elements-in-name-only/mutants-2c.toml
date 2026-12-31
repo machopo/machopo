@@ -1,0 +1,270 @@
+# 第 2c 步：有標題的 `<fieldset>` 捲動標題以外的內容。
+timeout = 600
+
+[[mutant]]
+name = "the fieldset's own box scrolls too"
+file = "crates/layout/src/fieldset.rs"
+from = '''    visible_overflow(&style)
+}'''
+to = '''    style
+}'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "a fieldset without a legend doesn't scroll"
+file = "crates/layout/src/fieldset.rs"
+from = '''    if lays_out_contents || !style.clips_overflow() {'''
+to = '''    if !style.clips_overflow() {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "the contents don't scroll across"
+file = "crates/layout/src/fieldset.rs"
+from = '''    content.overflow_x = style.overflow_x;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "the contents don't scroll down"
+file = "crates/layout/src/fieldset.rs"
+from = '''    content.overflow_y = style.overflow_y;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "text-overflow isn't the contents'"
+file = "crates/layout/src/fieldset.rs"
+from = '''    content.text_overflow = style.text_overflow;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "the corners aren't the contents'"
+file = "crates/layout/src/fieldset.rs"
+from = '''    if style.has_border_radius() {'''
+to = '''    if false {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "scroll-behavior isn't the contents'"
+file = "crates/layout/src/fieldset.rs"
+from = '''    if style.rare.scroll_behavior != ScrollBehavior::Auto {'''
+to = '''    if false {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "a fieldset is its own scroller"
+file = "crates/layout/src/fragment.rs"
+from = '''matches!(content.fragment.role, BoxRole::FieldsetContent(_)).then_some(1)'''
+to = '''None'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "the box that scrolls is where the fieldset's is"
+file = "crates/layout/src/fragment.rs"
+from = '''Some(child) => (&self.children[child].fragment, self.children[child].offset),'''
+to = '''Some(child) => (&self.children[child].fragment, PointF::new(0.0, 0.0)),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "the contents scroll for no element"
+file = "crates/layout/src/fragment.rs"
+from = '''            BoxRole::FieldsetContent(fieldset) => Some(fieldset),
+            _ => self.node,'''
+to = '''            _ => self.node,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "what doesn't scroll has an element that does"
+file = "crates/layout/src/fragment.rs"
+from = '''        if !self.style.is_scroll_container() {
+            return None;
+        }
+        match self.role {'''
+to = '''        match self.role {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "scroll offsets aren't the fieldset's"
+file = "crates/layout/src/geometry.rs"
+from = '''    if let Some(element) = fragment.scroll_element() {
+        let at'''
+to = '''    if let Some(element) = fragment.scroll_element().filter(|_| fragment.node.is_some()) {
+        let at'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "an element's box has its own scroll"
+file = "crates/layout/src/geometry.rs"
+from = '''fragment.scroller().scroll_element().map(|element| {'''
+to = '''fragment.scroll_element().map(|element| {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "the scroll size is of the box around both, from its box"
+file = "crates/layout/src/geometry.rs"
+from = '''                    .then(|| crate::scrollable_overflow(fragment.scroller()).size())'''
+to = '''                    .then(|| crate::scrollable_overflow(fragment).size())'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "the scroll size is of the box around both, walked"
+file = "crates/layout/src/geometry.rs"
+from = '''    Some(crate::scrollable_overflow(fragment.scroller()).size())'''
+to = '''    Some(crate::scrollable_overflow(fragment).size())'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "a scrolling fieldset has no baseline"
+file = "crates/layout/src/lib.rs"
+from = '''                && !matches!(child.role, BoxRole::FieldsetContent(_))
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "nothing sticks in a fieldset"
+file = "crates/layout/src/sticky.rs"
+from = '''        let inner = fragment.scroll_element().map(|element| {'''
+to = '''        let inner = fragment.node.and(fragment.scroll_element()).map(|element| {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "the contents' box isn't what contains a sticky one"
+file = "crates/layout/src/sticky.rs"
+from = '''BoxRole::AnonymousBlock | BoxRole::AnonymousTable'''
+to = '''BoxRole::AnonymousBlock | BoxRole::AnonymousTable | BoxRole::FieldsetContent(_)'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "the port is the fieldset's box, from the boxes"
+file = "crates/layout/src/scroll_anchor.rs"
+from = '''            None => match fragment.scroller_child() {
+                Some(child) => child,
+                None => break,
+            },'''
+to = '''            None => break,'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "a fieldset isn't in the order of scrollers"
+file = "crates/layout/src/scroll_anchor.rs"
+from = '''fragment.scroller().scroll_element().is_some()'''
+to = '''fragment.scroll_element().is_some()'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "overflow that changes is only painted"
+file = "crates/layout/src/tree_builder.rs"
+from = '''                    !crate::layout_equal(&self.boxes[*index].style, style)'''
+to = '''                    false && !crate::layout_equal(&self.boxes[*index].style, style)'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "only a new display is taken over"
+file = "crates/layout/src/tree_builder.rs"
+from = '''(style.display, style.overflow_x, style.overflow_y)'''
+to = '''style.display'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "a scrolling fieldset doesn't scroll as an item"
+file = "crates/layout/src/tree_builder.rs"
+from = '''                self.boxes[index].taffy_style.overflow = crate::taffy_overflow(computed);
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "the scrolling box has new nodes each time"
+file = "crates/paint/src/lib.rs"
+from = '''                Some(NodeOwner::FieldsetContent { frame, fieldset })'''
+to = '''                let _ = fieldset;
+                None'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "no scroll node for a fieldset"
+file = "crates/paint/src/lib.rs"
+from = '''            if let Some(element) = fragment.scroll_element() {'''
+to = '''            if let Some(element) = fragment.scroll_element().and(fragment.node) {'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a fieldset isn't clamped"
+file = "crates/renderer/src/scroll.rs"
+from = '''scroll_container(tree.fragment_of(view, element)?.scroller())?;'''
+to = '''scroll_container(tree.fragment_of(view, element)?)?;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "scroll::"]
+
+[[mutant]]
+name = "a script doesn't scroll a fieldset"
+file = "crates/renderer/src/scroll.rs"
+from = '''        let (_, scroller) = scroll_container(fragment.scroller())?;
+'''
+to = '''        let (_, scroller) = scroll_container(fragment)?;
+'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "scroll::"]
+
+[[mutant]]
+name = "a wide box is no reason to scroll"
+file = "crates/renderer/src/frame_view.rs"
+from = '''            all.width > port.width || all.height > port.height
+'''
+to = '''            all.width > port.width
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_drag_over", "nodes_have_box_models", "general_page_select"]
+
+[[mutant]]
+name = "all that can scroll is marked"
+file = "crates/renderer/src/frame_view.rs"
+from = '''            all.width > port.width || all.height > port.height
+'''
+to = '''            all.width >= port.width || all.height >= port.height
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_drag_over", "nodes_have_box_models", "general_page_select"]
+
+[[mutant]]
+name = "a drag scrolls only from the border"
+file = "crates/renderer/src/frame_view.rs"
+from = '''                let top = el_box.border_box.y + port_at.y + port.border.top;'''
+to = '''                let top = el_box.border_box.y + port.border.top;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_drag_over", "nodes_have_box_models", "general_page_select"]
+
+[[mutant]]
+name = "a drag doesn't scroll a fieldset"
+file = "crates/renderer/src/frame_view.rs"
+from = '''scroll::scroll_container(port) else {'''
+to = '''scroll::scroll_container(frag) else {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_drag_over", "nodes_have_box_models", "general_page_select"]
+
+[[mutant]]
+name = "the port is the fieldset's box, walked"
+file = "crates/layout/src/scroll_anchor.rs"
+from = '''    if fragment.scroll_element() != Some(element) || fragment.pseudo.is_some() {'''
+to = '''    if fragment.node != Some(element) || fragment.pseudo.is_some() {'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+
+[[mutant]]
+name = "a wheel or a script finds no fieldset"
+file = "crates/renderer/src/scroll.rs"
+from = '''    let element = fragment.scroll_element()?;'''
+to = '''    let element = fragment.node.and(fragment.scroll_element())?;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "scroll::"]
+
+[[mutant]]
+name = "a wheel finds no box to pick a fieldset by"
+file = "crates/paint/src/lib.rs"
+from = '''.filter(|s| fragment.scroll_element() == Some(self.pre.trees.scroll(*s).element));'''
+to = '''.filter(|s| fragment.node == Some(self.pre.trees.scroll(*s).element));'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+
+[[mutant]]
+name = "hit testing finds another box to pick it by"
+file = "crates/paint/src/hit_test.rs"
+from = '''.filter(|s| fragment.scroll_element() == Some(self.pre.trees.scroll(*s).element));'''
+to = '''.filter(|s| fragment.node == Some(self.pre.trees.scroll(*s).element));'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]

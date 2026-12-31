@@ -1635,6 +1635,7 @@ impl BoxTree {
         };
         let computed = style.clone();
         let parts = self.fieldset_parts(index);
+        let content = parts.map(|parts| (parts.content, fieldset::content_style(&computed)));
         let mut style = if self.boxes[index].role == BoxRole::RenderedLegend {
             fieldset::legend_style(style)
         } else if parts.is_some() {
@@ -1659,6 +1660,15 @@ impl BoxTree {
         let difference = match StyleDifference::between(&self.boxes[index].style, &style) {
             // The anonymous table boxes in it inherit from it: made again.
             StyleDifference::Paint if self.has_anonymous_table_box(self.content_holder(index)) => {
+                StyleDifference::Layout
+            }
+            // What the box with its contents has of it, `overflow` say, its
+            // own doesn't.
+            StyleDifference::Paint
+                if content.as_ref().is_some_and(|(index, style)| {
+                    !crate::layout_equal(&self.boxes[*index].style, style)
+                }) =>
+            {
                 StyleDifference::Layout
             }
             // A column has no fragment: its table's carries its style; so
@@ -1701,9 +1711,9 @@ impl BoxTree {
             StyleDifference::Paint => {
                 let anonymous = Arc::new(ComputedStyle::anonymous_block(&style));
                 let mut texts = style.clone();
-                if let Some(parts) = parts {
-                    self.boxes[parts.content].style = fieldset::content_style(&computed);
-                    self.mark_needs_fragment(parts.content);
+                if let Some((content, style)) = content {
+                    self.boxes[content].style = style;
+                    self.mark_needs_fragment(content);
                     // As `set_element_content` has it.
                     texts = fieldset::fieldset_style(computed, true);
                 }
@@ -1715,7 +1725,7 @@ impl BoxTree {
                             b.style = anonymous.clone();
                             &anonymous
                         }
-                        BoxRole::FieldsetContent => &b.style,
+                        BoxRole::FieldsetContent(_) => &b.style,
                         _ => &style,
                     };
                     if let Some(inline) = &mut b.inline {
@@ -2106,18 +2116,38 @@ impl BoxTree {
             LegendSearch::Found(legend) => Some(legend),
             LegendSearch::NotFieldset | LegendSearch::NoneYet => None,
         };
-        let Some(computed) = fieldset else {
-            self.set_content(cx, index, content);
-            return;
-        };
-        // A flex or grid one's contents are laid out by the box they are in.
+        match fieldset {
+            Some(computed) => self.set_fieldset(cx, index, &computed, legend, content),
+            None => self.set_content(cx, index, content),
+        }
+    }
+
+    /// Gives fieldset box `index`, of the element's style `computed`, its
+    /// `legend`, if it has a rendered one, and the rest of its `content`.
+    ///
+    /// Never inlined: the styles and the box it makes would be on the stack at
+    /// each level of a deep tree.
+    #[inline(never)]
+    fn set_fieldset(
+        &mut self,
+        cx: &mut BuildContext<'_, '_>,
+        index: usize,
+        computed: &Arc<ComputedStyle>,
+        legend: Option<taffy::NodeId>,
+        content: Vec<Child>,
+    ) {
+        // The box its contents are in lays them out, if it is flex or grid, and
+        // scrolls them.
         let style = fieldset::fieldset_style(computed.clone(), legend.is_none());
-        if style.display != self.boxes[index].style.display {
+        let has = |style: &ComputedStyle| (style.display, style.overflow_x, style.overflow_y);
+        if has(&style) != has(&self.boxes[index].style) {
             self.set_laid_out_style(index, style);
         }
         match legend {
             Some(legend) => {
-                let style = fieldset::content_style(&computed);
+                let style = fieldset::content_style(computed);
+                // As an item in the box around it, it is what scrolls.
+                self.boxes[index].taffy_style.overflow = crate::taffy_overflow(computed);
                 self.set_fieldset_content(cx, index, legend, style, content);
             }
             None => self.set_content(cx, index, content),

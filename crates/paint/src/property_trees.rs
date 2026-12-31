@@ -602,6 +602,12 @@ pub(crate) enum NodeOwner {
         node: NodeId,
         pseudo: Option<PseudoId>,
     },
+    /// The box in a fieldset's that its contents scroll in, if it has a legend
+    /// on its border (`BoxRole::FieldsetContent`).
+    FieldsetContent {
+        frame: Option<NodeId>,
+        fieldset: NodeId,
+    },
     /// An element in an outermost `<svg>`'s content, by its place there
     /// in tree order (a `<use>`'s copies are each drawn as the `<use>`).
     Svg {

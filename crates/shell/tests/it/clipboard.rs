@@ -555,6 +555,51 @@ fn forged_zero_token_and_invalid_utf8_bad_message_while_stale_token_ignored() {
     assert!(h_utf8.view.web_contents().is_crashed());
 }
 
+/// A drag out of a fieldset's contents scrolls them, from the legend above them
+/// on: they are what scrolls, not the legend.
+#[test]
+fn a_drag_over_a_fieldsets_legend_scrolls_its_contents() {
+    use protocol::input::MouseButton;
+
+    let mut h = ClipboardHarness::new(false);
+    h.load_html(
+        "<!DOCTYPE html><style>html, body { margin: 0; font: 16px/20px monospace }\
+         fieldset { margin: 0; border: 1px solid; padding: 0; width: 200px; height: 100px;\
+                    overflow: auto }\
+         legend { height: 40px }</style>\
+         <fieldset id=box><legend>legend</legend>1<br>2<br>3<br>4<br>5<br>6<br>7<br>8<br>9<br>10\
+         </fieldset><script>box.scrollTop = 1000; window.from = box.scrollTop</script>",
+    );
+    let from: f32 = h.eval_string("window.from").parse().expect("a number");
+    assert!(from > 100.0, "{from}");
+    let left = MouseButton::Left;
+    h.send_inputs_and_wait(vec![
+        InputEvent::MouseDown {
+            x: 5.0,
+            y: 70.0,
+            button: left,
+            buttons: left.buttons_bit(),
+            modifiers: Modifiers::NONE,
+            click_count: 1,
+        },
+        // Inside the fieldset, on its legend.
+        InputEvent::MouseMove {
+            x: 5.0,
+            y: 25.0,
+            buttons: left.buttons_bit(),
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    let started = Instant::now();
+    let mut at = from;
+    while at >= from && started.elapsed() < Duration::from_secs(10) {
+        h.pump_once();
+        at = h.eval_string("box.scrollTop").parse().expect("a number");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(at < from, "{at}");
+}
+
 #[test]
 fn general_page_select_all_copy_cursor_and_drag_autoscroll() {
     use protocol::input::MouseButton;

@@ -1372,9 +1372,10 @@ pub enum BoxRole {
     /// A fieldset's rendered legend, laid out on its border (Blink's
     /// `LayoutObject::IsRenderedLegend`).
     RenderedLegend,
-    /// The box with the rest of the contents of a fieldset that has a rendered
-    /// legend (HTML's "anonymous fieldset content box").
-    FieldsetContent,
+    /// The box with the rest of the contents of this fieldset, which has a
+    /// rendered legend (HTML's "anonymous fieldset content box"). It is what
+    /// scrolls when the fieldset does.
+    FieldsetContent(NodeId),
     RootElement,
     /// "The HTML `body` element": the root is an HTML `html` element and
     /// this is its first `body` child.
@@ -1482,6 +1483,40 @@ pub(crate) fn stacked_below(children: &[FragmentLink], out_of_flow: &[OutOfFlowP
 }
 
 impl BoxFragment {
+    /// The box that scrolls, or clips, what is in this one by its element's
+    /// `overflow`: itself, but for a fieldset with a rendered legend, whose
+    /// other contents' box does (Blink's `Element::GetLayoutBoxForScrolling`).
+    pub fn scroller(&self) -> &Self {
+        self.scroller_and_offset().0
+    }
+
+    /// [`Self::scroller`], and where it is in this box.
+    pub fn scroller_and_offset(&self) -> (&Self, PointF) {
+        match self.scroller_child() {
+            Some(child) => (&self.children[child].fragment, self.children[child].offset),
+            None => (self, PointF::new(0.0, 0.0)),
+        }
+    }
+
+    /// [`Self::scroller`]'s index among its children, if it is one of them:
+    /// after the legend.
+    pub(crate) fn scroller_child(&self) -> Option<usize> {
+        let content = self.children.get(1)?;
+        matches!(content.fragment.role, BoxRole::FieldsetContent(_)).then_some(1)
+    }
+
+    /// The element whose scroll offset moves what is in this box, if it is a
+    /// scroll container.
+    pub fn scroll_element(&self) -> Option<NodeId> {
+        if !self.style.is_scroll_container() {
+            return None;
+        }
+        match self.role {
+            BoxRole::FieldsetContent(fieldset) => Some(fieldset),
+            _ => self.node,
+        }
+    }
+
     /// A text dump of the tree, one fragment per line: node id, offset
     /// from the parent, size. For tests and debugging.
     pub fn dump(&self) -> String {
@@ -1499,7 +1534,7 @@ impl BoxFragment {
             (Some(id), _) => format!("box #{}", id.get()),
             (None, BoxRole::AnonymousBlock) => "anonymous block".to_owned(),
             (None, BoxRole::AnonymousTable) => "anonymous table box".to_owned(),
-            (None, BoxRole::FieldsetContent) => "fieldset content box".to_owned(),
+            (None, BoxRole::FieldsetContent(_)) => "fieldset content box".to_owned(),
             (None, _) => "LayoutView".to_owned(),
         };
         let _ = writeln!(

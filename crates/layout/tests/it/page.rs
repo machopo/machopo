@@ -616,13 +616,13 @@ fn assert_found_from_boxes(tree: &BoxTree, view: &BoxFragment, viewport: SizeF) 
             nodes.insert(node);
             if fragment.pseudo.is_none() && !own.contains_key(&node) {
                 own.insert(node, std::ptr::from_ref(fragment));
-                if fragment.style.is_scroll_container() {
-                    containers.push(node);
-                }
             }
-            if fragment.style.is_scroll_container() {
-                scroll.insert(node, PointF::new(3.5, 12.25));
+        }
+        if let Some(element) = fragment.scroll_element() {
+            if fragment.pseudo.is_none() && !containers.contains(&element) {
+                containers.push(element);
             }
+            scroll.insert(element, PointF::new(3.5, 12.25));
         }
         for line in &fragment.lines {
             nodes.extend(line.boxes.iter().map(|b| b.node));
@@ -776,11 +776,8 @@ fn scrolled(
     viewport: SizeF,
 ) -> (layout::ScrollOffsets, layout::StickyOffsets, PointF, usize) {
     fn each(fragment: &BoxFragment, scroll: &mut layout::ScrollOffsets) -> usize {
-        if let Some(node) = fragment
-            .node
-            .filter(|_| fragment.style.is_scroll_container())
-        {
-            scroll.insert(node, PointF::new(3.5, 12.25));
+        if let Some(element) = fragment.scroll_element() {
+            scroll.insert(element, PointF::new(3.5, 12.25));
         }
         let children = fragment.children.iter();
         children.fold(1, |n, child| {

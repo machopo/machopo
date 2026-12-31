@@ -61,6 +61,18 @@ legend 的 margin box 比邊框高時，內容從 margin box 之後開始；比�
 - legend 裡的絕對定位元素照 `<fieldset>` 的 padding box 放；其他內容的照內容盒子放，`top: 0` 在 legend 下面。
 - baseline 是內容的，不是 legend 的：`inline-block` 是最後一行，`inline-flex`、`inline-grid` 是第一行，內容沒有字時是下緣。
 
+**捲動**（照 Chrome 160 量的）：
+
+- 內容盒子拿 `overflow`、圓角和 `scroll-behavior`；捲到哪裡仍記在元素上，所以 `scrollTop`、滾輪、鍵盤、`scrollIntoView()`、scroll anchor 和 `sticky` 都照元素找，再換成那個盒子（`BoxFragment::scroller`、`scroll_element`；Blink 的 `GetLayoutBoxForScrolling`）。
+- `scrollWidth`、`scrollHeight` 是內容盒子的，`clientWidth`、`clientHeight` 是整個 `<fieldset>` 的 padding box。在 legend 或邊框上滾，捲的是外層。
+- 在外層的排版裡 `<fieldset>` 仍是捲動容器：flex 項目可以縮得比內容小。
+- 在一行裡的 baseline 仍是內容的，不是下緣。
+- `background-attachment: local` 的背景畫在邊框那個盒子，不跟著捲。
+- 內容裡 `sticky` 的元素只在內容盒子裡動，不會蓋到 legend 旁邊，`<fieldset>` 自己不捲時也是。
+- 不照 Chrome：`text-overflow` 也給內容盒子。規範的清單有它，Firefox 照做；Chrome 沒有，看不到省略號。
+
+沒有 legend 的捲動 `<fieldset>` 和一般的盒子一樣，這兩處和 Chrome 不同：`inline-block` 的 baseline 是下緣（Chrome 和 Firefox 是內容的），`local` 的背景跟著捲。
+
 **邊框斷開的矩形**：左右是 legend 的 border box，上下從邊框的外緣到 legend 的 margin box 的下緣和邊框內緣中比較低的（規範）。`position: relative` 移動 legend 時，斷開的地方不跟著動（規範的「static position」，兩家都是）。
 
 **點擊**：邊框外面、標題旁邊那一條也點得到 `<fieldset>`，圓角照整個盒子算（Chrome；Firefox 只算邊框以內）。

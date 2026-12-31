@@ -756,6 +756,23 @@ fn the_viewports_overflow_has_no_container_and_bodys_own_is_one() {
     page.assert_compositor_agrees_unscrolled(area(0.0, 0.0, 820.0, 200.0), 2.0);
 }
 
+/// A fieldset with a legend is scrolled by the box below the legend, which the
+/// compositor picks as it does any container.
+#[test]
+fn the_region_leaves_a_fieldsets_contents_to_the_compositor() {
+    let html = format!(
+        "{RESET}<fieldset style='margin: 0; border: 4px solid; padding: 0; width: 100px;
+                                  height: 60px; overflow: auto'>
+           <legend style='padding: 0; width: 40px; height: 20px'></legend>
+           <div style='height: 300px'></div></fieldset>"
+    );
+    for (layer, region) in [(true, vec![]), (false, vec![area(3.0, 19.0, 102.0, 46.0)])] {
+        let page = lay_out(&html).with_layers(&[layer]);
+        assert_eq!(page.region(&Default::default()).root, region, "{layer}");
+        page.assert_compositor_agrees_unscrolled(area(-5.0, -5.0, 130.0, 90.0), 0.5);
+    }
+}
+
 /// The common case: what comes after the container is below it, so the
 /// compositor picks it, and the region is empty.
 #[test]

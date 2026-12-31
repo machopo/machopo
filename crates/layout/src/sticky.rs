@@ -179,22 +179,19 @@ impl StickyPositions {
         // padding box's origin; the boxes in it stick in its scrollport.
         // The element whose `overflow` went to the viewport has `visible`
         // here: the layout view is the viewport's.
-        let inner = match fragment.node {
-            Some(element) if fragment.style.is_scroll_container() => {
-                let (b, p) = (&fragment.border, &fragment.padding);
-                Some(Scroller {
-                    element: Some(element),
-                    constraining_rect: RectF::new(
-                        p.left,
-                        p.top,
-                        fragment.size.width - b.left - b.right - p.left - p.right,
-                        fragment.size.height - b.top - b.bottom - p.top - p.bottom,
-                    ),
-                    fixed_to_view: false,
-                })
+        let inner = fragment.scroll_element().map(|element| {
+            let (b, p) = (&fragment.border, &fragment.padding);
+            Scroller {
+                element: Some(element),
+                constraining_rect: RectF::new(
+                    p.left,
+                    p.top,
+                    fragment.size.width - b.left - b.right - p.left - p.right,
+                    fragment.size.height - b.top - b.bottom - p.top - p.bottom,
+                ),
+                fixed_to_view: false,
             }
-            _ => None,
-        };
+        });
         let (scroller, origin, sticky, containing_block) = match &inner {
             Some(inner) => {
                 let b = &fragment.border;
@@ -207,7 +204,8 @@ impl StickyPositions {
             }
             // A box's anonymous blocks and table boxes aren't a
             // containing block: the one around them is (Blink's
-            // `StickyContainer` skips them).
+            // `StickyContainer` skips them); the box with a fieldset's contents
+            // is theirs.
             None if matches!(
                 fragment.role,
                 BoxRole::AnonymousBlock | BoxRole::AnonymousTable

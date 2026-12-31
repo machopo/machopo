@@ -372,3 +372,41 @@ fn three_sticky_boxes_deep_each_moves_with_those_around_it() {
     // end, and `c` stays at the top with both.
     assert_eq!(at(2500.0), [2000.0, 200.0, 0.0]);
 }
+
+/// What sticks in a fieldset with a legend sticks in the box below the legend,
+/// which is what scrolls.
+#[test]
+fn a_box_in_a_scrolling_fieldset_sticks_below_its_legend() {
+    let laid = lay_out(
+        r#"<body style="margin: 0">
+        <fieldset id=f style="margin: 0; border: 4px solid; padding: 5px 10px; width: 200px;
+                              height: 100px; overflow: auto">
+            <legend style="padding: 0; height: 20px"></legend>
+            <div style="height: 40px"></div>
+            <div id=s style="position: sticky; top: 3px; height: 20px"></div>
+            <div style="height: 500px"></div>
+        </fieldset>"#,
+    );
+    let c = &laid.sticky.boxes[0];
+    assert_eq!(c.scroller, Some(laid.id("f")));
+    // 4 + 100 + 10 + 4 high, less the legend, the border and the padding.
+    assert_eq!(c.constraining_rect, RectF::new(10.0, 5.0, 200.0, 84.0));
+    assert_eq!(c.sticky_box, RectF::new(10.0, 45.0, 200.0, 20.0));
+    assert_eq!(c.containing_block, RectF::new(10.0, 5.0, 200.0, 560.0));
+    let at = |y| laid.offset("s", 0.0, &[("f", y)]).y;
+    assert_eq!((at(0.0), at(60.0)), (0.0, 23.0));
+
+    // Nor does it go up past that box if it is something else that scrolls.
+    let laid = lay_out(
+        r#"<body style="margin: 0"><div style="height: 550px"></div>
+        <fieldset style="margin: 0; border: 4px solid; padding: 5px 10px">
+            <legend style="padding: 0; height: 100px"></legend>
+            <div style="height: 1000px"></div>
+            <div id=s style="position: sticky; bottom: 0; height: 20px"></div>
+        </fieldset>"#,
+    );
+    let c = &laid.sticky.boxes[0];
+    assert_eq!(c.containing_block.y, 550.0 + 100.0 + 5.0);
+    // At 1655: with the viewport's bottom at 600, as high as it may be.
+    assert_eq!(laid.offset("s", 0.0, &[]).y, -1000.0);
+}

@@ -349,3 +349,30 @@ fn the_offset_of_an_anchor() {
     );
     assert_eq!(offset(ScrollAnchorNode::Box(laid.ids["n"]), 30.0), None);
 }
+
+/// A scrolling fieldset's anchor is among what scrolls below its legend, from
+/// where that starts.
+#[test]
+fn a_scrolling_fieldset() {
+    let laid = lay_out(
+        "<fieldset id=f style='margin: 0; border: 4px solid; padding: 0; height: 200px;
+                               overflow: auto'>\
+         <legend id=l style='padding: 0; height: 20px'></legend>\
+         <div id=a></div><div id=b></div><div id=c></div><div id=d></div></fieldset>\
+         <div id=not></div>",
+    );
+    assert_eq!(laid.container_anchor("f", 100.0), some("b", 0.0));
+    assert_eq!(laid.container_anchor("f", 130.0), some("b", -30.0));
+    let (scroll, sticky) = (laid.scroll(&[("f", 130.0)]), Default::default());
+    let viewport = RectF::new(0.0, 0.0, VIEWPORT.width, VIEWPORT.height);
+    let (scroller, anchor) = (Some(laid.ids["f"]), ScrollAnchorNode::Box(laid.ids["b"]));
+    let (tree, view) = (&laid.tree, &laid.view);
+    let found = scroll_anchor_offset(tree, view, &scroll, &sticky, scroller, viewport, anchor);
+    assert_eq!(found, Some(-30.0));
+    let walked =
+        scroll_anchor_offset_walked_for_testing(view, &scroll, &sticky, scroller, viewport, anchor);
+    assert_eq!(walked, found);
+    let named = ["not", "f"].map(|id| laid.ids[id]);
+    let order = layout::scroll_containers_in_tree_order(tree, view, named);
+    assert_eq!(order, [laid.ids["f"]]);
+}

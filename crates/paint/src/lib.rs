@@ -1513,12 +1513,18 @@ impl PrePaint {
         let start = self.walking.len();
         let style = &fragment.style;
         // Its nodes' keys: an anonymous box's have none (new ids each
-        // pre-paint).
-        let owner = fragment.node.map(|node| NodeOwner::Box {
-            frame: context.frame,
-            node,
-            pseudo: fragment.pseudo,
-        });
+        // pre-paint), but for one that scrolls for an element.
+        let frame = context.frame;
+        let owner = match fragment.role {
+            BoxRole::FieldsetContent(fieldset) => {
+                Some(NodeOwner::FieldsetContent { frame, fieldset })
+            }
+            _ => fragment.node.map(|node| NodeOwner::Box {
+                frame,
+                node,
+                pseudo: fragment.pseudo,
+            }),
+        };
         let key = |role| owner.map(|owner| NodeKey { owner, role });
         // Fixed to its frame's viewport: it hangs where the frame's
         // content hangs before that viewport's scroll, and its offset
@@ -1860,9 +1866,7 @@ impl PrePaint {
             );
             // A scroll container: its content moves by its offset, which
             // is snapped to device pixels so the content stays crisp.
-            if style.is_scroll_container()
-                && let Some(element) = fragment.node
-            {
+            if let Some(element) = fragment.scroll_element() {
                 let at = context
                     .scroll
                     .get(&element)
@@ -3165,7 +3169,7 @@ impl Painter<'_> {
         if hittable(&fragment.style) {
             let container = properties
                 .scroll
-                .filter(|s| fragment.node == Some(self.pre.trees.scroll(*s).element));
+                .filter(|s| fragment.scroll_element() == Some(self.pre.trees.scroll(*s).element));
             self.push_hit(
                 RectF::new(
                     properties.offset.x,

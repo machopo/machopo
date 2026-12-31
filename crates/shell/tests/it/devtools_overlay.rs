@@ -174,20 +174,28 @@ fn nodes_have_box_models() {
     );
 
     // A box the user scrolls, as last laid out: one with more than it
-    // shows, not one with room to spare.
+    // shows, not one with room to spare; a fieldset by what is below its
+    // legend.
     evaluate(
         &mut page,
-        "for (const [id, height] of [['s', 20], ['n', 200]]) {
-             const scroller = document.createElement('div');
+        "for (const [id, height, name] of
+                 [['s', 20, 'div'], ['n', 200, 'div'], ['fs', 105, 'fieldset'], ['fn', 200, 'fieldset']]) {
+             const scroller = document.createElement(name);
              scroller.id = id;
-             scroller.style = `overflow: auto; height: ${height}px`;
-             scroller.innerHTML = '<div style=\"height: 100px\"></div>';
+             scroller.style = `overflow: auto; padding: 0; height: ${height}px`;
+             const legend = name === 'div' ? '' : '<legend style=\"height: 20px\"></legend>';
+             scroller.innerHTML = `${legend}<div style=\"height: 100px\"></div>`;
              document.body.append(scroller);
              scroller.offsetHeight;
          }",
         None,
     );
-    for (selector, scrollable) in [("#s", Some(true)), ("#n", None)] {
+    for (selector, scrollable) in [
+        ("#s", Some(true)),
+        ("#n", None),
+        ("#fs", Some(true)),
+        ("#fn", None),
+    ] {
         let id = node(&mut page, &document, selector);
         let described =
             result(page.call(None, "DOM.describeNode", json!({ "nodeId": id })))["node"].clone();

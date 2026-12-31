@@ -15,7 +15,9 @@
 
 use std::sync::Arc;
 
-use computed_style::{ComputedStyle, Contain, Display, LengthPercentageOrAuto, Sides};
+use computed_style::{
+    ComputedStyle, Contain, Display, LengthPercentageOrAuto, ScrollBehavior, Sides,
+};
 use gfx::{PointF, RectF, SizeF};
 use taffy::{
     AlignItemsKeyword, AvailableSpace, LayoutInput, LayoutOutput, OofCandidates,
@@ -29,12 +31,13 @@ use crate::logical::{
 use crate::{
     BoxRole, BoxTree, Child, ContentContext, LayoutBox, LayoutDriver, LegendOnBorder,
     applied_containment, content_box_inset, definite_height, physical_sides, physical_size, table,
-    taffy_direction,
+    taffy_direction, visible_overflow,
 };
 
 /// The style a fieldset's box goes by: whatever its `display`, a flow root or
 /// an atomic one, or if `lays_out_contents`, with no content box to do it, the
-/// flex or grid container that `display` says. Its computed value stays.
+/// flex or grid container that `display` says. That box scrolls them too, not
+/// this one. The computed values stay.
 pub(crate) fn fieldset_style(
     style: Arc<ComputedStyle>,
     lays_out_contents: bool,
@@ -54,7 +57,11 @@ pub(crate) fn fieldset_style(
         | Display::InlineTable => Display::InlineBlock,
         _ => Display::FlowRoot,
     };
-    with_display(style, display)
+    let style = with_display(style, display);
+    if lays_out_contents || !style.clips_overflow() {
+        return style;
+    }
+    visible_overflow(&style)
 }
 
 /// The style a rendered legend's box goes by: blockified, though not its
@@ -85,7 +92,16 @@ pub(crate) fn content_style(style: &ComputedStyle) -> Arc<ComputedStyle> {
     };
     let mut content = ComputedStyle::clone(&table::anonymous_style(style, display));
     content.unicode_bidi = style.unicode_bidi;
+    content.overflow_x = style.overflow_x;
+    content.overflow_y = style.overflow_y;
+    content.text_overflow = style.text_overflow;
     content.surround_mut().padding = style.surround.padding.clone();
+    if style.has_border_radius() {
+        content.rare_mut().border_radius = style.rare.border_radius.clone();
+    }
+    if style.rare.scroll_behavior != ScrollBehavior::Auto {
+        content.rare_mut().scroll_behavior = style.rare.scroll_behavior;
+    }
     let flex = content.flex_mut();
     flex.align_content = style.flex.align_content;
     flex.align_items = style.flex.align_items;
@@ -123,7 +139,7 @@ impl BoxTree {
             return None;
         };
         let (legend, content) = (usize::from(legend), usize::from(content));
-        (self.boxes[content].role == BoxRole::FieldsetContent)
+        matches!(self.boxes[content].role, BoxRole::FieldsetContent(_))
             .then_some(FieldsetParts { legend, content })
     }
 
@@ -145,9 +161,10 @@ impl BoxTree {
         content: Vec<Child>,
     ) {
         cx.stats.built = cx.stats.built.wrapping_add(1);
+        let fieldset = self.boxes[index].node.expect("a fieldset's box");
         let anonymous = self.allocate(LayoutBox::new(
             None,
-            BoxRole::FieldsetContent,
+            BoxRole::FieldsetContent(fieldset),
             style,
             &self.calcs,
         ));

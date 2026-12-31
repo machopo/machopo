@@ -550,15 +550,15 @@ onload = () => {
     );
 }
 
-/// A thousand elements one in another, and a thousand shadow trees: laid
-/// out (the renderer's thread has the stack for it), the innermost has its
-/// box.
+/// A thousand elements one in another, a thousand shadow trees, and a thousand
+/// fieldsets with legends: laid out (the renderer's thread has the stack for
+/// it), the innermost has its box.
 #[test]
 fn a_thousand_levels_deep() {
     let url = page(
         "deep.html",
         r#"<!DOCTYPE html>
-<div id="elements"></div><div id="shadows"></div>
+<div id="elements"></div><div id="shadows"></div><div id="fieldsets"></div>
 <script>
 onload = () => {
   let parent = document.getElementById('elements');
@@ -577,11 +577,20 @@ onload = () => {
   const inner = document.createElement('div');
   inner.textContent = 'deep';
   container.appendChild(inner);
-  testRunner.reportHarnessResults(`${parent.offsetHeight > 0} ${inner.offsetHeight > 0}`);
+  let fieldset = document.getElementById('fieldsets');
+  for (let i = 0; i < 1000; i++) {
+    const child = document.createElement('fieldset');
+    child.append(document.createElement('legend'));
+    fieldset.appendChild(child);
+    fieldset = child;
+  }
+  fieldset.append('deep');
+  testRunner.reportHarnessResults(
+    [parent, inner, fieldset].map(deep => deep.offsetHeight > 0).join(' '));
 };
 </script>"#,
     );
-    assert_eq!(report(&url), "true true");
+    assert_eq!(report(&url), "true true true");
 }
 
 /// Script scrolls through the renderer: a container's `scrollTop` past its
