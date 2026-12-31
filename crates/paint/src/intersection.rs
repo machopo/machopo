@@ -196,7 +196,10 @@ impl Walk<'_> {
     fn fragment(&mut self, fragment: &BoxFragment, frame: Option<NodeId>) {
         let properties = self.pre.properties(fragment);
         let origin = properties.offset;
-        if let Some(node) = fragment.node.filter(|n| self.wanted.contains(n)) {
+        // Not its pseudo-elements' boxes, nor what they or a list item's marker
+        // show.
+        let own = fragment.node.filter(|_| fragment.pseudo.is_none());
+        if let Some(node) = own.filter(|n| self.wanted.contains(n)) {
             let border_box = RectF::new(
                 origin.x,
                 origin.y,
@@ -228,7 +231,7 @@ impl Walk<'_> {
         // An inline element's boxes, on its block's lines.
         for line in &fragment.lines {
             for b in &line.boxes {
-                if self.wanted.contains(&b.node) {
+                if b.pseudo.is_none() && self.wanted.contains(&b.node) {
                     let rect = b.rect.offset(origin.x, origin.y);
                     self.found(b.node, frame)
                         .boxes
@@ -236,10 +239,8 @@ impl Walk<'_> {
                 }
             }
         }
-        let is_root = fragment.node.is_some_and(|n| self.roots.contains(&n));
-        if is_root {
-            self.around.push(fragment.node.expect("a root's box"));
-        }
+        let root = own.filter(|n| self.roots.contains(n));
+        self.around.extend(root);
         if let Some(svg) = &fragment.svg {
             for node in &svg.children {
                 self.svg_node(node, frame);
@@ -257,7 +258,7 @@ impl Walk<'_> {
             self.fragment(&layout_view, Some(iframe));
             self.around = around;
         }
-        if is_root {
+        if root.is_some() {
             self.around.pop();
         }
         self.skipped = around_skipped;

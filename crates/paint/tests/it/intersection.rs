@@ -419,6 +419,33 @@ fn an_inline_element() {
     assert_eq!(page.implicit("s").intersection, bounds);
 }
 
+/// What an element generates in it is no part of its rect, wherever that is:
+/// its pseudo-elements, on a line or not, nor its marker.
+#[test]
+fn what_an_element_generates() {
+    let page = Page::new(
+        "<style>body { margin: 0 0 0 50px } #a, #b, #c { width: 100px; height: 20px }\
+           #a { position: relative } #b { display: grid; margin-left: 9px }\
+           #a::before { content: ''; position: absolute; left: -20px; width: 300px; height: 90px }\
+           #b::after { content: 'x'; width: 300px } #c { display: list-item }\
+           #d::before { content: 'xxxx'; font-size: 90px }</style>\
+         <div id=a></div><div id=b></div><div id=c></div><span id=d>x</span>",
+        PointF::new(0.0, 0.0),
+        &[],
+    );
+    assert_eq!(page.implicit("a").target, rect(50.0, 0.0, 100.0, 20.0));
+    assert_eq!(page.implicit("b").target, rect(59.0, 20.0, 100.0, 20.0));
+    assert_eq!(page.implicit("c").target, rect(50.0, 40.0, 100.0, 20.0));
+    let bounds = paint::element_bounds(&page.view, &page.pre, page.id("d"));
+    assert_eq!(page.implicit("d").target, bounds);
+    // Nor does the root's go by them.
+    let root = page.geometry(&[request(
+        page.id("b"),
+        IntersectionRoot::Element(page.id("a")),
+    )]);
+    assert_eq!(root[0].root, rect(50.0, 0.0, 100.0, 20.0));
+}
+
 const PAGE: &str = "<style>body { margin: 0 }</style>\
     <div style='height: 10px'></div>\
     <iframe id=f style='display: block; width: 100px; height: 60px; margin-left: 20px; \
