@@ -65,7 +65,15 @@ runs:
       shell: bash
       run: python3 scripts/ci.py third-party
     - if: inputs.cache != ''
+      id: cache
       uses: Swatinem/rust-cache@v2
       with:
         shared-key: ${{ inputs.cache }}
         save-if: ${{ inputs.save-cache == 'true' && github.ref == 'refs/heads/main' }}
+    # The cache has that v8's build script ran, but not the library it put in
+    # `gn_out`, which rust-cache leaves out: enough while v8 needn't compile
+    # again. Where the lock file isn't the cache's, one of v8's dependencies may
+    # be another, and it does: without its fingerprints the script runs too.
+    - if: inputs.cache != '' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: rm -rf target/*/.fingerprint/v8-*
