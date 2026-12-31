@@ -187,7 +187,7 @@ WebGL 的 canvas 已經是自己的 layer，所以拿它看「怎麼顯示」這
 
 **畫出來的一樣嗎**：11 頁停在同一格，和 CPU 畫的比。其中一頁有全部 26 種 `globalCompositeOperation`，一頁有陰影、虛線、裁切、圖案、放射漸層、外框字和轉過的圖。差超過 2% 的只有零星幾個像素；最大的差在 `lighter` 的圓的邊緣（23/255）：顏色超過 1 時，GPU 是先乘覆蓋率再加，CPU 是加完再照覆蓋率混。
 
-**快取的重複**：沒有量，是照設定算的。畫布的記錄器自己有一份字的快取：畫布上有字就多一頁 4 MiB，最多 16 MiB。同一張圖片同時在頁面上、又畫到畫布上時，GPU 上有兩份。
+**快取的重複**：見下面的「字和圖片的快取」。
 
 **改了 fork 多少**：上游原有的檔案多 238 行、少 77 行，另外加測試 54 行；新的檔案 101 行。
 
@@ -240,6 +240,21 @@ WebGL 的 canvas 已經是自己的 layer，所以拿它看「怎麼顯示」這
 - **WebKit** 的畫布排在同一個 `RenderLayer` 的文字之後畫（`normalFlowLayers`），所以文字留在原來那一層；另外有 `RenderLayer` 的才測有沒有疊到。
 
 在我們這裡暫時加計數，數照 Chromium 的做法會剩幾層（錄好的八個網站，畫布以外的）：Stripe 22 → 14、MDN 13 → 8、GitHub 8 → 6，CNN 少 0 到 3，Apple 少 0 到 1，Wikipedia、YouTube、Hacker News 不變；14 張畫布的那一頁 15 → 13，100 張的 101 → 88。
+
+### 字和圖片的快取
+
+畫布在 `CanvasRaster` thread 上算形狀，tile 在 compositor thread 上，原型裡各有一個記錄器，字和圖片的快取也就各一份。多出來的是照設定算的，沒有量：
+
+- **字**：畫布上有字就多一頁 4 MiB，最多 16 MiB（RFC 0282 第 6 條的上限）。
+- **圖片**：只有同一張同時在頁面上、又畫到畫布上時才有兩份。一張 3840×2160 的照片是 32 MiB。遊戲的圖多半只畫到畫布上，不會重複；沒有找到這種網頁有多少的統計。
+
+共用一個記錄器的話，記錄時要一直拿著鎖，因為字放在快取的哪裡、這一批用到哪些圖片，都是邊記邊決定的。兩條 thread 會變成輪流做，畫布多的頁面捲動時，一格的時間是兩邊加起來。只共用圖片的話，還要保證圖片比用到它的兩種批次都先送到，丟掉時兩邊都沒有在用。
+
+三家怎麼做（2027-01-01 讀各自的 `main`，沒有實測）：
+
+- **Chromium** 的圖片分開。頁面的 tile 用 `SharedCompositorWorkerContextProvider` 那一份 `GpuImageDecodeCache`，畫布用 main thread 的 context 自己的那一份（`WebGraphicsContext3DProviderImpl::ImageDecodeCache`，正在用的最多 64 MiB）；GPU process 裡的 `ServiceTransferCache` 也用 `decoder_id` 分開找。字的 texture 是 Skia 的，所有人共用，最多 8 MiB；但每個 decoder 的 `SkStrikeClient` 給字型自己的編號，所以同一個字還是各放一份。
+- **Firefox** 全部分開：頁面由 WebRender 畫，畫布由 `SharedContextWebgl` 用自己的 texture 和 `GlyphCache` 畫，最多 256 MiB（`gfx.canvas.accelerated.cache-size`）。
+- **WebKit** 在 Mac 和 iPhone 上，一個網頁的 layer 和畫布走同一個 `RemoteRenderingBackendProxy`（`WebPage::ensureRemoteRenderingBackendProxy`），圖片和字型只送一次。WebKitGTK 沒有查。
 
 ## 三家的做法
 
