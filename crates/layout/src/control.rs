@@ -329,6 +329,14 @@ impl Control {
         }
     }
 
+    /// Whether it shows a line of text, which its baseline is then.
+    pub(crate) fn has_line(&self) -> bool {
+        matches!(
+            self.kind,
+            ControlKind::TextField { .. } | ControlKind::MenuList { .. }
+        )
+    }
+
     /// Whether a box with this control lays out none of its element's
     /// children: a text area's are its default value, not its content
     /// (with its UA shadow tree, its content is the tree's, which comes

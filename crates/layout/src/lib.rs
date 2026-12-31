@@ -482,9 +482,10 @@ struct LayoutBox {
     /// locations have it, and its lines are put there. 0 again whenever
     /// it is laid out (Blink aligns a cell's content as it lays it out).
     content_shift: f32,
-    /// A table's baseline, from its border box's top, as its last layout
-    /// found it: its first row's (css-tables 3).
-    table_baseline: Option<f32>,
+    /// A table's, flex container's or grid container's baseline, from its
+    /// border box's top, as its last layout found it: its first row's
+    /// (css-tables 3, css-flexbox 1 § 8.5, css-grid 1 § 10.6).
+    own_baseline: Option<f32>,
     /// A table's column groups and columns where its last layout put them.
     table_columns: Vec<TableColumn>,
     /// A table row or cell its table's last layout hid (see
@@ -558,6 +559,40 @@ impl LayoutBox {
         Self::with_taffy_style(node, role, style, taffy_style, block_item_style)
     }
 
+    /// Whether the bottom margin edge is the baseline it gives an
+    /// inline-block around it: a scroll container's, as Blink synthesizes
+    /// it, but not a flex or grid container's, a button's, a text field's
+    /// or a fieldset's contents', which give their own.
+    fn gives_its_edge_as_baseline(&self) -> bool {
+        self.style.is_scroll_container()
+            && !self.is_flex_or_grid()
+            && !self.button
+            && !self
+                .control
+                .as_ref()
+                .is_some_and(control::Control::has_line)
+            && self.replaced.is_none()
+            && !matches!(self.role, BoxRole::FieldsetContent(_))
+    }
+
+    /// `baseline`, from its border box's top, `height` big: not below its
+    /// bottom, if what is in it scrolls (css-align 3 § 9.1).
+    fn keep_baseline_within(&self, baseline: Option<f32>, height: f32) -> Option<f32> {
+        if self.style.is_scroll_container() {
+            baseline.map(|baseline| baseline.min(height))
+        } else {
+            baseline
+        }
+    }
+
+    /// Whether its content is laid out as flex or grid items.
+    fn is_flex_or_grid(&self) -> bool {
+        matches!(
+            self.taffy_style.display,
+            taffy::Display::Flex | taffy::Display::Grid
+        )
+    }
+
     /// It is measured and laid out again, whatever for.
     fn clear_cache(&mut self) {
         self.cache.clear();
@@ -621,7 +656,7 @@ impl LayoutBox {
             marker: None,
             span: (1, 1),
             content_shift: 0.0,
-            table_baseline: None,
+            own_baseline: None,
             table_columns: Vec::new(),
             hidden: false,
             clamped: false,
@@ -2844,10 +2879,7 @@ trait LayoutOps: LayoutDriver + Sized {
         has_aspect_ratio: bool,
         grid: bool,
     ) -> LayoutOutput {
-        if matches!(
-            self.tree().boxes[index].taffy_style.display,
-            taffy::Display::Flex | taffy::Display::Grid
-        ) {
+        if self.tree().boxes[index].is_flex_or_grid() {
             self.tree_mut().order_children(index);
         }
         let mut marker_height = 0.0;
@@ -3187,6 +3219,10 @@ trait LayoutOps: LayoutDriver + Sized {
                 self.tree_mut().top_layer_dirty = false;
             }
             compute_oof_layout(self, id, &mut output);
+            let b = &mut self.tree_mut().boxes[index];
+            if b.is_flex_or_grid() {
+                b.own_baseline = output.baselines.first;
+            }
         }
         output
     }
@@ -3797,38 +3833,53 @@ impl BoxTree {
 
     /// The baseline of box `index`'s last line box, from its border box's
     /// top: its own, or its last child's that has one (CSS 2 § 10.8.1;
-    /// Blink's `LayoutBlock::InlineBlockBaseline`). A child that clips its
-    /// overflow has its bottom margin edge as its baseline there, as Blink
-    /// synthesizes a scroll container's.
+    /// Blink's `LayoutBlock::InlineBlockBaseline`).
     fn last_baseline(&self, index: usize) -> Option<f32> {
         let b = &self.boxes[index];
+        // A replaced element has no line, whatever is laid out in it, nor
+        // has a control that shows no text.
+        if b.replaced.is_some() {
+            return None;
+        }
+        if let Some(control) = &b.control {
+            let edge = Edge {
+                margin: physical_sides(b.layout.margin),
+                padding: physical_sides(b.layout.padding),
+                border: physical_sides(b.layout.border),
+            };
+            return control
+                .has_line()
+                .then(|| control.baseline(physical_size(b.layout.size), &edge))
+                .flatten();
+        }
         if let Some(inline) = &b.inline {
             let top = b.layout.border.top + b.layout.padding.top + b.content_shift;
             return inline.last_baseline().map(|baseline| top + baseline);
         }
         // A table's is its first row's (Blink's `LayoutTable::
-        // InlineBlockBaseline`).
-        if table::TablePart::of(b.style.display) == Some(table::TablePart::Table) {
-            return b.table_baseline;
+        // InlineBlockBaseline`), and a flex or grid container's its first
+        // line's or row's, though it has others.
+        if table::TablePart::of(b.style.display) == Some(table::TablePart::Table)
+            || b.is_flex_or_grid()
+        {
+            return b.own_baseline;
         }
         self.layout_children(index).iter().rev().find_map(|&id| {
             let child = &self.boxes[usize::from(id)];
             // Nor has one with layout containment a baseline to give, or a
             // fieldset's legend.
             if child.style.is_out_of_flow()
+                || child.style.float != Float::None
                 || child.role == BoxRole::RenderedLegend
                 || applied_containment(&child.style).contains(computed_style::Contain::LAYOUT)
             {
                 return None;
             }
-            // A fieldset's contents have theirs, though they scroll, as Blink
-            // has it.
-            let baseline = if child.style.clips_overflow()
-                && !matches!(child.role, BoxRole::FieldsetContent(_))
-            {
+            let baseline = if child.gives_its_edge_as_baseline() {
                 Some(child.layout.size.height + child.layout.margin.bottom)
             } else {
-                self.last_baseline(usize::from(id))
+                let baseline = self.last_baseline(usize::from(id));
+                child.keep_baseline_within(baseline, child.layout.size.height)
             };
             baseline.map(|baseline| child.layout.location.y + baseline)
         })
@@ -6101,9 +6152,17 @@ macro_rules! impl_layout_driver_traits {
                 {
                     output.baselines.first
                 } else if button {
-                    self.tree().last_baseline(index).or(Some(
-                        edge.border.top + edge.padding.top + self.tree().boxes[index].content_shift,
-                    ))
+                    // Without a line, or one that layout containment
+                    // keeps to itself, it stands on its content box's
+                    // bottom edge (Blink's `LayoutButton`).
+                    let contained =
+                        applied_containment(&style).contains(computed_style::Contain::LAYOUT);
+                    (!contained)
+                        .then(|| self.tree().last_baseline(index))
+                        .flatten()
+                        .or(Some(
+                            border_box.height - edge.border.bottom - edge.padding.bottom,
+                        ))
                 } else if style.is_scroll_container()
                     || applied_containment(&style).contains(computed_style::Contain::LAYOUT)
                 {
@@ -6111,6 +6170,8 @@ macro_rules! impl_layout_driver_traits {
                 } else {
                     self.tree().last_baseline(index)
                 };
+                let baseline =
+                    self.tree().boxes[index].keep_baseline_within(baseline, border_box.height);
                 AtomicLayout {
                     margin_box: with_margin(border_box),
                     baseline: baseline.map(|baseline| m.top + baseline),

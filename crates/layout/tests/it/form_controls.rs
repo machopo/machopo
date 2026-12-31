@@ -385,6 +385,46 @@ fn a_buttons_block_children_are_centered_with_their_margins() {
     assert_eq!(r["c"].y - r["b"].y, 12.0);
 }
 
+/// A button without a line of text stands on its content box's bottom
+/// edge, not where its content is centered (Blink's `LayoutButton`); with
+/// one, on that.
+#[test]
+fn a_button_without_text_is_on_its_content_boxs_bottom() {
+    let baseline = |button: &str| {
+        let r = lay_out(&format!(
+            "<style>button {{ border: solid; border-width: 1px 0 2px; padding: 3px 0 5px; margin: 0 0 7px;
+               font: 20px/1 Ahem; width: 60px; height: 51px }}
+               #mark {{ display: inline-block; width: 1px; height: 1px }}</style>
+             <div><span id=mark></span>{button}</div>"
+        ));
+        r["mark"].bottom() - r["b"].y
+    };
+    // 51 − 2 − 5.
+    for empty in [
+        "<button id=b></button>",
+        "<button id=b> </button>",
+        "<button id=b><div style='height: 10px'></div></button>",
+        "<button id=b><div style='height: 90px'></div></button>",
+        "<button id=b><canvas style='display: block; height: 10px'></canvas></button>",
+        "<button id=b><div style='position: absolute'>A</div></button>",
+        "<button id=b><div style='display: flex; height: 10px'></div></button>",
+        "<button id=b style='overflow: hidden'></button>",
+        "<button id=b style='contain: layout'>A</button>",
+    ] {
+        assert_eq!(baseline(empty), 44.0, "{empty}");
+    }
+    // (40 − 20) / 2 below its content box's top, 4px down, and 16px to the
+    // baseline.
+    for text in [
+        "<button id=b>A</button>",
+        "<button id=b style='overflow: hidden'>A</button>",
+        "<button id=b><div>A</div></button>",
+        "<button id=b><div style='display: flex; overflow: hidden'>A</div></button>",
+    ] {
+        assert_eq!(baseline(text), 30.0, "{text}");
+    }
+}
+
 /// In a block a button's `auto` width is fit-content, whatever its
 /// `display`, and it is a flow root (Chrome 152): beside a float, around
 /// its own; a flex or grid container stretches it, and out of flow it is

@@ -1798,7 +1798,7 @@ pub(crate) trait TableCompute: LayoutDriver + Sized {
             None => (Vec::new(), None),
         };
         let b = &mut self.tree_mut().boxes[index];
-        b.table_baseline = baseline;
+        b.own_baseline = baseline;
         b.table_columns = table_columns;
         b.collapsed_border = table_border;
         b.collapsed_borders = collapsed_borders;

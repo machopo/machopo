@@ -139,6 +139,111 @@ fn on_the_baseline() {
     assert_eq!(laid.rect("nested-atomic").height, 20.0);
 }
 
+/// What a flex or grid container in it stands on: its first line or row,
+/// also where it scrolls, and nothing without an item; what other boxes
+/// that aren't of text do.
+#[test]
+fn on_a_containers_or_a_clipped_boxs_baseline() {
+    let laid = lay_out(&format!(
+        "{AHEM}<style>i {{ display: block; height: 60px }} u {{ display: block }}
+           .flex {{ display: flex }} .grid {{ display: grid }} .end {{ align-items: end }}
+           .hidden {{ overflow: hidden }}</style>
+         <div id=flex>X<span><i class='flex end'><b>A</b></i></span></div>
+         <div id=flex-hidden>X<span><i class='flex end hidden'><b>A</b></i></span></div>
+         <div id=flex-below>X<span><i class='flex end hidden' style='margin: 5px 0; padding-bottom: 7px'><b>A</b></i></span></div>
+         <div id=grid-hidden>X<span><i class='grid end hidden'><b>A</b></i></span></div>
+         <div id=first-item>X<span><i class='flex hidden'><b>A</b><b style='align-self: end'>B</b></i></span></div>
+         <div id=first-line>X<span><i class=flex style='flex-direction: column'><b>A</b><b>B</b></i></span></div>
+         <div id=first-row>X<span><i class=grid><b>A</b><b>B</b></i></span></div>
+         <div id=in-a-block>X<span><u><i class='flex end hidden'><b>A</b></i></u></span></div>
+         <div id=no-item>X<span>A<i class='flex hidden'></i></span></div>
+         <div id=contained>X<span>A<i class=flex style='contain: layout'><b>A</b></i></span></div>
+         <div id=block-hidden>X<span><i class=hidden>A</i></span></div>
+         <div id=block-clip>X<span><i style='overflow: clip'>A</i></span></div>
+         <div id=replaced>X<span>A<canvas class=hidden style='display: block; height: 60px'></canvas></span></div>
+         <div id=foreign>X<span>A<svg style='display: block; height: 60px'><foreignObject width=60 height=60><p>B</p></foreignObject></svg></span></div>
+         <div id=video>X<span>A<video controls style='display: block; height: 60px'></video></span></div>
+         <div id=short>X<span><i class='flex hidden' style='height: 30px; margin-top: 3px'><b style='margin-top: 40px'>A</b></i></span></div>
+         <div id=short-clip>X<span><i class=flex style='overflow: clip; height: 30px; margin-top: 3px'><b style='margin-top: 40px'>A</b></i></span></div>
+         <div id=short-inline>X<b class=hidden style='display: inline-flex; height: 30px'><b style='margin-top: 40px'>A</b></b></div>
+         <div id=float>X<span>A<u><u style='float: left; margin-top: 30px'>B</u></u></span></div>
+         <div id=button>X<span><button class=hidden style='display: block; font: inherit; height: 60px; padding: 0; border: 0'>A</button></span></div>"
+    ));
+    let baseline = |id: &str| laid.baselines(id)[0][0] - laid.rect(id).y;
+    // Its item's line at its end: 40px down, and 16px to the baseline.
+    assert_eq!(baseline("flex"), 56.0);
+    assert_eq!(baseline("flex-hidden"), 56.0);
+    assert_eq!(baseline("flex-below"), 61.0);
+    assert_eq!(baseline("grid-hidden"), 56.0);
+    assert_eq!(baseline("first-item"), 16.0);
+    assert_eq!(baseline("first-line"), 16.0);
+    assert_eq!(baseline("first-row"), 16.0);
+    assert_eq!(baseline("in-a-block"), 56.0);
+    // The text's before it.
+    assert_eq!(baseline("no-item"), 16.0);
+    assert_eq!(baseline("contained"), 16.0);
+    // A block that scrolls: its bottom margin edge; one that only clips:
+    // its line.
+    assert_eq!(baseline("block-hidden"), 60.0);
+    assert_eq!(baseline("block-clip"), 16.0);
+    // A replaced element has none, whatever is laid out in it, nor does it
+    // scroll; nor does a button.
+    assert_eq!(baseline("replaced"), 16.0);
+    assert_eq!(baseline("foreign"), 16.0);
+    assert_eq!(baseline("video"), 16.0);
+    assert_eq!(baseline("button"), 36.0);
+    // Not below a container that scrolls, or a button.
+    assert_eq!(baseline("short"), 33.0);
+    assert_eq!(baseline("short-clip"), 59.0);
+    assert_eq!(baseline("short-inline"), 30.0);
+    // A float has no say.
+    assert_eq!(baseline("float"), 16.0);
+}
+
+/// A form control in it, a block: its text's, centered in it, though it
+/// has an `overflow`; one that shows none has no say, and one that scrolls
+/// is on its bottom margin edge.
+#[test]
+fn on_a_controls_text() {
+    let laid = lay_out(&format!(
+        "{AHEM}<style>input, select, textarea, audio {{ display: block; box-sizing: border-box; font: inherit;
+           width: 60px; height: 60px; border: solid; border-width: 1px 0 3px; padding: 2px 0 4px; margin: 5px 0 6px }}
+           .hidden {{ overflow: hidden }}</style>
+         <div id=field>X<span>A<input></span></div>
+         <div id=field-hidden>X<span>A<input class=hidden></span></div>
+         <div id=menu>X<span>A<select><option>B</select></span></div>
+         <div id=menu-hidden>X<span>A<select class=hidden><option>B</select></span></div>
+         <div id=area>X<span>A<textarea></textarea></span></div>
+         <div id=slider>X<span>A<input type=range></span></div>
+         <div id=box>X<span>A<input type=checkbox></span></div>
+         <div id=player>X<span>A<audio controls></audio></span></div>"
+    ));
+    let baseline = |id: &str| laid.baselines(id)[0][0] - laid.rect(id).y;
+    // 20px of text, 5px of margin, 3px to its content box, 50px high, its
+    // 20px line in its middle, and 16px.
+    for id in ["field", "field-hidden", "menu", "menu-hidden"] {
+        assert_eq!(baseline(id), 59.0, "{id}");
+    }
+    assert_eq!(baseline("area"), 91.0);
+    for id in ["slider", "box", "player"] {
+        assert_eq!(baseline(id), 16.0, "{id}");
+    }
+}
+
+/// Its own layout alone changes the baseline of a container in it.
+#[test]
+fn a_containers_baseline_is_its_last_layouts() {
+    let page = |align: &str| {
+        format!(
+            "{AHEM}<div id=line>X<span><b style='display: flex; height: 60px; align-items: {align}'><i>A</i></b></span></div>"
+        )
+    };
+    for (align, baseline) in [("start", 16.0), ("center", 36.0), ("end", 56.0)] {
+        let laid = lay_out(&page(align));
+        assert_eq!(laid.baselines("line")[0], [laid.rect("line").y + baseline]);
+    }
+}
+
 #[test]
 fn placed_whole_by_their_lines() {
     let laid = lay_out(&format!(
