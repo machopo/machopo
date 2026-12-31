@@ -24,9 +24,9 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use computed_style::{
-    BackgroundImage, BorderCollapse, ComputedStyle, Content, ContentItem, Direction, Display,
-    EffectiveAppearance, Float, LengthPercentage, LengthPercentageOrAuto, ListStylePosition,
-    ListStyleType, Overflow, PseudoId, TableDisplay,
+    AspectRatio, BackgroundImage, BorderCollapse, ComputedStyle, Content, ContentItem, Direction,
+    Display, EffectiveAppearance, Float, LengthPercentage, LengthPercentageOrAuto,
+    ListStylePosition, ListStyleType, Overflow, PseudoId, Size, TableDisplay,
 };
 use dom::{Cx, LayoutTreeFlags, LocalToken, NameId, NodeKind, NodeRef, QualifiedName, names};
 
@@ -115,6 +115,9 @@ fn element_box_style<'gc>(
     if is_html(dom, element, names::local::FIELDSET) {
         return fieldset::fieldset_style(style, true);
     }
+    if shows_alt_text(dom, element, &style) {
+        return alt_text_box_style(dom, element, style);
+    }
     box_style(control(dom, element), style)
 }
 
@@ -150,7 +153,8 @@ fn image_state(state: dom::ImageState) -> ImageState {
 /// The image that replaces `element`: its `content`'s, if that is one image
 /// and nothing else (css-content 3, "element replacement"). Not of an element
 /// that Blink makes a layout object of its own for whatever its style
-/// (`Element::CreateLayoutObject`), nor of one without a box.
+/// (`Element::CreateLayoutObject`), nor of one without a box. An `<img>`
+/// whose `content`'s failed is itself again.
 pub(crate) fn replacing_image<'s, 'gc>(
     dom: &Cx<'_, 'gc>,
     element: NodeRef<'gc>,
@@ -178,8 +182,58 @@ pub(crate) fn replacing_image<'s, 'gc>(
             local::WBR,
         ]
         .into_iter()
-        .any(|name| is_html(dom, element, name));
+        .any(|name| is_html(dom, element, name))
+        || (dom.is_img(element) && image.failed());
     (!keeps_its_own).then_some(image)
+}
+
+/// Whether `element`, of `style`, is an `<img>` that shows the text it stands
+/// for (and an icon) in place of its image, and no image of its `content`.
+fn shows_alt_text<'gc>(dom: &Cx<'_, 'gc>, element: NodeRef<'gc>, style: &ComputedStyle) -> bool {
+    dom.shows_alt_text(element) && replacing_image(dom, element, style).is_none()
+}
+
+/// The style the box of `element` goes by, one that [`shows_alt_text`]: a
+/// block container whatever its `display`, which says only whether it is in a
+/// line, atomic there (Blink's `HTMLImageElement::CreateLayoutObject` makes a
+/// `LayoutBlockFlow`). In a line it has no size of its own where its text is laid out as text; in
+/// quirks mode its one size is both (Blink's
+/// `HTMLImageFallbackHelper::AdjustHostStyle`).
+#[inline(never)]
+fn alt_text_box_style<'gc>(
+    dom: &Cx<'_, 'gc>,
+    element: NodeRef<'gc>,
+    style: Arc<ComputedStyle>,
+) -> Arc<ComputedStyle> {
+    if style.display.generates_no_box() {
+        return style;
+    }
+    let sized = dom
+        .user_agent_shadow_root(element)
+        .is_some_and(|root| dom.host_look(root).contains(dom::HostLook::SIZED_IMAGE));
+    let in_line = style.display == Display::Inline;
+    let mut style = ComputedStyle::clone(&style);
+    let quirks = dom.quirks_mode(dom.document_of(element)) == dom::QuirksMode::Quirks;
+    let size = style.box_data_mut();
+    if in_line && !sized {
+        size.width = Size::Auto;
+        size.height = Size::Auto;
+    } else if quirks && size.height == Size::Auto {
+        size.height = size.width.clone();
+    } else if quirks && size.width == Size::Auto {
+        size.width = size.height.clone();
+    }
+    // Its attributes give it a ratio, which its text doesn't have, and which
+    // says nothing of a box with both sizes.
+    let has_both = size.width != Size::Auto && size.height != Size::Auto;
+    if (has_both || in_line && !sized) && style.rare.aspect_ratio != AspectRatio::Auto {
+        style.rare_mut().aspect_ratio = AspectRatio::Auto;
+    }
+    // That one is laid out so too, and has its marker.
+    if style.display != Display::ListItem {
+        style.display = Display::FlowRoot;
+    }
+    Arc::new(style)
 }
 
 /// The style the box of an element that an image replaced goes by: it isn't
@@ -201,7 +255,7 @@ pub(crate) fn is_replaced<'gc>(
     element: NodeRef<'gc>,
     style: &ComputedStyle,
 ) -> bool {
-    dom.is_img(element)
+    (dom.is_img(element) && !dom.shows_alt_text(element))
         || dom.is_canvas(element)
         || dom.is_video(element)
         || dom.is_iframe(element)

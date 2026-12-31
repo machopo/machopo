@@ -218,6 +218,13 @@ pub enum PseudoClass {
     /// tree whose host has a native look. The UA stylesheet's only (Blink's,
     /// its name too, though what it asks is that the host has one).
     InternalHostHasNativeLook,
+    /// `:-internal-image-is-sized` and `:-internal-image-is-broken`: a part
+    /// of the UA shadow tree of an `<img>` without its image, which is laid
+    /// out in the size its style gives it, or says so by an icon. The UA
+    /// stylesheet's only (Blink's adjusts the parts' styles in code,
+    /// `HTMLImageFallbackHelper`).
+    InternalImageIsSized,
+    InternalImageIsBroken,
 }
 
 impl PseudoClass {
@@ -266,6 +273,8 @@ impl ToCss for PseudoClass {
             Self::InternalHostHasNativeLook => {
                 return dest.write_str(":-internal-shadow-host-has-non-auto-appearance");
             }
+            Self::InternalImageIsSized => return dest.write_str(":-internal-image-is-sized"),
+            Self::InternalImageIsBroken => return dest.write_str(":-internal-image-is-broken"),
             Self::InternalDetailsSummary => {
                 return dest.write_str(":-internal-details-summary");
             }
@@ -377,6 +386,8 @@ impl selectors::parser::NonTSPseudoClass for PseudoClass {
                 | Self::FocusWithin
                 | Self::WindowInactive
                 | Self::InternalHostHasNativeLook
+                | Self::InternalImageIsSized
+                | Self::InternalImageIsBroken
         )
     }
 }
@@ -663,6 +674,12 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
             if name.eq_ignore_ascii_case("-internal-shadow-host-has-non-auto-appearance") {
                 return Ok(PseudoClass::InternalHostHasNativeLook);
             }
+            if name.eq_ignore_ascii_case("-internal-image-is-sized") {
+                return Ok(PseudoClass::InternalImageIsSized);
+            }
+            if name.eq_ignore_ascii_case("-internal-image-is-broken") {
+                return Ok(PseudoClass::InternalImageIsBroken);
+            }
         }
         PseudoClass::ALL
             .iter()
@@ -861,6 +878,7 @@ mod tests {
             ":-internal-multi-select-focus",
             ":-internal-details-summary",
             "::-webkit-meter-bar:-internal-shadow-host-has-non-auto-appearance",
+            "::-webkit-meter-bar:-internal-image-is-sized:-internal-image-is-broken",
         ] {
             let mut input = ParserInput::new(text);
             let list = super::SelectorList::parse(

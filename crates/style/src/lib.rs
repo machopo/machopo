@@ -84,7 +84,8 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 
 use computed_style::{
-    ComputedStyle, Content, ContentItem, Display, ImageUrl, PseudoId, PseudoStyles, UnitFlags,
+    AspectRatio, ComputedStyle, Content, ContentItem, Display, ImageUrl, PseudoId, PseudoStyles,
+    Size, UnitFlags,
 };
 use css::container::ContainerQuerySize;
 use css::media::{MediaEnvironment, MediaQueryList};
@@ -98,7 +99,8 @@ use css::{
     StyleSheetContents,
 };
 use dom::{
-    Cx, LocalToken, NodeId, NodeIdHashSet, NodeKind, NodeRef, QuirksMode, StyleFlags, names,
+    Cx, HostLook, LocalToken, NodeId, NodeIdHashSet, NodeKind, NodeRef, QuirksMode, StyleFlags,
+    names,
 };
 use gfx::SizeF;
 use selectors::context::SelectorCaches;
@@ -3647,6 +3649,54 @@ fn form_control<'gc>(
     style_resolver::FormControl::for_element(local, "", false)
 }
 
+/// How `host`, of `style`, looks to its UA shadow tree's parts.
+fn host_look<'gc>(cx: &Cx<'_, 'gc>, host: NodeRef<'gc>, style: &ComputedStyle) -> HostLook {
+    let native = style.effective_appearance != computed_style::EffectiveAppearance::None;
+    let look = HostLook::default().with(HostLook::NATIVE, native);
+    if cx.is_img(host) {
+        missing_image_look(cx, host, style, look)
+    } else {
+        look
+    }
+}
+
+/// How `image`, an `<img>` of `style` without its image, shows that (HTML's
+/// "Images"; Blink's `HTMLImageFallbackHelper`): in its size if it has one and
+/// has no `alt` (or, in quirks mode, even so), else as its text is; with an
+/// icon but where it stands for nothing, or is too small for one.
+fn missing_image_look<'gc>(
+    cx: &Cx<'_, 'gc>,
+    image: NodeRef<'gc>,
+    style: &ComputedStyle,
+    look: HostLook,
+) -> HostLook {
+    /// The icon's 16px, and the frame's border and padding on one side
+    /// of it (Blink's).
+    const ROOM_FOR_ICON: f32 = 18.0;
+    use dom::names::local;
+    let is_empty = |name| {
+        cx.attribute_value_by_id(image, name)
+            .is_none_or(|value| value.borrow().is_empty())
+    };
+    let quirks = cx.quirks_mode(cx.document_of(image)) == dom::QuirksMode::Quirks;
+    let sizes = [&style.box_data.width, &style.box_data.height];
+    let given = sizes.iter().filter(|size| ***size != Size::Auto).count();
+    // One of its sizes gives it both in quirks mode, as a ratio does.
+    let one_is_enough = quirks || style.rare.aspect_ratio != AspectRatio::Auto;
+    let has_size = given == 2 || (given == 1 && one_is_enough);
+    let sized = has_size && (quirks || is_empty(local::ALT));
+    let icon = if sized {
+        !sizes
+            .iter()
+            .any(|size| matches!(size, Size::Px(px) if *px < ROOM_FOR_ICON))
+    } else {
+        cx.image_alt_text(image)
+            .map_or(!is_empty(local::SRC), |text| !text.is_empty())
+    };
+    look.with(HostLook::SIZED_IMAGE, sized)
+        .with(HostLook::BROKEN_IMAGE, icon)
+}
+
 fn target_index(target: Target) -> usize {
     match target {
         Target::Element => 0,
@@ -4792,10 +4842,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             // Also clears `CHILDREN_CHANGED` when Pass 1 was skipped (`force`
             // or newly inserted subtree).
             cx.clear_style_flags(root);
-            // A UA one's parts are matched by it (`InternalHostHasNativeLook`).
-            let native =
-                parents.style.effective_appearance != computed_style::EffectiveAppearance::None;
-            cx.set_host_has_native_look(root, native);
+            // A UA one's parts are matched by it (`InternalHostHasNativeLook`
+            // and the others).
+            cx.set_host_look(root, host_look(cx, parent, &parents.style));
         }
         let unassigned = is_host
             .then(|| std::iter::successors(cx.first_child(parent), |&node| cx.next_sibling(node)))

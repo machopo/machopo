@@ -809,7 +809,9 @@ impl MatchElement for FlatMatchElement<'_> {
             // ask it of the element they style alone.
             P::InternalDetailsSummary => return false,
             // Nor is a part of a UA shadow tree styled here.
-            P::InternalHostHasNativeLook => return false,
+            P::InternalHostHasNativeLook | P::InternalImageIsSized | P::InternalImageIsBroken => {
+                return false;
+            }
         };
         bits & mask != 0
     }

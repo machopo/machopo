@@ -130,6 +130,7 @@ fn draws(appearance: EffectiveAppearance) -> bool {
             | InnerSpinButton
             | Menulist
             | ProgressBar
+            | BrokenImage
     )
 }
 
@@ -176,6 +177,7 @@ pub(crate) fn ops(
         EffectiveAppearance::SliderThumbHorizontal => slider_thumb(&mut ops, rect, state),
         EffectiveAppearance::SearchFieldCancelButton => cancel_button(&mut ops, rect),
         EffectiveAppearance::InnerSpinButton => spin_button(&mut ops, rect),
+        EffectiveAppearance::BrokenImage => broken_image(&mut ops, rect),
         EffectiveAppearance::Menulist => menu_list(&mut ops, fragment, rect, state, scale),
         EffectiveAppearance::ProgressBar => {
             progress_bar(&mut ops, fragment, rect, state, scale, animation)
@@ -548,6 +550,80 @@ fn cancel_button(ops: &mut Vec<PaintOp>, rect: RectF) {
         path: cross,
         flags: PaintFlags::stroke(CANCEL_CROSS, size / 6.0),
     });
+}
+
+/// The icon of an `<img>` without its image: a picture on a page with a
+/// folded corner, torn across. Nothing is drawn in the tear, nor outside the
+/// page. It is 16px wide and high (the UA stylesheet's), and no page can say
+/// otherwise.
+fn broken_image(ops: &mut Vec<PaintOp>, rect: RectF) {
+    const LINE: Color = Color::rgb(0x8E, 0x8E, 0x93);
+    const SKY: Color = Color::rgb(0xCB, 0xDC, 0xF7);
+    const HILL: Color = Color::rgb(0x5C, 0xA8, 0x46);
+    let at = |(x, y): (f32, f32)| PointF::new(rect.x + x, rect.y + y);
+    let mut fill = |points: &[(f32, f32)], color| {
+        ops.push(PaintOp::DrawPath {
+            path: Path::polygons([points.iter().copied().map(at).collect::<Vec<_>>()]),
+            flags: PaintFlags::fill(color),
+        });
+    };
+    // Above the tear: the page's edge, the paper turned over at its corner,
+    // and the picture.
+    fill(
+        &[
+            (0.0, 0.0),
+            (11.0, 0.0),
+            (16.0, 5.0),
+            (16.0, 8.0),
+            (7.0, 16.0),
+            (0.0, 16.0),
+        ],
+        LINE,
+    );
+    fill(&[(11.0, 1.4), (14.6, 5.0), (11.0, 5.0)], Color::WHITE);
+    fill(
+        &[
+            (1.0, 1.0),
+            (10.0, 1.0),
+            (10.0, 6.0),
+            (15.0, 6.0),
+            (15.0, 8.9),
+            (8.1, 15.0),
+            (1.0, 15.0),
+        ],
+        SKY,
+    );
+    fill(
+        &[
+            (1.0, 15.0),
+            (1.0, 13.0),
+            (3.0, 11.0),
+            (5.0, 10.0),
+            (7.5, 10.0),
+            (9.5, 11.0),
+            (10.9, 12.5),
+            (8.1, 15.0),
+        ],
+        HILL,
+    );
+    fill(
+        &[
+            (2.0, 6.0),
+            (2.0, 5.0),
+            (3.0, 4.0),
+            (4.0, 4.0),
+            (4.5, 3.0),
+            (6.0, 3.0),
+            (6.7, 4.0),
+            (7.5, 4.3),
+            (8.0, 5.0),
+            (8.0, 6.0),
+        ],
+        Color::WHITE,
+    );
+    // And below it.
+    fill(&[(16.0, 11.0), (16.0, 16.0), (10.5, 16.0)], LINE);
+    fill(&[(15.0, 13.3), (15.0, 15.0), (13.1, 15.0)], HILL);
 }
 
 /// The spin button's arrows (`NativeThemeBase::PathForArrow`, in the

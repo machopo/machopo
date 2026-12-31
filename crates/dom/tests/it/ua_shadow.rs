@@ -6,7 +6,8 @@
 //! value set, the `value` attribute, a reset, `setRangeText()`, a
 //! textarea's children, the placeholder shown and hidden, a search
 //! field's clear button, a range's thumb, a button's label); a new type's
-//! tree; never cloned; the native look's states flagged for layout.
+//! tree; never cloned; the native look's states flagged for layout. An
+//! `<img>`'s without its image: which has one, and its text.
 
 use dom::{
     Cx, Dom, LayoutTreeFlags, NodeRef, QualName, SelectionMode, ShadowRootInit, ShadowRootMode,
@@ -752,5 +753,164 @@ fn a_controls_tree_has_no_english_of_its_own() {
             }
         }
         assert!(trees >= 10, "{trees}");
+    });
+}
+
+/// An `<img>` in `body`, at `https://example.test/`, whose update has run.
+fn img<'gc>(cx: &Cx<'_, 'gc>, body: NodeRef<'gc>, attributes: &[(&str, &str)]) -> NodeRef<'gc> {
+    let document = cx.document_of(body);
+    cx.set_document_url(document, "https://example.test/");
+    let img = cx.create_element(document, QualName::html("img"));
+    for (name, value) in attributes {
+        cx.set_attribute(img, name, value);
+    }
+    cx.append_child(body, img).unwrap();
+    update_images(cx);
+    img
+}
+
+/// The image updates queued, run, and the trees they schedule built.
+fn update_images(cx: &Cx<'_, '_>) {
+    for element in cx.take_image_updates() {
+        cx.run_image_update(element, cx.image_src(element));
+    }
+    cx.create_scheduled_shadow_trees();
+}
+
+fn fetched(cx: &Cx<'_, '_>, name: &str, image: Option<dom::Image>) {
+    cx.image_fetched(&format!("https://example.test/{name}"), image, true);
+    cx.create_scheduled_shadow_trees();
+}
+
+/// The text of `img`, if it shows it in place of its image.
+fn alt_text<'gc>(cx: &Cx<'_, 'gc>, img: NodeRef<'gc>) -> Option<String> {
+    let shows = cx.shows_alt_text(img);
+    if !shows {
+        assert!(parts(cx, img).is_empty());
+        return None;
+    }
+    assert_eq!(
+        parts(cx, img),
+        ["-internal-alt-text", "-internal-broken-image", "#text"]
+    );
+    let shown = cx.first_child(cx.user_agent_shadow_root(img)?)?;
+    Some(cx.data(cx.last_child(shown)?)?.to_str().into_owned())
+}
+
+/// An `<img>` shows its text from its image's failing on, till another is on
+/// its way: its `alt`, else its `title`, as they are now.
+#[test]
+fn an_image_that_failed_has_its_text() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let body = page(cx, true);
+        let one = img(cx, body, &[("src", "a.png"), ("alt", "A")]);
+        let two = img(cx, body, &[("src", "a.png"), ("title", "T")]);
+        let bare = img(cx, body, &[("src", "a.png")]);
+        // Not while it loads.
+        assert_eq!(alt_text(cx, one), None);
+        fetched(cx, "a.png", None);
+        assert_eq!(alt_text(cx, one).as_deref(), Some("A"));
+        assert_eq!(alt_text(cx, two).as_deref(), Some("T"));
+        assert_eq!(alt_text(cx, bare).as_deref(), Some(""));
+        // The text follows; an empty `alt` is before a `title`.
+        for (name, value, text) in [("alt", "B", "B"), ("title", "T", "B"), ("alt", "", "")] {
+            cx.set_attribute(one, name, value);
+            assert_eq!(alt_text(cx, one).as_deref(), Some(text), "{name}={value}");
+        }
+        cx.remove_attribute(one, "alt");
+        assert_eq!(alt_text(cx, one).as_deref(), Some("T"));
+        // Without its source there is nothing to wait for.
+        cx.remove_attribute(one, "src");
+        assert_eq!(alt_text(cx, one).as_deref(), Some("T"));
+        update_images(cx);
+        assert_eq!(alt_text(cx, one).as_deref(), Some("T"));
+        // Another is on its way at once, and comes.
+        cx.set_attribute(one, "src", "b.png");
+        assert_eq!(alt_text(cx, one), None);
+        update_images(cx);
+        assert_eq!(alt_text(cx, one), None);
+        let image = dom::Image::Raster(
+            gfx::ImageData::new(vec![0u8; 4]),
+            gfx::Size {
+                width: 1,
+                height: 1,
+            },
+        );
+        fetched(cx, "b.png", Some(image));
+        cx.set_attribute(one, "alt", "C");
+        cx.create_scheduled_shadow_trees();
+        assert_eq!(alt_text(cx, one), None);
+        // One that fails again.
+        cx.set_attribute(one, "src", "c.png");
+        update_images(cx);
+        fetched(cx, "c.png", None);
+        assert_eq!(alt_text(cx, one).as_deref(), Some("C"));
+        // One with the image already there has none.
+        cx.set_attribute(two, "src", "b.png");
+        update_images(cx);
+        assert_eq!(alt_text(cx, two), None);
+        // Another element's `alt` and `title` are nothing to it.
+        cx.set_attribute(body, "alt", "x");
+        cx.set_attribute(body, "title", "x");
+        assert!(!cx.shows_alt_text(body));
+    });
+}
+
+/// One that never had a source shows its text, if it has any; an empty source
+/// is one that failed.
+#[test]
+fn an_image_without_a_source_has_its_text() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let body = page(cx, true);
+        assert_eq!(alt_text(cx, img(cx, body, &[])), None);
+        assert_eq!(alt_text(cx, img(cx, body, &[("alt", "")])), None);
+        for name in ["alt", "title"] {
+            let one = img(cx, body, &[(name, "A")]);
+            assert_eq!(alt_text(cx, one).as_deref(), Some("A"));
+            // And has it no more without any.
+            cx.remove_attribute(one, name);
+            cx.create_scheduled_shadow_trees();
+            assert_eq!(alt_text(cx, one), None);
+            cx.set_attribute(one, name, "B");
+            cx.create_scheduled_shadow_trees();
+            assert_eq!(alt_text(cx, one).as_deref(), Some("B"));
+        }
+        assert_eq!(
+            alt_text(cx, img(cx, body, &[("src", "")])).as_deref(),
+            Some("")
+        );
+        // Nor is one looked for as its other attributes change.
+        let one = img(cx, body, &[("alt", "A")]);
+        cx.set_attribute(one, "crossorigin", "");
+        cx.set_attribute(one, "alt", "B");
+        assert_eq!(alt_text(cx, one).as_deref(), Some("B"));
+        let empty = img(cx, body, &[("srcset", "")]);
+        assert_eq!(alt_text(cx, empty).as_deref(), Some(""));
+        // One that lost its source, and its text with it.
+        let one = img(cx, body, &[("src", ""), ("alt", "A")]);
+        cx.remove_attribute(one, "src");
+        update_images(cx);
+        assert_eq!(alt_text(cx, one).as_deref(), Some("A"));
+        cx.remove_attribute(one, "alt");
+        assert_eq!(alt_text(cx, one), None);
+    });
+}
+
+/// One that failed out of the document has its tree once it is in it.
+#[test]
+fn an_image_that_failed_before_it_was_connected() {
+    let mut dom = crate::run::dom();
+    dom.mutate(|cx| {
+        let body = page(cx, true);
+        let one = img(cx, body, &[("src", "a.png"), ("alt", "A")]);
+        cx.remove(one);
+        fetched(cx, "a.png", None);
+        assert_eq!(alt_text(cx, one), None);
+        cx.append_child(body, one).unwrap();
+        assert_eq!(alt_text(cx, one), None);
+        cx.create_scheduled_shadow_trees();
+        assert_eq!(alt_text(cx, one).as_deref(), Some("A"));
     });
 }

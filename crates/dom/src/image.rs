@@ -36,8 +36,8 @@ use elise::{External, Gc, GcObject, HeapVector, Member, Persistent};
 pub use gfx::{Image, SvgImageRef, SvgImageWatch};
 
 use crate::{
-    Cx, Dom, EndedLoad, NodeId, NodeRef, QualifiedName, ResourceInitiator, ResourceTiming,
-    ScriptCors, names, sites,
+    Cx, Dom, DomString, EndedLoad, NodeId, NodeRef, QualifiedName, ResourceInitiator,
+    ResourceTiming, ScriptCors, names, sites,
 };
 
 /// The origin component of [`ImageCacheKey`]: tuple origins share entries
@@ -595,6 +595,56 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// The text `element`, an `<img>`, stands for: its `alt`, else its
+    /// `title` (Blink's `HTMLImageElement::AltText`).
+    pub fn image_alt_text(&self, element: NodeRef<'gc>) -> Option<DomString> {
+        [names::local::ALT, names::local::TITLE]
+            .into_iter()
+            .find_map(|name| self.attribute_value_by_id(element, name))
+            .map(|text| text.to_owned())
+    }
+
+    /// Whether `element` is an `<img>` with no image to show, nor one on its
+    /// way, that shows the text it stands for in its place (`ua_shadow`;
+    /// Blink's `!ImageLoader::ImageIsPotentiallyAvailable`). One that never
+    /// had a source shows it only if it has any: a page may be yet to give it
+    /// one (Blink's `HTMLImageLoader::NoImageResourceToLoad`).
+    pub(crate) fn img_lacks_image(&self, element: NodeRef<'gc>) -> bool {
+        if !self.is_img(element) {
+            return false;
+        }
+        let chooses = self.image_uses_srcset_or_picture(element);
+        if let Some(loader) = self.image_loader(element) {
+            let queued = loader.microtask_queued.get();
+            if queued && (chooses || self.image_src(element).is_some()) {
+                return false;
+            }
+            let has_one = self.read_requests(loader, |requests| {
+                let current = &requests.current;
+                current.state != ImageRequestState::Broken && !current.url.is_empty()
+            });
+            if has_one {
+                return false;
+            }
+        }
+        chooses
+            || self
+                .attribute_value_by_id(element, names::local::SRC)
+                .is_some()
+            || self
+                .image_alt_text(element)
+                .is_some_and(|text| !text.is_empty())
+    }
+
+    /// `element` may show another image, or none, now: its boxes are built
+    /// again, and an `<img>` gets, or loses, what it shows in place of one.
+    fn image_changed(&self, element: NodeRef<'gc>) {
+        self.set_needs_reattach(element);
+        if self.is_img(element) {
+            self.shadow_tree_type_changed(element);
+        }
+    }
+
     /// Whether `element` is an HTML `<img>`.
     pub fn is_img(&self, element: NodeRef<'gc>) -> bool {
         self.qualified_name(element) == Some(QualifiedName::html(names::local::IMG))
@@ -631,6 +681,8 @@ impl<'gc> Cx<'_, 'gc> {
                 return;
             }
             self.update_image_data(element);
+        } else if matches!(local, names::local::ALT | names::local::TITLE) && self.is_img(element) {
+            self.alt_text_changed(element);
         } else if matches!(local, names::local::WIDTH | names::local::HEIGHT)
             && self.is_canvas(element)
         {
@@ -924,7 +976,7 @@ impl<'gc> Cx<'_, 'gc> {
             Some(std::mem::replace(&mut current.density, density) != density)
         });
         if changed == Some(true) {
-            self.set_needs_reattach(element);
+            self.image_changed(element);
         }
         changed.is_some()
     }
@@ -1083,7 +1135,7 @@ impl<'gc> Cx<'_, 'gc> {
             for promise in ready {
                 self.queue_image_task(element, ImageTaskAction::Decode { promise });
             }
-            self.set_needs_reattach(element);
+            self.image_changed(element);
             self.set_delaying(loader, element, true);
             self.queue_image_task(
                 element,
@@ -1125,7 +1177,7 @@ impl<'gc> Cx<'_, 'gc> {
                     .document_insecure_requests_policy(document)
                     .upgrades_insecure_requests();
                 self.wait_for_image(element, key, upgrade_if_insecure);
-                self.set_needs_reattach(element);
+                self.image_changed(element);
             }
             self.set_delaying(loader, element, true);
             return;
@@ -1146,7 +1198,7 @@ impl<'gc> Cx<'_, 'gc> {
                 rejected
             });
             self.reject_decodes(element, &rejected);
-            self.set_needs_reattach(element);
+            self.image_changed(element);
         }
         // The one it is fetching: it goes on.
         let fetching = self.read_requests(loader, |requests| {
@@ -1162,6 +1214,10 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if !loader.microtask_queued.replace(true) {
             self.queue_image_microtask(element);
+        }
+        // One that lacked an image waits for its new source's from now on.
+        if self.shows_alt_text(element) {
+            self.image_changed(element);
         }
     }
 
@@ -1445,7 +1501,7 @@ impl<'gc> Cx<'_, 'gc> {
                     rejected
                 });
                 self.reject_decodes(element, &rejected);
-                self.set_needs_reattach(element);
+                self.image_changed(element);
                 // No image is an error with a `src` (an empty one).
                 let tells = self.is_img(element)
                     && self
@@ -1542,7 +1598,7 @@ impl<'gc> Cx<'_, 'gc> {
                     for &promise in &upcoming {
                         self.queue_image_task(element, ImageTaskAction::Decode { promise });
                     }
-                    self.set_needs_reattach(element);
+                    self.image_changed(element);
                     self.set_delaying(loader, element, true);
                     self.queue_image_task(
                         element,
@@ -1595,7 +1651,7 @@ impl<'gc> Cx<'_, 'gc> {
                     if let Some(observer) = self.lazy_load_observer(document) {
                         self.observe_intersection(observer, element);
                     }
-                    self.set_needs_reattach(element);
+                    self.image_changed(element);
                     return;
                 }
                 self.fetch_request(element, loader, key);
@@ -1669,7 +1725,7 @@ impl<'gc> Cx<'_, 'gc> {
             None => {
                 self.set_delaying(loader, element, true);
                 self.wait_for_image(element, fetch_key, prepared.upgrade_if_insecure);
-                self.set_needs_reattach(element);
+                self.image_changed(element);
             }
         }
     }
@@ -2071,7 +2127,7 @@ impl<'gc> Cx<'_, 'gc> {
             return;
         };
         self.reject_decodes(element, &rejected);
-        self.set_needs_reattach(element);
+        self.image_changed(element);
         let generation = loader.generation.get();
         self.queue_image_task(element, ImageTaskAction::Event { load, generation });
     }

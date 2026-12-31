@@ -58,6 +58,7 @@ impl Control {
             "-webkit-search-cancel-button" => EffectiveAppearance::SearchFieldCancelButton,
             "-webkit-inner-spin-button" => EffectiveAppearance::InnerSpinButton,
             "-webkit-slider-thumb" => EffectiveAppearance::SliderThumbHorizontal,
+            "-internal-broken-image" => EffectiveAppearance::BrokenImage,
             MENU_LIST_INNER => {
                 return Some(Self {
                     part: EffectiveAppearance::None,

@@ -1349,6 +1349,41 @@ video::-internal-media-controls-loading-panel-spinner {
   padding: 0 32px 20px;
 }
 
+/* What an image shows without its image: an icon that says so, but where it
+   stands for nothing or has no room for one, and the text it stands for; in a
+   frame where it has a size of its own. The frame is as big as the image's
+   box, which says how big that is. It is a `<div>`, whose text would be a
+   paragraph of its own */
+img::-internal-alt-text {
+  display: inline;
+  unicode-bidi: normal;
+}
+
+img::-internal-alt-text:-internal-image-is-sized {
+  box-sizing: border-box;
+  display: flow-root;
+  height: 100%;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+img::-internal-alt-text:-internal-image-is-sized:-internal-image-is-broken {
+  border: 1px solid silver;
+  padding: 1px;
+}
+
+img::-internal-broken-image {
+  appearance: auto;
+  display: none;
+  float: inline-start;
+  height: 16px;
+  width: 16px;
+}
+
+img::-internal-broken-image:-internal-image-is-broken {
+  display: flow-root;
+}
+
 /* Replaced elements clip their content (Chrome's: with
    `overflow-clip-margin: content-box`, which machopo has no property for and
    gives a replaced element's clip always) */

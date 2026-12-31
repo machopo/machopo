@@ -650,3 +650,41 @@ fn a_ranges_thumb_keeps_to_its_tracks_content_box_and_its_margins() {
         format!("fill #0075ff rrect {}x8 r4", 15.0 + 0.25 * (109.0 - 30.0))
     );
 }
+
+/// The icon of an `<img>` without its image: a page and a picture on it, torn
+/// across, which is all in its 16px and never where the tear is.
+#[test]
+fn a_broken_images_icon() {
+    let p = paint(
+        "<img id=i src='' alt=A style='position: absolute; left: 7px; top: 5px'>\
+         <img id=none src='' alt=''>",
+        Pointer::default(),
+    );
+    assert_eq!(
+        described(&p, "i::-internal-broken-image"),
+        [
+            "fill #8e8e93 path",
+            "fill #ffffff path",
+            "fill #cbdcf7 path",
+            "fill #5ca846 path",
+            "fill #ffffff path",
+            "fill #8e8e93 path",
+            "fill #5ca846 path",
+        ]
+    );
+    let bounds: Vec<RectF> = ops(&p, "i::-internal-broken-image")
+        .into_iter()
+        .map(|op| match op {
+            PaintOp::DrawPath { path, .. } => path.bounds().expect("a shape"),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    // The page is all of it but its lower right, which the tear parts from
+    // the rest; nothing goes over it.
+    assert_eq!(bounds[0], RectF::new(7.0, 5.0, 16.0, 16.0));
+    assert_eq!(bounds[5], RectF::new(17.5, 16.0, 5.5, 5.0));
+    for part in &bounds[1..5] {
+        assert_eq!(bounds[0].intersect(part), *part);
+    }
+    assert_eq!(bounds[5].intersect(&bounds[6]), bounds[6]);
+}

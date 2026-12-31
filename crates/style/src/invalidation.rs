@@ -49,8 +49,8 @@ pub(crate) fn pseudo_class_state(class: &PseudoClass) -> u32 {
         // `InternalDetailsSummary` has no bit: a summary that becomes its
         // details' or stops being it moves to another slot, and is styled
         // again for that (`dom`'s slot assignment). Nor has
-        // `InternalHostHasNativeLook`: a UA shadow tree's parts are styled
-        // again whenever their host is.
+        // `InternalHostHasNativeLook` and the others of a host: a UA shadow
+        // tree's parts are styled again whenever their host is.
         //
         // DevTools forcing them (the DOM's changes are of attributes).
         PseudoClass::Required | PseudoClass::Optional => AttributeChanges::REQUIRED,

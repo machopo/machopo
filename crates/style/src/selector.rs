@@ -9,7 +9,7 @@
 //! of those match nothing.
 
 use css::selector::{CssIdent, CssString, Impl, LangRange, PseudoClass, PseudoElement};
-use dom::{Cx, NameId, NodeKind, NodeRef, QualifiedName, names};
+use dom::{Cx, HostLook, NameId, NodeKind, NodeRef, QualifiedName, names};
 use selectors::attr::{
     AttrSelectorOperation, AttrSelectorOperator, CaseSensitivity, NamespaceConstraint,
 };
@@ -281,7 +281,15 @@ impl Element for StyleElement<'_, '_> {
                 self.is_html(names::local::SELECT) && !self.cx.select_uses_menu_list(self.node)
             }
             PseudoClass::InternalDetailsSummary => self.cx.details_of_summary(self.node).is_some(),
-            PseudoClass::InternalHostHasNativeLook => self.cx.host_has_native_look(self.node),
+            PseudoClass::InternalHostHasNativeLook => {
+                self.cx.is_in_host_with(self.node, HostLook::NATIVE)
+            }
+            PseudoClass::InternalImageIsSized => {
+                self.cx.is_in_host_with(self.node, HostLook::SIZED_IMAGE)
+            }
+            PseudoClass::InternalImageIsBroken => {
+                self.cx.is_in_host_with(self.node, HostLook::BROKEN_IMAGE)
+            }
             PseudoClass::Open
                 if self.is_html(names::local::DETAILS) || self.is_html(names::local::DIALOG) =>
             {
@@ -779,7 +787,15 @@ impl MatchElement for DomMatchElement<'_, '_> {
             SimplePseudoClass::InternalDetailsSummary => {
                 self.cx.details_of_summary(self.node).is_some()
             }
-            SimplePseudoClass::InternalHostHasNativeLook => self.cx.host_has_native_look(self.node),
+            SimplePseudoClass::InternalHostHasNativeLook => {
+                self.cx.is_in_host_with(self.node, HostLook::NATIVE)
+            }
+            SimplePseudoClass::InternalImageIsSized => {
+                self.cx.is_in_host_with(self.node, HostLook::SIZED_IMAGE)
+            }
+            SimplePseudoClass::InternalImageIsBroken => {
+                self.cx.is_in_host_with(self.node, HostLook::BROKEN_IMAGE)
+            }
         }
     }
 

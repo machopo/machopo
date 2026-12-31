@@ -1,8 +1,18 @@
 <!DOCTYPE html>
-<title>M5: a broken image takes the size its attributes give and draws nothing; without them it is 0x0</title>
+<title>M5: a broken image takes the size its attributes give, and draws nothing if that is small; else it is in a gray frame with an icon. Without them it is as high as the icon</title>
 <link rel="match" href="m5-broken-ref.html">
-<style>html, body { margin: 0 } img { display: block }</style>
+<style>
+  html, body { margin: 0 }
+  img { display: block }
+  .cover { position: absolute; left: 0; width: 20px; background-color: blue }
+</style>
 <img src="resources/missing.png">
-<img src="resources/missing.png" width="30" height="20">
-<img src="resources/not-an-image.txt" width="30" height="20">
+<img src="resources/missing.png" width="30" height="17">
+<img src="resources/not-an-image.txt" width="17" height="30">
+<img src="resources/not-an-image.txt" width="60" height="40">
 <div style="width: 30px; height: 20px; background-color: green"></div>
+<img src="resources/missing.png" alt="" width="60" height="40">
+<!-- Over the icons. -->
+<div class="cover" style="top: 0; height: 16px"></div>
+<div class="cover" style="top: 65px; height: 20px"></div>
+<div class="cover" style="top: 125px; height: 20px"></div>

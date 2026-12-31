@@ -96,7 +96,7 @@ legend 的 margin box 比邊框高時，內容從 margin box 之後開始；比�
 
 | | A. shadow tree | B. 生成的內容 | C. 圖片的盒子自己畫 |
 | --- | --- | --- | --- |
-| 字會換行，和旁邊的文字接在一起 | 會 | 會 | 不會，放不下就不畫 |
+| 字會換行 | 會，在自己的一塊裡 | 會，和旁邊的文字接在一起 | 不會，放不下就不畫 |
 | 圖示 | 有字時也有 | 有字時沒有（Firefox） | 有 |
 | 指定大小的灰框 | 同一棵樹換樣式 | 另外一條路：回到圖片的盒子 | 本來就是 |
 | 要做的 | `ua_shadow.rs` 多一種樹，`<img>` 失敗時不再是 replaced | `::before` 的路多一種來源，還要另外畫灰框 | paint 自己排字：字型、方向、對齊各寫一次 |
@@ -105,6 +105,15 @@ legend 的 margin box 比邊框高時，內容從 margin box 之後開始；比�
 A 的樹（`html_image_fallback_helper.cc`）：一個 `<span>` 包住 16×16 的圖示（靠左浮動）和裝字的 `<span>`。`README.md` 那張表的每一列都是改這三個元素的樣式，規則在 `TreatImageAsReplaced`、`ImageRepresentsNothing`、`ImageSmallerThanAltImage`。灰框是 1px 的 `silver` 加 1px 的 padding。
 
 載入中的圖片 Blink 也不建這棵樹，所以載入中不變。
+
+machopo 的樹少一層：一個 `<div>` 裡面是圖示和字，因為裝字的那一層沒有自己的樣式。那幾條規則 Blink 用程式改樣式，machopo 寫在 UA stylesheet 裡，用兩個只有它能用的 pseudo-class（`:-internal-image-is-sized`、`:-internal-image-is-broken`）問 host 的情形，和 `<progress>` 的原生樣子同一套。
+
+和 Chrome 160、Firefox 162 比過約 140 種情形（2026-12-31），刻意不照 Chrome 的：
+
+- **改了屬性之後**：Chrome 有幾種改法會留著舊的樣子（清空 `alt` 還是 16×16；有寬高、後來才加 `alt` 的還是灰框），machopo 一律和直接這樣寫的一樣。
+- **灰框的大小**：寬或高是百分比、照比例算的時候，Chrome 的灰框比盒子小；machopo 的和盒子一樣大。
+- **很扁的圖**：`width=1000 height=60` 縮成 200px 寬，圖片會是 12px 高。Chrome 撐到 20px 放圖示，machopo 維持 12px、裁掉圖示，和 Firefox、規範一樣（規範說這時候它還是 replaced）。試過照 Chrome 設最小的高度：它會順著比例把寬度也撐到 333px。
+- **從來沒有 `src`、有指定大小的**：Chrome 畫一圈很淡的外框，machopo 不畫。
 
 ## 做之前的 WPT
 

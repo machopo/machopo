@@ -1204,3 +1204,52 @@ window.addEventListener("load", () => {
     }
     drop(view);
 }
+
+/// An `<img>` whose image fails shows an icon and its `alt` in its place: a
+/// box of its own in the line, that script finds as the element, not as what
+/// is in it, and whose link is hit. Its image coming takes them away.
+#[test]
+fn an_image_that_fails_shows_its_alt() {
+    let good =
+        "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='30' height='10'/>";
+    let url = page(
+        "failed.html",
+        &format!(
+            r##"<!DOCTYPE html><style>body {{ margin: 0; font: 20px/1 Ahem }}</style>
+<div id=box>XX<a id=a href="#x"><img id=i src="no-such.png" alt="AB"></a>X</div>
+<img id=sized src="no-such.png" width=100 height=50><img id=none>
+<script>
+const size = (e) => {{ const r = e.getBoundingClientRect(); return `${{r.width}}x${{r.height}}`; }};
+const next = (e, name) => new Promise((f) => e.addEventListener(name, f, {{ once: true }}));
+const out = [];
+addEventListener("load", async () => {{
+  const r = i.getBoundingClientRect();
+  out.push(`${{size(i)}} at ${{r.x}},${{r.y}}`, `${{i.width}}x${{i.height}}`, size(sized), size(none));
+  out.push(document.elementsFromPoint(r.x + 30, r.y + 10).map((e) => e.id || e.localName).join());
+  out.push(document.elementFromPoint(r.x + 5, r.y + 5).id);
+  out.push(box.innerText, i.childNodes.length, i.shadowRoot);
+  getSelection().selectAllChildren(box);
+  out.push(getSelection().toString());
+  let clicked = 0;
+  a.onclick = (e) => {{ clicked = e.target.id; }};
+  i.click();
+  out.push(clicked, location.hash);
+  i.alt = "ABC";
+  out.push(size(i));
+  i.src = "{good}";
+  await next(i, "load");
+  out.push(size(i));
+  i.src = "no-such-either.png";
+  await next(i, "error");
+  out.push(size(i));
+  testRunner.reportHarnessResults(out.join(" | "));
+}});
+</script>"##
+        ),
+    );
+    assert_eq!(
+        report(&url),
+        "56x20 at 40,0 | 56x20 | 100x50 | 0x0 | i,a,box,body,html | i | XXX | 0 |  | XXX | i | #x \
+         | 76x20 | 30x10 | 76x20"
+    );
+}

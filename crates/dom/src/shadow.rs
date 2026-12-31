@@ -38,7 +38,7 @@ pub(crate) const SHADOW_HOST: u8 = 1 << 2;
 #[derive(GcObject)]
 pub struct ShadowRootData {
     host: Member<Node>,
-    settings: Cell<u8>,
+    settings: Cell<u16>,
     pub(crate) rare: Member<NodeRareData>,
     /// Its slots in tree order (`slot`), and which of it and the
     /// assignment are out of date (`slot::SLOTS_STALE`,
@@ -58,17 +58,42 @@ pub struct ShadowRootData {
 }
 
 /// `ShadowRootData::settings`: the mode in the low bits.
-const MODE_MASK: u8 = 0b11;
-const DELEGATES_FOCUS: u8 = 1 << 2;
-const MANUAL_SLOTS: u8 = 1 << 3;
-const CLONABLE: u8 = 1 << 4;
-const SERIALIZABLE: u8 = 1 << 5;
+const MODE_MASK: u16 = 0b11;
+const DELEGATES_FOCUS: u16 = 1 << 2;
+const MANUAL_SLOTS: u16 = 1 << 3;
+const CLONABLE: u16 = 1 << 4;
+const SERIALIZABLE: u16 = 1 << 5;
 /// DOM's "declarative": the parser attached it (`<template
 /// shadowrootmode>`), and no `attachShadow` has taken it over since.
-const DECLARATIVE: u8 = 1 << 6;
-/// Its host has a native look (`ComputedStyle::effective_appearance`), as
-/// style last found it on its way into the tree.
-const HOST_HAS_NATIVE_LOOK: u8 = 1 << 7;
+const DECLARATIVE: u16 = 1 << 6;
+/// Its host's [`HostLook`].
+const HOST_LOOK: u16 = 0b111 << 7;
+
+/// How the host of a UA shadow tree looks, as style last found it on its way
+/// into the tree: what the UA's rules for the tree's parts ask (Blink's
+/// `StyleUAShadowHostData`, which the host's computed style has).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HostLook(u16);
+
+impl HostLook {
+    /// It has a native look (`ComputedStyle::effective_appearance`).
+    pub const NATIVE: Self = Self(1 << 7);
+    /// It is an `<img>` without its image, laid out as if it had one: in the
+    /// size its style gives it.
+    pub const SIZED_IMAGE: Self = Self(1 << 8);
+    /// It is an `<img>` without its image that says so by an icon.
+    pub const BROKEN_IMAGE: Self = Self(1 << 9);
+
+    /// This and, if `on`, `other`.
+    #[must_use]
+    pub fn with(self, other: Self, on: bool) -> Self {
+        Self(self.0 | if on { other.0 } else { 0 })
+    }
+
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
 
 /// The HTML elements DOM's "attach a shadow root" takes besides a valid
 /// custom element name's.
@@ -132,7 +157,7 @@ pub struct ShadowRootInit {
 }
 
 impl ShadowRootInit {
-    fn bits(self) -> u8 {
+    fn bits(self) -> u16 {
         let mode = match self.mode {
             ShadowRootMode::Open => 0,
             ShadowRootMode::Closed => 1,
@@ -152,7 +177,7 @@ impl ShadowRootInit {
         .fold(mode, |bits, (_, bit)| bits | bit)
     }
 
-    fn from_bits(bits: u8) -> Self {
+    fn from_bits(bits: u16) -> Self {
         Self {
             mode: match bits & MODE_MASK {
                 0 => ShadowRootMode::Open,
@@ -294,25 +319,26 @@ impl<'gc> Cx<'_, 'gc> {
         ))
     }
 
-    /// Notes whether the host of `root` has a native look: style's, before it
-    /// matches what is in the tree (Blink's `StyleUAShadowHostData`, which
-    /// the host's computed style has).
-    pub fn set_host_has_native_look(&self, root: NodeRef<'gc>, has: bool) {
+    /// Notes how the host of `root` looks: style's, before it matches what is
+    /// in the tree.
+    pub fn set_host_look(&self, root: NodeRef<'gc>, look: HostLook) {
         if let Some(data) = self.shadow_data(root) {
-            let settings = data.settings.get() & !HOST_HAS_NATIVE_LOOK;
-            data.settings.set(if has {
-                settings | HOST_HAS_NATIVE_LOOK
-            } else {
-                settings
-            });
+            data.settings
+                .set((data.settings.get() & !HOST_LOOK) | look.0);
         }
     }
 
-    /// Whether `node` is in a shadow tree whose host has a native look.
-    pub fn host_has_native_look(&self, node: NodeRef<'gc>) -> bool {
+    /// How the host of shadow root `root` looks.
+    pub fn host_look(&self, root: NodeRef<'gc>) -> HostLook {
+        self.shadow_data(root).map_or(HostLook::default(), |data| {
+            HostLook(data.settings.get() & HOST_LOOK)
+        })
+    }
+
+    /// Whether `node` is in a shadow tree whose host has `look`.
+    pub fn is_in_host_with(&self, node: NodeRef<'gc>, look: HostLook) -> bool {
         self.containing_shadow_root(node)
-            .and_then(|root| self.shadow_data(root))
-            .is_some_and(|data| data.settings.get() & HOST_HAS_NATIVE_LOOK != 0)
+            .is_some_and(|root| self.host_look(root).contains(look))
     }
 
     /// The shadow root `node` is in, if it is in a shadow tree (a shadow

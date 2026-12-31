@@ -2567,6 +2567,8 @@ pub enum EffectiveAppearance {
     InnerSpinButton,
     /// A range's thumb (its UA shadow tree's).
     SliderThumbHorizontal,
+    /// The icon of an `<img>` without its image (its UA shadow tree's).
+    BrokenImage,
 }
 
 /// `text-transform` (`full-width` and `full-size-kana` aren't supported).
@@ -2745,6 +2747,25 @@ impl BackgroundImage {
         }
         best.filter(|option| option.resolution > 0.0)
             .map(|option| (&option.image, option.resolution))
+    }
+
+    /// Whether it was asked for and won't be there: of an `image-set()`, what
+    /// was asked for of it.
+    pub fn failed(&self) -> bool {
+        match self {
+            Self::Url(url) => url.failed(),
+            Self::Set(options) => {
+                let mut asked = options
+                    .iter()
+                    .filter_map(|option| match &option.image {
+                        Self::Url(url) => url.image(),
+                        _ => None,
+                    })
+                    .peekable();
+                asked.peek().is_some() && asked.all(|image| image.failed())
+            }
+            _ => false,
+        }
     }
 
     /// The URL loaded to show it at `device_scale_factor`, if it is one.
@@ -5931,6 +5952,44 @@ mod tests {
         assert_eq!(calc(10.0, 50.0).resolve(100.0), 60.0);
         assert_eq!(LineHeight::number_px(f32::MAX, MAX_FONT_SIZE), max);
         assert_eq!(LineHeight::number_px(1.5, 20.0), 30.0);
+    }
+
+    /// An image failed once it was asked for and won't be there, an
+    /// `image-set()` once what was asked for of it did.
+    #[test]
+    fn an_image_that_failed() {
+        #[derive(Clone, Copy)]
+        enum Image {
+            NotAsked,
+            Loading,
+            Failed,
+        }
+        use Image::*;
+        let url = |image| {
+            let url = ImageUrl::from("a.png");
+            let asked = Arc::new(StyleImage::default());
+            if let Failed = image {
+                asked.settle(None);
+            }
+            if !matches!(image, NotAsked) {
+                url.set_image(&asked);
+            }
+            BackgroundImage::Url(url)
+        };
+        let set = |images: &[Image]| {
+            let option = |&image: &Image| ImageSetOption {
+                image: url(image),
+                resolution: 1.0,
+                mime_type: None,
+            };
+            BackgroundImage::Set(images.iter().map(option).collect())
+        };
+        assert!(!BackgroundImage::None.failed());
+        assert!(!url(NotAsked).failed() && !url(Loading).failed());
+        assert!(url(Failed).failed());
+        assert!(!set(&[]).failed() && !set(&[NotAsked]).failed());
+        assert!(!set(&[Failed, Loading]).failed() && !set(&[Loading, NotAsked]).failed());
+        assert!(set(&[Failed]).failed() && set(&[NotAsked, Failed]).failed());
     }
 
     /// The image an `image-set()` shows at 1x, 2x and 3x, as Chrome 152

@@ -578,3 +578,114 @@ fn a_details_content_is_the_authors_to_style() {
     assert_eq!(style.opacity, 0.5);
     assert_eq!(style.display, Display::Grid);
 }
+
+/// What the parts of `#i`, an `<img>` that shows its text instead of its
+/// image, are styled as: whether in a frame, whether that is seen, and whether
+/// with an icon.
+fn broken_look(page: &mut Page) -> (bool, bool, bool) {
+    let frame = gauge_part(page, "i", 1).expect("what it shows");
+    let icon = gauge_part(page, "i", 2).expect("its icon");
+    let framed = frame.display == Display::FlowRoot;
+    assert!(framed || frame.display == Display::Inline);
+    let border = frame.border.width.top > 0.0;
+    (framed, border, icon.display != Display::None)
+}
+
+const TEXT: (bool, bool, bool) = (false, false, true);
+const NOTHING: (bool, bool, bool) = (false, false, false);
+const FRAME: (bool, bool, bool) = (true, true, true);
+const SMALL: (bool, bool, bool) = (true, false, false);
+
+fn set(page: &mut Page, name: &str, value: Option<&str>) {
+    page.with("i", |cx, img| match value {
+        Some(value) => cx.set_attribute(img, name, value),
+        None => drop(cx.remove_attribute(img, name)),
+    });
+}
+
+/// The look of an `<img>` without its image follows its attributes: nothing
+/// where it stands for nothing, else an icon and its text.
+#[test]
+fn a_broken_images_look_without_a_size() {
+    let mut page = Page::new("<!doctype html><img id=i src=''>");
+    assert_eq!(broken_look(&mut page), NOTHING);
+    set(&mut page, "src", Some("a.png"));
+    // It isn't fetched here, so is still one without.
+    page.with("i", |cx, _| {
+        for element in cx.take_image_updates() {
+            cx.run_image_update(element, None);
+        }
+    });
+    assert_eq!(broken_look(&mut page), TEXT);
+    for (name, value, expected) in [
+        ("alt", Some(""), NOTHING),
+        ("title", Some("T"), NOTHING),
+        ("alt", None, TEXT),
+        ("title", Some(""), NOTHING),
+        ("title", None, TEXT),
+        ("alt", Some("A"), TEXT),
+    ] {
+        set(&mut page, name, value);
+        assert_eq!(broken_look(&mut page), expected, "{name}={value:?}");
+    }
+}
+
+/// With both sizes, or one that the other follows, it is in a frame that big,
+/// if it has no `alt`; too small a one is just that big. In quirks mode one of
+/// them is enough, and its `alt` is no matter.
+fn broken_looks_with_a_size(quirks: bool) {
+    let doctype = if quirks { "" } else { "<!doctype html>" };
+    let mut page = Page::new(&format!(
+        "{doctype}<style>.size {{ width: 40px; height: 30px }} .flat {{ width: 40px; height: 17.5px }}\
+         .narrow {{ width: 17px; height: 40px }} .room {{ width: 18px; height: 18px }}\
+         .wide {{ width: 40px }} .high {{ height: 40px }}\
+         .ratio {{ width: 40px; aspect-ratio: 2 }}\
+         .high-ratio {{ height: 40px; aspect-ratio: auto 2 }}\
+         .share {{ width: 5%; height: 2em }} .only-ratio {{ aspect-ratio: 2 }}\
+         </style><img id=i src=''>"
+    ));
+    for (class, sized, sized_in_quirks) in [
+        ("size", Some(FRAME), Some(FRAME)),
+        ("flat", Some(SMALL), Some(SMALL)),
+        ("narrow", Some(SMALL), Some(SMALL)),
+        ("room", Some(FRAME), Some(FRAME)),
+        ("ratio", Some(FRAME), Some(FRAME)),
+        ("high-ratio", Some(FRAME), Some(FRAME)),
+        ("share", Some(FRAME), Some(FRAME)),
+        ("wide", None, Some(FRAME)),
+        ("high", None, Some(FRAME)),
+        ("only-ratio", None, None),
+    ] {
+        set(&mut page, "class", Some(class));
+        for (alt, title, unsized_look) in [
+            (None, None, NOTHING),
+            (Some(""), None, NOTHING),
+            (Some(""), Some("T"), NOTHING),
+            (None, Some("T"), TEXT),
+            (Some("A"), None, TEXT),
+        ] {
+            set(&mut page, "alt", alt);
+            set(&mut page, "title", title);
+            let expected = if quirks {
+                sized_in_quirks
+            } else {
+                sized.filter(|_| alt != Some("A"))
+            };
+            assert_eq!(
+                broken_look(&mut page),
+                expected.unwrap_or(unsized_look),
+                "{class} {alt:?} {title:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_broken_images_look_with_a_size() {
+    broken_looks_with_a_size(false);
+}
+
+#[test]
+fn a_broken_images_look_with_a_size_in_quirks_mode() {
+    broken_looks_with_a_size(true);
+}

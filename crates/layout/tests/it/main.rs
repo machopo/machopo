@@ -9,6 +9,7 @@
     reason = "tests"
 )]
 
+mod alt_text;
 mod block;
 mod calc;
 mod caret;

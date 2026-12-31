@@ -17,7 +17,9 @@
 //! with a summary of its own for one without, and a slot for its other
 //! children (`HTMLDetailsElement`). A `<progress>` and a `<meter>` have a bar
 //! with their value in it, as long as the part of it they are at
-//! (`HTMLProgressElement`, `HTMLMeterElement`). The light children of a menu
+//! (`HTMLProgressElement`, `HTMLMeterElement`). An `<img>` without its image
+//! has an icon that says so and the text it stands for
+//! (`HTMLImageFallbackHelper`). The light children of a menu
 //! list (its options, which its popup would show) aren't rendered: nothing
 //! slots them, nor a gauge's (what a browser without them shows), nor a
 //! media element's, whose tree is its controls (`media_controls`). Each
@@ -36,15 +38,17 @@
 //! clear button's visibility, a range's thumb's ratio, a gauge's value's
 //! length and a meter's region, a button's label,
 //! a menu list's text and labels (an option's selectedness, label or text,
-//! the list of options), an option's and an optgroup's label, as each
-//! changes. A new `type` that needs another tree takes the
-//! children away and makes them anew (none for a type that needs none);
+//! the list of options), an option's and an optgroup's label, an `<img>`'s
+//! text, as each changes. A new `type` that needs another tree takes the
+//! children away and makes them anew (none for a type that needs none, or an
+//! `<img>` whose image comes);
 //! the root itself stays, as an element has one shadow root for good.
 
 use crate::form::{INPUT, TEXTAREA};
 use crate::gauge::{GaugeRegion, value_style};
 use crate::{
-    Cx, InputKind, NodeKind, NodeRef, ShadowRootInit, ShadowRootMode, SlotAssignmentMode, names,
+    Cx, DomString, InputKind, NodeKind, NodeRef, QualifiedName, ShadowRootInit, ShadowRootMode,
+    SlotAssignmentMode, names,
 };
 
 /// The shadow pseudo ids (the UA stylesheet styles them).
@@ -96,7 +100,12 @@ const METER_BAR: &str = "-webkit-meter-bar";
 const METER_OPTIMUM: &str = "-webkit-meter-optimum-value";
 const METER_SUBOPTIMUM: &str = "-webkit-meter-suboptimum-value";
 const METER_EVEN_LESS_GOOD: &str = "-webkit-meter-even-less-good-value";
-/// What it says (Chrome's in `en-US`, as `sync_label`'s).
+/// What an `<img>` without its image shows: its icon and its text, in one
+/// element (Blink's `alttext-image` in its `alttext-container`).
+const ALT_TEXT: &str = "-internal-alt-text";
+const BROKEN_IMAGE: &str = "-internal-broken-image";
+/// What a `<details>`' own summary says (Chrome's in `en-US`, as
+/// `sync_label`'s).
 const DETAILS_DEFAULT_LABEL: &str = "Details";
 
 /// The tree a control has.
@@ -127,6 +136,8 @@ enum Tree {
     Progress,
     /// A `<meter>`'s, alike.
     Meter,
+    /// An `<img>`'s without its image: an icon and its text.
+    AltText,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -159,6 +170,9 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if self.is_meter(element) {
             return Some(Tree::Meter);
+        }
+        if self.img_lacks_image(element) {
+            return Some(Tree::AltText);
         }
         Some(match self.input_kind(element)? {
             InputKind::Text
@@ -197,6 +211,9 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if self.is_part(first, OPTION_LABEL) {
             return Some(Tree::Option);
+        }
+        if self.is_part(first, ALT_TEXT) {
+            return Some(Tree::AltText);
         }
         if self.is_slot(first) {
             let details = self
@@ -310,27 +327,39 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// A node connected now, from the first control on (`inserted_connected`):
-    /// an input, a textarea, a select, an optgroup, an option, an `<audio>`,
-    /// a `<details>`, a `<progress>` or a `<meter>` scheduled.
+    /// an input, a textarea, a select, an optgroup, an option, an `<audio>` or
+    /// `<video>`, a `<details>`, a `<progress>`, a `<meter>` or an `<img>` scheduled.
     /// Out of line: the insertion's walk stays small.
     #[inline(never)]
     pub(crate) fn schedule_control_tree(&self, node: NodeRef<'gc>) {
-        if self.form_kind(node) & (INPUT | TEXTAREA) != 0
-            || self.is_select(node)
-            || self.is_option(node)
-            || self.is_optgroup(node)
-            || self.is_media(node)
-            || self.is_details(node)
-            || self.is_progress(node)
-            || self.is_meter(node)
+        use names::local;
+        let Some(name) = self.qualified_name(node) else {
+            return;
+        };
+        if [
+            local::INPUT,
+            local::TEXTAREA,
+            local::SELECT,
+            local::OPTION,
+            local::OPTGROUP,
+            local::AUDIO,
+            local::VIDEO,
+            local::DETAILS,
+            local::PROGRESS,
+            local::METER,
+            local::IMG,
+        ]
+        .into_iter()
+        .any(|with_a_tree| name == QualifiedName::html(with_a_tree))
         {
             self.schedule_shadow_tree(node);
         }
     }
 
-    /// `element` (a control, a `<details>`) connected: its UA shadow tree built before
-    /// its document is styled again, if it needs one and its document has
-    /// a window (`create_scheduled_shadow_trees`).
+    /// `element` (a control, a `<details>`) connected, or an `<img>` that
+    /// lost its image: its UA shadow tree built before its document is styled
+    /// again, if it needs one and its document has a window
+    /// (`create_scheduled_shadow_trees`).
     pub(crate) fn schedule_shadow_tree(&self, element: NodeRef<'gc>) {
         let done = match self.tree_of(element) {
             // Another document's observer may have it.
@@ -407,9 +436,9 @@ impl<'gc> Cx<'_, 'gc> {
         self.sync_shadow_tree(element);
     }
 
-    /// `element`'s type changed: a tree it has that the new type doesn't
-    /// need taken away, and made anew if it needs another; one it needs and
-    /// hasn't, scheduled if it is connected.
+    /// `element`'s type changed, or whether it, an `<img>`, has its image: a
+    /// tree it has that it doesn't need now taken away, and made anew if it
+    /// needs another; one it needs and hasn't, scheduled if it is connected.
     pub(crate) fn shadow_tree_type_changed(&self, element: NodeRef<'gc>) {
         let Some(root) = self.user_agent_shadow_root(element) else {
             if self.is_connected(element) {
@@ -497,6 +526,15 @@ impl<'gc> Cx<'_, 'gc> {
                 append(bar, value);
                 append(inner, bar);
                 append(root, inner);
+            }
+            Tree::AltText => {
+                labeled(ALT_TEXT);
+                let shown = self.first_child(root).expect("just made");
+                self.insert(
+                    shown,
+                    self.part(document, BROKEN_IMAGE),
+                    self.first_child(shown),
+                );
             }
             Tree::Slider => {
                 let container = self.part(document, SLIDER_CONTAINER);
@@ -603,8 +641,38 @@ impl<'gc> Cx<'_, 'gc> {
             Some(Tree::Option) => self.sync_option_label(element, root),
             Some(Tree::Media) => self.sync_media_controls(element),
             Some(tree @ (Tree::Progress | Tree::Meter)) => self.sync_gauge(element, root, tree),
+            Some(Tree::AltText) => self.sync_alt_text(element, root),
             Some(Tree::ListBox | Tree::Details) | None => {}
         }
+    }
+
+    /// Whether `element` is an `<img>` that shows the text it stands for (and
+    /// an icon) in place of its image: it has the tree that does.
+    pub fn shows_alt_text(&self, element: NodeRef<'gc>) -> bool {
+        self.is_img(element)
+            && self
+                .user_agent_shadow_root(element)
+                .is_some_and(|root| self.first_child(root).is_some())
+    }
+
+    /// The `alt` or the `title` of `element`, an `<img>`, changed: what it
+    /// shows without its image, and whether that is anything, follow. How it
+    /// is laid out does too, which style finds.
+    pub(crate) fn alt_text_changed(&self, element: NodeRef<'gc>) {
+        self.shadow_tree_type_changed(element);
+        if self.shows_alt_text(element) && self.is_connected(element) {
+            self.set_needs_style_recalc(element);
+            self.set_needs_reattach(element);
+        }
+    }
+
+    /// The text of an `<img>` without its image, after its icon.
+    fn sync_alt_text(&self, element: NodeRef<'gc>, root: NodeRef<'gc>) {
+        let shown = self.first_child(root).expect("what it shows");
+        let text = self.last_child(shown).expect("its text");
+        let value = self.image_alt_text(element);
+        let value = value.as_ref().map(DomString::to_str);
+        self.set_data_if_changed(text, value.as_deref().unwrap_or(""));
     }
 
     /// `node`'s data made `data` if it isn't.

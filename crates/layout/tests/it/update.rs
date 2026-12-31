@@ -2955,18 +2955,21 @@ fn counters_reach_through_what_has_no_box() {
 /// A replaced element's marker and what is in it take no part in the
 /// counters, as it shows neither: a list item `<img>` whose `::marker`
 /// has `content`, outside or inside, has no marker, though it counts as an
-/// item; a counter in a `<canvas>`'s fallback isn't counted.
+/// item; a counter in a `<canvas>`'s fallback isn't counted. An `<img>` that
+/// shows its `alt` is no replaced element.
 #[test]
 fn a_replaced_element_has_no_marker_nor_counters_in_it() {
     let page = Page::new(
         "<style>body { counter-reset: h } img { display: list-item } img::marker { content: '[m]' } \
          h2::before { counter-increment: h; content: counter(h) }</style>\
-         <ol><img id=a alt=a><img id=b alt=b style='list-style-position: inside'><li id=c>c</li></ol>\
+         <ol><img id=a><img id=b style='list-style-position: inside'><li id=c>c</li>\
+         <img id=e alt=e></ol>\
          <canvas><h2 id=fallback>x</h2></canvas><h2 id=d>d</h2>",
     );
     assert_eq!(marker(&page, "a"), "");
     assert_eq!(marker(&page, "b"), "");
     assert_eq!(marker(&page, "c"), "3. ");
+    assert_eq!(marker(&page, "e"), "[m]");
     assert_eq!(before(&page, "fallback"), "");
     assert_eq!(before(&page, "d"), "1");
 }

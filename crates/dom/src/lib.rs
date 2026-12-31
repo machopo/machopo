@@ -332,7 +332,7 @@ pub use script::{
 pub use select::{ListBox, ListBoxState, Output, PopupRequest};
 pub use selection::Selection;
 pub use shadow::{
-    ShadowHostError, ShadowRootData, ShadowRootInit, ShadowRootMode, SlotAssignmentMode,
+    HostLook, ShadowHostError, ShadowRootData, ShadowRootInit, ShadowRootMode, SlotAssignmentMode,
     retargets_for_testing,
 };
 pub use sink::{ContextTeardown, DomRuntimeConfig, DomSink, RecordingDomSink};
@@ -2262,7 +2262,10 @@ impl<'gc> Cx<'_, 'gc> {
         // They have a UA shadow tree, as controls have.
         if matches!(
             local,
-            names::local::DETAILS | names::local::PROGRESS | names::local::METER
+            names::local::DETAILS
+                | names::local::PROGRESS
+                | names::local::METER
+                | names::local::IMG
         ) {
             self.see(form::CONTROLS_SEEN);
         }

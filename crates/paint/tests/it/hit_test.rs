@@ -54,6 +54,16 @@ fn lay_out_with_shadows(html: &str, shadows: &[(&str, &str)]) -> Page {
     }
 }
 
+/// `html` laid out, with the UA shadow trees its elements have.
+fn lay_out_with_ua_trees(html: &str) -> Page {
+    let mut page = page::Page::with(html, page::ensure_shadow_trees);
+    Page {
+        view: page.lay_out(VIEWPORT),
+        ids: page.ids(),
+        layers: None,
+    }
+}
+
 impl Page {
     /// These containers layers (by scroll node), and the others not,
     /// whatever paint would make them: a container that isn't one is
@@ -1852,4 +1862,19 @@ fn a_videos_controls_are_hit_where_the_video_is() {
     // Its timeline is clipped with it.
     assert_eq!(page.at(100.0, 188.0), Some("(no id)"));
     assert_eq!(page.at(100.0, 488.0), None);
+}
+
+/// The text an `<img>` shows without its image is hit as any text is, but in
+/// a frame only the image is: there is no text to select in it.
+#[test]
+fn a_broken_images_frame_is_hit_as_the_image() {
+    let page = lay_out_with_ua_trees(&format!(
+        "<!DOCTYPE html>{RESET}<div id=box style='font: 20px/1 Ahem'><img id=text src='' alt=XX>\
+         </div><img id=frame src='' title=XX style='display: block; width: 100px; height: 40px; \
+         font: 20px/1 Ahem'>"
+    ));
+    // The text's part has no id.
+    assert_eq!(page.at(30.0, 10.0), Some("(no id)"));
+    assert_eq!(page.at(30.0, 30.0), Some("frame"));
+    assert_eq!(page.at(5.0, 25.0), Some("frame"));
 }

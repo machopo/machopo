@@ -311,6 +311,9 @@ fn main() {
         ("crossorigin", 32),
         ("referrerpolicy", 32),
         ("loading", 32),
+        // What an `<img>` without its image shows.
+        ("alt", 32),
+        ("title", 32),
         // A media element's (and `src`, above); as an element's name, an
         // `<audio>` or `<video>`, whose making is looked at.
         ("audio", 32),
@@ -428,9 +431,10 @@ fn main() {
     // An HTML element of these names has more made with it: a template's
     // contents, a form's and a control's state (any form kind: one that is
     // labelable alone, a progress bar or a meter, for its UA shadow tree),
-    // the counts of iframes and bases, a `<details>`' UA shadow tree.
+    // the counts of iframes and bases, a `<details>`' and an `<img>`'s UA
+    // shadow trees.
     let mut made_with_more: Vec<bool> = form_kinds.iter().map(|kind| *kind != 0).collect();
-    for name in ["template", "iframe", "base", "bdi", "details"] {
+    for name in ["template", "iframe", "base", "bdi", "details", "img"] {
         made_with_more[numbers_of(&names, name)] = true;
     }
     writeln!(
