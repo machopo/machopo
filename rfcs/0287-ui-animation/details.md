@@ -4,23 +4,23 @@
 
 Chromium 的說法是 2026-12-30 從它的 `main`（`8a168e80`）讀的原始碼，沒有在真的 Chrome 上跑過。Safari 的數字是從錄影量的。
 
-## 現在的介面怎麼畫
+## 做之前的介面怎麼畫
 
-動畫要接的地方，2026-12-30 讀 `53f5667ba`：
+動畫接在哪裡，2026-12-30 讀 `53f5667ba`：
 
-| 部分 | 現在 | 動畫要的 |
+| 部分 | 做之前 | 改了什麼 |
 | --- | --- | --- |
-| `ViewTree::paint`（`crates/ui/src/tree.rs`） | 只重錄要求重畫的 view；沒變的照新的位置重用。layer 的位置變了就給新的 `Frame`，不重錄 | 位移和退場的 layer 在這裡加 |
-| `View::paints_to_layer`、`scroll_offset` | 氣泡、浮出的側邊欄和捲動的清單各是一個 layer，附 `invalidation` | 只移動、淡化的 frame 裡 `invalidation` 是空的 |
+| `ViewTree::paint`（`crates/ui/src/tree.rs`） | 只重錄要求重畫的 view；沒變的照新的位置重用。layer 的位置變了就給新的 `Frame`，不重錄 | 換位置的走法、進場和退場的 layer 在這裡加 |
+| `View::paints_to_layer`、`scroll_offset` | 氣泡、浮出的側邊欄和捲動的清單各是一個 layer，附 `invalidation` | 只移動、縮放、淡化的 frame 裡 `invalidation` 是空的；釘著的側邊欄也自己一個 layer |
 | `BrowserView::update`（`crates/shell/src/browser_view.rs`） | 先 `sync_ui`（整個 `UiState` 重建一次，比過有變才重新描述），再畫、再合成 | 動畫的一格跳過 `sync_ui` 和 `place_web_views` |
-| `PropertyTrees` | `update` 每次重建，只放 clip 節點 | 退場、進場的放 `EffectNode`（`RenderSurfaceReason::Opacity`，兩個以上的 layer 才真的用 render surface） |
-| `on_ui_begin_frame` | 處理合併的視窗大小；沒畫東西時回答 `DidNotProduceFrame`。Viz 等到回答才送下一格，所以 UI thread 慢的時候不會排隊 | 多推進動畫 |
-| `UiFrameSinkEvent::BeginFrame` | 不帶參數 | 帶 `BeginFrameArgs`（`frame_time`、`interval_ms`） |
-| `TabStripProps` | 標題和目前的索引 | 加 `TabId` |
-| 側邊欄的列 | 已經用 `TabId` 當 key | 不用改 |
+| `PropertyTrees` | `update` 每次重建，只放 clip 節點 | 進場、退場的放 `TransformNode` 和 `EffectNode`（`RenderSurfaceReason::Opacity`，兩個以上的 layer 才真的用 render surface） |
+| `on_ui_begin_frame` | 處理合併的視窗大小；沒畫東西時回答 `DidNotProduceFrame`。Viz 等到回答才送下一格，所以 UI thread 慢的時候不會排隊 | 也推進動畫 |
+| `UiFrameSinkEvent::BeginFrame` | 不帶參數 | 帶著 `BeginFrameArgs`（`frame_time`、`interval_ms`） |
+| `TabStripProps` | 標題和目前的索引 | 加上 `TabId` |
+| 側邊欄的列 | 已經用 `TabId` 當 key | 沒有改 |
 | 要離開的側邊欄 | `Display::None`，這次 `paint` 就不見 | 和拿掉的 view 走同一條退場的路 |
 
-layer 只移動時，raster 的比例是裝置的（`ideal_contents_scale`），所以 tile 沿用；縮放時比例跟著變，每格重新 raster。氣泡的縮放因此要先能固定 raster 的比例（`README.md` 的「自己有 layer 的東西進場和退場」）。
+layer 只移動時，raster 的比例是裝置的（`ideal_contents_scale`），所以 tile 沿用；縮放時比例跟著變，每格重新 raster，所以氣泡的縮放要能固定 raster 的比例（`README.md` 的「自己有 layer 的東西進場和退場」）。
 
 ## 彈簧
 
@@ -71,7 +71,7 @@ machopo 的捲動（`crates/compositor/src/scroll_curve.rs`）是另一種做法
 | 平台 | 一份 | 三份 | 一份，但要先做通用的動畫 |
 | 測試 | 自己給時間 | 只能看 | 自己給時間 |
 
-UI thread 上會擋住動畫的主要是它自己畫和合成的時間，所以驗收時量這個。
+UI thread 上會擋住動畫的主要是它自己畫和合成的時間，所以驗收時量這個（`progress.md` 的「數字」）。
 
 ## Chromium 的數字
 
