@@ -7,6 +7,7 @@
 //! several write it at once, each what it gets.
 
 use std::ops::Range;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 
@@ -202,6 +203,12 @@ impl Recorder {
         } else {
             writer.push(piece);
         }
+    }
+
+    /// Ready while another load waits for all of the body to be here; never
+    /// once it needn't.
+    pub(crate) fn poll_awaited(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.slot.poll_awaited(cx)
     }
 
     /// The body is over: what there is of it is stored.

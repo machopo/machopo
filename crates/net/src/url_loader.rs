@@ -4,6 +4,7 @@
 //! It answers with the response's head; the body comes after, as it is
 //! read.
 
+use std::convert::Infallible;
 use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
@@ -125,6 +126,15 @@ impl Body {
         match self.ahead.take() {
             Some(ahead) => Ok(Some(ahead)),
             None => self.read().await,
+        }
+    }
+
+    /// What to do while who reads it has no room for more, never over: what
+    /// other loads wait for goes on ([`HttpBody::read_on_for_others`]).
+    pub(crate) async fn read_on_for_others(&mut self) -> Infallible {
+        match &mut self.source {
+            Source::Http(body) => body.read_on_for_others().await,
+            Source::Over | Source::File(_) | Source::Blob(..) => std::future::pending().await,
         }
     }
 

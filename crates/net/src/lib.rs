@@ -1630,9 +1630,23 @@ async fn stream_body(
             Ok(None) => break None,
             Err(err) => break Some(err),
         };
+        let written = {
+            let mut write = std::pin::pin!(producer.write(piece));
+            let mut read_on = std::pin::pin!(body.read_on_for_others());
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(written) = write.as_mut().poll(cx) {
+                    return Poll::Ready(written);
+                }
+                match read_on.as_mut().poll(cx) {
+                    Poll::Ready(never) => match never {},
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        };
         // A reader that went stops the load (Chromium's `URLLoader` fails it
         // as the body's consumer closes).
-        if let Err(data_pipe::Closed) = producer.write(piece).await {
+        if let Err(data_pipe::Closed) = written {
             break Some(NetError::new(
                 NetErrorCode::Failed,
                 format!("{url}: the body's reader went"),

@@ -10,6 +10,7 @@
 
 use std::ops::Range;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -132,7 +133,7 @@ pub(crate) struct PartialBody {
     received: u64,
     source: Source,
     /// The loads after this one wait for it, if it is short.
-    _slot: Option<Slot>,
+    slot: Option<Slot>,
 }
 
 /// Where the next bytes come from.
@@ -176,7 +177,7 @@ impl PartialBody {
             } else {
                 Source::Stored(entry.body)
             },
-            _slot: slot,
+            slot,
         }
     }
 
@@ -204,6 +205,15 @@ impl PartialBody {
     /// How many bytes came over the network so far.
     pub(crate) fn received(&self) -> u64 {
         self.received
+    }
+
+    /// Ready while another load waits for all of it to be here; never if
+    /// none does.
+    pub(crate) fn poll_awaited(&self, cx: &mut Context<'_>) -> Poll<()> {
+        match &self.slot {
+            Some(slot) => slot.poll_awaited(cx),
+            None => Poll::Pending,
+        }
     }
 
     /// The next piece, never an empty one; none once it is over.

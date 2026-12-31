@@ -34,7 +34,7 @@ fn on_both(name: &str, check: impl Fn(&NetworkContext)) {
 }
 
 /// A load whose body is read as far as told.
-struct Reading {
+pub(super) struct Reading {
     handle: LoadHandle,
     head: ResponseHead,
     pipe: data_pipe::Consumer,
@@ -44,7 +44,7 @@ struct Reading {
 }
 
 impl Reading {
-    fn start(network: &NetworkContext, request: ResourceRequest) -> Self {
+    pub(super) fn start(network: &NetworkContext, request: ResourceRequest) -> Self {
         type Response = (ResponseHead, data_pipe::Consumer);
         struct Client(
             crossbeam_channel::Sender<Response>,
@@ -80,7 +80,7 @@ impl Reading {
     }
 
     /// Reads until `length` bytes are read, or the body ends.
-    fn read_to(&mut self, length: usize) {
+    pub(super) fn read_to(&mut self, length: usize) {
         while self.body.len() < length {
             match self.pipe.read(length - self.body.len()) {
                 Read::Data(bytes) => self.body.extend_from_slice(&bytes),
@@ -99,7 +99,7 @@ impl Reading {
     }
 
     /// The rest: how it ended, and all that was read.
-    fn finish(mut self) -> (CompletionStatus, Vec<u8>) {
+    pub(super) fn finish(mut self) -> (CompletionStatus, Vec<u8>) {
         self.read_to(usize::MAX);
         let status = self
             .done
@@ -965,6 +965,30 @@ fn the_rest_of_a_short_one_is_waited_for() {
             asked(&server, &mut seen),
             [still, "bytes=1048576-1572863 if \"v1\"", still]
         );
+    }
+}
+
+/// Whether the server sends the rest or all of it again: it comes for who
+/// waits for it, though who asked for it reads no more.
+#[test]
+fn the_rest_of_a_short_one_nobody_reads_comes_for_the_next() {
+    let file = version(1, 7 * MIB / 4);
+    let fresh = Route::ok("audio/mpeg", file.clone())
+        .with_header("Cache-Control", "max-age=60")
+        .with_header("ETag", "\"v1\"");
+    for then in [fresh.clone().revalidated().with_ranges(), fresh.clone()] {
+        on_both("rest-nobody-reads", |network| {
+            let server = server(&[("/file", fresh.clone().with_ranges())]);
+            let (url, mut seen) = (server.url("/file"), 0);
+            get_part(network, &url, &file, 0..MIB / 2);
+            server.serve("/file", then.clone());
+            let mut unread = Reading::start(network, part(&url, "bytes=0-"));
+            unread.read_to(MIB / 2 + 10);
+            asked(&server, &mut seen);
+            assert!(body(network, image(&url)) == file);
+            assert_eq!(asked(&server, &mut seen), [""; 0]);
+            assert!(unread.finish().1 == file);
+        });
     }
 }
 

@@ -1021,6 +1021,78 @@ fn a_large_file_being_loaded_keeps_no_other_load_waiting() {
     assert_eq!(hits(&server, "/file"), 2);
 }
 
+/// A script asks for a file and never reads the answer, then for the same one
+/// again: the second gets it from the first one's answer, at once.
+#[test]
+fn a_load_nobody_reads_keeps_the_next_waiting_no_longer_than_its_body_takes() {
+    // More than the pipe takes, and short enough to be waited for.
+    let file = bytes(7 * MIB / 4);
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+    gzip.write_all(&file).expect("compresses");
+    let gzip = gzip.finish().expect("compresses");
+    let fresh = |body: Vec<u8>| {
+        Route::ok("text/javascript", body).with_header("Cache-Control", "max-age=60")
+    };
+    let routes = [
+        ("/plain", fresh(file.clone())),
+        // Of a length nobody is told.
+        ("/untold", fresh(file.clone()).close_delimited()),
+        (
+            "/coded",
+            fresh(gzip).with_header("Content-Encoding", "gzip"),
+        ),
+    ];
+    for network in [network(), on_disk(&scratch("nobody-reads"), 0)] {
+        let server = server(&routes);
+        for path in ["/plain", "/untold", "/coded"] {
+            let url = server.url(path);
+            let mut unread = parts::Reading::start(&network, image(&url));
+            unread.read_to(10);
+            for _ in 0..2 {
+                assert!(body(&network, image(&url)) == file, "{path}");
+            }
+            // Past the cache it would have been asked for again.
+            assert_eq!(hits(&server, path), 1, "{path}");
+            // The first one still has all of it to give.
+            let (status, body) = unread.finish();
+            assert_eq!(status.error, None, "{path}");
+            assert!(body == file, "{path}");
+        }
+    }
+}
+
+/// The body breaks off as it is read on for another: who reads it gets what
+/// came and the error, and the other one asks for itself.
+#[test]
+fn a_body_that_fails_as_it_is_read_on_for_another_lets_it_go() {
+    let file = bytes(7 * MIB / 4);
+    let server = server(&[(
+        "/file",
+        Route::ok("text/javascript", file.clone())
+            .with_header("Cache-Control", "max-age=60")
+            // More than there is.
+            .with_header("Content-Length", "2000000")
+            .close_delimited()
+            .then(
+                Route::ok("text/javascript", file.clone())
+                    .with_header("Cache-Control", "max-age=60"),
+            ),
+    )]);
+    let network = network();
+    let url = server.url("/file");
+    let mut first = parts::Reading::start(&network, image(&url));
+    first.read_to(10);
+    // The other's is kept: past the cache, which is where one that waited
+    // too long goes, it wouldn't be.
+    for _ in 0..2 {
+        assert!(body(&network, image(&url)) == file);
+        assert_eq!(hits(&server, "/file"), 2);
+    }
+    let (status, came) = first.finish();
+    assert!(status.error.is_some());
+    assert!(file.starts_with(&came) && came.len() > MIB / 2);
+}
+
 #[test]
 fn a_load_kept_waiting_too_long_goes_past_the_cache() {
     let gate = Gate::new();

@@ -3,6 +3,8 @@
 //! (and hyper, under it).
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::error::Error as _;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -399,6 +401,7 @@ impl HttpTransport {
             wire_length,
             encoded_length: 0,
             recorder: None,
+            ahead: VecDeque::new(),
         };
         let encoded_headers_length = head_length(&status_text, &headers);
         let (dns, connect, ssl_start) = connection_timing(connecting);
@@ -449,6 +452,9 @@ pub(crate) struct HttpBody {
     encoded_length: u64,
     /// What keeps the pieces as they come, for the HTTP cache.
     recorder: Option<http_cache::Recorder>,
+    /// What came before it was asked for, still in its codings, and how it
+    /// ended, if it did.
+    ahead: VecDeque<Result<Option<Bytes>, NetError>>,
 }
 
 enum Source {
@@ -510,6 +516,7 @@ impl HttpBody {
             wire_length,
             encoded_length: 0,
             recorder: None,
+            ahead: VecDeque::new(),
         }
     }
 
@@ -523,6 +530,7 @@ impl HttpBody {
             wire_length,
             encoded_length: 0,
             recorder: None,
+            ahead: VecDeque::new(),
         }
     }
 
@@ -551,59 +559,102 @@ impl HttpBody {
 
     /// The next piece of the body, decoded; `None` once it is over.
     pub(crate) async fn next(&mut self) -> Result<Option<Bytes>, NetError> {
-        while let Some(source) = &mut self.source {
-            // Not all of it, if it fails: the recorder never finishes.
-            let chunk = match source {
-                Source::Wire(wire) => {
-                    let chunk = wire.next(&self.url).await;
-                    if let Ok(Some(chunk)) = &chunk {
-                        self.encoded_length = self
-                            .encoded_length
-                            .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-                    }
-                    chunk
-                }
-                // A stored body didn't come over the network.
-                Source::Stored(body) => body.next().await.map_err(|ReadFailure| {
-                    NetError::new(
-                        NetErrorCode::Failed,
-                        format!("{}: the HTTP cache couldn't read the body on", self.url),
-                    )
-                }),
-                Source::Partial(body) => {
-                    let chunk = body.next().await;
-                    self.encoded_length = body.received();
-                    chunk
-                }
+        loop {
+            let chunk = match self.ahead.pop_front() {
+                Some(read) => read?,
+                None if self.source.is_none() => return Ok(None),
+                None => self.read().await?,
             };
-            let chunk = chunk.inspect_err(|_| self.source = None)?;
+            let is_over = chunk.is_none();
             let decoded = match chunk {
-                Some(chunk) => {
-                    if let Some(recorder) = &mut self.recorder {
-                        recorder.push(&chunk);
-                    }
-                    self.decoder.push(chunk)
-                }
-                None => {
-                    self.source = None;
-                    self.decoder.finish()
-                }
+                Some(chunk) => self.decoder.push(chunk),
+                None => self.decoder.finish(),
             };
             let decoded = decoded.map_err(|e| {
                 self.source = None;
+                self.ahead.clear();
                 NetError::new(
                     NetErrorCode::ContentDecodingFailed,
                     format!("{}: {e}", self.url),
                 )
             })?;
-            if self.source.is_none() {
+            if is_over {
+                self.source = None;
                 self.done_reading();
             }
             if !decoded.is_empty() {
                 return Ok(Some(decoded));
             }
         }
-        Ok(None)
+    }
+
+    /// The next piece as the wire has it, kept for the HTTP cache; `None`
+    /// at its end. Given up on, it loses nothing: what comes, comes next
+    /// time.
+    async fn read(&mut self) -> Result<Option<Bytes>, NetError> {
+        let chunk = match &mut self.source {
+            None => return Ok(None),
+            Some(Source::Wire(wire)) => {
+                let chunk = wire.next(&self.url).await;
+                if let Ok(Some(chunk)) = &chunk {
+                    self.encoded_length = self
+                        .encoded_length
+                        .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+                }
+                chunk
+            }
+            // A stored body didn't come over the network.
+            Some(Source::Stored(body)) => body.next().await.map_err(|ReadFailure| {
+                NetError::new(
+                    NetErrorCode::Failed,
+                    format!("{}: the HTTP cache couldn't read the body on", self.url),
+                )
+            }),
+            Some(Source::Partial(body)) => {
+                let chunk = body.next().await;
+                self.encoded_length = body.received();
+                chunk
+            }
+        };
+        // Not all of it, if it fails: the recorder never finishes.
+        let chunk = chunk.inspect_err(|_| self.source = None)?;
+        if let (Some(chunk), Some(recorder)) = (&chunk, &mut self.recorder) {
+            recorder.push(chunk);
+        }
+        Ok(chunk)
+    }
+
+    /// What to do while who reads the body has no room for more, never over:
+    /// as long as another load waits for all of it to be in the HTTP cache,
+    /// the rest of it is read, and kept until it is asked for. Else that one
+    /// would wait as long as this one's reader likes, for ever if it wants
+    /// no more of it (Chromium's `HttpCache::Writers` lets the later one
+    /// read the wire on). A load that keeps others waiting has a short body,
+    /// so there is never much of it here.
+    pub(crate) async fn read_on_for_others(&mut self) -> Infallible {
+        loop {
+            std::future::poll_fn(|cx| self.poll_awaited(cx)).await;
+            let read = self.read().await;
+            if !matches!(read, Ok(Some(_))) {
+                // Over, or failed: either way the others are let go.
+                self.source = None;
+                match read {
+                    Ok(_) => self.done_reading(),
+                    Err(_) => self.recorder = None,
+                }
+            }
+            self.ahead.push_back(read);
+        }
+    }
+
+    /// Ready while another load waits for all of the body to be here; never
+    /// if none does.
+    fn poll_awaited(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match (&self.source, &self.recorder) {
+            (Some(Source::Wire(_)), Some(recorder)) => recorder.poll_awaited(cx),
+            (Some(Source::Partial(body)), _) => body.poll_awaited(cx),
+            _ => Poll::Pending,
+        }
     }
 
     /// The bytes the body took on the wire so far (before `Content-Encoding`
@@ -1216,6 +1267,7 @@ mod tests {
                 wire_length: None,
                 encoded_length: 0,
                 recorder: None,
+                ahead: VecDeque::new(),
             };
             assert_eq!(groups.state(&key).holding, 1);
             let error = body.next().await.unwrap_err();

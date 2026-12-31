@@ -46,6 +46,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use base::SequenceNumber;
@@ -111,10 +112,9 @@ impl Default for HttpCache {
 #[derive(Default)]
 struct State {
     backend: Backend,
-    /// The keys a load holds, each with the loads waiting for it to let go:
-    /// a later one waits, then looks again (Chromium's `ActiveEntry` lets
-    /// one transaction write at a time).
-    held: HashMap<String, Vec<oneshot::Sender<()>>>,
+    /// The keys a load holds: a later one waits, then looks again
+    /// (Chromium's `ActiveEntry` lets one transaction write at a time).
+    held: HashMap<String, Held>,
     /// The loads going to the network, or with their bodies still coming,
     /// by the entry each would make, and each one's key, whether or not they
     /// still hold it; until that entry is the key's. It is only if the load
@@ -123,6 +123,16 @@ struct State {
     loads: HashMap<EntryId, String>,
     /// The next load's number, and its entry's: past those on disk.
     next_load: SequenceNumber<EntryId>,
+}
+
+/// A key a load holds.
+#[derive(Default)]
+struct Held {
+    /// The loads waiting for that one to let go.
+    waiting: Vec<oneshot::Sender<()>>,
+    /// What to wake once there is one, if the load that holds it asked
+    /// ([`Slot::poll_awaited`]).
+    holder: Option<Waker>,
 }
 
 enum Backend {
@@ -222,12 +232,15 @@ impl HttpCache {
     /// has it, what tells once that one did.
     fn begin(&self, key: &str) -> Result<Slot, oneshot::Receiver<()>> {
         let mut state = self.state();
-        if let Some(waiting) = state.held.get_mut(key) {
+        if let Some(held) = state.held.get_mut(key) {
             let (tell, told) = oneshot::channel();
-            waiting.push(tell);
+            held.waiting.push(tell);
+            if let Some(holder) = held.holder.take() {
+                holder.wake();
+            }
             return Err(told);
         }
-        state.held.insert(key.to_owned(), Vec::new());
+        state.held.insert(key.to_owned(), Held::default());
         let id = state.next_load.get_next();
         state.loads.insert(id, key.to_owned());
         Ok(Slot {
@@ -510,6 +523,25 @@ impl Slot {
         }
     }
 
+    /// Ready while another load waits for this one to let go of its key;
+    /// never once it did.
+    fn poll_awaited(&self, cx: &mut Context<'_>) -> Poll<()> {
+        if !self.holds {
+            return Poll::Pending;
+        }
+        let mut state = self.cache.state();
+        let Some(held) = state.held.get_mut(&self.key) else {
+            return Poll::Pending;
+        };
+        // Those given up on wait for nothing.
+        held.waiting.retain(|tell| !tell.is_closed());
+        if held.waiting.is_empty() {
+            held.holder = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        Poll::Ready(())
+    }
+
     /// The loads after this one don't wait for its body, which may take long:
     /// it is large, or read by who asked for a part of it.
     fn release(&mut self) {
@@ -529,7 +561,7 @@ impl Drop for Slot {
 
 /// `key` is no longer held: tells those waiting for it.
 fn release(state: &mut State, key: &str) {
-    for tell in state.held.remove(key).unwrap_or_default() {
+    for tell in state.held.remove(key).unwrap_or_default().waiting {
         let _ = tell.send(());
     }
 }
@@ -773,6 +805,47 @@ mod tests {
             large.finish();
             assert_eq!(body_of(cache, "k").unwrap(), b"large");
         });
+    }
+
+    #[test]
+    fn a_load_is_awaited_while_another_waits_for_its_key() {
+        struct Tell(std::sync::mpsc::Sender<()>);
+        impl std::task::Wake for Tell {
+            fn wake(self: Arc<Self>) {
+                self.0.send(()).unwrap();
+            }
+        }
+        let cache = HttpCache::default();
+        let (tell, woken) = std::sync::mpsc::channel();
+        let waker = Waker::from(Arc::new(Tell(tell)));
+        let is_awaited = |load: &Recorder| {
+            load.poll_awaited(&mut Context::from_waker(&waker))
+                .is_ready()
+        };
+        // Since it was last asked.
+        let wakes = || woken.try_iter().count();
+        let mut load = recorder(&cache, "k", None);
+        assert!(!is_awaited(&load));
+        let _other_key = recorder(&cache, "other", None);
+        assert_eq!(wakes(), 0);
+        let waiting = cache.begin("k").err().unwrap();
+        assert_eq!(wakes(), 1);
+        assert!(is_awaited(&load));
+        let another = cache.begin("k").err().unwrap();
+        drop(waiting);
+        assert!(is_awaited(&load));
+        // The last of them was given up on.
+        drop(another);
+        assert!(!is_awaited(&load));
+        let _waiting = cache.begin("k").err().unwrap();
+        assert_eq!(wakes(), 1);
+        // It is large: nobody waits for it, but for who has the key now.
+        load.push(&Bytes::from(bytes(3 * 1024 * 1024)));
+        assert!(!is_awaited(&load));
+        let next = recorder(&cache, "k", None);
+        let _waiting = cache.begin("k").err().unwrap();
+        assert!(!is_awaited(&load));
+        assert!(is_awaited(&next));
     }
 
     #[test]
