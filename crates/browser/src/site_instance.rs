@@ -382,6 +382,9 @@ pub struct RenderProcessHosts {
     newer_name: Option<(RendererId, LocalFrameToken, protocol::BoundedFrameName)>,
     /// Which sites may have no WebGL for now, in whatever tab.
     webgl_blocks: WebGlBlocks,
+    /// The UI's language, which every tab's error pages are in; English until
+    /// it is set.
+    application_locale: Option<l10n::Locale>,
 }
 
 impl RenderProcessHosts {
@@ -391,6 +394,17 @@ impl RenderProcessHosts {
 
     pub fn webgl_blocks(&mut self) -> &mut WebGlBlocks {
         &mut self.webgl_blocks
+    }
+
+    /// The UI is in the language of `locale` from now on
+    /// (`ContentBrowserClient::GetApplicationLocale`): the error pages that
+    /// commit after this are too.
+    pub fn set_application_locale(&mut self, locale: &l10n::Locale) {
+        self.application_locale = Some(locale.clone());
+    }
+
+    pub(crate) fn application_locale(&self) -> l10n::Locale {
+        self.application_locale.clone().unwrap_or(l10n::ENGLISH)
     }
 
     /// The tab whose local root `local_root` is, if `renderer` has it.

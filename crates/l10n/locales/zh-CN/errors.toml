@@ -8,3 +8,36 @@ no-sandbox-text = "它的渲染进程无法进入系统的沙盒：请查看日�
 not-loaded-text = "它的渲染进程没有启动。如果有其他软件会加载到每个程序中，请尝试使用 --allow-third-party-modules。"
 out-of-memory-title = "此网页耗尽了内存"
 out-of-memory-text = "它需要的内存超过了单个网页的上限，因此已被终止。"
+
+load-site-unreachable-title = "无法访问此网站"
+load-name-not-resolved-text = "找不到 {$host}。请检查网址是否有误。"
+load-connection-refused-text = "{$host} 拒绝了连接请求。"
+load-connection-reset-text = "与 {$host} 的连接中断了。"
+load-connection-failed-text = "目前无法连接到 {$host}。"
+load-timed-out-text = "{$host} 的响应时间过长。"
+
+load-not-working-title = "此网页无法正常运作"
+load-too-many-redirects-text = "{$host} 重定向的次数过多。"
+load-unsafe-redirect-text = "{$host} 重定向到了网站不能打开的网址。"
+load-unreadable-response-text = "无法读取 {$host} 返回的内容。"
+
+load-not-secure-title = "无法建立安全连接"
+load-no-secure-answer-text = "{$host} 没有按安全连接的方式响应。"
+load-certificate-issuer-text = "{$host} 的证书不是由计算机信任的机构颁发的。"
+load-certificate-date-text = "{$host} 的证书已过期或尚未生效。请确认计算机的日期正确。"
+load-certificate-name-text = "证书属于其他网站，而不是 {$host}。"
+load-certificate-invalid-text = "{$host} 的证书无效。"
+
+load-file-title = "无法打开此文件"
+load-file-not-found-text = "文件可能已被移动、重命名或删除。"
+load-file-access-denied-text = "没有读取此文件的权限。"
+
+load-blocked-title = "此网页已被屏蔽"
+load-blocked-by-site-text = "{$host} 不允许在此处显示它的网页。"
+load-blocked-by-page-text = "上一个网页不允许打开此网页。"
+load-blocked-for-safety-text = "为了安全，未加载此网页。"
+
+load-not-opened-title = "无法打开此网页"
+load-invalid-address-text = "网址格式不正确。"
+load-unknown-address-text = "machopo 无法打开这类网址。"
+load-failed-text = "加载时出了点问题。"

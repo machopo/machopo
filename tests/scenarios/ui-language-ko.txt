@@ -100,6 +100,13 @@ wait-text #told "ko-KR,ko,en-US,en ko ko"
 wait-text #message "이 입력란을 작성하세요."
 screenshot in-a-page
 
+# A page that didn't load: of a port that isn't for web pages.
+navigate http://a.test:6000/
+wait-loaded
+wait-text h1 "이 페이지가 차단되었습니다"
+wait-text h1+p "안전을 위해 이 페이지를 로드하지 않았습니다."
+screenshot blocked-page
+
 # A tab whose renderer has gone.
 navigate about:crash
 screenshot sad-tab now

@@ -8,3 +8,36 @@ no-sandbox-text = "它的 renderer 無法進入系統的沙箱：請看記錄檔
 not-loaded-text = "它的 renderer 沒有啟動。如果有其他軟體會載入到每個程式裡，請試試 --allow-third-party-modules。"
 out-of-memory-title = "這個網頁的記憶體用完了"
 out-of-memory-text = "它需要的記憶體超過一個網頁能用的量，所以被結束了。"
+
+load-site-unreachable-title = "無法連上這個網站"
+load-name-not-resolved-text = "找不到 {$host}。請檢查網址有沒有打錯。"
+load-connection-refused-text = "{$host} 拒絕連線。"
+load-connection-reset-text = "和 {$host} 的連線中斷了。"
+load-connection-failed-text = "目前連不上 {$host}。"
+load-timed-out-text = "{$host} 太久沒有回應。"
+
+load-not-working-title = "這個網頁無法正常運作"
+load-too-many-redirects-text = "{$host} 重新導向太多次。"
+load-unsafe-redirect-text = "{$host} 重新導向到網站不能開啟的網址。"
+load-unreadable-response-text = "{$host} 傳回的內容無法讀取。"
+
+load-not-secure-title = "無法建立安全連線"
+load-no-secure-answer-text = "{$host} 沒有照安全連線的方式回應。"
+load-certificate-issuer-text = "{$host} 的憑證不是由電腦信任的單位簽發的。"
+load-certificate-date-text = "{$host} 的憑證過期了，或是還沒生效。請確認電腦的日期正確。"
+load-certificate-name-text = "憑證是別的網站的，不是 {$host} 的。"
+load-certificate-invalid-text = "{$host} 的憑證無效。"
+
+load-file-title = "無法開啟這個檔案"
+load-file-not-found-text = "檔案可能被移動、改名或刪除了。"
+load-file-access-denied-text = "沒有讀取這個檔案的權限。"
+
+load-blocked-title = "這個網頁被封鎖了"
+load-blocked-by-site-text = "{$host} 不允許在這裡顯示它的網頁。"
+load-blocked-by-page-text = "前一個網頁不允許連到這裡。"
+load-blocked-for-safety-text = "為了安全，沒有載入這個網頁。"
+
+load-not-opened-title = "無法開啟這個網頁"
+load-invalid-address-text = "網址的格式不正確。"
+load-unknown-address-text = "machopo 不能開啟這種網址。"
+load-failed-text = "載入時發生問題。"

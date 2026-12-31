@@ -1865,9 +1865,11 @@ impl BrowserView {
     }
 
     /// The UI's language from now on (not the pages'): what is shown is said
-    /// again in it, an open dialog and a sad tab too.
+    /// again in it, an open dialog and a sad tab too. An error page is a
+    /// document: the next are in it.
     pub fn set_application_locale(&mut self, locale: &l10n::Locale) {
         self.chrome.set_application_locale(locale);
+        self.hosts.set_application_locale(locale);
         self.update();
     }
 

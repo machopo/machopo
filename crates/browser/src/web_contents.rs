@@ -51,6 +51,7 @@ use crate::content_settings::{
 };
 use crate::cross_origin_opener_policy::{self, CrossOriginOpenerPolicyStatus};
 use crate::debug_urls::{DebugUrl, debug_url};
+use crate::error_page;
 use crate::external_protocol_handler::{
     self, BlockState, ExternalProtocolDialog, ExternalProtocolHandler, ExternalProtocolInitiator,
     ExternalProtocolReply, ExternalProtocolRequest, ExternalProtocolRequests,
@@ -5129,8 +5130,7 @@ impl WebContents {
         };
         let (mut url, page) = if url.len() > protocol::MAX_URL_BYTES {
             let error = NetError::new(NetErrorCode::InvalidUrl, "URL exceeds maximum length");
-            let html = crate::loader::error_page(&error);
-            let document = CommittedDocument::error_page(protocol::BLOCKED_URL.to_owned(), html);
+            let document = CommittedDocument::error_page(protocol::BLOCKED_URL.to_owned(), error);
             (
                 protocol::BLOCKED_URL.to_owned(),
                 Some((document, CommittedOrigin::opaque())),
@@ -5673,7 +5673,7 @@ impl WebContents {
             .is_some_and(|(current, site)| !current.is_same_site(site));
         (params.browser_initiated()
             && params.navigation_type() == FrameLoadType::Standard
-            && !document.error_page
+            && document.error_page.is_none()
             && !local_scheme
             && self.frame_tree.has_committed_real_load(root)
             && cross_site)
@@ -6011,12 +6011,12 @@ impl WebContents {
         origin: CommittedOrigin,
         source: CommitSource,
     ) {
-        if !document.error_page {
+        if document.error_page.is_none() {
             let csp_sandbox =
                 site::csp::sandbox_flags_of(&document.policy_container.content_security_policies);
             commit_params.union_sandbox_flags(csp_sandbox);
         }
-        if !document.error_page
+        if document.error_page.is_none()
             && let Some(reason) = self.check_child_navigation_coep_adherence(
                 frame,
                 &document.url,
@@ -6081,7 +6081,7 @@ impl WebContents {
             navigation_id,
             error: error.clone(),
         });
-        let document = CommittedDocument::error_page(url, crate::loader::error_page(&error));
+        let document = CommittedDocument::error_page(url, error);
         self.commit(
             hosts,
             peers,
@@ -6194,8 +6194,7 @@ impl WebContents {
                 {
                     tracing::warn!(url, "a navigation to about:srcdoc the page may not make");
                     let error = NetError::new(NetErrorCode::InvalidUrl, url);
-                    let page = crate::loader::error_page(&error);
-                    let document = CommittedDocument::error_page(url.to_owned(), page);
+                    let document = CommittedDocument::error_page(url.to_owned(), error);
                     return Some((document, CommittedOrigin::opaque()));
                 }
                 let parent = self.frame_tree.parent(frame)?;
@@ -6320,7 +6319,7 @@ impl WebContents {
         // document's opaque one), discarded if the response flipped between
         // opaque sandboxed and tuple origins across reloads.
         let isolation = self.isolation_of(root, document, origin);
-        let sandboxed_origin = !document.error_page
+        let sandboxed_origin = document.error_page.is_none()
             && params
                 .sandbox_flags()
                 .contains(protocol::sandbox::SandboxFlags::ORIGIN);
@@ -6328,7 +6327,7 @@ impl WebContents {
             .controller
             .kept_site(&self.frame_tree, root, navigation_id, &document.url)
             .filter(|kept| {
-                if document.error_page {
+                if document.error_page.is_some() {
                     true
                 } else if sandboxed_origin {
                     kept.is_opaque_web()
@@ -7403,6 +7402,17 @@ impl WebContents {
         self.controller
             .committing_origin(navigation_id, committed_origin.clone());
         let root = self.frame_tree.root();
+        if let Some(error) = &document.error_page {
+            let place = if frame == root {
+                error_page::Place::MainFrame {
+                    scripts: !sandbox.contains(protocol::sandbox::SandboxFlags::SCRIPTS),
+                }
+            } else {
+                error_page::Place::ChildFrame
+            };
+            let locale = hosts.application_locale();
+            document.body = error_page::markup(error, &document.url, place, &locale).into();
+        }
         if let Some(loaded) = document.loaded.as_mut() {
             let no_referrer = frame != root
                 && document.request_referrer_policy
@@ -7447,7 +7457,7 @@ impl WebContents {
             .as_ref()
             .is_none_or(|parent| parent.is_web_secure_context);
         document.policy_container.is_web_secure_context =
-            !document.error_page && own_or_inherited && parent_secure;
+            document.error_page.is_none() && own_or_inherited && parent_secure;
         // Mixed Content Level 2 §3.1 (Chromium's `DoesOriginSchemeRestrictMixedContent`):
         // `prohibits_mixed_security_contexts` is OR'd across ancestors (unlike
         // `is_web_secure_context`, which is AND), and only cryptographic schemes
@@ -7456,7 +7466,7 @@ impl WebContents {
         let parent_prohibits_mixed = parent_pc
             .as_ref()
             .is_some_and(|parent| parent.prohibits_mixed_security_contexts);
-        let own_or_inherited_prohibits_mixed = if document.error_page {
+        let own_or_inherited_prohibits_mixed = if document.error_page.is_some() {
             false
         } else if doc_is_local {
             document.policy_container.prohibits_mixed_security_contexts
@@ -7475,14 +7485,14 @@ impl WebContents {
             site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
             |parent| parent.insecure_requests_policy,
         );
-        let own_insecure_policy = if document.error_page {
+        let own_insecure_policy = if document.error_page.is_some() {
             site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE
         } else {
             site::csp::insecure_requests_policy_of(
                 &document.policy_container.content_security_policies,
             )
         };
-        document.policy_container.insecure_requests_policy = if document.error_page {
+        document.policy_container.insecure_requests_policy = if document.error_page.is_some() {
             parent_insecure_policy
         } else {
             let inherited_insecure_policy = if doc_is_local {
@@ -7500,13 +7510,13 @@ impl WebContents {
         let parent_nav_set = parent_pc
             .as_ref()
             .map_or(&[][..], |parent| &parent.upgrade_insecure_navigations_set);
-        let inherited_nav_set = if !document.error_page && doc_is_local {
+        let inherited_nav_set = if document.error_page.is_none() && doc_is_local {
             &document.policy_container.upgrade_insecure_navigations_set[..]
         } else {
             &[][..]
         };
         let own_nav_host =
-            if !document.error_page && own_insecure_policy.upgrades_insecure_requests() {
+            if document.error_page.is_none() && own_insecure_policy.upgrades_insecure_requests() {
                 parsed_doc_url
                     .as_ref()
                     .and_then(site::mixed_content::UpgradeInsecureNavigationHost::from_url)
@@ -7522,7 +7532,7 @@ impl WebContents {
         // again) keeps its policy container in its history item, for a
         // traversal to it.
         let kept = is_local_scheme(&document.url)
-            && !document.error_page
+            && document.error_page.is_none()
             && crate::loader::about_path(&document.url) != Some("srcdoc");
         self.controller.committing_policy_container(
             navigation_id,
@@ -7530,9 +7540,9 @@ impl WebContents {
         );
         self.controller.committing_referrer(
             navigation_id,
-            (!document.error_page && !document.referrer.is_empty())
+            (document.error_page.is_none() && !document.referrer.is_empty())
                 .then(|| document.referrer.clone()),
-            if document.error_page {
+            if document.error_page.is_some() {
                 protocol::network::ReferrerPolicy::Default
             } else {
                 document.request_referrer_policy
@@ -7540,13 +7550,13 @@ impl WebContents {
         );
         self.controller.committing_post_data(
             navigation_id,
-            !document.error_page && document.is_post,
-            if document.error_page {
+            document.error_page.is_none() && document.is_post,
+            if document.error_page.is_some() {
                 None
             } else {
                 document.post_data.clone()
             },
-            if document.error_page {
+            if document.error_page.is_some() {
                 None
             } else {
                 document.post_initiator.clone()
@@ -7782,7 +7792,7 @@ impl WebContents {
         // their limit) fails as a load whose body's pipe couldn't be made
         // does (Chromium's `URLLoader`, `ERR_INSUFFICIENT_RESOURCES`). An
         // error page's own refusal is its navigation's failure.
-        let error_page = (!document.error_page).then(|| {
+        let error_page = document.error_page.is_none().then(|| {
             (
                 params.for_error_page(),
                 document.url.clone(),
@@ -7869,7 +7879,7 @@ impl WebContents {
             code = error.code.name(),
             "a navigation's commit was refused"
         );
-        let document = CommittedDocument::error_page(url, crate::loader::error_page(&error));
+        let document = CommittedDocument::error_page(url, error);
         let source = CommitSource {
             begin: failed.begin,
             initiator_renderer,
@@ -8528,10 +8538,7 @@ impl WebContents {
             NetError::new(NetErrorCode::Failed, "the load ended without a response")
         });
         tracing::warn!(url = %navigation.current_url, code = error.code.name(), detail = %error.detail, "navigation failed");
-        let document = CommittedDocument::error_page(
-            navigation.current_url.clone(),
-            crate::loader::error_page(&error),
-        );
+        let document = CommittedDocument::error_page(navigation.current_url.clone(), error);
         let source = CommitSource {
             begin: navigation.begin.take(),
             initiator_renderer: navigation.initiator_renderer,
@@ -9312,8 +9319,7 @@ impl WebContents {
                 navigation_id,
                 error: error.clone(),
             });
-            let document =
-                CommittedDocument::error_page(head.url, crate::loader::error_page(&error));
+            let document = CommittedDocument::error_page(head.url, error);
             if self
                 .commit(
                     hosts,
@@ -9409,8 +9415,7 @@ impl WebContents {
                 navigation_id,
                 error: error.clone(),
             });
-            let document =
-                CommittedDocument::error_page(head.url, crate::loader::error_page(&error));
+            let document = CommittedDocument::error_page(head.url, error);
             if self
                 .commit(
                     hosts,
@@ -9514,8 +9519,7 @@ impl WebContents {
                 navigation_id,
                 error: error.clone(),
             });
-            let document =
-                CommittedDocument::error_page(head.url, crate::loader::error_page(&error));
+            let document = CommittedDocument::error_page(head.url, error);
             self.commit(
                 hosts,
                 peers,
@@ -9639,7 +9643,7 @@ impl WebContents {
             body_pipe: (!done).then_some(body),
             loaded: Some(loaded),
             redirects,
-            error_page: false,
+            error_page: None,
             policy_container,
             origin_agent_cluster_header,
             permissions_policy_header,

@@ -12,7 +12,7 @@
 | 1d. 介面的字換成 `l10n` 的，四種翻譯，寬度、字型、全螢幕的提示 | ✅ | 2026-12-30 |
 | 2. 網頁看到的：四個地方的語言，表單的提示、按鈕、影音控制列 | ✅ | 2026-12-30 |
 | 2b. 網頁的漢字照語言選字型 | ✅ | 2026-12-31 |
-| 3. 錯誤頁 | | |
+| 3. 錯誤頁 | ✅ | 2026-12-31 |
 | 4. machopo.org（等第 1 段） | | |
 
 ## 驗收
@@ -39,6 +39,9 @@
 | `lang` 會繼承、`lang=""`、改了和拿掉、文件的 content language、SVG；一條 thread 和四條算出來的一樣 | `cargo test -p style --test it -- lang locale` |
 | 排版、SVG 和 canvas 的文字照元素的語言，每種語言只問 Browser 一次 | `cargo test -p layout --test it font_service::`、`cargo test -p dom_js --test it canvas_text_is_in` |
 | renderer 只能替漢字帶語言 | `cargo test -p browser --lib font` |
+| 每一種載入的錯誤：標題、原因、有沒有按鈕，內嵌的框架只有原因；五種語言都沒有寫死的英文；沒有網站的網址不說網站的事；放進去的字不會變成標籤 | `cargo test -p browser --lib error_page::` |
+| 錯誤頁的按鈕重新載入、不多一筆歷史記錄；不准跑 script 的沙箱裡沒有按鈕；框架的原因只在滑鼠在上面、放得下時出現；用介面的語言 | `cargo test -p shell --test it error_pages::` |
+| 錯誤頁和內嵌的框架的樣子，留下截圖 | `python3 scripts/test.py scenarios error-pages` |
 | 其他 crate 不直接用 `message-format`；`l10n` 不依賴 Browser 或 renderer 的 crate | `python3 scripts/sanity.py deps` |
 
 ## 做過的檢查
@@ -167,6 +170,55 @@
 
 **跑過的**：整個 workspace 的測試 12,010 項、巨集的 31 項和文件範例，全過；`cargo fmt --check`、clippy、`sanity.py` 的 8 項和 `protocol_overview.py --check`；`text`、`canvas`、`svg`、`inline`、`generated` 的 reftest。
 
-**commit 時還沒跑完的**（merge 前要補）：`test.py boundary`（跑到第 32 個情境，都和預期一樣）和它的 `--explore 20`；`test.py browser fuzz`；相關的 WPT（`css/css-fonts`、`css/css-text`、`css/selectors`、`css/css-pseudo`、`css/css-cascade`、`css/css-lists`、`css/css-writing-modes`、`css/css-text-decor`、`svg/text`、`svg/styling`、`html/canvas/element/text`、`html/dom/elements/global-attributes`；Windows 上一次給全部會超過命令列的長度，要分批）。
+**接到新的 `main` 之後再跑一次**（2026-12-31，`ab106af1c`，多了 [RFC 0282](../0282-tiles-on-the-gpu/README.md) 和 [RFC 0285](../0285-css-value-gaps/README.md)）：
+
+| 跑什麼 | 結果 |
+| --- | --- |
+| 整個 workspace 的測試、巨集、文件範例 | 12,174 項、31 項，全過 |
+| `cargo fmt --check`、clippy、`sanity.py` 的 8 項、`protocol_overview.py --check` | 都過 |
+| `test.py browser fuzz`，五個各 5 分鐘 | 沒有找到問題 |
+| 相關的 WPT：`css/` 的 `css-fonts`、`css-text`、`selectors`、`css-pseudo`、`css-cascade`、`css-lists`、`css-writing-modes`、`css-text-decor`，`svg/text`、`svg/styling`、`html/canvas/element/text`、`html/dom/elements/global-attributes` | 1,914 個測試，9 個和清單寫的不同，`main` 也一樣（下一段） |
+| `test.py boundary` 和 `--explore 20` | 84 個情境都照預期，20 個新的種子都過 |
+
+9 個和這份無關的 WPT：`main` 的執行檔跑出來一模一樣，連畫面的雜湊值都相同。清單沒有改。
+
+- 清單說過不了，現在會過的 7 個：`text-transform-capitalize-036`、`text-transform-upperlower-107`、`valid-invalid-form-fieldset`、`user-valid`、`user-invalid`、`dir_auto-pre-N-between-Rs`、`dir_auto-pre-mixed`。
+- 清單說會過，現在過不了的 2 個：`text-indent-min-max-content-001`（參考頁的第一行高了 4 px）、`selection-background-painting-order`（選取範圍的邊緣少畫了字的一小塊）。
 
 **還沒做的**：沒有在 macOS 和 Linux 上跑；那兩個平台的系統給哪種字型要各看一次。`serif`、`sans-serif`、`monospace` 不照語言換（`docs/limitations.md`）。
+
+### 3. 錯誤頁（2026-12-31，Windows 11）
+
+新的 `browser::error_page` 照錯誤的代碼排出頁面：六個標題、21 句原因，加上「重新載入」（`sad_tab` 本來就有的那一句）。五種語言各 27 句新的，在 `errors.toml`。版面在 README 的「錯誤頁」，每一句在 `details.md` 的「錯誤頁的句子」。
+
+**做的時候才定的**：
+
+- **commit 時才排，不是失敗時就排好**：要知道文件在主框架還是內嵌的框架、沙箱准不准跑 script。原本失敗時就排好整頁。
+- **介面的語言放在 `RenderProcessHosts`**：所有分頁共用它，`BrowserView` 換語言時告訴它一次。已經顯示的錯誤頁不跟著換，重新載入才換。
+- **分頁的標題是網站的名稱**，和 Chrome 一樣，原本是代碼。沒有網站的網址（檔案）用頁面的標題。
+- **沙箱不准跑 script 時沒有按鈕**：錯誤頁跟著開它的頁面的沙箱，按鈕按了沒有反應。
+- **沒有網站的網址遇到說網站的錯誤**用「載入時發生問題」，不留一個空的名稱。
+- **`errors` 的句子沒有方向隔離字元**，和 `page` 一樣：它放在文件裡，不是介面畫的。
+- `BLOCKED_BY_MIXED_CONTENT` 是設計時的表漏掉的，和其他為了安全擋下的同一句。
+
+**和 Chrome 不同的**：內嵌的框架在滑鼠移開之後，原因會收起來（Chrome 的留著）。
+
+**看過的截圖**（系統的字型）：五種語言的「無法連上這個網站」，英文和繁體中文的重新導向太多次、找不到檔案，三種大小的框架，滑鼠在上面和不在上面。
+
+**Mutation test**：17 條，全部抓到：對錯標題、對錯原因、該有和不該有按鈕的錯誤、沙箱、按鈕沒有作用、沒有網站的網址、分頁的標題、說明變成標籤、固定用英文、頁面沒說自己的語言、句子多了看不見的字元、框架的原因一直出現、永遠不出現、小框架也有、框架用了整頁的版面、介面的語言沒有告訴 Browser。
+
+**跑過的**（第 3 段做完，全部跑一次）：
+
+| 跑什麼 | 結果 |
+| --- | --- |
+| 整個 workspace 的測試、巨集、文件範例 | 12,183 項、31 項，全過 |
+| `cargo fmt --check`、clippy、`sanity.py` 的 8 項、`protocol_overview.py --check` | 都過 |
+| 情境 `error-pages` 和 `ui-language`，沒有視窗的和真的視窗的 | 都過 |
+| `test.py boundary` 和 `--explore 20` | 84 個情境都照預期，20 個新的種子都過 |
+| 和載入失敗有關的 WPT：`x-frame-options`、`content-security-policy`、`mixed-content`、`resource-timing`，`html/browsers/` 的 `sandboxing`、`browsing-the-web`、`history`、`windows`，`the-iframe-element` | 2 個和清單寫的不同，`main` 也一樣（下一段） |
+
+- `browser` 的 `gpu_process::viz_in_a_gpu_process_draws_a_clients_frames` 在和其他繪圖的測試同時跑時失敗一次：GPU process 結束花了超過 2 秒。單獨跑整個 `browser` 的測試兩次都過。
+- WPT 的 `script-src/nonce-enforce-blocked.html` 清單說會逾時，現在會過。`cross-document-traversal-cross-document-nav.html` 的「slow … traversal」看哪一個先到：這份 8 次失敗 5 次，`main` 8 次失敗 6 次，清單說會過。清單都沒有改。
+- `test.py browser fuzz` 沒有跑：Browser 收訊息的程式沒有改，只確認編得過。
+
+**還沒做的**：簡體中文、日文、韓文的 27 句是照 Chrome 的用詞起草的，還沒有讀那種語言的人看過。沒有在 macOS 和 Linux 上跑。

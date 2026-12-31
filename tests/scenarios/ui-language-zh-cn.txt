@@ -100,6 +100,13 @@ wait-text #told "zh-CN,zh zh-CN zh"
 wait-text #message "请填写此字段。"
 screenshot in-a-page
 
+# A page that didn't load: of a port that isn't for web pages.
+navigate http://a.test:6000/
+wait-loaded
+wait-text h1 "此网页已被屏蔽"
+wait-text h1+p "为了安全，未加载此网页。"
+screenshot blocked-page
+
 # A tab whose renderer has gone.
 navigate about:crash
 screenshot sad-tab now

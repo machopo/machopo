@@ -20,6 +20,8 @@ audio.workspace = true
 base.workspace = true
 bytes.workspace = true
 ipc.workspace = true
+# What an error page says.
+l10n.workspace = true
 gfx.workspace = true
 net.workspace = true
 protocol.workspace = true

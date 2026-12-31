@@ -8,3 +8,36 @@ no-sandbox-text = "レンダラーがシステムのサンドボックスに入�
 not-loaded-text = "レンダラーが起動しませんでした。すべてのプログラムに読み込まれるソフトウェアがある場合は、--allow-third-party-modules を試してください。"
 out-of-memory-title = "このページのメモリが不足しました"
 out-of-memory-text = "1 つのページが使えるメモリの上限を超えたため、終了しました。"
+
+load-site-unreachable-title = "このサイトにアクセスできません"
+load-name-not-resolved-text = "{$host} が見つかりませんでした。アドレスに入力ミスがないか確認してください。"
+load-connection-refused-text = "{$host} で接続が拒否されました。"
+load-connection-reset-text = "{$host} との接続が途中で切れました。"
+load-connection-failed-text = "現在 {$host} に接続できません。"
+load-timed-out-text = "{$host} からの応答に時間がかかりすぎています。"
+
+load-not-working-title = "このページは動作していません"
+load-too-many-redirects-text = "{$host} でリダイレクトが繰り返し行われました。"
+load-unsafe-redirect-text = "{$host} が、サイトからは開けないアドレスにリダイレクトしました。"
+load-unreadable-response-text = "{$host} からの応答を読み取れませんでした。"
+
+load-not-secure-title = "安全な接続を確立できません"
+load-no-secure-answer-text = "{$host} は安全な接続に必要な応答を返しませんでした。"
+load-certificate-issuer-text = "{$host} の証明書は、このパソコンが信頼する発行元のものではありません。"
+load-certificate-date-text = "{$host} の証明書は期限が切れているか、まだ有効になっていません。パソコンの日付が正しいか確認してください。"
+load-certificate-name-text = "証明書は別のサイトのもので、{$host} のものではありません。"
+load-certificate-invalid-text = "{$host} の証明書は無効です。"
+
+load-file-title = "このファイルを開けません"
+load-file-not-found-text = "移動、名前の変更、または削除された可能性があります。"
+load-file-access-denied-text = "このファイルを読み取る権限がありません。"
+
+load-blocked-title = "このページはブロックされています"
+load-blocked-by-site-text = "{$host} は、ここにページを表示することを許可していません。"
+load-blocked-by-page-text = "前のページは、このページへの移動を許可していません。"
+load-blocked-for-safety-text = "安全のため、このページは読み込まれませんでした。"
+
+load-not-opened-title = "このページを開けません"
+load-invalid-address-text = "アドレスが正しくありません。"
+load-unknown-address-text = "machopo はこの種類のアドレスを開けません。"
+load-failed-text = "読み込み中に問題が発生しました。"

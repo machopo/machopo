@@ -3151,7 +3151,7 @@ fn tabs_are_opened_shown_and_closed() {
 }
 
 /// Execute Script in `frame` (the top-level one if none).
-fn script_in(
+pub(crate) fn script_in(
     browser: &mut Browser,
     session: &str,
     frame: Option<&str>,
@@ -3166,7 +3166,7 @@ fn script_in(
 }
 
 /// `Machopo.switchToFrame` in `frame` (the top-level one if none).
-fn switch_in(
+pub(crate) fn switch_in(
     browser: &mut Browser,
     session: &str,
     frame: Option<&str>,

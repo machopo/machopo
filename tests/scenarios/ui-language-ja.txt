@@ -100,6 +100,13 @@ wait-text #told "ja,en-US,en ja ja"
 wait-text #message "このフィールドに入力してください。"
 screenshot in-a-page
 
+# A page that didn't load: of a port that isn't for web pages.
+navigate http://a.test:6000/
+wait-loaded
+wait-text h1 "このページはブロックされています"
+wait-text h1+p "安全のため、このページは読み込まれませんでした。"
+screenshot blocked-page
+
 # A tab whose renderer has gone.
 navigate about:crash
 screenshot sad-tab now

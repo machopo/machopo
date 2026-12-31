@@ -31,6 +31,7 @@ mod devtools_log;
 mod devtools_network;
 mod devtools_overlay;
 mod documents;
+mod error_pages;
 mod event_loop;
 mod eventsource;
 mod executable;

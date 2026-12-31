@@ -1987,17 +1987,14 @@ fn built_in_pages() {
 fn failed_loads_commit_an_error_page() {
     assert_eq!(
         navigate("file:///definitely/not/here.html").1,
-        "ERR_FILE_NOT_FOUND"
+        "This file can't be opened"
     );
     let refused = refused_port();
     assert_eq!(
         navigate(&format!("http://127.0.0.1:{}/", refused.port())).1,
-        "ERR_CONNECTION_REFUSED"
+        "127.0.0.1"
     );
-    assert_eq!(
-        navigate("gopher://example.com/").1,
-        "ERR_UNKNOWN_URL_SCHEME"
-    );
+    assert_eq!(navigate("gopher://example.com/").1, "example.com");
 }
 
 #[test]
@@ -3073,10 +3070,10 @@ ${e.isTrusted}:${e.bubbles}:${e.cancelable}`);\
             .to_owned();
         web_contents.navigate(url);
         let title = wait_for(&mut web_contents, &host_rx, |msg| match msg {
-            RendererHostMsg::UpdateTitle(title) if title.starts_with("ERR_") => Some(title.clone()),
+            RendererHostMsg::UpdateTitle(title) => Some(title.clone()),
             _ => None,
         });
-        assert_eq!(title, "ERR_FILE_NOT_FOUND");
+        assert_eq!(title, "This file can't be opened");
         web_contents.shutdown();
     }
 

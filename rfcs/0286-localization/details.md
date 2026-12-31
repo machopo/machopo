@@ -14,7 +14,7 @@ RFC 本身在 `README.md`。這裡放盤點、量到的東西和逐項的比較�
 | 貼上的選單 | `crates/shell/src/paste_menu.rs` | `Paste` |
 | 全螢幕的提示 | `crates/shell/src/fullscreen_bubble.rs` | `Press`、`Esc`、`to exit full screen` |
 | 當掉的分頁 | `crates/shell/src/sad_tab.rs` | 三個標題、四個說明、`Reload` |
-| 錯誤頁 | `crates/browser/src/loader.rs` | 代碼（43 種）和技術的說明 |
+| 錯誤頁 | `crates/browser/src/loader.rs` | 代碼（28 種）和技術的說明 |
 | 表單的提示 | `crates/dom/src/validity.rs` | 16 句；太長、太短的各帶兩個數字，自己分單數複數 |
 | 沒有文字的按鈕 | `crates/dom/src/ua_shadow.rs` | `Submit`、`Reset` |
 | 影音控制列 | `crates/dom/src/media_controls.rs` | `Normal`、`Fullscreen`、`Mute`、`Unmute` |
@@ -50,6 +50,71 @@ cookie 的氣泡把網站和 `wants to use cookies on …` 分兩行畫，等於
 - `--accept-lang` 只換清單，`Intl` 和提示照介面的語言，所以 Chrome 分開設時也會各說各話。
 
 machopo 不畫表單的提示：送出時欄位不合格，只把焦點移過去、捲進畫面。那 16 句現在只有讀 `validationMessage` 的網頁看得到。
+
+## 錯誤頁，三家怎麼寫
+
+machopo 的載入錯誤有 28 種代碼，原本每一種都只有代碼和一行技術的說明。
+
+Chrome 159（Windows 11，headless，`--lang=en-US`，2026-12-31）：
+
+| 開什麼 | 標題 | 說明 | 代碼 |
+| --- | --- | --- | --- |
+| 沒有的名稱 | This site can’t be reached | …’s server IP address could not be found. | `ERR_NAME_NOT_RESOLVED` |
+| 沒有人聽的埠 | 同上 | … refused to connect. | `ERR_CONNECTION_REFUSED` |
+| 不准的埠（6000）、轉到 `file:` | 同上 | The webpage at … might be temporarily down or … | `ERR_UNSAFE_PORT`、`ERR_UNSAFE_REDIRECT` |
+| 一直轉址 | This page isn’t working | … redirected you too many times. | `ERR_TOO_MANY_REDIRECTS` |
+| 轉到壞的網址 | 同上 | … sent an invalid response. | `ERR_INVALID_REDIRECT` |
+| 沒有回應就關掉 | 同上 | … didn’t send any data. | `ERR_EMPTY_RESPONSE` |
+| 不是 TLS 的伺服器 | This site can’t provide a secure connection | … sent an invalid response. | `ERR_SSL_PROTOCOL_ERROR` |
+| 沒有的檔案 | Your file couldn’t be accessed | It may have been moved, edited, or deleted. | `ERR_FILE_NOT_FOUND` |
+
+- 分頁的名稱是網站，不是代碼。
+- 沒有的名稱和沒有人聽的埠另外列出可以試的事（檢查連線、proxy、防火牆），一直轉址的建議刪 cookie。
+- 多半有「重新載入」；不准的埠、轉到 `file:` 和沒有的檔案沒有。
+- 在 `<iframe>` 裡是另一種樣子，每一種錯誤都是：灰底、中間一個圖示。滑鼠移上去之後底色變淡，圖示下面出現說明那一句（150×80 的一直只有圖示），移開也不會收回去。沒有標題、代碼和按鈕。不讓人內嵌的網頁說的是 `refused to connect`，和沒有人聽的埠一樣（machopo 現在寫 `ERR_BLOCKED_BY_RESPONSE`，看得出不同）。
+- 憑證有問題的是另一種頁面（`Your connection is not private`），有「回到安全的頁面」，藏在「進階」裡的是「還是要去」。這裡沒有開，字是從安裝檔讀的。
+
+Firefox（讀原始碼 2026-12-31 的 `netError.ftl`、`certError.ftl`，沒有跑過）：舊的一套幾乎每種錯誤一個標題，三十多個；新的一套只有幾個語氣輕的標題，細節放在說明和「為什麼會這樣」。有「再試一次」。不讓人內嵌的網頁有自己的一句，說要在新視窗開才看得到。
+
+Safari 不公開原始碼，只在 Apple 的討論區看到兩個標題：`Safari Can’t Find the Server` 和 `Safari Can’t Open the Page`，後者把原因寫在說明裡（「because the server … isn’t responding」）。憑證、轉址太多次的那幾頁沒有查到。
+
+## 錯誤頁的句子
+
+2026-12-31，每個標題下面的句子；`{$host}` 是網站的名稱。英文是原文，其他三種語言照這張表翻（在 `crates/l10n/locales/` 的 `errors.toml`）。
+
+| 代碼 | 英文 | 繁體中文 |
+| --- | --- | --- |
+| **標題** | **This site can’t be reached** | **無法連上這個網站** |
+| `NAME_NOT_RESOLVED` | {$host} could not be found. Check the address for typos. | 找不到 {$host}。請檢查網址有沒有打錯。 |
+| `CONNECTION_REFUSED` | {$host} refused to connect. | {$host} 拒絕連線。 |
+| `CONNECTION_RESET` | The connection to {$host} was interrupted. | 和 {$host} 的連線中斷了。 |
+| `CONNECTION_FAILED` | {$host} can’t be reached right now. | 目前連不上 {$host}。 |
+| `TIMED_OUT` | {$host} took too long to respond. | {$host} 太久沒有回應。 |
+| **標題** | **This page isn’t working** | **這個網頁無法正常運作** |
+| `TOO_MANY_REDIRECTS` | {$host} redirected too many times. | {$host} 重新導向太多次。 |
+| `UNSAFE_REDIRECT` | {$host} redirected to an address that sites may not open. | {$host} 重新導向到網站不能開啟的網址。 |
+| `INVALID_REDIRECT`、`CONTENT_DECODING_FAILED` | {$host} sent a response that can’t be read. | {$host} 傳回的內容無法讀取。 |
+| **標題** | **A secure connection can’t be made** | **無法建立安全連線** |
+| `SSL_PROTOCOL_ERROR` | {$host} didn’t answer as a secure site does. | {$host} 沒有照安全連線的方式回應。 |
+| `CERT_AUTHORITY_INVALID` | The certificate of {$host} isn’t from an issuer your computer trusts. | {$host} 的憑證不是由電腦信任的單位簽發的。 |
+| `CERT_DATE_INVALID` | The certificate of {$host} has expired or isn’t valid yet. Check that your computer’s date is right. | {$host} 的憑證過期了，或是還沒生效。請確認電腦的日期正確。 |
+| `CERT_COMMON_NAME_INVALID` | The certificate is another site’s, not that of {$host}. | 憑證是別的網站的，不是 {$host} 的。 |
+| `CERT_INVALID` | The certificate of {$host} isn’t valid. | {$host} 的憑證無效。 |
+| **標題** | **This file can’t be opened** | **無法開啟這個檔案** |
+| `FILE_NOT_FOUND` | It may have been moved, renamed or deleted. | 檔案可能被移動、改名或刪除了。 |
+| `ACCESS_DENIED` | You don’t have permission to read it. | 沒有讀取這個檔案的權限。 |
+| **標題** | **This page is blocked** | **這個網頁被封鎖了** |
+| `BLOCKED_BY_RESPONSE` | {$host} doesn’t allow its page to be shown here. | {$host} 不允許在這裡顯示它的網頁。 |
+| `BLOCKED_BY_CSP` | The page that led here doesn’t allow it. | 前一個網頁不允許連到這裡。 |
+| `BLOCKED_BY_CLIENT`、`BLOCKED_BY_MIXED_CONTENT`、`BLOCKED_BY_ORB`、`UNSAFE_PORT` | It wasn’t loaded, to keep you safe. | 為了安全，沒有載入這個網頁。 |
+| **標題** | **This page can’t be opened** | **無法開啟這個網頁** |
+| `INVALID_URL` | The address isn’t valid. | 網址的格式不正確。 |
+| `UNKNOWN_URL_SCHEME` | machopo can’t open this kind of address. | machopo 不能開啟這種網址。 |
+| `CACHE_MISS`、`INSUFFICIENT_RESOURCES`、`ABORTED`、`FAILED` | Something went wrong while loading it. | 載入時發生問題。 |
+
+六個標題、21 句。
+
+「重新載入」不用多寫程式：在 `main` 的錯誤頁上執行 `location.reload()`，用的是失敗的網址、同一筆歷史記錄，送出的 `Sec-Fetch-Site: cross-site` 和 `Cache-Control: max-age=0` 跟 Chrome 159 按它的按鈕一樣（2026-12-31，先開沒有人聽的埠，再把伺服器打開）。
 
 ## 三家告訴網頁的語言
 

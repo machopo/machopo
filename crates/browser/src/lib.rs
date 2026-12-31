@@ -44,6 +44,7 @@ mod cookie_crypto;
 mod cross_origin_opener_policy;
 mod debug_urls;
 mod dom_storage;
+mod error_page;
 mod external_protocol_handler;
 mod font_data_service;
 mod frame_lifecycle;

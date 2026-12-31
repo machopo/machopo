@@ -654,6 +654,7 @@ dependencies = [
  "gfx",
  "indexed_db",
  "ipc",
+ "l10n",
  "media",
  "media_ffmpeg",
  "net",

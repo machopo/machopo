@@ -8,3 +8,36 @@ no-sandbox-text = "렌더러가 시스템의 샌드박스에 들어가지 못했
 not-loaded-text = "렌더러가 시작되지 않았습니다. 모든 프로그램에 로드되는 다른 소프트웨어가 있다면 --allow-third-party-modules 옵션을 사용해 보세요."
 out-of-memory-title = "이 페이지의 메모리가 부족합니다"
 out-of-memory-text = "페이지 하나가 쓸 수 있는 것보다 많은 메모리가 필요해서 종료되었습니다."
+
+load-site-unreachable-title = "이 사이트에 연결할 수 없습니다"
+load-name-not-resolved-text = "{$host}의 서버를 찾을 수 없습니다. 주소에 오타가 있는지 확인하세요."
+load-connection-refused-text = "{$host}에서 연결을 거부했습니다."
+load-connection-reset-text = "{$host}에 대한 연결이 끊어졌습니다."
+load-connection-failed-text = "지금은 {$host}에 연결할 수 없습니다."
+load-timed-out-text = "{$host}에서 응답하는 데 시간이 너무 오래 걸립니다."
+
+load-not-working-title = "이 페이지가 작동하지 않습니다"
+load-too-many-redirects-text = "{$host}에서 리디렉션한 횟수가 너무 많습니다."
+load-unsafe-redirect-text = "{$host}에서 사이트가 열 수 없는 주소로 리디렉션했습니다."
+load-unreadable-response-text = "{$host}에서 보낸 응답을 읽을 수 없습니다."
+
+load-not-secure-title = "보안 연결을 만들 수 없습니다"
+load-no-secure-answer-text = "{$host}에서 보안 연결에 맞는 응답을 보내지 않았습니다."
+load-certificate-issuer-text = "{$host}의 인증서는 컴퓨터가 신뢰하는 기관에서 발급한 것이 아닙니다."
+load-certificate-date-text = "{$host}의 인증서가 만료되었거나 아직 유효하지 않습니다. 컴퓨터의 날짜가 올바른지 확인하세요."
+load-certificate-name-text = "인증서가 {$host}의 것이 아니라 다른 사이트의 것입니다."
+load-certificate-invalid-text = "{$host}의 인증서가 유효하지 않습니다."
+
+load-file-title = "이 파일을 열 수 없습니다"
+load-file-not-found-text = "파일이 이동되었거나 이름이 바뀌었거나 삭제되었을 수 있습니다."
+load-file-access-denied-text = "이 파일을 읽을 권한이 없습니다."
+
+load-blocked-title = "이 페이지가 차단되었습니다"
+load-blocked-by-site-text = "{$host}에서 여기에 페이지를 표시하는 것을 허용하지 않습니다."
+load-blocked-by-page-text = "이전 페이지에서 이 페이지로 이동하는 것을 허용하지 않습니다."
+load-blocked-for-safety-text = "안전을 위해 이 페이지를 로드하지 않았습니다."
+
+load-not-opened-title = "이 페이지를 열 수 없습니다"
+load-invalid-address-text = "주소가 올바르지 않습니다."
+load-unknown-address-text = "machopo에서 열 수 없는 종류의 주소입니다."
+load-failed-text = "로드하는 중에 문제가 발생했습니다."

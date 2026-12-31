@@ -39,9 +39,10 @@ const KEY: [&str; 2] = ["{#key}", "{/key}"];
 /// The variables that are numbers; the others are text.
 const NUMBERS: [&str; 4] = ["count", "days", "length", "limit"];
 
-/// The file of what the browser puts into web pages, whose functions give the
-/// words alone (`UiStrings::plain`).
-const PAGE: &str = "page";
+/// The files of what ends up in a document (web pages, and the pages in place
+/// of those that can't be shown), whose functions give the words alone
+/// (`UiStrings::plain`).
+const IN_DOCUMENTS: [&str; 2] = ["errors", "page"];
 
 /// A language's files, by name.
 pub type Files = BTreeMap<String, String>;
@@ -300,7 +301,7 @@ fn code(
         };
         let (result, call) = if sentence.key {
             ("Vec<Part>", "parts")
-        } else if group == PAGE {
+        } else if IN_DOCUMENTS.contains(&group.as_str()) {
             ("String", "plain")
         } else {
             ("String", "text")

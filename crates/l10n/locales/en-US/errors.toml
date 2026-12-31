@@ -10,3 +10,43 @@ no-sandbox-text = "Its renderer couldn't enter the system's sandbox: see the log
 not-loaded-text = "Its renderer didn't start. If other software loads into every program, try --allow-third-party-modules."
 out-of-memory-title = "This page ran out of memory"
 out-of-memory-text = "It needed more memory than a page is given, and was ended."
+
+# What didn't load, as a title, and under it why. $host is the site's name,
+# example.com.
+load-site-unreachable-title = "This site can't be reached"
+load-name-not-resolved-text = "{$host} could not be found. Check the address for typos."
+load-connection-refused-text = "{$host} refused to connect."
+load-connection-reset-text = "The connection to {$host} was interrupted."
+load-connection-failed-text = "{$host} can't be reached right now."
+load-timed-out-text = "{$host} took too long to respond."
+
+load-not-working-title = "This page isn't working"
+load-too-many-redirects-text = "{$host} redirected too many times."
+# To a file on the user's computer, say, which only the user may open.
+load-unsafe-redirect-text = "{$host} redirected to an address that sites may not open."
+load-unreadable-response-text = "{$host} sent a response that can't be read."
+
+load-not-secure-title = "A secure connection can't be made"
+# Its answer wasn't TLS, or not one that can be understood.
+load-no-secure-answer-text = "{$host} didn't answer as a secure site does."
+load-certificate-issuer-text = "The certificate of {$host} isn't from an issuer your computer trusts."
+load-certificate-date-text = "The certificate of {$host} has expired or isn't valid yet. Check that your computer's date is right."
+load-certificate-name-text = "The certificate is another site's, not that of {$host}."
+load-certificate-invalid-text = "The certificate of {$host} isn't valid."
+
+load-file-title = "This file can't be opened"
+load-file-not-found-text = "It may have been moved, renamed or deleted."
+load-file-access-denied-text = "You don't have permission to read it."
+
+load-blocked-title = "This page is blocked"
+# The page is in a frame of another site's page, or in a window it opened.
+load-blocked-by-site-text = "{$host} doesn't allow its page to be shown here."
+# The page with the link or the frame that led to this one.
+load-blocked-by-page-text = "The page that led here doesn't allow it."
+load-blocked-for-safety-text = "It wasn't loaded, to keep you safe."
+
+load-not-opened-title = "This page can't be opened"
+load-invalid-address-text = "The address isn't valid."
+# gopher://example.com, say.
+load-unknown-address-text = "machopo can't open this kind of address."
+load-failed-text = "Something went wrong while loading it."

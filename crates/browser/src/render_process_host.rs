@@ -856,7 +856,7 @@ impl RendererHandle {
                 begin_id: params.begin_id,
                 url: protocol::BoundedUrl::try_new(document.url)
                     .unwrap_or_else(|_| protocol::blocked_url()),
-                error_page: document.error_page,
+                error_page: document.error_page.is_some(),
                 mime_type: document.mime_type,
                 charset: document.charset,
                 content_language: document.content_language,
@@ -3832,8 +3832,9 @@ pub(crate) struct CommittedDocument {
     /// Redirect chain followed before this document's response, summarized
     /// against the final committed origin inside `WebContents::commit`.
     pub(crate) redirects: RedirectChain,
-    /// The browser's error page for `url`.
-    pub(crate) error_page: bool,
+    /// Why `url` didn't load, if this is the browser's error page for it: its
+    /// `body` is made as it commits, for the frame it commits in.
+    pub(crate) error_page: Option<NetError>,
     /// Its policy container: its response's (a top-level document's
     /// opener policy from a secure context's response,
     /// `net::cross_origin_opener_policy::of_response`; its embedder policy
@@ -3883,7 +3884,7 @@ impl CommittedDocument {
             body_pipe: None,
             loaded: None,
             redirects: RedirectChain::default(),
-            error_page: false,
+            error_page: None,
             policy_container: net::policy_container::PolicyContainer::default(),
             origin_agent_cluster_header: net::origin_agent_cluster::OriginAgentClusterValue::Absent,
             permissions_policy_header: None,
@@ -3899,18 +3900,18 @@ impl CommittedDocument {
         }
     }
 
-    /// The error page for `url`, which failed to load.
-    pub(crate) fn error_page(url: String, markup: String) -> Self {
+    /// The error page for `url`, which failed to load for `error`.
+    pub(crate) fn error_page(url: String, error: NetError) -> Self {
         Self {
-            error_page: true,
-            ..Self::page(url, markup)
+            error_page: Some(error),
+            ..Self::page(url, String::new())
         }
     }
 
     /// Its origin, as its URL's (an error page's, opaque), and whether it
     /// may open local files: a local file (not an error page for one).
     pub(crate) fn origin(&self) -> crate::frame_tree::CommittedOrigin {
-        if self.error_page {
+        if self.error_page.is_some() {
             return crate::frame_tree::CommittedOrigin::opaque();
         }
         crate::frame_tree::CommittedOrigin {

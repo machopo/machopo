@@ -1,0 +1,32 @@
+# In place of a page that didn't load: what went wrong, why, the code. (That
+# its button loads the page again needs a server that answers otherwise the
+# second time: a test of `shell`'s.)
+navigate pages/no-such-file.html
+wait-loaded
+wait-title "This file can't be opened"
+wait-text h1 "This file can't be opened"
+wait-text h1+p "It may have been moved, renamed or deleted."
+screenshot file
+
+# A port that isn't for web pages.
+navigate http://a.test:6000/
+wait-loaded
+wait-title "a.test"
+wait-text h1 "This page is blocked"
+screenshot blocked
+
+# In an iframe: a face, and why once the pointer is there, if there is room.
+navigate pages/error-frames.html
+wait-loaded
+frame #big
+wait-text p "It may have been moved, renamed or deleted."
+frame top
+hover #under
+capture faces
+screenshot faces
+hover #big
+expect-differs faces #big
+screenshot pointer-on-big
+hover #small
+expect-differs faces #small
+screenshot pointer-on-small

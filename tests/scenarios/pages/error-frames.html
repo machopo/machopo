@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Frames that don't load</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; }
+  iframe { position: absolute; top: 40px; border: 0; }
+  #big { left: 20px; width: 400px; height: 200px; }
+  #small { left: 440px; width: 150px; height: 90px; }
+</style>
+<p id="under">Two files there aren't:</p>
+<iframe id="big" src="no-such-file.html"></iframe>
+<iframe id="small" src="no-such-file.html"></iframe>
