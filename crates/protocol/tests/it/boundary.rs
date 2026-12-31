@@ -529,6 +529,7 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
     }
     let on = GpuRasterClientMsg::On {
         image_bytes: 1 << 28,
+        canvas_bytes: 1 << 30,
     };
     for told in [on, GpuRasterClientMsg::Off] {
         assert_eq!(round_trip(&told), told);

@@ -64,6 +64,7 @@ mod web_view_fade;
 pub mod windowless;
 
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 
 use protocol::gpu_channel::{GpuPreferences, GpuRasterDrivers, WebGlDrivers};
 
@@ -223,6 +224,13 @@ pub fn parse_gpu_raster(value: &str) -> Result<GpuRasterDrivers, String> {
         )),
     }
 }
+
+/// Has the GPU process that draws the pages' tiles draw their 2D canvases too. Not by
+/// default till all that a canvas does works there.
+pub const GPU_CANVAS_SWITCH: &str = "--gpu-canvas";
+
+/// Whether [`GPU_CANVAS_SWITCH`] was given, for the browsers started from now on.
+pub static GPU_CANVAS: AtomicBool = AtomicBool::new(false);
 
 /// What the GPU processes are told ([`set_gpu_preferences`]).
 static GPU_PREFERENCES: Mutex<GpuPreferences> = Mutex::new(GpuPreferences {

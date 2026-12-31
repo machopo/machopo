@@ -150,7 +150,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 
 **WebGL 畫的圖不經過 renderer，頁面的 frame 等它**：
 
-- canvas 自己是一層（`compositor` 的 `TextureLayer`，cc 也叫這個名字；`paint` 的 `DisplayItemKind::WebGl`），不經過 raster。做 main frame 時，上次之後有畫的 canvas 送一則 `WebGlMsg::Show`，當場得到圖的號碼（`WebGlPictureId`），不等它畫完；compositor 用這個號碼向 Viz 要圖（`CreateWebGlImage`），之後和其他的 shared image 一樣。畫面上沒有的 canvas 不送，留到看得到的時候。
+- canvas 自己是一層（`compositor` 的 `TextureLayer`，cc 也叫這個名字；`paint` 的 `DisplayItemKind::CanvasLayer`），不經過 raster。做 main frame 時，上次之後有畫的 canvas 送一則 `WebGlMsg::Show`，當場得到圖的號碼（`WebGlPictureId`），不等它畫完；compositor 用這個號碼向 Viz 要圖（`CreateWebGlImage`），之後和其他的 shared image 一樣。畫面上沒有的 canvas 不送，留到看得到的時候。
 - GPU process 裡，網頁畫在 `viz` 的 `DrawingBuffer` 的一張圖上。`Show` 時那張交給 Viz，網頁換一張新的：清成空的，`preserveDrawingBuffer` 時從上一張複製過來。圖是 OpenGL 的樣子，最下面一列在前面，顏色可能沒有乘上 alpha；Viz 畫 quad 時翻過來、乘上去，不多畫一次。`alpha: false` 的圖還是有 alpha，一直是 1，網頁寫不到（兩邊的 device 都收的格式沒有不帶 alpha 的）。畫布的顏色是 `display-p3` 時（`drawingBufferColorSpace`），也是 Viz 畫 quad 時換算成 sRGB；讀回 renderer 的由 `canvas` 的 `color.rs` 換算。網頁綁著自己的 framebuffer 時畫的不算在 canvas 上；交圖、換大小之後綁回網頁的那一個。一個像素有好幾個取樣的 canvas，網頁要讀它時先合成到那張圖上再讀。
 - 圖還沒畫好，頁面的 frame 可能就到了。IO thread 收到 `Show` 時先答應一張（`viz` 的 `webgl_images.rs` 的 `WebGlImages`），所以 frame 到的時候一定找得到。用到還沒畫好的圖的 frame 在 `SurfaceManager` 裡是 `pending`，畫好了才換上，沒有時限；畫不出來了（context 不見了）也不再等，那裡是空的。只有那個網頁等：它在等的時候拿不到下一個 `BeginFrame`，別的網頁和瀏覽器的介面照常。（Chromium 是整個 display 等圖的 sync token，因為兩邊在同一條 thread 上輪流畫；Firefox 也是只有那個網頁的 transaction 等。）
 - 圖最後一個用完的地方可能在 `VizCompositorThread`，放掉它要叫驅動做事，所以交給 `CrGpuMain` 去放。
@@ -166,13 +166,21 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 - **GPU process 畫過的 tile 變了，只重畫有變的那一塊**（Chromium 的 partial raster）。`PictureLayerTiling::keeping` 留著變之前的那張和包住所有改變的方框，累積到真的重畫為止。`part_to_draw` 把方框往外放一個像素、對齊到 64 的倍數，當成一個小的 tile 記錄（`BatchTile::part`）。GPU process 把小的畫好，做一張新的，先複製舊的、再把小的蓋上去：舊的那張可能還在畫面上，不能直接改。整塊重畫的時候有三種：變的超過一半、tile 整塊是單色、放不下新舊兩張（舊的先放掉，記憶體的上限和以前一樣）。CPU 畫的 tile 小，一直是整塊重畫。所以 raster invalidation 少報了，畫面上會留著舊的內容，不會再被同一個 tile 的重畫蓋掉。
 - 自己一批還放不下的 tile（和只有 canvas 才有的、會擦掉底下的混色），由 CPU 照同樣的大小（只重畫一塊時是那一塊的）畫好，當成一張只有它用的圖片跟著下一批送（`TileRecorder::record_pixels`），GPU process 原樣貼上去。連這樣都送不了時，整頁換回 CPU，同一個 frame 就重切、重畫。
 - 漸層的顏色表由兩邊照用過的先後留著，有新的時整份跟著那一批送。renderer 最多留一批上限的十六分之一，超過就丟到剩一半（最久沒用的先丟）：顏色一直在變的頁面（直播聊天室的 Super Chat）每個 frame 都有新的，不限的話累積起來會比一批還長。
-- GPU process 這一側是 `viz` 的 `gpu_raster`：每個 renderer process 一份字的快取、中間的 texture 和圖片，在 `CrGpuMain` 上檢查、畫。
+- GPU process 這一側是 `viz` 的 `gpu_raster`，在 `CrGpuMain` 上檢查、畫。字的快取、中間的 texture 和圖片，每個 renderer process 有兩份，tile 和 2D 的 canvas 各一（`RasterRecorder`）：兩邊在不同的 thread 上算形狀，不用互相等。
 - **圖片在 GPU process 裡是一張一張的 texture，在用到它們的那一批之前送**（`GpuRasterMsg::Images`）：解碼和縮小照舊在 renderer 做，選好的那一層送一次，之後的 tile 只說是哪一張。已經在 GPU 上的不再解碼：等圖片解碼才換上的 commit、離屏的 tile、快速捲動時先跳過的圖片、動圖的下一格，都先問 `TileRecorder` 有沒有，不管是哪一個 local root 送的。一輪的 tile 都送出去之後，那些圖片在 CPU 的快取裡解好的像素就丟掉（`TileRecorder::let_go_of_sent`；Chromium 的 `GpuImageDecodeCache` 也不留），要另一種大小、或換回 CPU 畫時再解一次；動圖的解碼器留著。一則是一塊 region，裝得下好幾張小的，大的分成好幾則，全部的列都到了才畫得了。`VizCompositorThread` 算帳（`raster_images`）：一個 process 最多 256 MiB（記憶體不到 4 GiB 的機器 128 MiB，由 Browser 照機器決定，和「可以」一起告訴 renderer），超過是壞訊息；放不下時 renderer 先請它放掉最久沒用的（`LetGoOfImages`），沒有人要了的（畫過的 canvas）下一批就放掉；也算進全部 shared image 的上限，那個滿了，這個 process 之後的 tile 由 CPU 畫。圖片的像素和用到它們的 tile 一起交給驅動，所以出錯時知道是哪個 process 的。
 - **重複貼的圖案（漸層、SVG 圖片、有空隙的），一小塊由那一批自己畫**（`TileBatch::images`；Skia 的 `SkPictureShader` 也留著一塊）：連同空隙畫在一張 texture 上，排在第一個用到它的 tile 之前，畫完就和送來的圖片一樣，照同一本帳算、一樣放掉，之後的 tile 重複貼它。`raster` 的 `GpuImages` 照內容認是不是同一塊：同一張圖片、同一份 display list、一樣的漸層，而且大小、空隙、畫出來的像素數都一樣。裡面有圖片還沒解碼好的那一塊只給那個 tile 用。CPU 畫時照舊每個 tile 各畫一次。
 - **整頁一次換過去**：shader 編好、通道開好之後，GPU process 說「可以」（`GpuRasterClientMsg::On`），renderer 放掉所有的 tile，下一個 frame 看得到的部分全部重畫、一起換上；之前都用 CPU 畫，所以第一個畫面不等 shader。
 - **換回 CPU**：GPU process 說「不行」（那個 process 的 tile 畫失敗，或 device 沒了），或通道換了一條（新的 GPU process 編好之後會再說）。Viz 在 Browser 的 process 裡時一直是 CPU。算形狀時 Vello panic 三次，那個 process 之後都用 CPU。
 - 一批接著上一批，所以前一批沒畫成，後面的也不畫：那些 tile 的 sink 聽到 context lost，compositor 換一個新的 `TileRecorder`，下一批之前先說「重新開始」（`GpuRasterMsg::Begin`）：之後的都不靠之前的。沒聽到它之前，GPU process 不理會圖片，也不畫 tile。
 - 字的快取一頁 4 MiB、最多 4 頁；process 裡沒有一個 local root 看得到時，兩邊一起放掉，圖片也是（`GpuRasterMsg::LetGo`）；記錄到一半結束（換回 CPU、context lost）時也送它，GPU process 馬上放掉。
+
+**2D 的 canvas 也可以由 GPU process 上色**（`--gpu-canvas`，還在開發，沒有它時都由 CPU 畫）。面積 128×128 以上、邊長 8,192 以內、頁面上看得到、沒有設 `willReadFrequently` 的才是；其他的照舊由 CPU 畫，畫進頁面的 tile：
+
+- renderer 這一側是 `compositor` 的 `GpuCanvases`，每個 process 一個，所有 local root 的 `CanvasRaster` thread 共用；形狀由那條 thread 算，和 CPU 畫的照同一個順序。記憶體算在它那裡：一個 canvas 照同時最多四張圖算（`protocol::viz::CANVAS_PICTURES`），放不下的由 CPU 畫。
+- **每次 flush 是一張新的圖**，畫在上一張上面（`BatchTile::over`）；一開始就整張蓋掉的，不看上一張。一批放不下時切成幾段，一段畫在另一段上面。
+- 和 WebGL 的 canvas 一樣自己是一層，換一張圖不用重新 paint。
+- **頁面的 commit 等它的圖送出去才換上**（`ProxyImpl::unless_canvases_are_to_come`），和等圖片解碼是同一個位置：等的時候照樣捲得動，畫的是前一個 frame。送出去就好，不等 GPU 畫完：GPU process 照收到的順序做，所以 frame 用到時已經在了。看不到的頁面不等。
+- GPU process 換了一個、或 context 沒了，上面的圖就不見了，下一次畫時從空的開始。
 
 **大的訊息內容不經過 Browser 的記憶體**（Chromium 的 renderer 之間直接有 pipe；這裡 Browser 在中間，所以靠共用記憶體）：訊息的內容是 `protocol::RelayBuffer`，Browser 解碼時拿到的是 renderer 寫的那塊共用記憶體本身，不複製出來。兩個 renderer 之間有一條「通道」（`ipc` 的 lane：Browser 建的共用記憶體，一個 renderer 可寫、另一個唯讀，從建立起就只屬於這一對）時，Browser 轉送只換編號；沒有時（port 的另一端在路上、內容寫在給別的 renderer 的通道裡、window 的 `postMessage`、renderer 是 Browser 的 process 裡的 thread）Browser 從一塊共用記憶體複製到另一塊，一次（收的一方的沒有空的時見下一段）。
 

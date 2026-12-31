@@ -25,7 +25,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use base::AtomicSequenceNumber;
 use bytes::Bytes;
@@ -350,6 +350,19 @@ impl SharedImages {
         self.made(mailbox, None, None)
     }
 
+    /// An image that another thread is to have the GPU process draw, and what that has
+    /// till it did, or never will. `held` is let go of with the image, once Viz is told.
+    pub(crate) fn to_come(
+        self: &Arc<Self>,
+        held: impl Send + Sync + 'static,
+    ) -> (ClientSharedImage, ToCome) {
+        let sent = Arc::<Sending>::default();
+        let to_come = ToCome(sent.clone());
+        let held = Some(Box::new(held) as _);
+        let image = self.made_once(Some(sent), self.next_mailbox(), None, held);
+        (image, to_come)
+    }
+
     /// The image Viz was told of as `mailbox`.
     fn made(
         self: &Arc<Self>,
@@ -357,9 +370,22 @@ impl SharedImages {
         charge: Option<VideoCharge>,
         held: Option<Box<dyn Any + Send + Sync>>,
     ) -> ClientSharedImage {
+        self.made_once(None, mailbox, charge, held)
+    }
+
+    /// The image that Viz is told of as `mailbox`, once `sent` says so if it is another
+    /// thread that tells it.
+    fn made_once(
+        self: &Arc<Self>,
+        sent: Option<Arc<Sending>>,
+        mailbox: Mailbox,
+        charge: Option<VideoCharge>,
+        held: Option<Box<dyn Any + Send + Sync>>,
+    ) -> ClientSharedImage {
         ClientSharedImage(Arc::new(Owned {
             mailbox,
             images: self.clone(),
+            sent,
             _charge: charge,
             _held: held,
         }))
@@ -389,12 +415,46 @@ pub struct ClientSharedImage(Arc<Owned>);
 struct Owned {
     mailbox: Mailbox,
     images: Arc<SharedImages>,
+    /// Whether Viz was told of it, if another thread is to.
+    sent: Option<Arc<Sending>>,
     // Both are given back after Viz is told (`Drop::drop` comes before the
     // fields).
     /// What takes its place comes to Viz after it has gone.
     _charge: Option<VideoCharge>,
     /// What a decoder's picture is held by.
     _held: Option<Box<dyn Any + Send + Sync>>,
+}
+
+/// Whether Viz was told of an image, and else who waits for that. A thread has it told
+/// and another shows it, so a lock.
+struct Sending(Mutex<Option<Vec<OnSent>>>);
+
+type OnSent = Box<dyn FnOnce() + Send>;
+
+impl Default for Sending {
+    fn default() -> Self {
+        Self(Mutex::new(Some(Vec::new())))
+    }
+}
+
+impl Sending {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Option<Vec<OnSent>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What the thread that has Viz told of an image has till then. Dropped, nobody waits
+/// for it any more: a frame that is sent from now on comes after, or there will never
+/// be such an image.
+pub(crate) struct ToCome(Arc<Sending>);
+
+impl Drop for ToCome {
+    fn drop(&mut self) {
+        let waiting = self.0.waiting().take();
+        for told in waiting.into_iter().flatten() {
+            told();
+        }
+    }
 }
 
 /// Why a video's picture isn't a shared image.
@@ -509,6 +569,36 @@ impl ClientSharedImage {
         self.0.mailbox
     }
 
+    /// Has `on_sent` called once Viz was told of it, by the thread that has it told: false,
+    /// if it was already, or never will be.
+    pub(crate) fn when_sent(&self, on_sent: impl FnOnce() + Send + 'static) -> bool {
+        let Some(sent) = &self.0.sent else {
+            return false;
+        };
+        let mut waiting = sent.waiting();
+        if let Some(waiting) = &mut *waiting {
+            waiting.push(Box::new(on_sent));
+        }
+        waiting.is_some()
+    }
+
+    /// Waits till Viz was told of it, or never will be: a frame that shows it is sent
+    /// after.
+    pub(crate) fn wait_until_sent(&self) {
+        let (on_sent, sent) = mpsc::channel();
+        if self.when_sent(move || on_sent.send(()).unwrap_or_default()) {
+            // Nobody else has it: called, or dropped with the thread's end.
+            sent.recv().ok();
+        }
+    }
+
+    /// How many wait for it to be sent. For tests.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        let sent = self.0.sent.as_ref().expect("one to come");
+        sent.waiting().as_ref().map_or(0, Vec::len)
+    }
+
     /// Whether `images` made it.
     pub(crate) fn is_of(&self, images: &Arc<SharedImages>) -> bool {
         Arc::ptr_eq(&self.0.images, images)
@@ -544,6 +634,7 @@ mod tests {
     use protocol::viz::{YuvMatrix, YuvRange};
 
     use super::*;
+    use crate::fake_gpu::FakeGpu;
 
     type Sent = Arc<Mutex<Vec<CompositorFrameSinkMsg>>>;
 
@@ -1001,5 +1092,42 @@ mod tests {
         let images = SharedImages::new(sender(&sent, Some(SendError::Refused)));
         let buffer = images.take_buffer(8).unwrap();
         drop(images.create(Size::new(2, 1), buffer));
+    }
+
+    /// An image that another thread has made is waited for till that did, or never will;
+    /// one made here never is.
+    #[test]
+    fn an_image_to_come_is_waited_for() {
+        let gpu = FakeGpu::default();
+        let (tell, told) = std::sync::mpsc::channel();
+        let tells = |image: &ClientSharedImage| {
+            let tell = tell.clone();
+            image.when_sent(move || tell.send(()).unwrap())
+        };
+        let told = || told.try_iter().count();
+        let held = Arc::new(());
+        let (image, to_come) = gpu.images.to_come(held.clone());
+        assert!(tells(&image) && tells(&image.clone()));
+        assert_eq!(told(), 0);
+        std::thread::scope(|scope| {
+            let waits = scope.spawn(|| image.wait_until_sent());
+            // The two above, and that thread's.
+            while image.waiting() < 3 {
+                std::thread::yield_now();
+            }
+            assert!(!waits.is_finished());
+            drop(to_come);
+        });
+        assert_eq!(told(), 2);
+        assert!(!tells(&image));
+        image.wait_until_sent();
+        assert_eq!(told(), 0);
+
+        // Viz is told it is gone, as of any other, and what it held goes.
+        assert!(gpu.take_sent().is_empty() && Arc::strong_count(&held) == 2);
+        let mailbox = image.mailbox();
+        drop(image);
+        assert_eq!(gpu.destroyed(), [mailbox]);
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 }

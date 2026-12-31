@@ -152,8 +152,9 @@ pub trait PaintImages {
         None
     }
 
-    /// Whether the canvas `element` has pictures that WebGL draws.
-    fn webgl(&self, element: gfx::NodeId) -> bool {
+    /// Whether the canvas `element` has pictures that the GPU draws, by WebGL or as a 2D
+    /// context's: they are shown in a layer of its own.
+    fn canvas_layer(&self, element: gfx::NodeId) -> bool {
         let _ = element;
         false
     }

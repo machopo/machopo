@@ -327,12 +327,15 @@ impl TileBatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 #[wire_len(check_message_limit)]
 pub enum GpuRasterClientMsg {
-    /// It draws tiles from now on. Till it says so (its shaders take a while
+    /// It draws tiles and canvases from now on. Till it says so (its shaders take a while
     /// to compile), and where it never does, the renderer draws them itself.
     On {
         /// How many bytes the images that it keeps for the process may be
         /// together, by their sizes: more is a bad message.
         image_bytes: u64,
+        /// How many bytes its 2D canvases' pictures may be: more is one as well.
+        /// None, and it draws no canvases.
+        canvas_bytes: u64,
     },
     /// It draws none any more, or none till it says so again. What was sent
     /// it and isn't drawn yet won't be; the tiles that go with that are said

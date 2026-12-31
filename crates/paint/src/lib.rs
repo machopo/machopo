@@ -200,9 +200,13 @@ pub enum DisplayItemKind {
     /// Where a video's pictures are, in a chunk of its own (Blink's foreign layer
     /// of a `VideoPainter`): what shows them isn't painted.
     Video,
-    /// Where the pictures are that WebGL draws on a canvas, in a chunk of its own
+    /// Where the pictures are that the GPU draws of a canvas, in a chunk of its own
     /// (Blink's foreign layer of a composited canvas): they aren't painted.
-    WebGl,
+    CanvasLayer {
+        /// Whether they are scaled without anything between their pixels
+        /// (`image-rendering: pixelated`).
+        nearest_neighbor: bool,
+    },
     /// A crashed out-of-process `<iframe>`'s placeholder painted by the parent
     /// (`ChildFrameCompositingHelper::ChildFrameGone`).
     SadFrame,
@@ -2646,7 +2650,7 @@ impl Painter<'_> {
                 DisplayItemKind::Canvas
                     | DisplayItemKind::RemoteFrame { .. }
                     | DisplayItemKind::Video
-                    | DisplayItemKind::WebGl
+                    | DisplayItemKind::CanvasLayer { .. }
             )
         };
         let alone = is_alone(item.kind);
@@ -3776,14 +3780,16 @@ impl Painter<'_> {
                 properties.contents,
             );
         }
-        // The place of a video's pictures, or of WebGL's, which the compositor
-        // shows there (Blink's `VideoPainter`, and `HTMLCanvasPainter` of a
-        // composited canvas).
+        // The place of a video's pictures, or of a canvas's that the GPU draws, which
+        // the compositor shows there (Blink's `VideoPainter`, and `HTMLCanvasPainter`
+        // of a composited canvas).
         let foreign = fragment.node.filter(|_| visible).and_then(|node| {
             if fragment.video && self.images.video(node) {
                 Some((node, DisplayItemKind::Video))
-            } else if fragment.canvas && self.images.webgl(node) {
-                Some((node, DisplayItemKind::WebGl))
+            } else if fragment.canvas && self.images.canvas_layer(node) {
+                let filter = background::image_filter(&fragment.style);
+                let nearest_neighbor = filter == FilterQuality::None;
+                Some((node, DisplayItemKind::CanvasLayer { nearest_neighbor }))
             } else {
                 None
             }

@@ -461,6 +461,7 @@ fn pixels(images: &[(u64, u32, u32)]) -> ImagePixels {
 /// How many bytes of images each may have, by default.
 const ON: GpuRasterClientMsg = GpuRasterClientMsg::On {
     image_bytes: 256 << 20,
+    canvas_bytes: 1 << 30,
 };
 const OFF: GpuRasterClientMsg = GpuRasterClientMsg::Off;
 
@@ -658,7 +659,10 @@ fn images_past_a_processs_limit_are_its_bad_message() {
         let mut viz = Viz::new(true, limits, []);
         viz.connect(ONE);
         viz.compile();
-        let on = GpuRasterClientMsg::On { image_bytes: 16 };
+        let on = GpuRasterClientMsg::On {
+            image_bytes: 16,
+            canvas_bytes: limits.canvas_bytes_per_client,
+        };
         viz.told(Told::GpuRaster(ONE, on));
         for _ in 0..2 {
             viz.begins(ONE);
@@ -690,7 +694,10 @@ fn images_that_batches_draw_are_their_processs_too() {
         let mut viz = Viz::new(true, limits, []);
         viz.connect(ONE);
         viz.compile();
-        let on = GpuRasterClientMsg::On { image_bytes: 16 };
+        let on = GpuRasterClientMsg::On {
+            image_bytes: 16,
+            canvas_bytes: limits.canvas_bytes_per_client,
+        };
         viz.told(Told::GpuRaster(ONE, on));
         viz.begins(ONE);
         viz.sends(ONE, &[(7, 1, 1)]);

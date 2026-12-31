@@ -1738,7 +1738,10 @@ mod tests {
             panic!("not the process's end");
         };
         for told in [
-            GpuRasterClientMsg::On { image_bytes: 7 },
+            GpuRasterClientMsg::On {
+                image_bytes: 7,
+                canvas_bytes: 9,
+            },
             GpuRasterClientMsg::Off,
         ] {
             client.send(told);

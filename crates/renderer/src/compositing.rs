@@ -267,12 +267,15 @@ impl PaintArtifactCompositor {
                             })
                         }
                         // It is given its picture apart from this.
-                        paint::ForeignContent::WebGl => Layer::Texture(TextureLayer {
-                            id,
-                            bounds: bounds.size(),
-                            texture: None,
-                            properties,
-                        }),
+                        paint::ForeignContent::Canvas { nearest_neighbor } => {
+                            Layer::Texture(TextureLayer {
+                                id,
+                                bounds: bounds.size(),
+                                texture: None,
+                                nearest_neighbor,
+                                properties,
+                            })
+                        }
                     };
                     self.foreign.insert(element, id);
                     return Some(made);

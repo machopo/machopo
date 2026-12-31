@@ -241,6 +241,18 @@ WebGL 的 canvas 已經是自己的 layer，所以拿它看「怎麼顯示」這
 
 在我們這裡暫時加計數，數照 Chromium 的做法會剩幾層（錄好的八個網站，畫布以外的）：Stripe 22 → 14、MDN 13 → 8、GitHub 8 → 6，CNN 少 0 到 3，Apple 少 0 到 1，Wikipedia、YouTube、Hacker News 不變；14 張畫布的那一頁 15 → 13，100 張的 101 → 88。
 
+### 頁面怎麼等畫布
+
+圖在 `CanvasRaster` thread 上算形狀，算好才送給 GPU process，所以頁面的 frame 可能比它的圖早到 Viz。兩種等法：
+
+| | 在 Viz 等 | 在 renderer 等 |
+| --- | --- | --- |
+| 怎麼做 | 照 WebGL：先答應一張圖，frame 到了、圖還沒到就掛著（RFC 0277 第 4 條） | commit 先不換上，圖都送出去了再換，和等圖片解碼一樣 |
+| 等的時候捲動 | 停住：那一頁拿不到下一個 `BeginFrame` | 照樣動，畫的是前一個 frame |
+| renderer 出錯時 | Viz 等一張不會來的圖，要另外處理 | Viz 不會看到沒有圖的 frame |
+
+選在 renderer 等（2027-01-01，1d）。README 原本寫照 WebGL。WebGL 不能這樣做，因為它的圖是 GPU process 自己畫的，renderer 不知道什麼時候好；這裡的形狀是 renderer 自己算的，送出去之後 GPU process 又照順序做，所以知道什麼時候不用再等。
+
 ### 字和圖片的快取
 
 畫布在 `CanvasRaster` thread 上算形狀，tile 在 compositor thread 上，原型裡各有一個記錄器，字和圖片的快取也就各一份。多出來的是照設定算的，沒有量：

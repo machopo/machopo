@@ -40,26 +40,29 @@ const SINK: FrameSinkId = FrameSinkId {
     sink_id: 1,
 };
 
-const ON: GpuRasterClientMsg = GpuRasterClientMsg::On { image_bytes: 0 };
+const ON: GpuRasterClientMsg = GpuRasterClientMsg::On {
+    image_bytes: 0,
+    canvas_bytes: 0,
+};
 
 /// Longer than anything here takes on a machine as busy as it gets.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The GPU process's end of the channel: `None` for a message of a sink's, which
 /// says that what was sent before it has come.
-struct GpuEnd(Sender<Option<GpuRasterMsg>>);
+struct GpuEnd(RasterRecorder, Sender<Option<GpuRasterMsg>>);
 
 impl Handler<Local> for GpuEnd {
     fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
         let msg = match message.destination() {
             to_gpu::GPU_RASTER => {
                 let ToGpuRaster { recorder, msg } = message.decode()?;
-                assert_eq!(recorder, RasterRecorder::Tiles);
+                assert_eq!(recorder, self.0);
                 Some(msg)
             }
             _ => None,
         };
-        self.0.send(msg).unwrap();
+        self.1.send(msg).unwrap();
         Ok(())
     }
 
@@ -88,11 +91,16 @@ pub(crate) struct Gpu {
     /// But for this many, which come before them.
     before_refused: Arc<AtomicUsize>,
     /// The channel is over: there are no regions.
-    over: Arc<AtomicBool>,
+    pub(crate) over: Arc<AtomicBool>,
 }
 
 impl Gpu {
     pub(crate) fn new() -> Self {
+        Self::of(RasterRecorder::Tiles)
+    }
+
+    /// Nothing comes there but `recorder`'s.
+    pub(crate) fn of(recorder: RasterRecorder) -> Self {
         let (io, handle) = IoLoop::<Local>::new().unwrap();
         std::thread::spawn(move || io.run());
         let (gpu, renderer) = (
@@ -104,7 +112,7 @@ impl Gpu {
         let end = gpu.given(ends.reader).unwrap();
         let (_, endpoint) = end.into_endpoint(frame_sink_channel::config(true)).unwrap();
         let (told, received) = crossbeam_channel::unbounded();
-        handle.serve(endpoint, GpuEnd(told));
+        handle.serve(endpoint, GpuEnd(recorder, told));
         let end = renderer.given(ends.writer).unwrap();
         let (link, endpoint) = end
             .into_endpoint(frame_sink_channel::config(false))
@@ -146,7 +154,7 @@ impl Gpu {
     }
 
     /// The message after the next `count` isn't sent.
-    fn sent_before_refused(&self, count: usize) {
+    pub(crate) fn sent_before_refused(&self, count: usize) {
         self.before_refused.store(count, Ordering::Relaxed);
         self.refused.store(1, Ordering::Relaxed);
     }
@@ -180,7 +188,7 @@ impl Gpu {
     }
 
     /// Since last asked, all it was told is that what it has is let go of.
-    fn lets_go(&self) -> bool {
+    pub(crate) fn lets_go(&self) -> bool {
         matches!(self.take()[..], [GpuRasterMsg::LetGo])
     }
 }
@@ -191,6 +199,12 @@ pub(crate) struct Batch {
     /// It begins anew.
     pub(crate) first: bool,
     batch: TileBatch,
+}
+
+impl Batch {
+    pub(crate) fn into_batch(self) -> TileBatch {
+        self.batch
+    }
 }
 
 impl std::ops::Deref for Batch {
@@ -213,7 +227,7 @@ impl Compositor {
     /// With a GPU process that draws its tiles.
     fn new() -> Self {
         let sent = Gpu::new();
-        let mut gpu = GpuRaster::new(Some(sent.link()));
+        let mut gpu = GpuRaster::new(Some(sent.link()), None);
         assert!(gpu.told(ON));
         Self {
             gpu,
@@ -227,7 +241,10 @@ impl Compositor {
     fn with_images(image_bytes: usize) -> Self {
         let mut page = Self::new();
         let image_bytes = image_bytes as u64;
-        page.gpu.told(GpuRasterClientMsg::On { image_bytes });
+        page.gpu.told(GpuRasterClientMsg::On {
+            image_bytes,
+            canvas_bytes: 0,
+        });
         page
     }
 
@@ -457,7 +474,7 @@ fn breaking() -> RasterJob {
 
 /// The words of `batch`, out of its regions, each of which but the last is
 /// full.
-fn words(batch: &TileBatch) -> Vec<u32> {
+pub(crate) fn words(batch: &TileBatch) -> Vec<u32> {
     let mut words = vec![0_u32; batch.words as usize];
     let mut left: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
     for region in batch.commands.iter() {
@@ -523,7 +540,7 @@ fn tiles_are_the_gpu_processs_while_it_says_so() {
 #[test]
 fn a_batch_is_what_its_tiles_are_recorded_as() {
     let mut page = Compositor::new();
-    let mut recorder = TileRecorder::new(&limits(0));
+    let mut recorder = TileRecorder::new(&limits(RasterRecorder::Tiles, 0));
     let mut one = job(vec![PaintOp::DrawRect {
         rect: RectF::new(1.0, 2.0, 30.0, 40.0),
         flags: PaintFlags::fill(Color::BLACK),
@@ -570,7 +587,7 @@ fn what_only_the_cpu_draws_is_left_to_it() {
     assert_eq!(is_drawn, [true, false, false, true]);
     let batches = page.sent.batches();
     assert_eq!(batches.len(), 1);
-    let mut recorder = TileRecorder::new(&limits(0));
+    let mut recorder = TileRecorder::new(&limits(RasterRecorder::Tiles, 0));
     let theirs = recorded(&mut recorder, &[&jobs[0], &jobs[3]]);
     assert_eq!(words(&batches[0]), theirs);
 
@@ -666,11 +683,11 @@ fn tiles_of_a_batch_that_is_too_long_are_the_cpus() {
     let too_long = |page: &mut Compositor| {
         let limits = GpuRasterLimits {
             batch_bytes: 8 * MAX_BATCH_BYTES,
-            ..limits(64 * 64 * 4)
+            ..limits(RasterRecorder::Tiles, 64 * 64 * 4)
         };
         page.gpu.recording = Some(Recording {
             recorder: TileRecorder::new(&limits),
-            begun: false,
+            ..Recording::new(RasterRecorder::Tiles, 0)
         });
         gradients(0, MAX_BATCH_BYTES / 4096 + 1)
     };
@@ -892,7 +909,10 @@ fn a_page_that_breaks_its_recorders_is_the_cpus() {
         assert_eq!(is_drawn, [false, false, true]);
         let batches = page.sent.batches();
         assert!(batches.len() == 1 && batches[0].first);
-        let theirs = recorded(&mut TileRecorder::new(&limits(0)), &[&jobs[2]]);
+        let theirs = recorded(
+            &mut TileRecorder::new(&limits(RasterRecorder::Tiles, 0)),
+            &[&jobs[2]],
+        );
         assert_eq!(words(&batches[0]), theirs);
         page.gpu.let_go();
         assert!(page.sent.lets_go());
@@ -1329,7 +1349,7 @@ type Drawn = (Mailbox, Option<(gfx::Rect, Mailbox)>);
 impl Tall {
     fn new(gpu_draws: bool) -> Self {
         let (sent, viz) = (Gpu::new(), FakeGpu::default());
-        let mut gpu = GpuRaster::new(Some(sent.link()));
+        let mut gpu = GpuRaster::new(Some(sent.link()), None);
         gpu.told(ON);
         if !gpu_draws {
             gpu.told(GpuRasterClientMsg::Off);
@@ -1476,7 +1496,7 @@ fn only_what_changed_of_a_tile_is_drawn_again() {
             ..job(Vec::new())
         }
     });
-    let mut recorder = TileRecorder::new(&limits(0));
+    let mut recorder = TileRecorder::new(&limits(RasterRecorder::Tiles, 0));
     recorded(&mut recorder, &[&whole]);
     let expected = recorded(&mut recorder, &[&jobs[0], &jobs[1]]);
     assert_eq!(words(batch).len(), expected.len());
@@ -1679,6 +1699,7 @@ fn the_cpu_draws_no_more_of_a_tile_than_the_part() {
     let mut page = Tall::new(true);
     page.gpu.told(GpuRasterClientMsg::On {
         image_bytes: 64 * 64 * 4,
+        canvas_bytes: 0,
     });
     page.commit(&lines((20.0, 20.0)), None);
     let before = page.draw_whole();
@@ -1793,7 +1814,13 @@ fn page_of_a_large_picture() -> (PictureLayer, GpuRasterClientMsg) {
     list.finalize();
     layer.display_list = Arc::new(list);
     let image_bytes = 100 * 100 * 4 - 1;
-    (layer, GpuRasterClientMsg::On { image_bytes })
+    (
+        layer,
+        GpuRasterClientMsg::On {
+            image_bytes,
+            canvas_bytes: 0,
+        },
+    )
 }
 
 /// Tiles that only the CPU draws are drawn by it, and shown as the others are.

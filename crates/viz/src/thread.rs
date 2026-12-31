@@ -36,8 +36,8 @@ use protocol::message_name::Named;
 use protocol::viz::{
     AggregatedHitTestRegions, ChildProcessId, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
     CopyOutputRequestId, DecodedPictureId, DisplayMsg, FrameSinkBadMessage, FrameSinkClient,
-    FrameSinkId, Mailbox, ResourceId, SharedImageFormat, TransferableResource, VideoStreamId,
-    VizHostMsg, VizInit, VizMsg, YuvColorSpace, gpu_text,
+    FrameSinkId, Mailbox, ResourceId, SharedImageFormat, SharedImageLimits, TransferableResource,
+    VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace, gpu_text,
 };
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
@@ -91,22 +91,25 @@ struct TileToMake {
     was: Option<SharedImageId>,
 }
 
-/// The renderer processes whose tiles the GPU may draw, by their ends, and
-/// whether it does.
+/// The renderer processes whose tiles and canvases the GPU may draw, by their ends,
+/// and whether it does.
 struct GpuRasterClients {
     clients: HashMap<ChildProcessId, GpuRasterClient>,
     now: GpuRasterClientMsg,
-    /// How many bytes of images each may have there.
-    image_bytes: u64,
+    /// What they are told once it does: how much each may have there.
+    on: GpuRasterClientMsg,
 }
 
 impl GpuRasterClients {
     /// None, and it doesn't yet.
-    fn new(image_bytes: u64) -> Self {
+    fn new(limits: &SharedImageLimits) -> Self {
         Self {
             clients: HashMap::new(),
             now: GpuRasterClientMsg::Off,
-            image_bytes,
+            on: GpuRasterClientMsg::On {
+                image_bytes: limits.raster_image_bytes_per_client,
+                canvas_bytes: limits.canvas_bytes_per_client,
+            },
         }
     }
 
@@ -129,9 +132,7 @@ impl GpuRasterClients {
     /// Whether it does is now `draws`, which each hears if it is new.
     fn tell(&mut self, draws: bool) {
         let now = if draws {
-            GpuRasterClientMsg::On {
-                image_bytes: self.image_bytes,
-            }
+            self.on
         } else {
             GpuRasterClientMsg::Off
         };
@@ -892,8 +893,7 @@ where
             let mut clients: HashMap<FrameSinkId, FrameSinkClient> = HashMap::new();
             // The renderer processes' whose tiles the GPU may draw, and whether
             // it does now.
-            let mut gpu_raster =
-                GpuRasterClients::new(init.shared_image_limits.raster_image_bytes_per_client);
+            let mut gpu_raster = GpuRasterClients::new(&init.shared_image_limits);
 
             let start = Instant::now();
             // A VSync tick that fired while all interested clients were still

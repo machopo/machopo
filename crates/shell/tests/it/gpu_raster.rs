@@ -1,5 +1,5 @@
-//! Pages whose tiles the GPU process draws, in a whole machopo: they look as those the
-//! CPU draws do.
+//! Pages whose tiles and canvases the GPU process draws, in a whole machopo: they look as
+//! those the CPU draws do.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -48,12 +48,12 @@ struct Machopo {
 }
 
 impl Machopo {
-    fn start(name: &str, switch: &str) -> Self {
+    fn start(name: &str, switches: &[&str]) -> Self {
         let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("shell-raster-{name}.log"));
         let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
-        let said = "viz=info,compositor=debug";
+        let said = "viz=info,compositor=debug,renderer=debug";
         let env = [("RUST_LOG", said.as_ref()), ("NO_COLOR", "1".as_ref())];
-        let args = [GPU_PROCESS, "--test-fonts", switch];
+        let args = [&[GPU_PROCESS, "--test-fonts"], switches].concat();
         let browser = Browser::start_in(&args, &env, stderr);
         Self { browser, log }
     }
@@ -131,7 +131,7 @@ fn farthest(a: &[u8], b: &[u8]) -> u8 {
 fn the_gpu_process_draws_pages_as_their_own_do() {
     let server = server(&[("/", Route::ok("text/html", PAGE))]);
     let url = server.url("/");
-    let mut cpu = Machopo::start("off", "--gpu-raster=off");
+    let mut cpu = Machopo::start("off", &["--gpu-raster=off"]);
     let session = cpu.browser.attach();
     cpu.browser.navigate(&session, &url);
     let mut by_cpu = vec![cpu.browser.capture().1];
@@ -143,7 +143,7 @@ fn the_gpu_process_draws_pages_as_their_own_do() {
     assert_eq!(cpu.drawn_by_gpu(), 0);
     assert!(cpu.browser.end().success());
 
-    let mut gpu = Machopo::start("any", "--gpu-raster=any");
+    let mut gpu = Machopo::start("any", &["--gpu-raster=any"]);
     let session = gpu.browser.attach();
     gpu.browser.navigate(&session, &url);
     let by_gpu = gpu.capture_after(0);
@@ -173,4 +173,99 @@ fn the_gpu_process_draws_pages_as_their_own_do() {
     assert!(off <= 4, "{off}");
     gpu.left_nothing_to_the_cpu();
     assert!(gpu.browser.end().success());
+}
+
+/// 2D canvases as a page has them: one drawn again and again over what it has, with shapes,
+/// text, a gradient and a picture; one without alpha; one begun anew each time, turned and half
+/// transparent; one scaled with its pixels to be seen; one with more on it than is recorded at
+/// once; and one so small that the CPU draws it, which the first has a copy of, and one of what
+/// is on no page.
+const CANVASES: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
+    body { margin: 8px; background: #eef; font: 15px/1.4 Lato; }\
+    canvas { margin: 3px; vertical-align: top; }\
+    #pixels { width: 384px; height: 256px; image-rendering: pixelated; }\
+    #turned { transform: rotate(4deg); opacity: 0.6; }\
+    </style><p>Sphinx of black quartz<p>\
+    <canvas id=over width=300 height=200></canvas>\
+    <canvas id=opaque width=200 height=200></canvas>\
+    <canvas id=turned width=200 height=150></canvas>\
+    <canvas id=pixels width=128 height=128></canvas>\
+    <canvas id=many width=260 height=220></canvas>\
+    <canvas id=small width=40 height=40></canvas>\
+    <script>\
+    const context = (id, how) => document.getElementById(id).getContext('2d', how);\
+    const over = context('over'), opaque = context('opaque', { alpha: false });\
+    const pixels = context('pixels'), many = context('many');\
+    const turned = context('turned'), small = context('small');\
+    const nowhere = new OffscreenCanvas(150, 130).getContext('2d');\
+    const picture = new ImageData(30, 20);\
+    picture.data.forEach((_, i) => picture.data[i] = i % 4 == 3 ? 255 : i * 7 % 256);\
+    function draw(n) {\
+        over.save();\
+        over.translate(20 * n, 10 * n);\
+        const gradient = over.createLinearGradient(0, 0, 100, 60);\
+        gradient.addColorStop(0, '#fd4'); gradient.addColorStop(1, '#4df8');\
+        over.fillStyle = gradient;\
+        over.fillRect(10, 10, 100, 60);\
+        over.beginPath(); over.arc(90, 90, 40, 0, 5); over.lineWidth = 7;\
+        over.strokeStyle = '#a30a'; over.stroke();\
+        over.fillStyle = '#074'; over.font = '24px Lato'; over.fillText('judge ' + n, 30, 130);\
+        over.restore();\
+        over.clearRect(140, 10, 20, 20);\
+        over.putImageData(picture, 200, 20 + 30 * n);\
+        opaque.fillStyle = `rgba(${90 * n}, 80, 200, 0.5)`;\
+        opaque.fillRect(20 * n, 30, 90, 90);\
+        for (let i = 0; i < 64; i++) {\
+            pixels.fillStyle = `rgb(${i * 4}, ${n * 60}, 90)`;\
+            pixels.fillRect(i % 8 * 16, i >> 3 << 4, 9, 13);\
+        }\
+        for (let i = 0; i < 9000; i++) {\
+            many.fillStyle = `rgba(${i % 256}, ${n * 80}, 60, 0.3)`;\
+            many.beginPath();\
+            many.arc(i % 97 * 2.7, i % 83 * 2.7, 4, 0, 7);\
+            many.fill();\
+        }\
+        turned.canvas.width = 200;\
+        turned.beginPath(); turned.arc(100, 75, 70, 0, 7); turned.clip();\
+        turned.fillStyle = '#c37'; turned.fillRect(20 * n, 0, 110, 150);\
+        small.fillStyle = '#07c'; small.fillRect(5 * n, 5 * n, 20, 20);\
+        nowhere.fillStyle = '#c70'; nowhere.fillRect(0, 0, 9 * n + 9, 9);\
+        over.drawImage(small.canvas, 240, 20 + 50 * n);\
+        over.drawImage(nowhere.canvas, 150, 170 + 10 * n);\
+    }\
+    </script>";
+
+/// The GPU process draws canvases as their page's own does: those there are as it is told
+/// to begin with, each over what it was, and what it does with no other changes.
+#[test]
+fn the_gpu_process_draws_canvases_as_the_cpu_does() {
+    let server = server(&[("/", Route::ok("text/html", CANVASES))]);
+    let url = server.url("/");
+    let draws: Vec<_> = (0..3).map(|n| format!("draw({n})")).collect();
+    let drawn_with = |name: &str, switches: &[&str]| {
+        let mut machopo = Machopo::start(name, switches);
+        let session = machopo.browser.attach();
+        machopo.browser.navigate(&session, &url);
+        if name != "canvas-off" {
+            machopo.capture_after(0);
+        }
+        let pictures: Vec<_> = draws
+            .iter()
+            .map(|draw| {
+                machopo.change(&session, draw);
+                machopo.browser.capture().1
+            })
+            .collect();
+        (machopo, pictures)
+    };
+    let (cpu, by_cpu) = drawn_with("canvas-off", &["--gpu-raster=off", "--gpu-canvas"]);
+    assert!(by_cpu.windows(2).all(|two| two[0] != two[1]));
+    assert_eq!(cpu.logged("canvases_on_gpu="), 0);
+    let (gpu, by_gpu) = drawn_with("canvas-any", &["--gpu-raster=any", "--gpu-canvas"]);
+    for (draw, (by_gpu, by_cpu)) in draws.iter().zip(by_gpu.iter().zip(&by_cpu)) {
+        let off = farthest(by_gpu, by_cpu);
+        assert!(off <= 8, "{draw}: {off}");
+    }
+    assert!(gpu.logged("canvases_on_gpu=") >= draws.len());
+    assert!(cpu.browser.end().success() && gpu.browser.end().success());
 }

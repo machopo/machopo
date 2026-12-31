@@ -1095,12 +1095,16 @@ pub const VIDEO_IMAGES_PER_PROCESS: usize = SHARED_IMAGES_PER_CLIENT / 4;
 /// takes of a client process.
 pub const CANVAS_MEMORY_PER_CLIENT: u64 = 1 << 30;
 
-/// And what a renderer process keeps to, as it does with its videos': a canvas
-/// that there is no room for is drawn on the CPU.
-pub const CANVAS_MEMORY_PER_PROCESS: u64 = CANVAS_MEMORY_PER_CLIENT / 2;
+/// How many pictures of a canvas there are in Viz at once, at most: the one that is
+/// shown, the one that a frame yet to be shown has, and one that the next is drawn
+/// over. A renderer process counts as many of each of its canvases, so that it is never
+/// past what Viz takes: one that there is no room for is drawn on the CPU.
+pub const CANVAS_PICTURES: usize = 4;
 
-/// The most pictures of canvases a renderer process keeps, however small.
-pub const CANVAS_IMAGES_PER_PROCESS: usize = SHARED_IMAGES_PER_CLIENT / 8;
+/// The most canvases that a renderer process has the GPU draw, however small.
+pub const CANVASES_PER_PROCESS: usize = CANVAS_IMAGES_PER_PROCESS / CANVAS_PICTURES;
+
+const CANVAS_IMAGES_PER_PROCESS: usize = SHARED_IMAGES_PER_CLIENT / 8;
 
 const _: () = assert!(
     TILE_IMAGES_PER_PROCESS

@@ -1,0 +1,479 @@
+# Which canvases the GPU process draws, what of them it is sent, and how they are shown:
+# `compositor`, `renderer` and `paint`.
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+timeout = 240
+
+[[mutant]]
+name = "a canvas of just the least size isn't drawn there"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''if pixels < LEAST_PIXELS ||'''
+to = '''if pixels <= LEAST_PIXELS ||'''
+
+[[mutant]]
+name = "one as wide as a texture may be isn't drawn there"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''size.width.max(size.height) > MAX_TEXTURE_SIZE'''
+to = '''size.width.max(size.height) >= MAX_TEXTURE_SIZE'''
+
+[[mutant]]
+name = "only the height is held to a texture's"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''size.width.max(size.height) > MAX_TEXTURE_SIZE'''
+to = '''size.height > MAX_TEXTURE_SIZE'''
+
+[[mutant]]
+name = "a canvas is counted as one picture"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''size.checked_byte_size()?.checked_mul(CANVAS_PICTURES)?'''
+to = '''size.checked_byte_size()?'''
+
+[[mutant]]
+name = "the last room isn't given"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''if used > state.most_bytes ||'''
+to = '''if used >= state.most_bytes ||'''
+
+[[mutant]]
+name = "there are as many canvases as there is memory for"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''if used > state.most_bytes || state.canvases >= CANVASES_PER_PROCESS {'''
+to = '''if used > state.most_bytes {'''
+
+[[mutant]]
+name = "what a canvas took is never given back"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''        state.used_bytes = state.used_bytes.saturating_sub(self.bytes);
+'''
+to = ''''''
+
+[[mutant]]
+name = "canvases that are gone count"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''        state.canvases = state.canvases.saturating_sub(1);
+'''
+to = ''''''
+
+[[mutant]]
+name = "what they are recorded with stays after the last"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''        drop(state);
+        self.canvases.let_go_if_unused();
+'''
+to = '''        drop(state);
+'''
+
+[[mutant]]
+name = "what the last was recorded with as it went stays"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''        self.draw_all(canvases.into_iter().map(Job::new).collect(), cache);
+        self.canvases.let_go_if_unused();
+'''
+to = '''        self.draw_all(canvases.into_iter().map(Job::new).collect(), cache);
+'''
+
+[[mutant]]
+name = "another GPU process has what the one before had"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''            GpuRasterClientMsg::Off => (0, 0),
+        };
+        state.lost = state.lost.saturating_add(1);
+'''
+to = '''            GpuRasterClientMsg::Off => (0, 0),
+        };
+'''
+
+[[mutant]]
+name = "a lost context loses nothing"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''        let mut state = self.state();
+        state.lost = state.lost.saturating_add(1);
+        drop(state);
+        self.let_go_if_unused();
+    }
+
+    /// What they'''
+to = '''        let state = self.state();
+        drop(state);
+        self.let_go_if_unused();
+    }
+
+    /// What they'''
+
+[[mutant]]
+name = "told that it draws none, it still has room"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''GpuRasterClientMsg::Off => (0, 0),'''
+to = '''GpuRasterClientMsg::Off => (0, state.most_bytes),'''
+
+[[mutant]]
+name = "what was lost is recorded with"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''recorded.take_if(|last| last.lost != lost)'''
+to = '''recorded.take_if(|_| false)'''
+
+[[mutant]]
+name = "what is over what was lost is drawn"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''            jobs.retain(|job| job.picture.lost == lost);
+'''
+to = ''''''
+
+[[mutant]]
+name = "a canvas is drawn over one that isn't there yet"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''if job.over.as_ref().is_some_and(|over| batch.has(over)) {'''
+to = '''if false {'''
+
+[[mutant]]
+name = "a part begins where the first did"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''part: job.start..end,'''
+to = '''part: 0..end,'''
+
+[[mutant]]
+name = "what is after a part doesn't wait for the rest"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''                    if !is_last {
+                        self.send(recording, jobs, &mut batch)?;
+                    }
+'''
+to = ''''''
+
+[[mutant]]
+name = "the parts are drawn over what was there first"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''            job.over = Some(picture);
+'''
+to = ''''''
+
+[[mutant]]
+name = "a canvas's alpha isn't told"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''opaque: job.opaque,'''
+to = '''opaque: false,'''
+
+[[mutant]]
+name = "each is drawn over nothing"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''has_picture: job.over.is_some(),'''
+to = '''has_picture: false,'''
+
+[[mutant]]
+name = "a batch has a canvas too many"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''self.tiles.len() < MAX_BATCH_TILES'''
+to = '''self.tiles.len() <= MAX_BATCH_TILES'''
+
+[[mutant]]
+name = "a batch has fewer pixels than it may"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''pixels <= MAX_CANVAS_PIXELS'''
+to = '''pixels < MAX_CANVAS_PIXELS'''
+
+[[mutant]]
+name = "the pixels of a batch aren't counted"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''        self.pixels = self.pixels.saturating_add(pixels_of(size));
+'''
+to = ''''''
+
+[[mutant]]
+name = "what breaks the recorder is tried on"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''                    if !job.leave_out() {
+                        jobs.remove(batch.pictures.len());
+                    }
+'''
+to = '''                    job.leave_out();
+'''
+
+[[mutant]]
+name = "what breaks the recorder takes the canvas with it"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''                    if !job.leave_out() {
+                        jobs.remove(batch.pictures.len());
+                    }
+'''
+to = '''                    jobs.remove(batch.pictures.len());
+'''
+
+[[mutant]]
+name = "a broken recorder goes on"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''                    if why == NotRecorded::Broken {
+                        return Err(Stopped::Broken);
+                    }
+'''
+to = ''''''
+
+[[mutant]]
+name = "the images that were sent stay here"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''Ok(()) => recording.recorder.let_go_of_sent(cache),'''
+to = '''Ok(()) => {}'''
+
+[[mutant]]
+name = "what couldn't be sent is built on"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''                Err(Stopped::NotSent) => {
+                    *recorded = None;
+'''
+to = '''                Err(Stopped::NotSent) => {
+'''
+
+[[mutant]]
+name = "a canvas is never lost"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''self.sink.canvases.state().lost != self.lost'''
+to = '''false'''
+
+[[mutant]]
+name = "a picture that is shown takes no room"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''self.sink.images.to_come(self.room.clone())'''
+to = '''self.sink.images.to_come(())'''
+
+[[mutant]]
+name = "canvases' layers are no larger than a tile's"
+file = "crates/compositor/src/gpu_raster.rs"
+from = '''recorder: TileRecorder::new(&limits(of, image_bytes)),'''
+to = '''recorder: TileRecorder::new(&limits(RasterRecorder::Tiles, image_bytes)),'''
+
+[[mutant]]
+name = "canvases don't hear that it draws"
+file = "crates/compositor/src/gpu_raster.rs"
+from = '''        if let Some(canvases) = &self.canvases {
+            canvases.told(msg);
+        }
+'''
+to = ''''''
+
+[[mutant]]
+name = "canvases don't hear of a lost context"
+file = "crates/compositor/src/gpu_raster.rs"
+from = '''        if let Some(canvases) = &self.canvases {
+            canvases.lost_context();
+        }
+'''
+to = ''''''
+
+[[mutant]]
+name = "nobody is told that an image was sent"
+file = "crates/compositor/src/shared_image.rs"
+from = '''        for told in waiting.into_iter().flatten() {
+            told();
+        }
+'''
+to = '''        drop(waiting);
+'''
+
+[[mutant]]
+name = "one that was sent is waited for"
+file = "crates/compositor/src/shared_image.rs"
+from = '''            waiting.push(Box::new(on_sent));
+        }
+        waiting.is_some()'''
+to = '''            waiting.push(Box::new(on_sent));
+        }
+        true'''
+
+[[mutant]]
+name = "a commit waits though its draw does"
+file = "crates/compositor/src/proxy_impl.rs"
+from = '''if self.wait_for_all_pipeline_stages_before_draw || !self.visible {
+            return Some(state);'''
+to = '''if !self.visible {
+            return Some(state);'''
+
+[[mutant]]
+name = "a hidden page's commit waits"
+file = "crates/compositor/src/proxy_impl.rs"
+from = '''if self.wait_for_all_pipeline_stages_before_draw || !self.visible {
+            return Some(state);'''
+to = '''if self.wait_for_all_pipeline_stages_before_draw {
+            return Some(state);'''
+
+[[mutant]]
+name = "no commit waits for its canvases"
+file = "crates/compositor/src/proxy_impl.rs"
+from = '''        if !is_to_come {
+            return Some(state);
+        }
+'''
+to = '''        if !is_to_come || true {
+            return Some(state);
+        }
+'''
+
+[[mutant]]
+name = "only the first canvas is waited for"
+file = "crates/compositor/src/proxy_impl.rs"
+from = '''                if let Some(state) = self.unless_canvases_are_to_come(*pending.state) {
+                    self.finish_commit_at(state, now, gpu);
+                }
+'''
+to = '''                self.finish_commit_at(*pending.state, now, gpu);
+'''
+
+[[mutant]]
+name = "a frame goes before its canvases"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                        image.wait_until_sent();
+'''
+to = ''''''
+
+[[mutant]]
+name = "a canvas is never pixelated"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''nearest_neighbor: layer.layer.nearest_neighbor,'''
+to = '''nearest_neighbor: false,'''
+
+[[mutant]]
+name = "a pixelated canvas is smooth"
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+file = "crates/paint/src/lib.rs"
+from = '''let nearest_neighbor = filter == FilterQuality::None;'''
+to = '''let nearest_neighbor = false;'''
+
+[[mutant]]
+name = "no canvas has a layer"
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+file = "crates/paint/src/lib.rs"
+from = '''fragment.canvas && self.images.canvas_layer(node)'''
+to = '''false'''
+
+[[mutant]]
+name = "what is on no page is drawn by the GPU"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/canvas.rs"
+from = '''let on_gpu = is_shown.then(|| raster.new_resource_on_gpu(size)).flatten();'''
+to = '''let on_gpu = raster.new_resource_on_gpu(size);'''
+
+[[mutant]]
+name = "no canvas is drawn by the GPU"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/canvas.rs"
+from = '''let on_gpu = is_shown.then(|| raster.new_resource_on_gpu(size)).flatten();'''
+to = '''let on_gpu = None;'''
+
+[[mutant]]
+name = "what a canvas had here isn't on the GPU's"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/canvas.rs"
+from = '''                        ops.insert(0, PaintOp::WritePixels { x, y, size, pixels });
+'''
+to = '''                        drop(PaintOp::WritePixels { x, y, size, pixels });
+'''
+
+[[mutant]]
+name = "what a canvas had here is over all"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/canvas.rs"
+from = '''ops.insert(0, PaintOp::WritePixels { x, y, size, pixels });'''
+to = '''ops.push(PaintOp::WritePixels { x, y, size, pixels });'''
+
+[[mutant]]
+name = "a canvas is drawn over nothing"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''over: on_gpu.picture.replace(image),'''
+to = '''over: on_gpu.picture.replace(image).filter(|_| false),'''
+
+[[mutant]]
+name = "what was lost is drawn over"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''self.canvas.is_lost().then_some(self.size)'''
+to = '''None'''
+
+[[mutant]]
+name = "what was lost takes its room till there is another"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''            *on_gpu = None;
+            *on_gpu = OnGpu::new'''
+to = '''            *on_gpu = OnGpu::new'''
+
+[[mutant]]
+name = "the thread has no bitmap for what was lost"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''            if on_gpu.is_none() {
+'''
+to = '''            if false {
+'''
+
+[[mutant]]
+name = "the thread is told of what it never had"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''if !is_held && resource.on_gpu.is_none() {'''
+to = '''if !is_held {'''
+
+[[mutant]]
+name = "what the GPU is to draw isn't in the backlog"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''                Item::Draw { ops, .. } | Item::DrawOnGpu(CanvasToDraw { ops, .. }) => ops.len(),
+'''
+to = '''                Item::Draw { ops, .. } => ops.len(),
+'''
+
+[[mutant]]
+name = "what the GPU is to draw comes last"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''            draw_on_gpu(&mut on_gpu);
+            run_item('''
+to = '''            run_item('''
+
+[[mutant]]
+name = "what comes last isn't drawn"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''        draw_on_gpu(&mut on_gpu);
+        backlog'''
+to = '''        backlog'''
+
+[[mutant]]
+name = "a canvas in the tiles keeps its layer"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/frame_view.rs"
+from = '''                    self.canvas_layers.remove(&canvas);
+'''
+to = ''''''
+
+[[mutant]]
+name = "a canvas on a layer shows nothing new"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/frame_view.rs"
+from = '''                    self.canvas_layers.insert(canvas, Some(texture));
+'''
+to = '''                    drop(texture);
+'''
+
+[[mutant]]
+name = "each picture of a canvas is painted"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/frame_view.rs"
+from = '''                    self.canvas_layers.insert(canvas, Some(texture));
+                    continue;
+'''
+to = '''                    self.canvas_layers.insert(canvas, Some(texture));
+'''
+
+[[mutant]]
+name = "a frame shows no canvas of the GPU's"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "gpu_raster"]
+file = "crates/renderer/src/frame_view.rs"
+from = '''                return ShownCanvas::OnLayer(texture);
+'''
+to = '''                drop(texture);
+'''
+
+[[mutant]]
+name = "an `OffscreenCanvas` is drawn by the GPU"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "gpu_raster"]
+file = "crates/renderer/src/frame_view.rs"
+from = '''flush_data(data, settings, flush, false, raster, &mut items);'''
+to = '''flush_data(data, settings, flush, true, raster, &mut items);'''

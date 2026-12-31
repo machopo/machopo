@@ -396,7 +396,7 @@ pub(super) fn update_lifecycle_and_layers(
     }
     let host = &mut widget.layer_tree_host;
     let images = Arc::clone(host.shared_images());
-    for (layer, texture) in view.show_webgl(dom, &images) {
+    for (layer, texture) in view.show_canvas_layers(dom, &images) {
         host.set_texture(layer, texture);
     }
     host.set_scroll_offsets(view.compositor_scroll_offsets());
