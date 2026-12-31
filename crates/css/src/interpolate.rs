@@ -395,9 +395,8 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | WebkitFontSmoothing => StyleGroupMask::FONT,
 
         BackgroundImage | BackgroundPositionX | BackgroundPositionY | BackgroundSize
-        | BackgroundRepeat | BackgroundAttachment | BackgroundClip | BackgroundOrigin => {
-            StyleGroupMask::BACKGROUNDS
-        }
+        | BackgroundRepeat | BackgroundAttachment | BackgroundClip | BackgroundOrigin
+        | BackgroundBlendMode => StyleGroupMask::BACKGROUNDS,
 
         Content
         | CounterReset
@@ -417,6 +416,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | Filter
         | BackdropFilter
         | Isolation
+        | MixBlendMode
         | ObjectFit
         | ObjectPosition
         | Perspective
@@ -888,6 +888,7 @@ discrete!(
     Arc<[computed_style::BackgroundAttachment]>,
     Arc<[computed_style::BackgroundBox]>,
     Arc<[computed_style::BackgroundClip]>,
+    Arc<[computed_style::BlendMode]>,
     Arc<[computed_style::CoordBox]>,
     Arc<[computed_style::MaskClip]>,
     Arc<[computed_style::CompositingOperator]>,
@@ -897,6 +898,7 @@ discrete!(
     computed_style::TextUnderlinePosition,
     computed_style::TextDecorationSkipInk,
     computed_style::Isolation,
+    computed_style::BlendMode,
     computed_style::Overflow,
     computed_style::FlexDirection,
     computed_style::FlexWrap,
@@ -2716,6 +2718,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         BackgroundAttachment => field!(backgrounds.background_attachment),
         BackgroundClip => field!(backgrounds.background_clip),
         BackgroundOrigin => field!(backgrounds.background_origin),
+        BackgroundBlendMode => field!(backgrounds.background_blend_mode),
         MaskImage => field!(@ [rare.masks.image] [masks_mut().image]),
         WebkitMaskPositionX => field!(@ [rare.masks.position_x] [masks_mut().position_x]),
         WebkitMaskPositionY => field!(@ [rare.masks.position_y] [masks_mut().position_y]),
@@ -2743,6 +2746,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         Filter => field!(rare.filter),
         BackdropFilter => field!(rare.backdrop_filter),
         Isolation => field!(rare.isolation),
+        MixBlendMode => field!(rare.mix_blend_mode),
         Opacity => field!(opacity),
         OverflowX => field!(overflow_x),
         OverflowY => field!(overflow_y),

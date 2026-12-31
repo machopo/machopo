@@ -22,7 +22,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use compositor_paint::ImageFilter;
+use compositor_paint::{BlendMode, ImageFilter};
 use gfx::{NodeId, Path, RRectF, RectF, Transform};
 use rustc_hash::FxHashMap;
 
@@ -45,13 +45,13 @@ struct ItemId {
 /// matrix, its corners and its paths; none for a mask's, which isn't cut),
 /// and the effects around it that the layer paints as groups, inside those
 /// the compositor draws it in (each its opacity, its filter, the filter's
-/// space's matrix and whether it is isolated: what is in it is masked, away
-/// from where the mask is too).
+/// space's matrix, its blend mode and whether it is isolated: what is in it
+/// is masked, away from where the mask is too, or mixed with what it has).
 #[derive(Debug, Clone, PartialEq)]
 struct ChunkState {
     matrix: Transform,
     clips: Vec<ChunkClip>,
-    effects: Vec<(f32, Option<ImageFilter>, Transform, bool)>,
+    effects: Vec<ChunkEffect>,
 }
 
 impl ChunkState {
@@ -61,7 +61,7 @@ impl ChunkState {
     fn filter_reach(&self) -> f32 {
         self.effects
             .iter()
-            .filter_map(|(_, filter, matrix, _)| {
+            .filter_map(|(_, filter, matrix, ..)| {
                 let filter = filter.as_ref()?;
                 let [a, b, c, d, _, _] = matrix.to_2d_f64();
                 let stretch =
@@ -71,6 +71,10 @@ impl ChunkState {
             .sum()
     }
 }
+
+/// An effect of a chunk's: its opacity, its filter, that one's matrix, its
+/// blend mode and whether it is isolated.
+type ChunkEffect = (f32, Option<ImageFilter>, Transform, BlendMode, bool);
 
 /// A clip of a chunk's: its matrix, its corners and its paths.
 type ChunkClip = (Transform, RRectF, Option<Arc<[Path]>>);
@@ -190,10 +194,19 @@ impl PaintedLayer {
                 .iter()
                 .filter_map(|effect| {
                     let node = &trees.effect[effect.0];
-                    (node.opacity < 1.0 || node.filter.is_some() || node.isolated).then(|| {
-                        let matrix = matrix_of(node.transform);
-                        (node.opacity, node.filter.clone(), matrix, node.isolated)
-                    })
+                    let mixed = node.blend_mode != BlendMode::SrcOver;
+                    (node.opacity < 1.0 || node.filter.is_some() || node.isolated || mixed).then(
+                        || {
+                            let matrix = matrix_of(node.transform);
+                            (
+                                node.opacity,
+                                node.filter.clone(),
+                                matrix,
+                                node.blend_mode,
+                                node.isolated,
+                            )
+                        },
+                    )
                 })
                 .collect();
             let state = ChunkState {

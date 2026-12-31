@@ -1257,13 +1257,15 @@ impl PendingLayer {
     /// The layer's chunks as a display list in its own space, its origin at
     /// the top left of its bounds.
     pub fn display_list(&self, artifact: &PaintArtifact, trees: &PropertyTrees) -> DisplayItemList {
-        chunks_to_display_list(
+        let mut list = chunks_to_display_list(
             artifact,
             trees,
             &artifact.chunks[self.chunks.clone()],
             self.space(trees),
             DisplayItemList::new(),
-        )
+        );
+        list.finalize();
+        list
     }
 
     /// The layer's space: its transform node, the clip around it, and its

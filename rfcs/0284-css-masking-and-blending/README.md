@@ -95,7 +95,7 @@ Effect（opacity、backdrop-filter、blend_mode：mix-blend-mode）
 - **遮罩**是元素自己的 effect 底下的另一個 effect，畫在元素所有的內容之後（Blink 的 `PaintPhase::kMask`）。每一層都沒有圖可以畫時也要有這個 effect 和一個空的 item，內容才會全部看不見。
 - **內容不另外裁到遮罩的範圍**（Blink 的 `MaskClip`）：範圍外的本來就會被 `DstIn` 清掉，而暫存的圖 Vello 自己會縮到內容那麼大。多一個 clip 的話，轉過的盒子邊緣會淡兩次，點擊也要另外避開它，因為遮罩不影響點擊。跨 layer 時也不加：compositor 把 render surface 縮到 mask layer 那麼大（見「跨 layer 的遮罩」）。
 - **每個 tile 只畫碰得到的遮罩**：`DstIn` 會清掉它沒畫到的地方，所以 display list 現在當成它哪裡都畫得到，每個 tile 都要跑一次。頁面有幾百個遮罩時就是幾百乘以 tile 的數目。改成只到元素的內容畫得到的範圍：`chunks_to_display_list` 走到遮罩時，前面的內容都走過了，範圍已經知道。
-- **自成一組**：底下有混色、而且中間沒有別的 stacking context 擋著的那個 stacking context，要有自己的 effect，混色才不會混到外面。`layout` 建 fragment 時由子節點合起來記一個旗標，和 `stacked_below` 放在一起。沒有混色的頁面不會多出 effect。
+- **自成一組**：底下有混色、而且中間沒有別的 stacking context 擋著的那個 stacking context，要有自己的 effect，混色才不會混到外面。`layout` 建 fragment 時由子節點合起來記一個旗標（`BoxFragment::blends_below`），和 `stacked_below` 放在一起。out-of-flow 的盒子算在它 parent 那邊，不算在 containing block 那邊；top layer 的算在頁面。SVG 裡的 `<g>` 也一樣，有 `opacity`、`filter`、`clip-path` 這些時才是一組。沒有混色的頁面不會多出 effect。
 - **Backdrop Root、`transform-style` 的壓平、stacking context、`IntersectionObserver` 的扭曲判斷**：各在一個現有的函式裡加上這兩個。
 
 ### 遮罩的值和畫法
@@ -122,9 +122,17 @@ Effect（opacity、backdrop-filter、blend_mode：mix-blend-mode）
 
 Chrome 把畫面分成兩層：最底下是白色，上面是根元素那一組，canvas 的背景畫在這一組裡。混色的元素混得到頁面的背景，混不到最底下的白色。
 
-machopo 現在把 canvas 的背景畫在根元素的 effect 外面，所以混色會混不到它。改成照 Blink：根元素有 effect 或 `clip-path` 時，canvas 的背景畫在它裡面。根元素的 `opacity`、`filter`、`clip-path` 因此也套得到背景，上面兩條限制就一起解決。
+照 Blink，canvas 的背景畫在根元素的 effect 和 clip 裡，但不跟著它的 `transform`（背景鋪滿整個 canvas）。根元素的 `opacity`、`filter`、`clip-path`、`mask` 因此也套得到背景，上面兩條限制就一起解決。根元素的遮罩要連背景一起遮，所以它的範圍從背景的 item 算起；背景會跟著頁面變大，所以有遮罩的根元素每次都重畫，不沿用上次的。
 
-Vello 的混色看不到 tile 的底色（用 GPU 或 CPU 畫都是，2026-12-31 每一種模式各試過一次），剛好等於「混不到最底下的白色」。所以整頁在同一個 layer 時，不用為了根元素這一組多開一層暫存的圖。
+Vello 的混色看不到 tile 的底色（用 GPU 或 CPU 畫都是，2026-12-31 每一種模式各試過一次），剛好等於「混不到最底下的白色」。所以整頁在同一個 layer 時，不用為了根元素這一組多開一層暫存的圖。會看到底的只有兩種，各自成一組：iframe 的文件（底下是外面那一頁），和 SVG 圖（底下是用它的元素）。
+
+### 背景圖層的混色
+
+`background-blend-mode` 的圖層和背景色只互相混，不混到盒子底下的東西，所以合成一個 item：一個 `DrawRecord`，裡面是一層 `SaveLayer`，從最底下畫起（Blink 的 `PaintFillLayers`）。每一個模式都是 `normal`，或只有最底下那一層有模式時，照舊一層一個 item。
+
+- **裁到文字的圖層**（`background-clip: text`）各自裁好再混。
+- **`background-attachment` 不同的圖層**在不同的捲動空間，不能放進同一個 item，所以不互相混（記成限制）。背景色和 `fixed` 的圖混時，背景色跟著畫在 `fixed` 那邊：同樣裁到盒子，看起來一樣。
+- **沒有 `plus-lighter`**：compositing 2 只給 `mix-blend-mode`，Chrome 也不收。
 
 ### Viz 的混色
 
@@ -219,17 +227,15 @@ Chromium 的 `main`（`74e0e48f`，2026-12-30 讀的原始碼）：
 
 3. **有遮罩的 `backdrop-filter` 這份就做**：遮罩也套到模糊過的底，和 Chrome 一樣。理由：漸漸變模糊的頂列很常見，不做的話底是一整塊、邊緣很硬。代價：這種元素每個 frame 多一個遮罩的 pass；其他頁面沒有。不選先記成限制：第 2 段會小一點，但這種頂列照舊是錯的。
 
+4. **`<html>` 有效果時，canvas 的背景一律畫進根元素那一組**：有 `opacity`、`filter`、`clip-path`、`mask` 或混色時都是，照 Blink。理由：規則只有一條，混色混得到頁面的背景，`html { filter: invert(1) }` 這類寫法也套得到，還少兩條限制。代價：這種頁面要多一張整頁大小的暫存圖（Chrome 也是），其他頁面不受影響。不選只在頁面用到混色時才改：`filter` 那種情形還是錯的，而且同一頁會因為多了一個混色的元素，底色就變樣。不選先不改：直接疊在頁面底色上的混色會沒有效果，而那是常見的用法。
+
 ## 待決定
 
-照要決定的先後，第 2 段之前的都定了。每一題都寫了 2026-12-30 的看法，還沒確認。
-
-第 3 段之前：
-
-1. **canvas 的背景畫進根元素那一組**：A. 照 Blink 一次改好，`opacity`、`filter`、`clip-path` 一起對；B. 只有頁面用到混色時才改。看法：A，只有一條規則，還少兩條限制。
+第 3 段之前的都定了。這一題寫了 2026-12-30 的看法，還沒確認。
 
 第 4 段之前：
 
-2. **Viz 怎麼混**：A. 複製底、shader 算（`plus-lighter` 除外）；B. `screen` 也用固定的混色，少一次複製。看法：A，少一條路；`screen` 真的常用到再加。
+1. **Viz 怎麼混**：A. 複製底、shader 算（`plus-lighter` 除外）；B. `screen` 也用固定的混色，少一次複製。看法：A，少一條路；`screen` 真的常用到再加。
 
 ## 之後的可能
 

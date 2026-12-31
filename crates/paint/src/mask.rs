@@ -10,7 +10,7 @@ use computed_style::{
     BackgroundBox, BackgroundClip, BackgroundImage, CompositingOperator, MaskLayer, MaskMode,
 };
 use gfx::{Color, RRectF, RectF};
-use layout::BoxFragment;
+use layout::{BoxFragment, BoxRole};
 
 use crate::background_attachment::own_geometry;
 use crate::layerize::{enclosing_snap, painted_rect};
@@ -60,13 +60,18 @@ fn blend_mode(operator: CompositingOperator) -> BlendMode {
 
 impl Painter<'_> {
     /// The mask of `root`, whose stacking context's items are those from
-    /// `start` on. It is an item even when nothing of it is drawn (its
-    /// images failed), which hides all it masks; there is none if nothing
-    /// was painted to mask.
+    /// `start` on, and the canvas's before them if it is the root element,
+    /// which has that in its group. It is an item even when nothing of it is
+    /// drawn (its images failed), which hides all it masks; there is none if
+    /// nothing was painted to mask.
     pub(crate) fn mask(&mut self, root: &BoxFragment, start: usize) {
         let properties = self.pre.properties(root);
         let Some(effect) = properties.mask else {
             return;
+        };
+        let start = match root.role {
+            BoxRole::RootElement => self.canvas_start,
+            _ => start,
         };
         if self.artifact.items.len() == start {
             return;

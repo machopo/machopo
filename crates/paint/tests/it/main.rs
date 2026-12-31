@@ -11,6 +11,7 @@
 
 mod artifact;
 mod background_attachment;
+mod blend_mode;
 mod border_image;
 mod child_frames;
 mod cull;

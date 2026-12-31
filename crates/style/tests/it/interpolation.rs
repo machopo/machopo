@@ -1102,7 +1102,21 @@ fn discrete_properties_step() {
         "right",
         &[(-0.5, "left"), (1.5, "right")],
     );
+    assert_at(
+        "mix-blend-mode",
+        "hue",
+        "plus-lighter",
+        &[(0.49, "hue"), (0.5, "plus-lighter")],
+    );
+    assert_at(
+        "background-blend-mode",
+        "hue",
+        "color, normal",
+        &[(0.49, "hue"), (0.5, "color, normal")],
+    );
     assert!(!interpolates("position", "static", "absolute"));
+    assert!(!interpolates("mix-blend-mode", "hue", "normal"));
+    assert!(!interpolates("background-blend-mode", "hue", "normal"));
     assert!(!interpolates("font-family", "serif", "monospace"));
 }
 

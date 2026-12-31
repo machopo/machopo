@@ -2129,6 +2129,28 @@ fn a_mask_is_painted_again_with_its_box() {
     assert_eq!(mask(&wider, b).visual_rect.width, 200.0);
 }
 
+/// The root element's mask is the canvas's too: painted again as that grows
+/// with what isn't in the root element (a box in the top layer, past it).
+#[test]
+fn the_root_elements_mask_is_painted_again_with_the_canvas() {
+    let mut page = Page::new(
+        "<html style='height: 50px; background: lime; \
+         mask: linear-gradient(red, blue) no-clip'><body>\
+         <dialog open id=top style='position: absolute; height: 10px'></dialog></body></html>",
+    );
+    let mask = |painted: &Painted| {
+        let mut items = painted.artifact.items.iter();
+        let mask = items.find(|item| item.kind == paint::DisplayItemKind::Mask);
+        mask.unwrap().visual_rect
+    };
+    let before = page.change(|cx, document| {
+        cx.add_to_top_layer(document, find(cx, document, "top"));
+    });
+    assert_eq!(mask(&before).height, 600.0);
+    let after = page.set_style("top", "position: absolute; top: 0; height: 2000px");
+    assert!(mask(&after).height >= 2000.0);
+}
+
 /// Nothing of a box shows till its mask's image came: it is walked again
 /// for that each time, though no fragment changed.
 #[test]

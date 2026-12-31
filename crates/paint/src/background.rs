@@ -1355,6 +1355,7 @@ mod tests {
             attachment: computed_style::BackgroundAttachment::Scroll,
             clip: computed_style::BackgroundClip::Box(computed_style::BackgroundBox::BorderBox),
             origin: computed_style::BackgroundBox::PaddingBox,
+            blend_mode: computed_style::BlendMode::Normal,
         }
     }
 

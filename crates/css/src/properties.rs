@@ -111,6 +111,7 @@ pub enum LonghandId {
     BackgroundAttachment,
     BackgroundClip,
     BackgroundOrigin,
+    BackgroundBlendMode,
     TextDecorationLine,
     TextDecorationStyle,
     TextDecorationColor,
@@ -126,6 +127,7 @@ pub enum LonghandId {
     Filter,
     BackdropFilter,
     Isolation,
+    MixBlendMode,
     OverflowX,
     OverflowY,
     Transform,
@@ -571,7 +573,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 285] = [
+    pub const ALL: [Self; 287] = [
         Display,
         BoxSizing,
         Position,
@@ -629,6 +631,7 @@ impl LonghandId {
         BackgroundAttachment,
         BackgroundClip,
         BackgroundOrigin,
+        BackgroundBlendMode,
         TextDecorationLine,
         TextDecorationStyle,
         TextDecorationColor,
@@ -644,6 +647,7 @@ impl LonghandId {
         Filter,
         BackdropFilter,
         Isolation,
+        MixBlendMode,
         OverflowX,
         OverflowY,
         Transform,
@@ -940,6 +944,7 @@ impl LonghandId {
             "background-attachment" => BackgroundAttachment,
             "background-clip" | "-webkit-background-clip" => BackgroundClip,
             "background-origin" => BackgroundOrigin,
+            "background-blend-mode" => BackgroundBlendMode,
             "text-decoration-line" => TextDecorationLine,
             "text-decoration-style" => TextDecorationStyle,
             "text-decoration-color" => TextDecorationColor,
@@ -954,6 +959,7 @@ impl LonghandId {
             "filter" => Filter,
             "backdrop-filter" | "-webkit-backdrop-filter" => BackdropFilter,
             "isolation" => Isolation,
+            "mix-blend-mode" => MixBlendMode,
             "opacity" => Opacity,
             "overflow-x" => OverflowX,
             "overflow-y" => OverflowY,
@@ -1234,6 +1240,7 @@ impl LonghandId {
             BackgroundAttachment => "background-attachment",
             BackgroundClip => "background-clip",
             BackgroundOrigin => "background-origin",
+            BackgroundBlendMode => "background-blend-mode",
             TextDecorationLine => "text-decoration-line",
             TextDecorationStyle => "text-decoration-style",
             TextDecorationColor => "text-decoration-color",
@@ -1248,6 +1255,7 @@ impl LonghandId {
             Filter => "filter",
             BackdropFilter => "backdrop-filter",
             Isolation => "isolation",
+            MixBlendMode => "mix-blend-mode",
             Opacity => "opacity",
             OverflowX => "overflow-x",
             OverflowY => "overflow-y",
@@ -2035,6 +2043,9 @@ impl LonghandId {
             TextShadow => Value::BoxShadows(crate::shadow::parse_text_shadows(input)?),
             Filter | BackdropFilter => Value::Filter(crate::filter::parse_filter(input)?),
             Isolation => Value::Isolation(parse_keyword(input, crate::filter::isolation)?),
+            MixBlendMode => {
+                Value::BlendMode(parse_keyword(input, crate::blend_mode::mix_blend_mode)?)
+            }
             BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle => {
                 Value::BorderStyle(parse_keyword(input, border_style)?)
             }
@@ -2089,6 +2100,9 @@ impl LonghandId {
             }
             BackgroundClip => Value::BackgroundClips(parse_list(input, parse_clip)?),
             BackgroundOrigin => Value::BackgroundBoxes(parse_list(input, parse_box)?),
+            BackgroundBlendMode => Value::BlendModes(parse_list(input, |input| {
+                parse_keyword(input, crate::blend_mode::blend_mode)
+            })?),
             MaskOrigin => Value::CoordBoxes(parse_list(input, crate::mask::parse_coord_box)?),
             MaskClip => Value::MaskClips(parse_list(input, crate::mask::parse_clip)?),
             MaskComposite => {
@@ -3599,6 +3613,7 @@ pub enum Value {
     BackgroundAttachments(Arc<[computed_style::BackgroundAttachment]>),
     BackgroundBoxes(Arc<[computed_style::BackgroundBox]>),
     BackgroundClips(Arc<[computed_style::BackgroundClip]>),
+    BlendModes(Arc<[computed_style::BlendMode]>),
     CoordBoxes(Arc<[computed_style::CoordBox]>),
     MaskClips(Arc<[computed_style::MaskClip]>),
     MaskComposites(Arc<[computed_style::CompositingOperator]>),
@@ -3611,6 +3626,7 @@ pub enum Value {
     /// `filter`; empty for `none`.
     Filter(Arc<[crate::filter::SpecifiedFilter]>),
     Isolation(computed_style::Isolation),
+    BlendMode(computed_style::BlendMode),
     /// As written, not yet clamped to 0 to 1.
     Opacity(f32),
     Overflow(OverflowValue),
@@ -3864,6 +3880,7 @@ impl Value {
             | Self::BackgroundAttachments(_)
             | Self::BackgroundBoxes(_)
             | Self::BackgroundClips(_)
+            | Self::BlendModes(_)
             | Self::CoordBoxes(_)
             | Self::MaskClips(_)
             | Self::MaskComposites(_)
@@ -3873,6 +3890,7 @@ impl Value {
             | Self::TextUnderlinePosition(_)
             | Self::TextDecorationSkipInk(_)
             | Self::Isolation(_)
+            | Self::BlendMode(_)
             | Self::ContentVisibility(_)
             | Self::Opacity(_)
             | Self::Overflow(_)
@@ -6005,6 +6023,9 @@ pub fn apply(
         (BackgroundOrigin, Value::BackgroundBoxes(v)) => {
             style.backgrounds_mut().background_origin = v
         }
+        (BackgroundBlendMode, Value::BlendModes(v)) => {
+            style.backgrounds_mut().background_blend_mode = v
+        }
         (MaskImage, Value::BackgroundImages(v)) => {
             let images = v.iter().map(|image| crate::mask::compute_image(image, cx));
             set_mask!(style, image, images.collect())
@@ -6068,6 +6089,7 @@ pub fn apply(
             )
         }
         (Isolation, Value::Isolation(v)) => style.rare_mut().isolation = v,
+        (MixBlendMode, Value::BlendMode(v)) => style.rare_mut().mix_blend_mode = v,
         (Opacity, Value::Opacity(v)) => style.opacity = v.clamp(0.0, 1.0),
         (OverflowX, Value::Overflow(v)) => style.overflow_x = v.compute(),
         (OverflowY, Value::Overflow(v)) => style.overflow_y = v.compute(),
@@ -6720,6 +6742,10 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.backgrounds_mut().background_attachment =
                 from.backgrounds.background_attachment.clone()
         }
+        BackgroundBlendMode => {
+            to.backgrounds_mut().background_blend_mode =
+                from.backgrounds.background_blend_mode.clone()
+        }
         BackgroundClip => {
             to.backgrounds_mut().background_clip = from.backgrounds.background_clip.clone()
         }
@@ -6774,6 +6800,7 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         Filter => to.rare_mut().filter = from.rare.filter.clone(),
         BackdropFilter => set_rare!(to, backdrop_filter, from.rare.backdrop_filter.clone()),
         Isolation => to.rare_mut().isolation = from.rare.isolation,
+        MixBlendMode => to.rare_mut().mix_blend_mode = from.rare.mix_blend_mode,
         Opacity => to.opacity = from.opacity,
         OverflowX => to.overflow_x = from.overflow_x,
         OverflowY => to.overflow_y = from.overflow_y,

@@ -326,6 +326,63 @@ fn filters() {
     assert_eq!(read_back("isolation", "none"), None);
 }
 
+/// `mix-blend-mode`, one mode, and `background-blend-mode`, a list of them,
+/// which has no `plus-lighter` (WPT's `css/compositing/parsing/`).
+#[test]
+fn blend_modes() {
+    for mode in [
+        "normal",
+        "multiply",
+        "screen",
+        "overlay",
+        "darken",
+        "lighten",
+        "color-dodge",
+        "color-burn",
+        "hard-light",
+        "soft-light",
+        "difference",
+        "exclusion",
+        "hue",
+        "saturation",
+        "color",
+        "luminosity",
+    ] {
+        assert_values(&[
+            ("mix-blend-mode", mode, mode),
+            ("mix-blend-mode", &mode.to_uppercase(), mode),
+            ("background-blend-mode", mode, mode),
+        ]);
+    }
+    assert_values(&[
+        ("mix-blend-mode", "Plus-Lighter", "plus-lighter"),
+        (
+            "background-blend-mode",
+            "HUE ,normal, color",
+            "hue, normal, color",
+        ),
+    ]);
+    for (property, value) in [
+        ("mix-blend-mode", "auto"),
+        ("mix-blend-mode", "normal, multiply"),
+        ("mix-blend-mode", "normal multiply"),
+        ("mix-blend-mode", "plus-darker"),
+        ("mix-blend-mode", "source-over"),
+        ("background-blend-mode", "plus-lighter"),
+        ("background-blend-mode", "normal, none"),
+        ("background-blend-mode", "normal multiply"),
+        ("background-blend-mode", "normal,"),
+    ] {
+        assert_eq!(read_back(property, value), None, "{property}: {value}");
+    }
+    // `background` leaves it as it was (Blink's shorthand hasn't it).
+    let mut block = CssPropertyValueSet::default();
+    assert!(block.set_property("background-blend-mode", "hue", ""));
+    assert!(block.set_property("background", "red", ""));
+    assert_eq!(block.property_value("background-blend-mode"), "hue");
+    assert_eq!(block.property_value("background"), "red");
+}
+
 /// `will-change`: names as the author wrote them, its own keywords in
 /// lower case.
 #[test]
@@ -2048,7 +2105,7 @@ fn set_property_tells_whether_the_block_changed() {
     // Nothing for an unsupported property, a value we can't parse, or a
     // priority other than `important`.
     for (name, value, priority) in [
-        ("mix-blend-mode", "multiply", ""),
+        ("mask-border-source", "none", ""),
         ("position", "sticky-ish", ""),
         ("width", "red", ""),
         ("width", "2px !important", ""),
@@ -2144,7 +2201,7 @@ fn attribute_names_map_to_properties() {
         ("Color", None),
         ("--x", None),
         ("", None),
-        ("mixBlendMode", None),
+        ("maskBorderSource", None),
         // `float` has a second attribute (CSSOM, "cssFloat").
         ("float", Some("float")),
         ("cssFloat", Some("float")),

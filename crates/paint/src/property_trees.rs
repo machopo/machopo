@@ -161,6 +161,8 @@ pub struct EffectNode {
     /// with no filter: a blend mode in it is with what the group has, not
     /// with what is under that.
     pub isolated: bool,
+    /// Whether it has a mask, the last thing painted in it.
+    pub masked: bool,
     /// `backdrop-filter` (filter-effects 2), applied to the parent render
     /// surface pixels behind `backdrop_filter_bounds`.
     pub backdrop_filter: Option<ImageFilter>,
@@ -285,6 +287,7 @@ impl PropertyTrees {
                 filter: None,
                 blend_mode: BlendMode::SrcOver,
                 isolated: false,
+                masked: false,
                 backdrop_filter: None,
                 backdrop_filter_bounds: None,
                 is_backdrop_root: true,
@@ -402,6 +405,7 @@ impl PropertyTrees {
             filter: None,
             blend_mode: BlendMode::SrcOver,
             isolated: false,
+            masked: false,
             backdrop_filter: None,
             backdrop_filter_bounds: None,
             is_backdrop_root: opacity < 1.0,
@@ -1101,6 +1105,7 @@ impl EffectNode {
         filter: None,
         blend_mode: BlendMode::SrcOver,
         isolated: false,
+        masked: false,
         backdrop_filter: None,
         backdrop_filter_bounds: None,
         is_backdrop_root: false,

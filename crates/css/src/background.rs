@@ -35,7 +35,7 @@ pub(crate) fn parse_list<'i, T>(
     input.parse_comma_separated(item).map(Into::into)
 }
 
-fn list_to_css<T>(list: &[T], dest: &mut String, mut item: impl FnMut(&T, &mut String)) {
+pub(crate) fn list_to_css<T>(list: &[T], dest: &mut String, mut item: impl FnMut(&T, &mut String)) {
     for (i, value) in list.iter().enumerate() {
         if i > 0 {
             dest.push_str(", ");

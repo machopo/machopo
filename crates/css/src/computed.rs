@@ -714,6 +714,9 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         BackgroundSize => sizes_to_css(&style.backgrounds.background_size, dest),
         BackgroundRepeat => repeats_to_css(&style.backgrounds.background_repeat, dest),
         BackgroundAttachment => attachments_to_css(&style.backgrounds.background_attachment, dest),
+        BackgroundBlendMode => {
+            crate::blend_mode::blend_modes_to_css(&style.backgrounds.background_blend_mode, dest)
+        }
         BackgroundClip => clips_to_css(&style.backgrounds.background_clip, dest),
         BackgroundOrigin => boxes_to_css(&style.backgrounds.background_origin, dest),
         MaskImage => crate::mask::images_to_css(style, dest),
@@ -764,6 +767,9 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
             &|color, dest| style_color_to_css(style, color, dest),
         ),
         Isolation => dest.push_str(crate::filter::isolation_name(style.rare.isolation)),
+        MixBlendMode => dest.push_str(crate::blend_mode::blend_mode_name(
+            style.rare.mix_blend_mode,
+        )),
         Opacity => write_number(dest, style.opacity.into()),
         OverflowX => dest.push_str(overflow_name(style.overflow_x)),
         OverflowY => dest.push_str(overflow_name(style.overflow_y)),

@@ -104,6 +104,17 @@ pub enum BlendMode {
     Luminosity,
 }
 
+impl BlendMode {
+    /// Whether it takes away what is there where nothing is drawn over it:
+    /// a layer put back with it changes all of what it is put on.
+    pub fn is_destructive(self) -> bool {
+        matches!(
+            self,
+            Self::Clear | Self::Src | Self::SrcIn | Self::DstIn | Self::SrcOut | Self::DstATop
+        )
+    }
+}
+
 /// An effect on what a layer drew, applied as the layer is composited
 /// (`cc::PaintFilter`).
 #[derive(Debug, Clone, PartialEq)]
@@ -986,7 +997,7 @@ fn is_state_op(op: &PaintOp) -> bool {
 fn reaches_past_its_content(op: &PaintOp, told: bool) -> bool {
     match op {
         PaintOp::SaveLayer { flags, .. } => {
-            flags.image_filter.is_some() || flags.blend_mode != BlendMode::SrcOver && !told
+            flags.image_filter.is_some() || flags.blend_mode.is_destructive() && !told
         }
         _ => false,
     }
@@ -1212,11 +1223,21 @@ mod tests {
             }),
             ..LayerFlags::default()
         });
-        let blended = group(LayerFlags {
-            blend_mode: BlendMode::Src,
-            ..LayerFlags::default()
+        let blended = [
+            BlendMode::Clear,
+            BlendMode::Src,
+            BlendMode::SrcIn,
+            BlendMode::DstIn,
+            BlendMode::SrcOut,
+            BlendMode::DstATop,
+        ]
+        .map(|blend_mode| {
+            group(LayerFlags {
+                blend_mode,
+                ..LayerFlags::default()
+            })
         });
-        for reaching in [shadow.clone(), blended] {
+        for reaching in blended.into_iter().chain([shadow.clone()]) {
             assert_eq!(
                 tested(vec![
                     (rect_op(r), Some(r)),
@@ -1259,6 +1280,22 @@ mod tests {
             ]),
             [0, 1, 2, 3]
         );
+        // Not one that is mixed with what it is over, where it holds
+        // something and nowhere else.
+        for blend_mode in [BlendMode::Multiply, BlendMode::Hue, BlendMode::Plus] {
+            let mixed = group(LayerFlags {
+                blend_mode,
+                ..LayerFlags::default()
+            });
+            assert_eq!(
+                tested(vec![
+                    (mixed, None),
+                    (rect_op(r), Some(r)),
+                    (PaintOp::Restore, None),
+                ]),
+                [0usize; 0]
+            );
+        }
         // Not one whose alpha only fades what it holds.
         let faded = group(LayerFlags {
             alpha: 0.5,

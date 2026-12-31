@@ -1476,6 +1476,31 @@ pub enum Isolation {
     Isolate,
 }
 
+/// `mix-blend-mode`, and a layer's `background-blend-mode`: how what is
+/// painted is mixed with what is under it (Blink's `BlendMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    /// `mix-blend-mode`'s alone.
+    PlusLighter,
+}
+
 /// `overflow-x` / `overflow-y`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Overflow {
@@ -2948,8 +2973,7 @@ pub enum BackgroundRepeat {
     NoRepeat,
 }
 
-/// `background-attachment`. Only `scroll` is painted: `fixed` and `local`
-/// are painted as it.
+/// `background-attachment`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundAttachment {
     Scroll,
@@ -2986,6 +3010,7 @@ pub struct BackgroundLayer {
     pub attachment: BackgroundAttachment,
     pub clip: BackgroundClip,
     pub origin: BackgroundBox,
+    pub blend_mode: BlendMode,
 }
 
 impl BackgroundLayer {
@@ -4089,6 +4114,7 @@ pub struct RareNonInherited {
     /// `backdrop-filter`, applied in order; empty for `none`.
     pub backdrop_filter: Arc<[FilterFunction]>,
     pub isolation: Isolation,
+    pub mix_blend_mode: BlendMode,
     /// Its `display` was `-webkit-box` or `-webkit-inline-box`, made
     /// `flow-root` or `inline-block` by a vertical `-webkit-line-clamp`
     /// (Blink's `IsSpecifiedDisplayWebkitBox`): not a property's, set by
@@ -4337,6 +4363,7 @@ pub struct Backgrounds {
     pub background_attachment: Arc<[BackgroundAttachment]>,
     pub background_clip: Arc<[BackgroundClip]>,
     pub background_origin: Arc<[BackgroundBox]>,
+    pub background_blend_mode: Arc<[BlendMode]>,
 }
 
 /// Packed environment-dependent length unit flags on [`ComputedStyle`]
@@ -4737,6 +4764,7 @@ impl ComputedStyle {
                 background_attachment: Arc::new([BackgroundAttachment::Scroll]),
                 background_clip: Arc::new([BackgroundClip::Box(BackgroundBox::BorderBox)]),
                 background_origin: Arc::new([BackgroundBox::PaddingBox]),
+                background_blend_mode: Arc::new([BlendMode::Normal]),
             }),
             svg_non_inherited: Arc::new(SvgNonInherited::initial()),
             rare: Arc::new(RareNonInherited {
@@ -4782,6 +4810,7 @@ impl ComputedStyle {
                 filter: Arc::new([]),
                 backdrop_filter: Arc::new([]),
                 isolation: Isolation::Auto,
+                mix_blend_mode: BlendMode::Normal,
                 specified_display_webkit_box: false,
                 resize: Resize::None,
                 scroll_behavior: ScrollBehavior::Auto,
@@ -5074,6 +5103,7 @@ impl ComputedStyle {
                         filter: Arc::clone(&r.filter),
                         backdrop_filter: Arc::clone(&r.backdrop_filter),
                         isolation: Isolation::Auto,
+                        mix_blend_mode: BlendMode::Normal,
                         specified_display_webkit_box: false,
                         resize: Resize::None,
                         scroll_behavior: ScrollBehavior::Auto,
@@ -5259,12 +5289,12 @@ impl ComputedStyle {
 
     /// Whether this element's box is a stacking context (no positioning
     /// yet): `opacity < 1`, a transform, a `clip-path` or a mask (css-masking
-    /// 1), a `filter`, `backdrop-filter`, or `isolation: isolate` (filter-effects 1
-    /// and 2, compositing 1),
-    /// a `z-index` that applies, or layout or paint containment (css-contain
-    /// 2; on a box it applies to: not a non-atomic inline one, nor a table
-    /// row, row group or column), or a `will-change` that names a property
-    /// of these. The root element's is the root stacking context.
+    /// 1), a `filter` or `backdrop-filter` (filter-effects 1 and 2), a
+    /// `mix-blend-mode` or `isolation: isolate` (compositing 1), a `z-index`
+    /// that applies, or layout or paint containment (css-contain 2; on a box
+    /// it applies to: not a non-atomic inline one, nor a table row, row group
+    /// or column), or a `will-change` that names a property of these. The
+    /// root element's is the root stacking context.
     pub fn is_stacking_context(&self) -> bool {
         self.opacity < 1.0
             || self.has_transform()
@@ -5274,6 +5304,7 @@ impl ComputedStyle {
             || self.has_mask()
             || !self.rare.filter.is_empty()
             || !self.rare.backdrop_filter.is_empty()
+            || self.has_blend_mode()
             || self.rare.isolation == Isolation::Isolate
             // A sticky box moves as a whole as its scrollport scrolls
             // (Blink's `StyleAdjuster` makes it one with `z-index: auto`).
@@ -5281,6 +5312,12 @@ impl ComputedStyle {
             || self.box_data.effective_z_index.is_some()
             || self.contains_layout_or_paint()
             || self.will_change(WillChangeEffects::STACKING_CONTEXT)
+    }
+
+    /// Whether it is mixed with what is under it (Blink's
+    /// `ComputedStyle::HasBlendMode`).
+    pub fn has_blend_mode(&self) -> bool {
+        self.rare.mix_blend_mode != BlendMode::Normal
     }
 
     /// Whether its `will-change` does all of `effects` to its box.
@@ -5467,6 +5504,7 @@ impl ComputedStyle {
                 attachment: nth(&self.backgrounds.background_attachment, i),
                 clip: nth(&self.backgrounds.background_clip, i),
                 origin: nth(&self.backgrounds.background_origin, i),
+                blend_mode: nth(&self.backgrounds.background_blend_mode, i),
             })
             .collect()
     }
@@ -5501,6 +5539,15 @@ impl ComputedStyle {
         self.backgrounds
             .background_attachment
             .contains(&BackgroundAttachment::Local)
+    }
+
+    /// Whether a background layer is mixed with those under it.
+    pub fn has_background_blend_mode(&self) -> bool {
+        self.backgrounds
+            .background_blend_mode
+            .iter()
+            .take(self.backgrounds.background_image.len())
+            .any(|mode| *mode != BlendMode::Normal)
     }
 
     /// Whether any layer has an image.
@@ -5636,10 +5683,7 @@ impl ComputedStyle {
 
     /// Whether any CSS Transforms 2 §6.2 grouping property forces the used
     /// value of `transform-style` to `flat` (Blink's
-    /// `ComputedStyle::HasGroupingProperty`).
-    ///
-    /// Single convergence point: future `mix-blend-mode` support plugs in
-    /// here.
+    /// `ComputedStyle::HasGroupingPropertyForUsedTransformStyle3D`).
     pub fn forces_flat_transform_style(&self) -> bool {
         self.overflow_x != Overflow::Visible
             || self.overflow_y != Overflow::Visible
@@ -5648,6 +5692,7 @@ impl ComputedStyle {
             || !self.rare.backdrop_filter.is_empty()
             || self.rare.clip_path != ClipPath::None
             || self.has_mask()
+            || self.has_blend_mode()
             || (self.rare.clip.is_some() && self.is_out_of_flow())
             || self.rare.isolation == Isolation::Isolate
             || self.contains_paint()
@@ -6595,7 +6640,7 @@ mod tests {
         // Every CSS Transforms 2 §6.2 grouping property flattens used value
         // while keeping computed `preserve-3d`, stacking context, and fixed CB.
         type GroupingCase = (&'static str, fn(&mut ComputedStyle));
-        let grouping_cases: [GroupingCase; 10] = [
+        let grouping_cases: [GroupingCase; 11] = [
             ("overflow-x: hidden", |s| s.overflow_x = Overflow::Hidden),
             ("overflow-y: clip", |s| s.overflow_y = Overflow::Clip),
             ("opacity: 0.5", |s| s.opacity = 0.5),
@@ -6614,6 +6659,9 @@ mod tests {
             ("clip on abspos", |s| {
                 s.position = Position::Absolute;
                 s.rare_mut().clip = Some([Some(0.0), Some(10.0), Some(10.0), Some(0.0)]);
+            }),
+            ("mix-blend-mode", |s| {
+                s.rare_mut().mix_blend_mode = BlendMode::Multiply;
             }),
             ("isolation: isolate", |s| {
                 s.rare_mut().isolation = Isolation::Isolate;
@@ -6725,5 +6773,24 @@ mod tests {
         s.rare_mut().will_change = will_change(Effects::FILTER);
         assert!(s.will_change(Effects::FILTER));
         assert!(!s.will_change(Effects::FILTER.union(Effects::CONTAIN)));
+    }
+
+    /// What is mixed with what is under it is a stacking context; a
+    /// background is mixed if a layer of it is, not for a mode of no layer's.
+    #[test]
+    fn what_is_mixed_is_a_stacking_context() {
+        let mut s = ComputedStyle::initial();
+        assert!(!s.has_blend_mode() && !s.has_background_blend_mode());
+        s.rare_mut().mix_blend_mode = BlendMode::Hue;
+        assert!(s.has_blend_mode() && s.is_stacking_context());
+        let mut s = ComputedStyle::initial();
+        let image = BackgroundImage::Url("https://a.test/a.png".into());
+        let modes: Arc<[BlendMode]> = Arc::new([BlendMode::Normal, BlendMode::Hue]);
+        let backgrounds = s.backgrounds_mut();
+        backgrounds.background_image = Arc::new([image.clone()]);
+        backgrounds.background_blend_mode = modes;
+        assert!(!s.has_background_blend_mode());
+        s.backgrounds_mut().background_image = Arc::new([image.clone(), image]);
+        assert!(s.has_background_blend_mode() && !s.is_stacking_context());
     }
 }

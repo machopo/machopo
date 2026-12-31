@@ -2022,16 +2022,18 @@ fn clip_paths_make_stacking_contexts() {
     assert!(!stacking("clip"));
 }
 
-/// `filter` (any function) and `isolation: isolate` make stacking
-/// contexts (filter-effects 1, compositing 1).
+/// `filter` (any function), `isolation: isolate` and a `mix-blend-mode` make
+/// stacking contexts (filter-effects 1, compositing 1); a
+/// `background-blend-mode` doesn't.
 #[test]
-fn filters_and_isolation_make_stacking_contexts() {
+fn filters_isolation_and_mixing_make_stacking_contexts() {
     let s = styles(
         "<div id=filter style='filter: opacity(1)'></div><div id=isolate style='isolation: isolate'></div>
-         <div id=none style='filter: none; isolation: auto'></div>",
+         <div id=mixed style='mix-blend-mode: plus-lighter'></div>
+         <div id=none style='filter: none; isolation: auto; mix-blend-mode: normal; background-blend-mode: hue'></div>",
     );
     let stacking = |id| style_of(&s, id).is_stacking_context();
-    assert!(stacking("filter") && stacking("isolate"));
+    assert!(stacking("filter") && stacking("isolate") && stacking("mixed"));
     assert!(!stacking("none"));
 }
 

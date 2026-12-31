@@ -86,6 +86,7 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::BackgroundAttachments(v) => attachments_to_css(v, dest),
         Value::BackgroundBoxes(v) => boxes_to_css(v, dest),
         Value::BackgroundClips(v) => clips_to_css(v, dest),
+        Value::BlendModes(v) => crate::blend_mode::blend_modes_to_css(v, dest),
         Value::CoordBoxes(v) => crate::mask::boxes_to_css(v, dest),
         Value::MaskClips(v) => crate::mask::clips_to_css(v, dest),
         Value::MaskComposites(v) => crate::mask::composites_to_css(v, dest),
@@ -101,6 +102,7 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         }
         Value::Filter(v) => crate::filter::filter_to_css(v, dest),
         Value::Isolation(v) => keyword(dest, crate::filter::isolation_name(*v)),
+        Value::BlendMode(v) => keyword(dest, crate::blend_mode::blend_mode_name(*v)),
         Value::Opacity(v) | Value::Number(v) => write_number(dest, (*v).into()),
         Value::Overflow(v) => keyword(dest, overflow_name(*v)),
         Value::Gap(None) => keyword(dest, "normal"),

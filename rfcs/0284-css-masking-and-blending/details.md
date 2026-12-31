@@ -25,7 +25,7 @@ Chromium 的說法都是 2026-12-30 從它的 `main`（`74e0e48f`）讀的原始
 
 - 過的 reftest 有一些只是剛好：測試頁和參考頁都沒有遮罩，看起來就一樣。
 - `compositing/` 這一層沒過的，有 7 個是根元素的背景（`root-element-opacity.html`、`root-element-filter.html`、`root-element-background-image-transparency-001.html` 到 `-004.html`、`root-element-background-margin-opacity.html`），也就是「混色和頁面的底」那一段。
-- `opacity-and-transform-animation-crash.html` 逾時，原因沒有查。
+- `opacity-and-transform-animation-crash.html` 逾時：它呼叫 `document.execCommand`，machopo 沒有。
 - 做完之後預計還是不過的：`mask-svg-content/`、`mask-image-url-local-mask.html` 和 `mask-image-url-remote-mask.html`（G2）、`mask-border-*`（不做）、`mask-image-ib-split*.html` 和 `mask-image-inline-sliced-1.html`（C6）。
 
 ## 誰畫：三種做法
@@ -125,7 +125,7 @@ Chromium 的 `UpdateEffect`：有任何一張遮罩的圖還在下載，那個�
 - **cull rect**：遮罩和混色都不移動像素，不用改。
 - **ink**：遮罩只會讓元素畫得更少，不用改；`mask-clip: no-clip` 也不會畫到盒子原本畫得到的範圍外面。
 - **每個 tile 是不是單一顏色的判斷**（`color_if_solid_in_rect`）：不用改，遇到 `SaveLayer` 本來就說不是。
-- **display list 找 tile 要畫的 op**（`cover_state_ops`）：會清掉東西的 `SaveLayer` 現在當成哪裡都畫得到；知道範圍的要照範圍（README 的「Effect node」）。
+- **display list 找 tile 要畫的 op**（`cover_state_ops`）：會清掉東西的 `SaveLayer` 當成哪裡都畫得到，知道範圍的照範圍（README 的「Effect node」）。一般的混色不會清掉東西，只到內容畫得到的地方（`BlendMode::is_destructive`）；不分開的話，頁面有幾百個混色的元素時每個 tile 都要全部跑一次。
 - **沿用上次畫的 stacking context**：遮罩是元素自己的 item，照 item 的規則；自成一組的旗標變了時，effect node 變了，pre-paint 的比對會發現。
 
 ## 參考資料

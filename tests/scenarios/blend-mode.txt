@@ -1,0 +1,33 @@
+# about:demo's blend mode section: a word mixed with what is behind it
+# (`difference`), inks printed over one another (`multiply`), a background whose
+# layers are mixed (`background-blend-mode`) and a shape in an SVG. Taking the
+# modes off and putting them back changes each; the inks are mixed with the
+# stripes behind them once they aren't isolated. How each looks is for a person
+# to look at in the screenshots.
+navigate about:demo
+wait-loaded
+scroll-to #blend-demo
+screenshot mixed
+capture mixed
+click #bl-toggle
+wait-text #bl-note "Not mixed."
+expect-differs mixed #bl-word
+expect-differs mixed #bl-inks
+expect-differs mixed #bl-photo
+expect-differs mixed #bl-svg
+screenshot not-mixed
+capture not-mixed
+click #bl-toggle
+wait-text #bl-note "Mixed."
+expect-differs not-mixed #bl-word
+expect-differs not-mixed #bl-inks
+expect-differs not-mixed #bl-photo
+expect-differs not-mixed #bl-svg
+capture isolated
+click #bl-isolate
+wait-text #bl-note "The stripes show through the inks."
+expect-differs isolated #bl-inks
+screenshot not-isolated
+click #bl-mode
+wait-text #bl-note "background-blend-mode: multiply"
+expect-differs isolated #bl-photo

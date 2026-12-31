@@ -12,6 +12,7 @@
 
 use std::collections::HashSet;
 
+use compositor_paint::BlendMode;
 use computed_style::{SvgPaint, Visibility};
 use gfx::{MarginLength, Margins, NodeId, NodeIdHashMap, NodeIdHashSet, PointF, RectF, SizeF};
 use layout::{BoxFragment, SvgNode, SvgNodeKind};
@@ -527,7 +528,11 @@ impl<'a> Mapper<'a> {
         let mut effect = Some(state.effect);
         while let Some(id) = effect {
             let node = &trees.effect[id.0];
-            if node.opacity != 1.0 || node.filter.is_some() || node.isolated {
+            if node.opacity != 1.0
+                || node.filter.is_some()
+                || node.masked
+                || node.blend_mode != BlendMode::SrcOver
+            {
                 return true;
             }
             effect = node.parent;

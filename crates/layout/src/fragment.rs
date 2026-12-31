@@ -161,6 +161,17 @@ pub struct BoxFragment {
     /// (LayoutNG's `HasFloatingDescendantsForPaint` does the same for
     /// floats). Kept when the fragment is made, from its children's.
     pub stacked_below: bool,
+    /// Something below it is mixed with what is under it (`mix-blend-mode`)
+    /// in the stacking context that is this box or that it is in, which is a
+    /// group of its own then, for the mixing to end there (Blink's
+    /// `PaintLayer::HasNonIsolatedDescendantWithBlendMode`). Kept when the
+    /// fragment is made, from its children's, as `stacked_below` is.
+    pub blends_below: bool,
+    /// It, or something below it if it is no stacking context, is mixed with
+    /// what is under it in the stacking context around it. Kept for the box
+    /// around it to ask, few boxes being so and the style being behind
+    /// another pointer.
+    pub blends: bool,
     /// What its `clip-path` clips it and what is in it to, from its border
     /// box's top left corner; `None` for nothing.
     pub clip_path: Option<crate::ClipPaths>,
@@ -1494,6 +1505,28 @@ pub(crate) fn stacked_below(children: &[FragmentLink], out_of_flow: &[OutOfFlowP
 }
 
 impl BoxFragment {
+    /// Whether it is a group of its own for the mixing below it to end at it
+    /// ([`Self::blends_below`]).
+    pub fn isolates(&self) -> bool {
+        self.blends_below && (self.stacking_context || self.top_layer_box)
+    }
+
+    /// Sets [`Self::blends_below`], and [`Self::blends`] by it, from what it
+    /// has. Not by its out-of-flow children: an out-of-flow box is mixed with
+    /// what is in the stacking context its parent is in, not its containing
+    /// block, which may be in one further out. (One in the top layer has no
+    /// such parent: it is the view's alone.)
+    pub(crate) fn set_blends_below(&mut self) {
+        let in_flow = |link: &FragmentLink| !link.fragment.style.is_out_of_flow();
+        let mut children = self.children.iter().filter(|link| in_flow(link));
+        let svg = || self.svg.iter().flat_map(|svg| &svg.children);
+        self.blends_below = children.any(|link| link.fragment.blends)
+            || self.out_of_flow.iter().any(|place| place.fragment.blends)
+            || self.top_layer.iter().any(|fragment| fragment.blends)
+            || svg().any(crate::SvgNode::blends);
+        self.blends = self.style.has_blend_mode() || self.blends_below && !self.isolates();
+    }
+
     /// Where the box's rendered legend is on its border, if it is a
     /// fieldset's and has one.
     pub fn legend_on_border(&self) -> Option<&LegendOnBorder> {

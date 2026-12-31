@@ -18,8 +18,8 @@
 use std::sync::Arc;
 
 use computed_style::{
-    ClipPath, ComputedStyle, Display, LengthPercentage, LengthPercentageOrAuto, Overflow, Sides,
-    Size, TransformBox, Visibility,
+    ClipPath, ComputedStyle, Display, Isolation, LengthPercentage, LengthPercentageOrAuto,
+    Overflow, Sides, Size, TransformBox, Visibility,
 };
 use gfx::NodeId;
 pub use gfx::svg::SvgNaturalSize;
@@ -521,6 +521,8 @@ pub fn svg_image_fragment(
         stacked,
         stacking_context,
         stacked_below: false,
+        blends_below: false,
+        blends: false,
         clip_path: None,
         border_collapsed: false,
         background_inside_border: false,
@@ -529,6 +531,7 @@ pub fn svg_image_fragment(
         control_state: None,
         is_inner_editor: false,
     };
+    svg.set_blends_below();
     crate::ink::set(&mut svg);
     let children = vec![FragmentLink {
         offset: PointF::new(0.0, 0.0),
@@ -571,6 +574,8 @@ pub fn svg_image_fragment(
         stacked: false,
         stacking_context: false,
         stacked_below,
+        blends_below: false,
+        blends: false,
         clip_path: None,
         border_collapsed: false,
         background_inside_border: false,
@@ -579,6 +584,7 @@ pub fn svg_image_fragment(
         control_state: None,
         is_inner_editor: false,
     };
+    view.set_blends_below();
     crate::ink::set(&mut view);
     Arc::new(view)
 }
@@ -628,6 +634,45 @@ pub struct SvgNode {
 }
 
 impl SvgNode {
+    /// Whether it, or something in it, is mixed with what is under it in the
+    /// group it is in (Blink's `HasNonIsolatedBlendingDescendants`). Not a
+    /// container that isn't drawn, nor what is in one.
+    pub fn blends(&self) -> bool {
+        match &self.kind {
+            SvgNodeKind::Hidden(_) => false,
+            _ if self.style.has_blend_mode() => true,
+            SvgNodeKind::Container(_) => !self.is_group() && self.blends_below(),
+            SvgNodeKind::Shape(_) | SvgNodeKind::Text(_) => false,
+        }
+    }
+
+    /// Whether something in it is mixed with what is under it in this, for
+    /// this to be a group of its own (Blink's
+    /// `svg_layout_support::IsIsolationRequired`).
+    pub fn isolates(&self) -> bool {
+        self.is_group() && self.blends_below()
+    }
+
+    fn blends_below(&self) -> bool {
+        match &self.kind {
+            SvgNodeKind::Container(children) => children.iter().any(Self::blends),
+            SvgNodeKind::Hidden(_) | SvgNodeKind::Shape(_) | SvgNodeKind::Text(_) => false,
+        }
+    }
+
+    /// Whether mixing with what is under it ends at it (Blink's
+    /// `svg_layout_support::WillIsolateBlendingDescendantsForStyle`).
+    fn is_group(&self) -> bool {
+        let style = &*self.style;
+        style.opacity < 1.0
+            || !style.rare.filter.is_empty()
+            || !style.rare.backdrop_filter.is_empty()
+            || style.rare.clip_path != ClipPath::None
+            || style.rare.isolation == Isolation::Isolate
+            || style.has_mask()
+            || style.has_blend_mode()
+    }
+
     /// What its outline goes around, in its space (its `transform` aside):
     /// what it draws, a stroke's half width included, a container's
     /// children's together (Blink's `VisualRectInLocalSVGCoordinates`);

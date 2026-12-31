@@ -355,6 +355,24 @@ fn a_changed_filter_is_rastered_again_as_far_as_it_reaches() {
     );
 }
 
+/// Another blend mode, or none, rasters what is mixed again; as does what it is
+/// mixed in becoming a group.
+#[test]
+fn what_is_mixed_otherwise_is_rastered_again() {
+    let mixed = |mode: &str, around: &str| {
+        page(&format!(
+            "<div style='{around}'><div style='width: 20px; height: 10px; \
+             background-color: green; mix-blend-mode: {mode}'></div></div>"
+        ))
+    };
+    let at = Some(RectF::new(0.0, 0.0, 20.0, 10.0));
+    let (hue, color) = (mixed("hue", ""), mixed("color", ""));
+    assert_eq!(invalidated(&hue, &color), at);
+    assert_eq!(invalidated(&hue, &mixed("normal", "")), at);
+    assert_eq!(invalidated(&hue, &mixed("hue", "isolation: isolate")), at);
+    assert_eq!(invalidated(&hue, &mixed("hue", "")), None);
+}
+
 /// A stacking context's chunk that came or went is rastered where it is or
 /// was; two that swap places in paint order, where they overlap.
 #[test]

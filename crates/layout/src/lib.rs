@@ -1021,6 +1021,7 @@ fn rare_layout_equal(
         filter: _,
         backdrop_filter: _,
         isolation: _,
+        mix_blend_mode: _,
         resize: _,
         scroll_behavior: _,
         overflow_anchor: _,
@@ -2308,6 +2309,8 @@ impl BoxTree {
             stacked: b.style.is_stacked() && b.role != BoxRole::MediaControls,
             stacking_context: b.style.is_stacking_context() || b.role == BoxRole::MediaControls,
             stacked_below,
+            blends_below: false,
+            blends: false,
             clip_path: clip_path::box_clip_paths(
                 &b.style,
                 SizeF::new(b.layout.size.width, b.layout.size.height),
@@ -2332,6 +2335,7 @@ impl BoxTree {
             inline_lines: fragment::InlineLines::new(&lines),
             lines,
         };
+        fragment.set_blends_below();
         ink::set(&mut fragment);
         let fragment = Arc::new(fragment);
         b.fragment = Some(fragment.clone());
@@ -6774,6 +6778,8 @@ mod reach_tests {
             stacked: false,
             stacking_context: false,
             stacked_below,
+            blends_below: false,
+            blends: false,
             clip_path: None,
             border_collapsed: false,
             background_inside_border: false,

@@ -39,6 +39,7 @@
 
 pub mod animation;
 pub mod background;
+mod blend_mode;
 pub mod border_image;
 pub mod calc;
 pub mod canvas;

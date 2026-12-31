@@ -1749,8 +1749,8 @@ css/css-env/
 
 # will-change: the whole of `css/css-will-change/`. What fails is on non-atomic
 # inline elements, which have no box. Then the tests elsewhere that use it and
-# pass whole: not those of what machopo hasn't (blending, masks, multi-column
-# and fragmentation, `<foreignObject>`).
+# pass whole: not those of what machopo hasn't (multi-column and
+# fragmentation, `<foreignObject>`).
 css/css-will-change/
 css/CSS2/stacking-context/composite-change-after-scroll-preserves-stacking-order.html
 css/CSS2/stacking-context/opacity-change-parent-stacking-context.html
@@ -3483,7 +3483,6 @@ web-animations/
 css/CSS2/borders/discrete-no-interpolation.html
 css/CSS2/linebox/animations/line-height-interpolation.html
 css/CSS2/visufx/animation/visibility-interpolation.html
-css/compositing/isolation/animation/isolation-no-interpolation.html
 css/css-align/animation/align-no-interpolation.html
 css/css-align/animation/column-gap-composition.html
 css/css-align/animation/column-gap-interpolation.html
@@ -5388,8 +5387,8 @@ css/css-contain/quote-scoping-shadow-dom-crash.html
 # `clip`, `clip-path` and `clip-rule` (css/css-masking): the parsing tests of
 # them, and the tests of clip/, clip-path/, clip-rule/ and hit-test/ that
 # pass whole. Not clip-path-svg-content/ (`.svg` files, which machopo can't
-# parse), nor those of what machopo hasn't (`shape()`, `zoom`, `mix-blend-mode`,
-# `filter`, `<foreignObject>`, multi-column layout, `clip-path` on an inline
+# parse), nor those of what machopo hasn't (`shape()`, `zoom`, `filter`,
+# `<foreignObject>`, multi-column layout, `clip-path` on an inline
 # element, a `<clipPath>` of another document, window's named properties).
 css/css-masking/clip-path/animations/clip-path-animation-cancel.html
 css/css-masking/clip-path/animations/clip-path-animation-circle-0-percent.html
@@ -5604,6 +5603,26 @@ css/css-masking/parsing/clip-rule-computed.html
 css/css-masking/parsing/clip-rule-invalid.html
 css/css-masking/parsing/clip-rule-valid.html
 css/css-masking/parsing/clip-valid.html
+
+# `mix-blend-mode`, `background-blend-mode` and `isolation`: the whole of
+# `css/compositing/`, and the tests elsewhere that use them, or an effect on the
+# root element that is on the canvas's background too, and pass whole. Not
+# those of what machopo hasn't (`<foreignObject>`, view transitions,
+# `border-area`).
+css/compositing/
+css/css-backgrounds/background-clip-text-and-blend-mode.html
+css/css-masking/clip-path/clip-path-document-element-will-change.html
+css/css-masking/clip-path/clip-path-document-element.html
+css/css-masking/clip-path/clip-path-mix-blend-mode-1.html
+css/css-position/fixed-z-index-blend.html
+css/css-position/z-index-blend-will-change-overlapping-layers.html
+css/filter-effects/backdrop-filter-backdrop-root-mix-blend-mode.html
+css/filter-effects/backdrop-filter-with-mix-blend-mode-same-element.html
+css/filter-effects/filter-with-mix-blend-mode.html
+css/filter-effects/hidpi-invert-filter-background.html
+svg/render/reftests/blending-001.svg
+svg/render/reftests/blending-002.svg
+svg/render/reftests/blending-svg-root.html
 
 # `mask` (css/css-masking/mask-image/): the tests that pass whole, and the
 # parsing and inheritance ones whose failures are what machopo hasn't
@@ -5837,21 +5856,20 @@ css/css-text-decor/text-underline-position-auto-001.html
 css/css-text-decor/text-underline-position-from-font-variable.html
 css/css-text-decor/text-underline-position-horizontal.html
 
-# `filter` and `backdrop-filter` functions and `isolation` (css/filter-effects,
-# the isolation tests of css/compositing): the tests that pass whole, and the
+# `filter` and `backdrop-filter` functions (css/filter-effects): the tests that
+# pass whole, and the
 # parsing, computed-value, inheritance and interpolation ones whose failures
 # are what machopo hasn't (`url()` and SVG's filters, `calc()` written back as
 # written, `sign()`, `add` and `accumulate`). Not those of what machopo hasn't
 # (SVG's `<filter>` and its primitives, `backdrop-filter` on SVG elements or
-# non-atomic inline boxes, `mix-blend-mode`, `zoom`,
+# non-atomic inline boxes, `zoom`,
 # `corner-shape`, `view-transition-name`, `popover`, 3D, a filter on an inline
-# element or on the root element's background, `filter()` images), not
+# element, `filter()` images), not
 # `backdrop-filter` tests isolated by a synthetic rounded-corner render
 # surface, blurred through `simulate-backdrop-blur.js` (whose mirrored ref
 # tiles sit under a clipped single-layer `filter`), or sensitive to multi-level
 # blur decimation drift at extreme radii, nor those that pass only because
 # machopo has neither (a `url()` that filters nothing).
-css/compositing/isolation/isolation-establishes-stacking-context.html
 css/filter-effects/backdrop-filter-basic-opacity-2.html
 css/filter-effects/backdrop-filter-basic-opacity.html
 css/filter-effects/backdrop-filter-basic.html
@@ -7187,13 +7205,12 @@ css/css-values/calc-size/calc-size-flex-007.html
 
 # Backgrounds clipped to the text (`background-clip: text`) and text's stroke
 # (`-webkit-text-stroke`): the tests that pass whole. Not those of what machopo
-# hasn't (`border-area`, `background-blend-mode`, multi-column, `zoom`,
+# hasn't (`border-area`, multi-column, `zoom`,
 # `paint-order`), nor those Chrome draws otherwise than their references too
 # (`clip-text-background-table-cell.html`, `-constrain-geometry.html`), nor
 # those a pixel or a color step off where the text's antialiased edges cut the
 # background (`-multiline-background-image.html`, `-multiline-linebreak.html`,
 # `-on-body-not-propagated-to-root.html`, `-text-decorations.html`).
-css/compositing/root-element-filter-background-clip-text-crash.html
 css/css-backgrounds/background-clip/clip-text-animated-text.html
 css/css-backgrounds/background-clip/clip-text-composited-descendant-with-bg-color.html
 css/css-backgrounds/background-clip/clip-text-descendants.html
@@ -7226,7 +7243,7 @@ css/selectors/text-stroke-color-visited-inheritance.html
 # Border images, conic gradients and `image-rendering`, with the controls that
 # lose their native look to a border image: the tests that pass whole. Not
 # those of what machopo hasn't (`border-area`, `box-decoration-break`,
-# `image-orientation`, `mix-blend-mode`, `zoom`, `filter()`,
+# `image-orientation`, `zoom`, `filter()`,
 # `sibling-index()`, `light-dark()` in an SVG image by the element that shows
 # it), nor `image-rendering`'s two of parsing, for the `smooth` and
 # `high-quality` that Chrome hasn't either.

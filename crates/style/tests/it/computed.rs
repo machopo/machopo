@@ -27,7 +27,7 @@ fn every_longhand_has_a_computed_value() {
         );
     }
     assert_eq!(
-        computed_value(&style, "mix-blend-mode"),
+        computed_value(&style, "mask-border-source"),
         None,
         "not supported"
     );
@@ -386,6 +386,23 @@ fn filters() {
         (v("b", "filter"), v("b", "isolation")),
         ("none".into(), "auto".into())
     );
+}
+
+/// `mix-blend-mode` and `background-blend-mode`: as written, however many
+/// images there are; not inherited.
+#[test]
+fn blend_modes() {
+    let html = r#"<div id=a style="mix-blend-mode: hue; background-blend-mode: hue, NORMAL, color">
+      <span id=b></span><span id=c style="mix-blend-mode: inherit; background-blend-mode: inherit">
+      </span></div>"#;
+    let v = |id: &str| {
+        let of = |property| value(html, id, property);
+        (of("mix-blend-mode"), of("background-blend-mode"))
+    };
+    let set = ("hue".into(), "hue, normal, color".into());
+    assert_eq!(v("a"), set);
+    assert_eq!(v("b"), ("normal".into(), "normal".into()));
+    assert_eq!(v("c"), set);
 }
 
 /// `backdrop-filter` computes and serializes like `filter`, accepts the

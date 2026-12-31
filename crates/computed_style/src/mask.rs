@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::{
     BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundImage, BackgroundLayer,
-    BackgroundRepeat, BackgroundSize, ComputedStyle, ImageUrl, PositionComponent,
+    BackgroundRepeat, BackgroundSize, BlendMode, ComputedStyle, ImageUrl, PositionComponent,
 };
 
 /// `mask-origin`, and what `mask-clip` is unless it is `no-clip` or `text`:
@@ -203,6 +203,7 @@ impl ComputedStyle {
                             MaskClip::Text => BackgroundClip::Text,
                         },
                         origin: nth(&lists.origin, i).css_box(),
+                        blend_mode: BlendMode::Normal,
                     },
                     no_clip: clip == MaskClip::NoClip,
                     composite: nth(&lists.composite, i),

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 1. 遮罩，在同一層 | ✅ | 2026-12-31 |
 | 2. 遮罩，跨 layer | ✅ | 2026-12-31 |
-| 3. 混色，在同一層 | | |
+| 3. 混色，在同一層 | ✅ | 2026-12-31 |
 | 4. 混色，跨 layer | | |
 
 ## 驗收
@@ -32,7 +32,15 @@
 | | 捲動時遮罩不動 | `test.py reftest effects/mask-scroller.html`，情境 `mask` |
 | | `backdrop-filter` 模糊過的底也遮；在 filter 之後、跟著元素轉 | `cargo test -p viz --lib backdrop_mask`，`test.py reftest effects/mask-backdrop-filter.html` |
 | | 遮罩的 pass 不在前面的 frame 是壞訊息 | `cargo test -p protocol --lib a_passs_mask` |
-| 在視窗裡 | 換顏色的圖示、兩邊淡出、漸層的框、照亮度的遮罩、捲動的清單、漸漸不模糊的玻璃；拿掉再加回來 | `test.py scenarios mask`（看截圖） |
+| 混色，同一層 | `mix-blend-mode`、`background-blend-mode` 和 `isolation` 的值、computed value、動畫（一次換過去）；`plus-lighter` 只有前者收；有混色的元素是 stacking context，也讓 `preserve-3d` 變平 | `cargo test -p style_resolver --test it cssom::blend_modes`，`cargo test -p style --test it`，`cargo test -p computed_style`，`test.py wpt css/compositing/parsing` |
+| | 混色到所在的 stacking context 為止，不管怎麼排版（float、行內、out-of-flow、top layer、SVG 的 `<g>`）；沒有混色的頁面不多出 effect | `cargo test -p layout --test it stacking::`，`cargo test -p paint --test it blend_mode::` |
+| | 混得到頁面的背景，混不到最底下的白色；iframe 的文件和 SVG 圖各自一組 | 同上的 `blend_mode::`，`test.py wpt css/compositing/mix-blend-mode` |
+| | 背景圖層互相混，不混到盒子底下的；裁到文字、`fixed`、canvas 的背景 | 同上的 `blend_mode::`，`test.py wpt css/compositing/background-blending` |
+| | 根元素的 `opacity`、`filter`、`clip-path`、`mask` 也套在 canvas 的背景上，背景不跟著它的 `transform` | 同上的 `the_canvas_is_in`、`the_root_elements_mask`，`test.py wpt css/compositing/root-element-opacity.html`、`css/css-masking/clip-path/clip-path-document-element.html` |
+| | 模式變了時重畫；`IntersectionObserver` 的 `isVisible` 是假的，只是一組時不算 | `cargo test -p paint --test it what_is_mixed_otherwise`、`what_distorts` |
+| | 混色的元素只在它畫得到的 tile 裡跑 | `cargo test -p compositor_paint` |
+| 在視窗裡 | 對比字、疊印的三色、雙色調的圖、SVG；拿掉模式、拿掉 `isolation` | `test.py scenarios blend-mode`（看截圖） |
+| | 換顏色的圖示、兩邊淡出、漸層的框、照亮度的遮罩、捲動的清單、漸漸不模糊的玻璃；拿掉再加回來 | `test.py scenarios mask`（看截圖） |
 
 ## 做過的檢查
 
@@ -121,3 +129,43 @@ Linux 和 Windows 沒有跑過。
 - `cargo test --workspace`：12,452 個通過、2 個失敗、13 個略過。一個是 `ui` 那一個。另一個是 `a_signal_ends_machopo_as_closing_it_does`，是跑法的問題：那次用 shell 的 `&` 放到背景，shell 讓背景的程式忽略 SIGINT，machopo 照設計繼續忽略。`trap '' INT` 之後跑一定失敗，前景跑都過。
 - 情境 203 次、reftest 175 個（`effects/` 的 27 個也用 `--gpu-raster`）都和預期一樣。WPT 的 `css-masking`、`filter-effects`、`compositing`、`css-contain/content-visibility`（737 份）只有上面那兩份 `filter-effects` 不過。clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 都過。
 - 真視窗的情境、fuzz 和 `boundary` 沒有重跑：衝突不在 `viz`、`protocol` 和 `browser`。
+
+### 第 3 段（2026-12-31，macOS，Apple M4）
+
+Linux 和 Windows 沒有跑過。真視窗的情境沒有跑，也還沒有人在視窗裡看過：這一段沒有動到視窗、`viz`、`protocol` 和 `browser`。
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace`（分兩半同時跑） | 12,477 個通過、1 個失敗、13 個略過。失敗的是第 1 段寫的 `ui` 那一個，`main` 上也是 |
+| clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 全過 |
+| `test.py scenarios`，全部 | 204 次都過。`blend-mode` 的截圖看過：對比字在黑底是白的、白底是黑的，三個圓疊出紅、綠、藍，拿掉 `isolation` 之後條紋透出來 |
+| `test.py reftest` | 175 個都和預期一樣 |
+| WPT 清單裡的 `css/compositing`、`css-masking`、`filter-effects`、`css-backgrounds`、`css-images`、`css-position`、`css-will-change`、`css-conditional`、`svg`（2,020 份） | 失敗的只有第 1 段記的兩份 `filter-effects`。比預期好的有 `css-images` 的八份（第 1 段記過），和 `position-sticky-transforms.html`、`SVGGraphicsElement.getScreenCTM.html`：它們等的是 3D 變換和 `DOMPoint`，早就有了，預期結果沒有更新。這一段之前的執行檔也過，和這份無關，沒有動 |
+
+**WPT**：`css/compositing/` 整個加進清單。
+
+| 目錄 | 做之前整份過 | 現在 |
+| --- | --- | --- |
+| `mix-blend-mode/` | 4／48 | 39／48 |
+| `parsing/` | 5／10 | 10／10 |
+| `background-blending/` | 1／3 | 2／3 |
+| `isolation/` | 2／2 | 2／2 |
+| `svg/` | 1／2 | 2／2 |
+| 這一層 | 5／16 | 14／16 |
+
+- 沒過的 12 份，原因寫在各自的 `.ini`：兩份等第 4 段（底在捲動容器裡）；兩份的參考頁和規範的算式差一點；兩份是轉過的邊，內容和底各自抗鋸齒，底下的顏色透出來一點；一份整片差 1 階（兩個一半加起來），`<svg>` 也沒有對齊像素；一份的預期和規範不同（computed `z-index`）；其他四份和混色無關（邊框、`execCommand`、canvas 的模式、`background-blend-mode: plus-lighter`，後者 Chrome 也不收）。
+- 其他目錄裡用到混色或根元素的效果、整份過的 13 份也加進清單。沒過、和混色有關的兩份沒有加：`background-clip/clip-text-blend-mode.html`（每一層各自裁到文字，邊緣差最多 64 階；Blink 也是各自裁）和 `clip-path/clip-path-blending-offset.html`（out-of-flow 的盒子不被祖先的 `clip-path` 裁，`docs/limitations.md` 有記）。
+- 用 GPU 畫 tile 跑 `css/compositing`、`css-masking`、`css-backgrounds`（1,033 份）：`css/compositing` 都和預期一樣；後兩個目錄跑了兩次，各有 30 和 21 份失敗，不全是同樣的那幾份；第二次的 21 份逐份比過，都只差 1 階，18 份只有一到三個像素。這一段之前的執行檔也有 19 份失敗（扣掉這一段才加的 4 份），所以不是混色造成的。
+- `effects/` 的 reftest 用 GPU 畫（`--gpu-raster`）：27 個都和預期一樣。
+
+**找到、修好的**：
+
+- 用到混色的 SVG 圖會當掉：先收尾的 display list 又被加東西。`paint` 的 `an_images_list_is_a_group` 抓到的。
+- `about:demo` 的對比字一開始沒有混到：那一頁有影片和捲動容器，字和它的底分在兩個 layer。這是第 4 段的事；示範的那兩個盒子先寫了 `isolation: isolate`，**第 4 段做完時把 `#bl-word` 的拿掉**，情境就會守住跨 layer 的。
+
+**mutation test**（`mutants-3.toml`，在另外複製的兩份上跑）：第一次 54 條裡有 12 條沒抓到。
+
+- 十條缺測試，補了：模式比圖層少時從頭輪；SVG 圖的根知道裡面有混色；有 iframe 的頁面，根元素的遮罩還是從自己的 canvas 算起；有混色的是 stacking context；多出來的模式不算；top layer 的盒子自成一組；會清掉東西的六種模式都當成哪裡都畫得到；`background-attachment` 不同的圖層不互相混；每層都是 `normal` 時照舊一層一個 item，合成一個時和最大的那層一樣大。
+- 兩條是多餘的程式，刪掉了：top layer 的盒子本來就不會出現在別的盒子的 out-of-flow 裡；最底下那一層的模式本來就沒有人用。
+
+改完剩 53 條，都抓到。

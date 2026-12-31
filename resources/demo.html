@@ -1343,6 +1343,71 @@
         });
       })();
     </script>
+    <div class="script" id="blend-demo">
+      <p>CSS <code>mix-blend-mode</code> and <code>background-blend-mode</code>: a word that is
+         dark on light and light on dark (<code>difference</code>), three inks printed over one
+         another (<code>multiply</code>), a picture in two tones, and a shape in an SVG. The inks
+         are mixed with one another and not with the stripes behind them
+         (<code>isolation: isolate</code>), until that is taken away.</p>
+      <style>
+        #blend-demo .row { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+        #bl-word { width: 190px; height: 90px; font: 700 40px/90px sans-serif; text-align: center;
+          isolation: isolate; background: linear-gradient(100deg, #000 50%, #fff 50%); }
+        #bl-word div { color: #fff; }
+        #bl-stripes { width: 130px; height: 90px; isolation: isolate;
+          background: repeating-linear-gradient(0deg, #fbbc04 0 6px, #fff 6px 12px); }
+        #bl-inks { position: relative; height: 90px; isolation: isolate; }
+        #bl-inks i { position: absolute; width: 56px; height: 56px; border-radius: 50%; }
+        #bl-photo { width: 130px; height: 90px;
+          background: radial-gradient(circle at 35% 40%, #fff 10%, #777 30%, #111 70%),
+            linear-gradient(90deg, #ff512f, #1a2980); }
+        .mixed #bl-word div { mix-blend-mode: difference; }
+        .mixed #bl-inks i { mix-blend-mode: multiply; }
+        .mixed #bl-photo { background-blend-mode: var(--mode, screen); }
+        .mixed #bl-shape { mix-blend-mode: exclusion; }
+      </style>
+      <div class="row mixed" id="bl-row">
+        <div id="bl-word"><div>Contrast</div></div>
+        <div id="bl-stripes"><div id="bl-inks">
+          <i style="left: 14px; top: 4px; background: #00aeef"></i>
+          <i style="left: 60px; top: 4px; background: #ec008c"></i>
+          <i style="left: 37px; top: 32px; background: #fff200"></i>
+        </div></div>
+        <div id="bl-photo"></div>
+        <svg id="bl-svg" width="110" height="90" style="isolation: isolate">
+          <rect width="70" height="60" fill="#1a73e8"/>
+          <circle id="bl-shape" cx="70" cy="55" r="34" fill="#fbbc04"/>
+        </svg>
+        <div>
+          <button id="bl-toggle" type="button">Toggle the blend modes</button>
+          <button id="bl-isolate" type="button">Toggle the isolation</button>
+          <button id="bl-mode" type="button">Another picture</button>
+          <p id="bl-note">Mixed.</p>
+        </div>
+      </div>
+    </div>
+    <script>
+      (() => {
+        const row = document.getElementById("bl-row");
+        const note = document.getElementById("bl-note");
+        const inks = document.getElementById("bl-inks");
+        document.getElementById("bl-toggle").addEventListener("click", () => {
+          note.textContent = row.classList.toggle("mixed") ? "Mixed." : "Not mixed.";
+        });
+        document.getElementById("bl-isolate").addEventListener("click", () => {
+          const isolated = getComputedStyle(inks).isolation === "isolate";
+          inks.style.isolation = isolated ? "auto" : "isolate";
+          note.textContent = isolated ? "The stripes show through the inks." : "Isolated.";
+        });
+        const modes = ["screen", "multiply", "luminosity", "color-dodge", "difference"];
+        let at = 0;
+        document.getElementById("bl-mode").addEventListener("click", () => {
+          at = (at + 1) % modes.length;
+          row.style.setProperty("--mode", modes[at]);
+          note.textContent = `background-blend-mode: ${modes[at]}`;
+        });
+      })();
+    </script>
     <div class="script" id="transforms-3d-demo">
       <p>CSS 3D Transforms (<code>perspective</code>, <code>rotateY()</code>,
          <code>translate3d()</code>, <code>backface-visibility: hidden</code>, and individual

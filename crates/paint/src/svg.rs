@@ -9,8 +9,8 @@
 
 use base::numerics::clamp_round;
 use compositor_paint::{
-    BlendMode, ColorInterpolation, Dash, GradientShader, GradientShaderKind, GradientStop, LineCap,
-    LineJoin, PaintFlags, PaintOp, PaintStyle, TileMode,
+    ColorInterpolation, Dash, GradientShader, GradientShaderKind, GradientStop, LineCap, LineJoin,
+    PaintFlags, PaintOp, PaintStyle, TileMode,
 };
 use computed_style::{
     ComputedStyle, PointerEvents, StrokeLinecap, StrokeLinejoin, SvgPaint, SvgPaintFallback,
@@ -118,17 +118,21 @@ impl PrePaint {
         }
         // A group's opacity and filter apply to it painted whole (`<g
         // opacity>` over overlapping shapes), as an effect node does, what
-        // the filter makes cut by the clip-path after it.
+        // the filter makes cut by the clip-path after it. So does its
+        // `mix-blend-mode`, and what is mixed in a group is mixed with what
+        // that has.
         let filter = crate::filter::image_filter(&node.style);
-        if node.style.opacity < 1.0 || filter.is_some() {
+        let isolates = node.isolates();
+        if node.style.opacity < 1.0 || filter.is_some() || node.style.has_blend_mode() || isolates {
             state.effect = self.effect_node(
                 key(NodeRole::SvgEffect),
                 state,
                 EffectSpec {
                     opacity: node.style.opacity,
                     filter,
-                    blend_mode: BlendMode::SrcOver,
-                    isolated: false,
+                    blend_mode: crate::blend_mode(node.style.rare.mix_blend_mode),
+                    isolated: isolates,
+                    masked: false,
                     backdrop_filter: None,
                     backdrop_filter_bounds: None,
                     is_backdrop_root: true,

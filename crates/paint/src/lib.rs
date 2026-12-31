@@ -35,6 +35,7 @@
 
 mod background;
 mod background_attachment;
+mod blend_mode;
 mod border_image;
 mod clip_path;
 mod cull_rect;
@@ -83,6 +84,7 @@ use background_attachment::{
     BackgroundPart, BackgroundPlace, FixedBackgrounds, canvas_source, inline_geometry,
     local_on_top, own_geometry, painting_area, part_geometry,
 };
+use blend_mode::{Fill, blend_mode, with_blend_mode};
 use border_image::{BorderImageBox, border_image_ops};
 use cull_rect::LineCull;
 pub use cull_rect::Viewport;
@@ -522,6 +524,7 @@ pub(crate) struct EffectSpec {
     pub(crate) filter: Option<compositor_paint::ImageFilter>,
     pub(crate) blend_mode: BlendMode,
     pub(crate) isolated: bool,
+    pub(crate) masked: bool,
     pub(crate) backdrop_filter: Option<compositor_paint::ImageFilter>,
     pub(crate) backdrop_filter_bounds: Option<RRectF>,
     pub(crate) is_backdrop_root: bool,
@@ -996,6 +999,7 @@ impl PrePaint {
             filter: spec.filter,
             blend_mode: spec.blend_mode,
             isolated: spec.isolated,
+            masked: spec.masked,
             backdrop_filter: spec.backdrop_filter,
             backdrop_filter_bounds: spec.backdrop_filter_bounds,
             is_backdrop_root: spec.is_backdrop_root,
@@ -1782,7 +1786,14 @@ impl PrePaint {
             || has_backdrop_filter
             || fragment.clip_path.is_some()
             || style.has_mask()
+            || style.has_blend_mode()
             || style.will_change(WillChangeEffects::BACKDROP_ROOT);
+        // What is mixed in it is mixed with what it has (Blink's
+        // `NeedsEffect`). Not in the root element of the outermost document:
+        // there is nothing under that but the base color, which nothing is
+        // mixed with (compositing 1, "the page group").
+        let is_page = fragment.role == BoxRole::RootElement && context.frame.is_none();
+        let isolates = fragment.isolates() && !is_page;
         // Not a part of it shows before all the images of its mask are there
         // or won't be (Blink's `MaskWaitForAllImages`).
         let mask_is_loading = style.mask_is_loading(self.device_scale_factor);
@@ -1800,7 +1811,7 @@ impl PrePaint {
             (filter, None)
         };
         let mut mask = None;
-        if is_backdrop_root {
+        if is_backdrop_root || isolates {
             let bounds = backdrop_filter
                 .is_some()
                 .then(|| border_rrect(fragment, offset, self.device_scale_factor));
@@ -1814,11 +1825,12 @@ impl PrePaint {
                 EffectSpec {
                     opacity: if hidden_by_mask { 0.0 } else { style.opacity },
                     filter,
-                    blend_mode: BlendMode::SrcOver,
-                    isolated: style.has_mask(),
+                    blend_mode: blend_mode(style.rare.mix_blend_mode),
+                    isolated: style.has_mask() || isolates,
+                    masked: style.has_mask(),
                     backdrop_filter,
                     backdrop_filter_bounds: bounds,
-                    is_backdrop_root: true,
+                    is_backdrop_root,
                 },
             );
             mask = style.has_mask().then(|| {
@@ -1830,6 +1842,7 @@ impl PrePaint {
                         filter: None,
                         blend_mode: BlendMode::DstIn,
                         isolated: false,
+                        masked: false,
                         backdrop_filter: None,
                         backdrop_filter_bounds: None,
                         is_backdrop_root: false,
@@ -1845,6 +1858,7 @@ impl PrePaint {
                         filter: inner_filter,
                         blend_mode: BlendMode::SrcOver,
                         isolated: false,
+                        masked: false,
                         backdrop_filter: None,
                         backdrop_filter_bounds: None,
                         is_backdrop_root: true,
@@ -2294,7 +2308,9 @@ impl PrePaint {
                 opacity: 1.0,
                 filter: None,
                 blend_mode: BlendMode::SrcOver,
-                isolated: false,
+                // Its document is a group of its own, its canvas in it.
+                isolated: frame.layout_view.blends_below,
+                masked: false,
                 backdrop_filter: None,
                 backdrop_filter_bounds: None,
                 is_backdrop_root: true,
@@ -2452,6 +2468,7 @@ fn paint_with(
             ..PaintArtifact::default()
         },
         skip_background: None,
+        canvas_start: 0,
         previous,
         cached: Vec::new(),
         cache,
@@ -2508,6 +2525,9 @@ struct Painter<'a> {
     artifact: PaintArtifact,
     /// The box whose background went to the canvas.
     skip_background: Option<NodeId>,
+    /// The first item of the document being painted: its canvas's, if that
+    /// has any.
+    canvas_start: usize,
     previous: Option<&'a Previous>,
     /// For each item, its index in the previous paint if copied from it.
     cached: Vec<Option<usize>>,
@@ -2593,13 +2613,23 @@ impl Painter<'_> {
         }
         // A child frame's document has its own canvas, inside a document
         // whose canvas has been painted.
-        let outer = self.skip_background;
+        let outer = (self.skip_background, self.canvas_start);
         self.skip_background = None;
+        self.canvas_start = self.artifact.items.len();
         if let Some((root, source)) = canvas {
             // Its images are placed against the root element's box,
             // whichever element they came from ("as if specified on the
             // root element").
-            let at = self.pre.properties(root).offset;
+            let FragmentProperties {
+                offset: at, local, ..
+            } = self.pre.properties(root);
+            // In the root element's group, which its effects are put on
+            // whole and what is mixed is mixed in (compositing 1, "the root
+            // element group"), and cut as that is, but not moved with it.
+            let state = PropertyTreeState {
+                transform: state.transform,
+                ..local
+            };
             self.scope = ItemScope::of(layout_view);
             let geometry = BoxGeometry {
                 border_box: RectF::new(at.x, at.y, root.size.width, root.size.height),
@@ -2632,7 +2662,7 @@ impl Painter<'_> {
         for top in &layout_view.top_layer {
             self.stacking_context(top);
         }
-        self.skip_background = outer;
+        (self.skip_background, self.canvas_start) = outer;
     }
 
     /// Appends an item, in the scope being painted, starting a new chunk
@@ -2772,6 +2802,10 @@ impl Painter<'_> {
         let Some(previous) = self.previous else {
             return false;
         };
+        // Its mask is of the canvas too, which isn't in the subsequence.
+        if root.role == BoxRole::RootElement && root.style.has_mask() {
+            return false;
+        }
         let Some(subsequence) = previous.subsequence(
             self.cache,
             self.pre,
@@ -5148,6 +5182,8 @@ impl Painter<'_> {
             BackgroundLayers::Under(top) => (all.len(), top),
             BackgroundLayers::Top(under) => (under, 0),
         };
+        // Mixed with one another, they are kept until all are here.
+        let mut mixed = style.has_background_blend_mode().then(Vec::new);
         // The color is the bottom layer's.
         let mut color = (under == all.len()).then(|| style.resolve(&style.background_color));
         for layer in all[top..under].iter().rev() {
@@ -5158,55 +5194,66 @@ impl Painter<'_> {
                 }
                 _ => (geometry, within, place.state),
             };
+            let blend_mode = blend_mode(layer.blend_mode);
+            let mut paint = |painter: &mut Self, state, kind, op, rect, blend_mode| {
+                let fill = Fill {
+                    state,
+                    kind,
+                    op,
+                    rect,
+                    blend_mode,
+                };
+                match &mut mixed {
+                    Some(mixed) => mixed.push(fill),
+                    None => painter.background_fill(client, fill),
+                }
+            };
             let fixed = place.fixed.filter(|_| layer.is_fixed());
             let fixed = fixed
                 .and_then(|(fixed, part)| Some((fixed, fixed.state(part, layer.clip, state)?)));
             let painting_area = painting_area(style, geometry, within, layer.clip, dsf);
-            let color = color.take().and_then(|color| {
-                let area = if painting_area.is_rect() {
-                    RRectF::from_rect(snap(painting_area.rect, dsf))
-                } else {
-                    painting_area
-                };
-                filled(area, PaintFlags::fill(color))
-            });
+            let color = color.take().map(PaintFlags::fill);
+            let color_area = if painting_area.is_rect() {
+                RRectF::from_rect(snap(painting_area.rect, dsf))
+            } else {
+                painting_area
+            };
             if let Some((fixed, state)) = fixed {
-                // Under it, its color, which is where the box is.
-                for (state, kind, drawn) in [
-                    (place.state, kind, color),
-                    (
-                        state,
-                        match kind {
-                            DisplayItemKind::DocumentBackground => kind,
-                            _ => DisplayItemKind::FixedAttachmentBackground,
-                        },
-                        background::layer_paint(
-                            style,
-                            layer,
-                            self.images,
-                            client,
-                            fixed.viewport,
-                            fixed.viewport,
-                            dsf,
-                        )
-                        .and_then(|paint| {
-                            let flags = PaintFlags::shader(paint.shader);
-                            filled(RRectF::from_rect(paint.rect), flags)
-                        }),
-                    ),
-                ] {
-                    if let Some((op, visual_rect)) = drawn {
-                        let drawing = Drawing {
-                            client,
-                            kind,
-                            visual_rect,
-                            op,
-                        };
-                        self.push(state, drawing);
-                    }
+                let fixed_kind = match kind {
+                    DisplayItemKind::DocumentBackground => kind,
+                    _ => DisplayItemKind::FixedAttachmentBackground,
+                };
+                // Under it, its color, which is where the box is; or, for
+                // them to be mixed, where it is, all over the viewport, which
+                // is cut to the same area.
+                let color = if style.has_background_blend_mode() {
+                    let viewport = RRectF::from_rect(fixed.viewport);
+                    color.and_then(|color| Some((state, fixed_kind, filled(viewport, color)?)))
+                } else {
+                    color.and_then(|color| Some((place.state, kind, filled(color_area, color)?)))
+                };
+                if let Some((state, kind, (op, rect))) = color {
+                    paint(self, state, kind, op, rect, BlendMode::SrcOver);
+                }
+                let image = background::layer_paint(
+                    style,
+                    layer,
+                    self.images,
+                    client,
+                    fixed.viewport,
+                    fixed.viewport,
+                    dsf,
+                )
+                .and_then(|paint| {
+                    let flags = PaintFlags::shader(paint.shader);
+                    filled(RRectF::from_rect(paint.rect), flags)
+                });
+                if let Some((op, rect)) = image {
+                    paint(self, state, fixed_kind, op, rect, blend_mode);
                 }
                 continue;
             }
+            let color = color.and_then(|color| filled(color_area, color));
             let positioning = geometry.rect(layer.origin, dsf);
             let image_area = match layer.clip {
                 BackgroundClip::Box(BackgroundBox::BorderBox) if within.is_none() => {
@@ -5224,21 +5271,32 @@ impl Painter<'_> {
                 dsf,
             )
             .and_then(|paint| image_fill(painting_area, paint));
-            let mut drawn: SmallVec<[(PaintOp, RectF); 2]> =
-                color.into_iter().chain(image).collect();
             if layer.clip == BackgroundClip::Text && text.clips() {
-                let clipped = self.clipped_to_text(&drawn, painting_area.rect, text);
-                drawn = clipped.into_iter().collect();
-            }
-            for (op, visual_rect) in drawn {
-                let drawing = Drawing {
-                    client,
-                    kind,
-                    visual_rect,
-                    op,
+                // The image is mixed with the color it is over, both then
+                // cut to the text; with none, with the layers under it, once
+                // cut.
+                let inside = match color {
+                    Some(_) => blend_mode,
+                    None => BlendMode::SrcOver,
                 };
-                self.push(state, drawing);
+                let drawn: SmallVec<[(PaintOp, RectF); 2]> = color
+                    .into_iter()
+                    .chain(image.map(|(op, rect)| (with_blend_mode(op, inside), rect)))
+                    .collect();
+                if let Some((op, rect)) = self.clipped_to_text(&drawn, painting_area.rect, text) {
+                    paint(self, state, kind, op, rect, blend_mode);
+                }
+                continue;
             }
+            if let Some((op, rect)) = color {
+                paint(self, state, kind, op, rect, BlendMode::SrcOver);
+            }
+            if let Some((op, rect)) = image {
+                paint(self, state, kind, op, rect, blend_mode);
+            }
+        }
+        if let Some(fills) = mixed {
+            self.mixed_background(client, fills);
         }
     }
 }
@@ -6312,13 +6370,27 @@ fn snap_border_width(width: f32, dsf: f32) -> f32 {
 /// `PaintChunksToCcLayer`: every chunk into one display list, at the root:
 /// the document, unlayered, played whole (an SVG image's record).
 pub fn to_display_list(artifact: &PaintArtifact, trees: &PropertyTrees) -> DisplayItemList {
-    chunks_to_display_list(
-        artifact,
-        trees,
-        &artifact.chunks,
-        LayerSpace::ROOT,
-        DisplayItemList::record(),
-    )
+    let mut list = DisplayItemList::record();
+    // What is mixed in it isn't mixed with what it is drawn on.
+    let mixes = trees.effect.iter().enumerate().any(|(id, node)| {
+        node.blend_mode != BlendMode::SrcOver && !trees.is_mask(EffectNodeId(id))
+    });
+    if mixes {
+        list.push(
+            PaintOp::SaveLayerAlpha {
+                bounds: None,
+                alpha: 1.0,
+            },
+            None,
+        );
+    }
+    let mut list =
+        chunks_to_display_list(artifact, trees, &artifact.chunks, LayerSpace::ROOT, list);
+    if mixes {
+        list.push(PaintOp::Restore, None);
+    }
+    list.finalize();
+    list
 }
 
 /// The space a layer's content is drawn in: a transform node, the clips the
@@ -6397,8 +6469,8 @@ impl Drawn {
     }
 }
 
-/// `PaintChunksToCcLayer`: `chunks` into `list` (empty: a layer's, or a
-/// record's), in `space`.
+/// `PaintChunksToCcLayer`: `chunks` after what `list` (a layer's, or a
+/// record's) has, in `space`; not finalized.
 ///
 /// Effects are groups: an effect's `SaveLayerAlpha` stays open across all
 /// consecutive chunks under it, so overlapping content inside is composited
@@ -6531,17 +6603,25 @@ pub(crate) fn chunks_to_display_list(
                 continue;
             }
             let Some(filter) = &node.filter else {
-                if node.opacity >= 1.0 && !node.isolated {
-                    open(effect, 0);
-                    continue;
-                }
-                list.push(
+                let op = if node.blend_mode != BlendMode::SrcOver {
+                    PaintOp::SaveLayer {
+                        bounds: None,
+                        flags: compositor_paint::LayerFlags {
+                            alpha: node.opacity,
+                            blend_mode: node.blend_mode,
+                            ..compositor_paint::LayerFlags::default()
+                        },
+                    }
+                } else if node.opacity < 1.0 || node.isolated {
                     PaintOp::SaveLayerAlpha {
                         bounds: None,
                         alpha: node.opacity,
-                    },
-                    None,
-                );
+                    }
+                } else {
+                    open(effect, 0);
+                    continue;
+                };
+                list.push(op, None);
                 open(effect, 1);
                 continue;
             };
@@ -6568,8 +6648,8 @@ pub(crate) fn chunks_to_display_list(
                     bounds: None,
                     flags: compositor_paint::LayerFlags {
                         alpha: node.opacity,
+                        blend_mode: node.blend_mode,
                         image_filter: Some(filter.clone()),
-                        ..compositor_paint::LayerFlags::default()
                     },
                 },
                 None,
@@ -6615,7 +6695,6 @@ pub(crate) fn chunks_to_display_list(
             list.push(PaintOp::Restore, None);
         }
     }
-    list.finalize();
     list
 }
 
