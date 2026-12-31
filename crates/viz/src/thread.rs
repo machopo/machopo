@@ -3740,13 +3740,21 @@ mod tests {
             client_id: 0,
             sink_id: 1,
         };
+        // On no display: its frames change nothing.
+        let probe = FrameSinkId {
+            client_id: 0,
+            sink_id: 2,
+        };
         let init = VizInit {
             root_frame_sink: root,
             shared_image_limits: Default::default(),
         };
         let vsync = Box::new(vsync);
+        let hearing = Hearing::default();
+        let (probed, taken) = unbounded();
+        hearing.on_frame_token(probe, move |token, _| probed.send(token).unwrap());
         let thread =
-            spawn_viz_compositor_thread_with_vsync(rx, init, no_host(), vsync, move || {
+            spawn_viz_compositor_thread_with_vsync(rx, init, hearing.host(), vsync, move || {
                 Ok(renderer)
             })
             .unwrap();
@@ -3755,10 +3763,22 @@ mod tests {
         let process = ChildProcessId::BROWSER;
         tx.send(VizMsg::RegisterFrameSinkId(root, process, client))
             .unwrap();
+        tx.send(VizMsg::RegisterFrameSinkId(probe, process, deaf()))
+            .unwrap();
         let say = |msg| tx.send(VizMsg::FrameSink(root, msg)).unwrap();
+        // Ticks have a way of their own to the thread, which may take one
+        // before what was said before it: that would wait for another tick.
+        // So it is taken first. Returns when the tick was.
         let tick = |interval| {
-            let timestamp = Instant::now();
+            let probe_frame = CompositorFrameSinkMsg::SubmitCompositorFrame {
+                local_surface_id: LocalSurfaceId::default(),
+                frame: solid_frame(1, Color::WHITE),
+            };
+            tx.send(VizMsg::FrameSink(probe, probe_frame)).unwrap();
+            assert_eq!(taken.recv_timeout(BUSY), Ok(1));
+            let (at, timestamp) = (TimeTicks::now(), Instant::now());
             ticks.send(VSyncTick::new(timestamp, interval)).unwrap();
+            at
         };
         let ticking = |expected: bool| {
             let deadline = Instant::now() + BUSY;
@@ -3853,8 +3873,7 @@ mod tests {
         let mut in_time = [5, 4].into_iter().cycle().take(10).map(|image| {
             say(CompositorFrameSinkMsg::DidNotProduceFrame);
             say(set_video_frames(STREAM, &[(image, now)]));
-            let before = TimeTicks::now();
-            tick(interval);
+            let before = tick(interval);
             asked();
             let ahead = shown().saturating_since(before);
             // By the last tick's refreshes, not by those before it.
