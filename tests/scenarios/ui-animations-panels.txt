@@ -21,11 +21,13 @@ screenshot ui-animations-bubble
 key Escape
 click-at 550 165
 wait-text #clicks "1 clicks"
-# Open again, its row at (550, 217) is there to press.
+# Open again, its row is there to press. What is above it takes one line or
+# two, as wide as the digits of the site's port are: the row is at (550, 208)
+# either way.
 click-at 778 54
 hover-at 480 180
 wait-cursor default
-click-at 550 217
+click-at 550 208
 wait-title "Popup Target"
 wait-text #out "?from=bubble"
 key primary+w
