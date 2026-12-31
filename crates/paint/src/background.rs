@@ -193,6 +193,14 @@ pub trait PaintImages {
         None
     }
 
+    /// How far the animation of `bar`, a `<progress>` whose position isn't
+    /// known, is: from 0 to where it starts again, 1 (Blink's
+    /// `LayoutProgress::AnimationProgress`). At its start by default.
+    fn progress_animation(&self, bar: gfx::NodeId) -> f64 {
+        let _ = bar;
+        0.0
+    }
+
     /// The caret, while it is shown. None by default.
     fn caret(&self) -> Option<Caret> {
         None

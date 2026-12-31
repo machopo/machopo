@@ -2573,12 +2573,12 @@ impl<'gc> Cx<'_, 'gc> {
 
     /// A state a control's native look shows changed (`AttributeChanges::
     /// LOOK`): flagged for layout (`LayoutTreeFlags::
-    /// CONTROL_STATE_CHANGED`) if it is a form control, or a part of one's
-    /// UA shadow tree (Blink's `LayoutTheme::ControlStateChanged` marks
+    /// CONTROL_STATE_CHANGED`) if it is a form control, a `<progress>` or a
+    /// `<meter>`, or a part of one's UA shadow tree (Blink's `LayoutTheme::ControlStateChanged` marks
     /// the layout object of one with a native look; the DOM doesn't know
     /// the style).
     pub(crate) fn control_look_changed(&self, element: NodeRef<'gc>) {
-        let control = self.form_kind(element) & crate::form::LISTED != 0
+        let control = self.form_kind(element) & (crate::form::LISTED | crate::form::LABELABLE) != 0
             || (element.scope.get() & crate::shadow::IN_SHADOW_TREE != 0
                 && self.shadow_pseudo_id(element).is_some());
         if control {

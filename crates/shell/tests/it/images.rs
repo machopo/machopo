@@ -844,6 +844,49 @@ window.sampleAnim = () => {
     assert!(browser.end().success());
 }
 
+/// A page with nothing but a progress bar whose position isn't known: it
+/// moves on the screen with nothing else asking for a frame, over the middle
+/// of it and on.
+#[test]
+fn a_progress_bar_moves_on_an_idle_page() {
+    use base64::Engine as _;
+    use serde_json::json;
+
+    let html = r#"<!DOCTYPE html>
+<progress style="position:fixed;inset:0;width:100%;height:100%"></progress>"#;
+    let srv = server(&[("/", Route::ok("text/html", html))]);
+    let mut browser = Browser::start_with_env(&[]);
+    let session = browser.attach();
+    let _ = browser
+        .call(
+            Some(&session),
+            "Page.navigate",
+            json!({ "url": srv.url("/") }),
+        )
+        .unwrap();
+    // The part that moves, then the bar without it.
+    for color in [[0x00, 0x75, 0xFF], [0xEF, 0xEF, 0xEF]] {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let frame = browser
+                .call(None, "Machopo.captureWindow", json!({ "now": true }))
+                .unwrap();
+            let size = |name: &str| frame[name].as_u64().unwrap() as usize;
+            let (width, height) = (size("width"), size("height"));
+            let pixels = base64::engine::general_purpose::STANDARD
+                .decode(frame["data"].as_str().unwrap())
+                .unwrap();
+            let middle = ((height / 2) * width + width / 2) * 4;
+            if pixels[middle..middle + 3] == color {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{color:?} in the middle");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    assert!(browser.end().success());
+}
+
 /// A completely idle, script-free page with an animated image advances on
 /// screen solely from `RenderThread::advance_animated_images` calling
 /// `request_main_frame()` — verified via `Machopo.captureWindow({ now: true })`

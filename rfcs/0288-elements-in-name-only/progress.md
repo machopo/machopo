@@ -15,7 +15,10 @@
 | 2b. `<fieldset>` 的邊框：UA 樣式、斷開的地方、背景 | ✅ | 2026-12-31 |
 | 2c. `<fieldset>` 的捲動：內容盒子捲，legend 不動 | ✅ | 2026-12-31 |
 | 2d. WPT 的清單、情境、`about:demo`、文件，整段的檢查 | ✅ | 2026-12-31 |
-| 3. `<progress>` 和 `<meter>` | ⬜ | |
+| 3a. `<progress>` 和 `<meter>`：shadow tree、UA 樣式、數字，`<meter>` 的原生樣子 | ✅ | 2026-12-31 |
+| 3b. `<progress>` 的原生樣子 | ✅ | 2026-12-31 |
+| 3c. 不知道進度的 `<progress>` 的動畫 | ✅ | 2026-12-31 |
+| 3d. WPT 的清單、reftest、情境、`about:demo`、文件，整段的檢查 | ⬜ | |
 | 4. 載入失敗的圖片 | ⬜ | |
 
 ## 驗收
@@ -46,6 +49,12 @@
 | 2b：legend 移動、變高、不見時，邊框重畫 | `cargo test -p paint --test it paint_controller::a_fieldsets_legend` |
 | 2d：在 `about:demo` 移動 legend、捲動內容 | `python3 scripts/test.py scenarios fieldset` |
 | 2d：WPT 的目錄和零散的檔案 | `python3 scripts/test.py wpt html/rendering/non-replaced-elements/the-fieldset-and-legend-elements html/semantics/forms/the-fieldset-element html/semantics/forms/the-legend-element` |
+| 3a：`<meter>` 的值怎麼收進範圍、在哪個區間，兩種元素的 part 跟著屬性 | `cargo test -p dom --test it gauge::` |
+| 3a：part 的規則照有沒有原生樣子換 | `cargo test -p style --test it parts::`、`cargo test -p style --test it parallel::`、`cargo test -p style_resolver --test it stylesheet::` |
+| 3b：粗細、圓角、值的長度、邊框、顏色、`rtl`、2x | `cargo test -p paint --test it theme::` |
+| 3b：值改了、hover、動了一步時只重畫它 | `cargo test -p paint --test it paint_controller::a_progress` |
+| 3c：多久走一步、走到哪裡、看不到時停 | `cargo test -p renderer --lib progress_bars` |
+| 3c：頁面閒著時自己會動 | `cargo test -p shell --test it a_progress_bar_moves` |
 | 2a：`legend.align` | `cargo test -p dom_js --test it html_elements::` |
 | 1e：WPT 的清單和標記 | `python3 scripts/test.py wpt css/css-lists/ css/CSS2/lists/ css/CSS2/generated-content/ css/css-pseudo/ html/rendering/non-replaced-elements/lists/ html/rendering/the-details-element/` |
 
@@ -216,3 +225,17 @@
 **情境的截圖抓到的**：legend 換了位置，邊框的缺口留在原處。paint 比對「盒子畫的東西變了沒有」時沒有比 legend 的位置，`<fieldset>` 自己的樣式和大小都沒變就沿用舊的。這是 2b 漏的，另外一個 commit 修了，補了測試和一條 mutant（抓到）；`docs/architecture.md` 的那張清單也寫明存在 fragment 上的東西一樣要比。
 
 **整段的檢查**：`cargo test --workspace` 通過（12135 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。清單裡的 WPT 跑了 10 個目錄（2604 個），沒有退步；情境 `demo-*`、`details`、`fieldset` 都過。
+
+### 3a 到 3c（2026-12-31，同一台）
+
+**和 Chrome 160 比畫面**：`<meter>` 三種顏色、`<progress>` 各種長度、大小、`rtl`，加上網頁自己寫樣式的（hover、按下、停用的顏色只照原始碼，沒有比畫面）。只有兩種差別，都不是這兩個元素的：圓角的反鋸齒；行內的盒子上下差不到 0.5px（`vertical-align` 的位移，machopo 取整到 px，Chrome 留到 1/64，`docs/limitations.md`）。
+
+**WPT**（檔案裡寫到這兩個元素的 213 個，和 2d 比）：9 個變好，沒有退步。`the-meter-element` 從 3/7 變成 7/7，`the-progress-element` 照舊 5/5。還沒過的：
+
+- 要 machopo 沒有的：直的（`writing-mode`）、`appearance: base`、`get_computed_label`。
+- `compute-kind-widget-no-fallback-props-001.html`：按鈕和文字框也沒過，其中一個原因是 `background-repeat` 也被當成網頁改了背景（`docs/limitations.md`）。
+- 其他的和這兩個元素無關（`css-pseudo/slider`、`pseudo-replaced-elements.html`、view transition 等）。
+
+**測試抓到的**：part 的規則要知道 host 有沒有原生樣子。第一版在算 host 的樣式時記下來，但 shadow tree 可能在那之後才建，就漏了。改成走進 shadow tree 之前記，每一條路都經過那裡。
+
+**mutation test**（`mutants-3a.toml`、`mutants-3b.toml`）：第一輪 66 條抓到 63 條。漏掉的 3 條都是測試不夠，補上了（`high` 改了要換區間、新的 pseudo-class 序列化回來要一樣、盒子的邊不在整個 device pixel 上），補完都抓到。

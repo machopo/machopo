@@ -214,6 +214,8 @@ pub(crate) struct FrameView {
     /// Per-local-root animated raster image playback state
     /// (`cc::ImageAnimationController`).
     animated_images: crate::animated_images::AnimatedImageController,
+    /// The progress bars whose position isn't known, which move.
+    progress_bars: crate::progress_bars::ProgressBars,
     /// Whether user keyboard / discrete wheel gestures animate smoothly
     /// (`!RendererFlags::automation && !RendererFlags::web_tests`).
     smooth_scroll_gestures: bool,
@@ -446,6 +448,7 @@ struct FrameImages<'a> {
     caret: Option<paint::Caret>,
     system_colors: gfx::SystemColors,
     animated_images: &'a crate::animated_images::AnimatedImageController,
+    progress_bars: &'a crate::progress_bars::ProgressBars,
 }
 
 impl paint::PaintImages for FrameImages<'_> {
@@ -455,6 +458,10 @@ impl paint::PaintImages for FrameImages<'_> {
 
     fn image_frame(&self, image_id: u64) -> u32 {
         self.animated_images.frame_index(image_id)
+    }
+
+    fn progress_animation(&self, bar: NodeId) -> f64 {
+        self.progress_bars.progress(bar)
     }
 
     /// As painted for that size; one not yet is noted, for the frame to
@@ -590,6 +597,7 @@ impl FrameView {
             web_font_context_version: None,
             has_document_font_rules: false,
             animated_images: crate::animated_images::AnimatedImageController::default(),
+            progress_bars: crate::progress_bars::ProgressBars::default(),
             smooth_scroll_gestures: false,
             held_scroll_key: None,
             main_wheel_gesture: MainWheelGesture::default(),
@@ -1202,12 +1210,14 @@ impl FrameView {
     }
 
     /// Updates local-root visibility (`!hidden && !throttled`) for animated
-    /// image playback, returning the earliest scheduled transition when visible.
-    pub(crate) fn set_animated_images_visible(
+    /// image playback, returning its earliest scheduled transition when
+    /// visible, and for the progress bars that move.
+    pub(crate) fn set_visible(
         &mut self,
         visible: bool,
         now: std::time::Instant,
     ) -> Option<std::time::Instant> {
+        self.progress_bars.set_visible(visible);
         self.animated_images.set_visible(visible, now)
     }
 
@@ -1238,6 +1248,23 @@ impl FrameView {
             self.paint_dirty = true;
         }
         (changed, res.next_due)
+    }
+
+    /// When the first of the progress bars that are seen moves next.
+    pub(crate) fn next_progress_bar_due(&self) -> Option<std::time::Instant> {
+        self.progress_bars.next_due()
+    }
+
+    /// Moves the progress bars whose position isn't known to where they are
+    /// at `now`, to be painted there: whether any moved.
+    pub(crate) fn advance_progress_bars(&mut self, now: std::time::Instant) -> bool {
+        let moved = self.progress_bars.advance(now);
+        if moved.is_empty() {
+            return false;
+        }
+        self.paint_controller.invalidate(moved);
+        self.paint_dirty = true;
+        true
     }
 
     /// Next-frame prefetch hints (`(image_id, next_frame_index)`) for visible,
@@ -2932,6 +2959,18 @@ impl FrameView {
                 }));
             }
             if let Some(artifact) = self.paint_controller.last_artifact()
+                && !self.progress_bars.is_empty()
+            {
+                let viewport = self.animated_image_viewport();
+                self.progress_bars.sync_painted_artifact(
+                    artifact,
+                    pre,
+                    self.scroll.viewport,
+                    viewport,
+                    std::time::Instant::now(),
+                );
+            }
+            if let Some(artifact) = self.paint_controller.last_artifact()
                 && (artifact.has_images || self.animated_images.has_tracks())
             {
                 let anim_viewport = self.animated_image_viewport();
@@ -2974,6 +3013,7 @@ impl FrameView {
             caret: self.caret.filter(|_| self.caret_shown),
             system_colors: self.style.system_colors(),
             animated_images: &self.animated_images,
+            progress_bars: &self.progress_bars,
         };
         let mut artifact = self.paint_controller.paint(
             fragment,
@@ -3006,6 +3046,16 @@ impl FrameView {
             );
         }
         drop(paint_tree);
+        if artifact.has_animated_progress_bars || !self.progress_bars.is_empty() {
+            let viewport = self.animated_image_viewport();
+            self.progress_bars.sync_painted_artifact(
+                &artifact,
+                pre,
+                self.scroll.viewport,
+                viewport,
+                std::time::Instant::now(),
+            );
+        }
         if artifact.has_images || self.animated_images.has_tracks() {
             let anim_viewport = self.animated_image_viewport();
             let _ = self.animated_images.sync_painted_artifact(
@@ -11438,6 +11488,125 @@ mod tests {
             page.update(SIZE, 1.0);
             assert!(page.view.next_animated_image_due().is_some(), "{repeat}");
         }
+    }
+
+    /// Where the parts that move of the page's progress bars are, in paint
+    /// order.
+    fn moving_parts(page: &Page) -> Vec<f32> {
+        let artifact = page.view.paint_controller.last_artifact().expect("painted");
+        let accent = gfx::Color::rgb(0x00, 0x75, 0xFF);
+        artifact
+            .items
+            .iter()
+            .filter_map(|item| match &item.op {
+                compositor_paint::PaintOp::DrawRRect { rrect, flags }
+                    if item.kind == paint::DisplayItemKind::AnimatedProgressBar
+                        && flags.color == accent =>
+                {
+                    Some(rrect.rect.x)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A progress bar whose position isn't known moves eight times a second,
+    /// from where it began again after 2.5 seconds, painted again alone;
+    /// one that begins later has its own time. It stops as it has a value.
+    #[test]
+    fn progress_bars_without_a_position_move() {
+        const TICK: std::time::Duration = std::time::Duration::from_millis(125);
+        let mut page = Page::new(
+            "<!doctype html><body style='margin:0'>\
+             <style>progress { display: block; width: 100px }</style>\
+             <progress id=a></progress><progress id=b value=1></progress>",
+        );
+        assert!(page.view.next_progress_bar_due().is_none());
+        page.update(SIZE, 1.0);
+        assert_eq!(moving_parts(&page), [0.0]);
+        let due = page.view.next_progress_bar_due().expect("it moves");
+        assert!(!page.view.advance_progress_bars(due - TICK / 2));
+        assert_eq!(page.view.next_progress_bar_due(), Some(due));
+        let pre_paints = page.view.pre_paints();
+        // Of the 80 it can go, in ten steps; two late, a step missed.
+        let mut at = due;
+        for (ticks, x) in [
+            (1, 8.0),
+            (1, 16.0),
+            (2, 32.0),
+            (6, 80.0),
+            (3, 56.0),
+            (7, 0.0),
+        ] {
+            at += TICK * (ticks - 1);
+            assert!(page.view.advance_progress_bars(at));
+            page.update(SIZE, 1.0);
+            assert_eq!(moving_parts(&page), [x]);
+            at += TICK;
+            assert_eq!(page.view.next_progress_bar_due(), Some(at));
+        }
+        assert_eq!(page.view.pre_paints(), pre_paints, "only painted");
+        // Another begins, at its own start.
+        let document = page.view.document.clone();
+        let set = |page: &mut Page, id: &str, value: Option<&str>| {
+            page.dom.mutate(|cx| {
+                let bar = cx.element_by_id(document.get(cx.gc), id).expect("a bar");
+                match value {
+                    Some(value) => cx.set_attribute(bar, "value", value),
+                    None => {
+                        cx.remove_attribute(bar, "value");
+                    }
+                }
+            });
+        };
+        set(&mut page, "b", None);
+        page.update(SIZE, 1.0);
+        assert_eq!(moving_parts(&page), [0.0, 0.0]);
+        assert!(page.view.advance_progress_bars(at));
+        page.update(SIZE, 1.0);
+        assert_eq!(moving_parts(&page)[0], 8.0);
+        for id in ["a", "b"] {
+            set(&mut page, id, Some("1"));
+        }
+        page.update(SIZE, 1.0);
+        assert!(moving_parts(&page).is_empty());
+        assert!(page.view.next_progress_bar_due().is_none());
+    }
+
+    /// One out of the viewport, or of a page that isn't shown, asks for no
+    /// time, and is where its time has it once it is seen again.
+    #[test]
+    fn progress_bars_move_while_they_are_seen() {
+        const TICK: std::time::Duration = std::time::Duration::from_millis(125);
+        let mut page = Page::new(
+            "<!doctype html><body style='margin:0'><div style='height:1500px'></div>\
+             <progress id=a style='width: 100px'></progress>",
+        );
+        let scroll_by = |page: &mut Page, y| {
+            page.view.apply_compositor_scroll(&CompositorScrollDelta {
+                document: page.view.document_id(),
+                viewport: PointF::new(0.0, y),
+                containers: Vec::new(),
+                scrollend_targets: Vec::new(),
+            });
+            page.update(SIZE, 1.0);
+        };
+        page.update(SIZE, 1.0);
+        assert_eq!(moving_parts(&page), [0.0], "painted, out of the viewport");
+        assert!(page.view.next_progress_bar_due().is_none());
+        scroll_by(&mut page, 1480.0);
+        let due = page.view.next_progress_bar_due().expect("it is seen");
+        let _ = page.view.set_visible(false, due);
+        assert!(page.view.next_progress_bar_due().is_none());
+        assert!(!page.view.advance_progress_bars(due));
+        let _ = page.view.set_visible(true, due);
+        assert_eq!(page.view.next_progress_bar_due(), Some(due));
+        assert!(page.view.advance_progress_bars(due + TICK * 4));
+        page.update(SIZE, 1.0);
+        assert_eq!(moving_parts(&page), [40.0]);
+        scroll_by(&mut page, -1480.0);
+        assert!(page.view.next_progress_bar_due().is_none());
+        assert!(!page.view.advance_progress_bars(due + TICK * 5));
     }
 
     /// An animated image below the viewport (even while inside `cull_rect`'s

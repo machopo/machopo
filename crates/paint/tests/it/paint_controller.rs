@@ -46,6 +46,8 @@ struct Page {
 struct Selected(
     RefCell<HashMap<NodeId, paint::TextSelection>>,
     std::cell::Cell<Option<paint::Caret>>,
+    /// How far each progress bar's animation is.
+    std::cell::Cell<f64>,
 );
 
 impl paint::PaintImages for Selected {
@@ -55,6 +57,10 @@ impl paint::PaintImages for Selected {
 
     fn caret(&self) -> Option<paint::Caret> {
         self.1.get()
+    }
+
+    fn progress_animation(&self, _: NodeId) -> f64 {
+        self.2.get()
     }
 }
 
@@ -70,6 +76,11 @@ struct Painted {
 impl Page {
     fn new(html: &str) -> Self {
         Self::of(page::Page::new(html))
+    }
+
+    /// [`Page::new`], its controls with their UA shadow trees.
+    fn with_shadow_trees(html: &str) -> Self {
+        Self::of(page::Page::with(html, page::ensure_shadow_trees))
     }
 
     /// [`Page::new`], the document with a window: its images load.
@@ -624,6 +635,39 @@ fn a_controls_state_paints_it_again() {
         "{:?}",
         painted.repainted()
     );
+}
+
+/// A progress bar whose value changes paints its native look again, as one
+/// that has the pointer does; one that moves is painted again as it is told
+/// to be, alone.
+#[test]
+fn a_progress_bars_value_paints_it_again() {
+    let mut page = Page::with_shadow_trees(
+        "<progress id=p value=0.5></progress><progress id=other value=0.5></progress>",
+    );
+    let id = page.id("p");
+    let alone = std::collections::BTreeSet::from([Some(id)]);
+    for (name, value) in [("value", "0.25"), ("max", "2")] {
+        let painted =
+            page.change(|cx, document| cx.set_attribute(find(cx, document, "p"), name, value));
+        assert_eq!(painted.repainted(), alone, "{name}");
+        assert!(!painted.artifact.has_animated_progress_bars);
+    }
+    let painted =
+        page.change(|cx, document| cx.set_hover_element(document, Some(find(cx, document, "p"))));
+    assert_eq!(painted.repainted(), alone);
+    let painted = page.change(|cx, document| {
+        cx.remove_attribute(find(cx, document, "p"), "value");
+    });
+    assert_eq!(painted.repainted(), alone);
+    assert!(painted.artifact.has_animated_progress_bars);
+    // Nothing else: the bar is as it was, taken from the paint before.
+    let painted = page.set_style("other", "background: red");
+    assert!(!painted.repainted().contains(&Some(id)));
+    assert!(painted.artifact.has_animated_progress_bars);
+    page.selected.2.set(0.25);
+    page.controller.invalidate([id]);
+    assert_eq!(page.paint().repainted(), alone);
 }
 
 /// A fieldset's border goes around its legend, wherever that is, though the

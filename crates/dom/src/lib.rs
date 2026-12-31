@@ -79,6 +79,7 @@ mod form_data;
 mod form_state;
 mod frame;
 mod frame_tree;
+mod gauge;
 mod geolocation;
 mod has_arguments;
 mod headers;
@@ -245,6 +246,7 @@ pub use frame::{
     RemoteWindowRequest, SubresourceCacheMode,
 };
 pub use frame_tree::Frame;
+pub use gauge::{GaugeRegion, Meter};
 pub use geolocation::{GeoRequest, Geolocation, GeolocationPositionError, GeolocationStep};
 pub use headers::{Headers, HeadersGuard};
 pub use history::{
@@ -2257,8 +2259,11 @@ impl<'gc> Cx<'_, 'gc> {
         if local == names::local::BDI {
             self.bdi_made(element);
         }
-        // It has a UA shadow tree, as controls have.
-        if local == names::local::DETAILS {
+        // They have a UA shadow tree, as controls have.
+        if matches!(
+            local,
+            names::local::DETAILS | names::local::PROGRESS | names::local::METER
+        ) {
             self.see(form::CONTROLS_SEEN);
         }
         if local == names::local::BASE {

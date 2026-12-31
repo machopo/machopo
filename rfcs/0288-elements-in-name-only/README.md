@@ -116,7 +116,7 @@ Chrome 連排版也跳過，等 script 問起才做；machopo 現在每次都會
 
 - **shadow tree**：照 Blink 和 WebKit 的，三層 `<div>`（`-inner-element`、`-bar`、`-value`），值的寬度是 inline style 的百分比。`<meter>` 的值那一層照區間換 pseudo id（`optimum`、`suboptimum`、`even-less-good`），顏色由 UA 樣式給。`css` 已經認得這些名字，只是現在沒有元素對得上。
 - **原生的樣子**：`EffectiveAppearance` 已經有 `ProgressBar` 和 `Meter`，只是沒有人畫。`<progress>` 由 `paint` 的 `theme.rs` 畫，形狀和顏色照 Chrome 的 `NativeThemeBase::PaintProgressBar`；`<meter>` 沒有自己的畫法，是 shadow tree 的 CSS。網頁設了 `appearance: none`、背景或邊框時，都改成照 CSS 畫。
-- **不知道進度的 `<progress>`**：照 Chrome，每 125 ms 走一步，2.5 秒一輪。計時器和閃爍的游標同一種（`task_queue.rs` 的 internal task），只有盒子在畫面裡、分頁看得到時才跑，只重畫那一個盒子。
+- **不知道進度的 `<progress>`**：照 Chrome，每 125 ms 走一步，2.5 秒一輪。計時器和閃爍的游標同一種（`task_queue.rs` 的 internal task），只有盒子在畫面裡、分頁看得到時才跑，只重畫那一個盒子；再看到時直接在時間該到的那一步。Chrome 不看盒子在不在畫面裡，machopo 不為看不到的東西叫醒頁面。
 
 ### 載入失敗的圖片
 

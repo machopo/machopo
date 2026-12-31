@@ -281,6 +281,7 @@ impl Element for StyleElement<'_, '_> {
                 self.is_html(names::local::SELECT) && !self.cx.select_uses_menu_list(self.node)
             }
             PseudoClass::InternalDetailsSummary => self.cx.details_of_summary(self.node).is_some(),
+            PseudoClass::InternalHostHasNativeLook => self.cx.host_has_native_look(self.node),
             PseudoClass::Open
                 if self.is_html(names::local::DETAILS) || self.is_html(names::local::DIALOG) =>
             {
@@ -778,6 +779,7 @@ impl MatchElement for DomMatchElement<'_, '_> {
             SimplePseudoClass::InternalDetailsSummary => {
                 self.cx.details_of_summary(self.node).is_some()
             }
+            SimplePseudoClass::InternalHostHasNativeLook => self.cx.host_has_native_look(self.node),
         }
     }
 

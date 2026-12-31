@@ -5,7 +5,7 @@
 //! `dom`'s `select` (an option's selectedness, a select's list of
 //! options and the steps that keep them).
 
-use dom::{DomString, HtmlCollection, NodeRef, QualName, names, number_to_string, parse_float};
+use dom::{DomString, HtmlCollection, NodeRef, QualName, names, number_to_string};
 use elise::Gc;
 
 use crate::exception::DomException;
@@ -421,18 +421,6 @@ pub(crate) fn datalist_options<'gc>(
 
 // --- <progress> and <meter> -----------------------------------------------
 
-/// An attribute's number by HTML's rules for parsing floating-point
-/// number values, if it has one.
-fn attribute_float<'gc>(
-    cx: &ApiCx<'_, 'gc>,
-    this: NodeRef<'gc>,
-    local: names::NameId,
-) -> Option<f64> {
-    cx.attribute_value_by_id(this, local)
-        .and_then(|value| parse_float(&value.borrow().to_str()))
-        .filter(|value| value.is_finite())
-}
-
 /// Setting a reflected `double`: its best representation.
 fn set_double<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>, local: &str, value: f64) {
     cx.set_attribute(this, local, &number_to_string(value));
@@ -440,9 +428,7 @@ fn set_double<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>, local: &str, value: 
 
 /// A progress's `max`: the attribute where it is a positive number, else 1.
 pub(crate) fn progress_max<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<f64, ApiError> {
-    Ok(attribute_float(cx, this, names::local::MAX)
-        .filter(|max| *max > 0.0)
-        .unwrap_or(1.0))
+    Ok(cx.progress_max(this))
 }
 
 /// Setting a `max` that isn't positive does nothing ("limited to only
@@ -458,24 +444,12 @@ pub(crate) fn set_progress_max<'gc>(
     Ok(())
 }
 
-/// The current value of a determinate progress bar (one with a `value`):
-/// the attribute's number, 0 if it isn't one or is negative, at most
-/// `max`. None for an indeterminate one.
-fn progress_current<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Option<f64> {
-    cx.attribute_value_by_id(this, names::local::VALUE)?;
-    let max = attribute_float(cx, this, names::local::MAX)
-        .filter(|max| *max > 0.0)
-        .unwrap_or(1.0);
-    let value = attribute_float(cx, this, names::local::VALUE).filter(|value| *value >= 0.0);
-    Some(value.unwrap_or(0.0).min(max))
-}
-
 /// A progress's `value`: the current value; 0 while indeterminate.
 pub(crate) fn progress_value<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
 ) -> Result<f64, ApiError> {
-    Ok(progress_current(cx, this).unwrap_or(0.0))
+    Ok(cx.progress_value(this).unwrap_or(0.0))
 }
 
 pub(crate) fn set_progress_value<'gc>(
@@ -493,51 +467,13 @@ pub(crate) fn progress_position<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: NodeRef<'gc>,
 ) -> Result<f64, ApiError> {
-    let max = progress_max(cx, this)?;
-    Ok(progress_current(cx, this).map_or(-1.0, |value| value / max))
-}
-
-/// A meter's boundaries and values, each clamped as HTML has them.
-struct Meter {
-    min: f64,
-    max: f64,
-    value: f64,
-    low: f64,
-    high: f64,
-    optimum: f64,
-}
-
-fn meter<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Meter {
-    let min = attribute_float(cx, this, names::local::MIN).unwrap_or(0.0);
-    let max = attribute_float(cx, this, names::local::MAX)
-        .unwrap_or(1.0)
-        .max(min);
-    let value = attribute_float(cx, this, names::local::VALUE)
-        .unwrap_or(0.0)
-        .clamp(min, max);
-    let low = attribute_float(cx, this, names::local::LOW)
-        .unwrap_or(min)
-        .clamp(min, max);
-    let high = attribute_float(cx, this, names::local::HIGH)
-        .unwrap_or(max)
-        .clamp(low, max);
-    let optimum = attribute_float(cx, this, names::local::OPTIMUM)
-        .unwrap_or((min + max) / 2.0)
-        .clamp(min, max);
-    Meter {
-        min,
-        max,
-        value,
-        low,
-        high,
-        optimum,
-    }
+    Ok(cx.progress_position(this).unwrap_or(-1.0))
 }
 
 macro_rules! meter_attribute {
     ($get:ident, $set:ident, $field:ident, $attr:literal) => {
         pub(crate) fn $get<'gc>(cx: &ApiCx<'_, 'gc>, this: NodeRef<'gc>) -> Result<f64, ApiError> {
-            Ok(meter(cx, this).$field)
+            Ok(cx.meter(this).$field)
         }
 
         pub(crate) fn $set<'gc>(

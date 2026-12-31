@@ -4792,6 +4792,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             // Also clears `CHILDREN_CHANGED` when Pass 1 was skipped (`force`
             // or newly inserted subtree).
             cx.clear_style_flags(root);
+            // A UA one's parts are matched by it (`InternalHostHasNativeLook`).
+            let native =
+                parents.style.effective_appearance != computed_style::EffectiveAppearance::None;
+            cx.set_host_has_native_look(root, native);
         }
         let unassigned = is_host
             .then(|| std::iter::successors(cx.first_child(parent), |&node| cx.next_sibling(node)))

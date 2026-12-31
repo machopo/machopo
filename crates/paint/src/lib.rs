@@ -153,6 +153,9 @@ pub enum DisplayItemKind {
     /// The canvas background, taken from the root element or `<body>`.
     DocumentBackground,
     BoxDecorationBackground,
+    /// The native look of a progress bar whose position isn't known, which
+    /// moves (`PaintImages::progress_animation`).
+    AnimatedProgressBar,
     /// A box's background images fixed to its frame's viewport, cut to the
     /// box by their chunk's clip, which scrolls over them (Blink's
     /// `kFixedAttachmentBackground`).
@@ -360,6 +363,8 @@ pub struct PaintArtifact {
     /// Whether any recorded display item (including nested records and tiled
     /// shaders) references a raster image.
     pub has_images: bool,
+    /// Whether any is an [`DisplayItemKind::AnimatedProgressBar`].
+    pub has_animated_progress_bars: bool,
 }
 
 impl PaintArtifact {
@@ -383,6 +388,7 @@ impl Default for PaintArtifact {
             id: PaintId::next(),
             cached: None,
             has_images: false,
+            has_animated_progress_bars: false,
         }
     }
 }
@@ -2587,6 +2593,9 @@ impl Painter<'_> {
         if !self.artifact.has_images && compositor_paint::op_has_image(&item.op) {
             self.artifact.has_images = true;
         }
+        if item.kind == DisplayItemKind::AnimatedProgressBar {
+            self.artifact.has_animated_progress_bars = true;
+        }
         self.artifact.items.push(item);
         self.cached.push(cached);
         let items = &self.artifact.items;
@@ -3275,13 +3284,21 @@ impl Painter<'_> {
             self.box_shadows(node, style, &geometry, false, state);
             // A native look is drawn in place of the CSS background and
             // border (Blink's `ThemePainter::Paint`).
-            if let Some(ops) = theme::ops(fragment, rect, self.pre.device_scale_factor) {
+            let animation = theme::animated_progress_bar(fragment)
+                .map(|bar| self.images.progress_animation(bar));
+            let scale = self.pre.device_scale_factor;
+            if let Some(ops) = theme::ops(fragment, rect, scale, animation) {
+                let kind = if animation.is_some() {
+                    DisplayItemKind::AnimatedProgressBar
+                } else {
+                    DisplayItemKind::BoxDecorationBackground
+                };
                 for op in ops {
                     self.push(
                         state,
                         Drawing {
                             client: node,
-                            kind: DisplayItemKind::BoxDecorationBackground,
+                            kind,
                             visual_rect: rect,
                             op,
                         },

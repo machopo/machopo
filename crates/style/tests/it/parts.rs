@@ -6,11 +6,12 @@
 //! parts' too, none where the author styles it; a media element's controls,
 //! whose own parts' rules win over a page's controls'; a `<details>`' summary
 //! and content (`::details-content`, which has `::before` and states of its
-//! own).
+//! own); a `<meter>`'s and a `<progress>`' parts, by whether their host has a
+//! native look.
 
 use computed_style::{
     ComputedStyle, CursorKeyword, Display, EffectiveAppearance, LengthPercentage,
-    LengthPercentageOrAuto, ListStyleType, Size, Visibility, WhiteSpaceCollapse,
+    LengthPercentageOrAuto, ListStyleType, Size, StyleColor, Visibility, WhiteSpaceCollapse,
 };
 use dom::{MediaControl, ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
 use gfx::Color;
@@ -446,6 +447,62 @@ fn details_style(page: &mut Page, id: &str, content: bool) -> std::sync::Arc<Com
         let part = details_part(cx, document.get(cx.gc), id, content);
         cx.computed_style(part, token).expect("styled").clone()
     })
+}
+
+/// The style of the part `depth` below the UA shadow root of the element
+/// whose `id` is `id`, each the first child of the one before.
+fn gauge_part(page: &mut Page, id: &str, depth: usize) -> Option<std::sync::Arc<ComputedStyle>> {
+    page.with(id, |cx, gauge| cx.ensure_shadow_tree(gauge));
+    page.recalc();
+    let token = &page.token;
+    let document = &page.document;
+    page.dom.read(|cx| {
+        let gauge = crate::by_id(cx, document.get(cx.gc), id).expect("the gauge");
+        let mut at = cx.user_agent_shadow_root(gauge).expect("its tree");
+        for _ in 0..depth {
+            at = cx.first_child(at).expect("a part");
+        }
+        cx.computed_style(at, token).cloned()
+    })
+}
+
+/// The UA stylesheet draws a `<meter>`'s native look, which is another than
+/// the one it has without it, and a `<progress>` has no parts with its. Its
+/// host's look changing styles them again; a page's rules don't lose to them.
+#[test]
+fn a_gauges_parts_go_by_their_hosts_native_look() {
+    let mut page = Page::new(
+        "<!doctype html><style>.plain { appearance: none } .border { border: 1px solid }\
+         #own::-webkit-meter-bar { background: rgb(1, 2, 3) }</style>\
+         <meter id=m value=1></meter><progress id=p value=1></progress>\
+         <meter id=own></meter>",
+    );
+    let bar = |page: &mut Page, id| gauge_part(page, id, 2).unwrap().background_color.clone();
+    let rgb = |r, g, b| StyleColor::Rgba(Color::rgb(r, g, b));
+    let native = rgb(0xef, 0xef, 0xef);
+    let plain = StyleColor::Rgba(Color::rgba(0, 0, 0, 0));
+    let gray = rgb(128, 128, 128);
+    let hidden = |page: &mut Page| {
+        gauge_part(page, "p", 1).is_none_or(|style| style.display == Display::None)
+    };
+    assert_eq!(bar(&mut page, "m"), native);
+    let value = gauge_part(&mut page, "m", 3).unwrap();
+    assert_eq!(value.background_color, rgb(0x10, 0x7c, 0x10));
+    assert!(hidden(&mut page));
+    for class in ["plain", "border"] {
+        for id in ["m", "p"] {
+            page.with(id, |cx, gauge| cx.set_attribute(gauge, "class", class));
+        }
+        assert_eq!(bar(&mut page, "m"), plain, "{class}");
+        assert!(!hidden(&mut page), "{class}");
+        assert_eq!(bar(&mut page, "p"), gray, "{class}");
+        for id in ["m", "p"] {
+            page.with(id, |cx, gauge| cx.set_attribute(gauge, "class", ""));
+        }
+        assert_eq!(bar(&mut page, "m"), native, "{class} no longer");
+        assert!(hidden(&mut page), "{class} no longer");
+    }
+    assert_eq!(bar(&mut page, "own"), rgb(1, 2, 3));
 }
 
 fn marker(style: &ComputedStyle) -> (Display, ListStyleType) {

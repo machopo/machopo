@@ -214,6 +214,10 @@ pub enum PseudoClass {
     /// `details > summary:first-of-type`; a rule by position in the UA's
     /// sheet would have every page's insertions style siblings again.
     InternalDetailsSummary,
+    /// `:-internal-shadow-host-has-non-auto-appearance`: a part of a UA shadow
+    /// tree whose host has a native look. The UA stylesheet's only (Blink's,
+    /// its name too, though what it asks is that the host has one).
+    InternalHostHasNativeLook,
 }
 
 impl PseudoClass {
@@ -258,6 +262,9 @@ impl ToCss for PseudoClass {
             Self::InternalListBox => return dest.write_str(":-internal-list-box"),
             Self::InternalMultiSelectFocus => {
                 return dest.write_str(":-internal-multi-select-focus");
+            }
+            Self::InternalHostHasNativeLook => {
+                return dest.write_str(":-internal-shadow-host-has-non-auto-appearance");
             }
             Self::InternalDetailsSummary => {
                 return dest.write_str(":-internal-details-summary");
@@ -356,9 +363,10 @@ impl selectors::parser::NonTSPseudoClass for PseudoClass {
     }
 
     /// What may follow a pseudo-element that takes state pseudo-classes:
-    /// the user action ones, and `:window-inactive` (Chrome takes it after
+    /// the user action ones, `:window-inactive` (Chrome takes it after
     /// `::selection` and a UA part such as `::-webkit-scrollbar`; after
-    /// `::selection`, nothing else, [`check_list`]).
+    /// `::selection`, nothing else, [`check_list`]), and the UA stylesheet's
+    /// one of a part.
     fn is_user_action_state(&self) -> bool {
         matches!(
             self,
@@ -368,6 +376,7 @@ impl selectors::parser::NonTSPseudoClass for PseudoClass {
                 | Self::FocusVisible
                 | Self::FocusWithin
                 | Self::WindowInactive
+                | Self::InternalHostHasNativeLook
         )
     }
 }
@@ -651,6 +660,9 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
             if name.eq_ignore_ascii_case("-internal-details-summary") {
                 return Ok(PseudoClass::InternalDetailsSummary);
             }
+            if name.eq_ignore_ascii_case("-internal-shadow-host-has-non-auto-appearance") {
+                return Ok(PseudoClass::InternalHostHasNativeLook);
+            }
         }
         PseudoClass::ALL
             .iter()
@@ -836,7 +848,30 @@ fn check_list(list: &SelectorList<Impl>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{CssIdent, IdentAtom};
+    use cssparser::{Parser, ParserInput, ToCss};
+
+    use super::{CssIdent, IdentAtom, SelectorParser};
+
+    /// The UA stylesheet's own pseudo-classes read back as written, for
+    /// DevTools.
+    #[test]
+    fn the_ua_stylesheets_pseudo_classes_read_back() {
+        for text in [
+            ":-internal-list-box",
+            ":-internal-multi-select-focus",
+            ":-internal-details-summary",
+            "::-webkit-meter-bar:-internal-shadow-host-has-non-auto-appearance",
+        ] {
+            let mut input = ParserInput::new(text);
+            let list = super::SelectorList::parse(
+                &SelectorParser::USER_AGENT,
+                &mut Parser::new(&mut input),
+                super::ParseRelative::No,
+            )
+            .unwrap_or_else(|_| panic!("{text}"));
+            assert_eq!(list.to_css_string(), text);
+        }
+    }
 
     /// A number is the thread's that set it: another serial (another
     /// thread's) finds none, nor does 0 (no thread), and a copy keeps it.

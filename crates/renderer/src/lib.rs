@@ -57,6 +57,7 @@ mod loader;
 mod navigation_timing;
 mod pending_user_input;
 mod port_bridge;
+mod progress_bars;
 mod relay_collector;
 mod render_thread;
 mod resource_timing;

@@ -1244,6 +1244,8 @@ impl<'gc> Cx<'_, 'gc> {
         } else if kind == CONTROL_ATTRIBUTE {
             // An `<audio>`, by its name (`form_element_made`).
             self.media_attribute_changed(element, local, present);
+        } else if kind == LABELABLE {
+            self.gauge_attribute_changed(element);
         }
         match local {
             names::local::FORM => self.form_attribute_changed(element, present),

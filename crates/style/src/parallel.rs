@@ -808,6 +808,8 @@ impl MatchElement for FlatMatchElement<'_> {
             // the main thread, and the UA's rules, the only ones to use this,
             // ask it of the element they style alone.
             P::InternalDetailsSummary => return false,
+            // Nor is a part of a UA shadow tree styled here.
+            P::InternalHostHasNativeLook => return false,
         };
         bits & mask != 0
     }

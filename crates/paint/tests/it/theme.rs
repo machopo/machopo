@@ -134,6 +134,9 @@ fn describe(op: &PaintOp) -> String {
         }
         PaintOp::DrawRect { rect, flags } => format!("{} rect {}", style(flags), size(*rect)),
         PaintOp::DrawPath { flags, .. } => format!("{} path", style(flags)),
+        PaintOp::DrawClipped { polygon, op } => {
+            format!("{} from {} to {}", describe(op), polygon[0].x, polygon[2].x)
+        }
         other => format!("{other:?}"),
     }
 }
@@ -367,6 +370,148 @@ fn ranges() {
         ["#efefef4d", "#cbcbcb", "#7676764d"]
     );
     assert_eq!(colors(&p, "disabled::-webkit-slider-thumb"), ["#cbcbcb"]);
+}
+
+/// How far a progress bar's animation is, for all of them.
+struct Animation(f64);
+
+impl paint::PaintImages for Animation {
+    fn progress_animation(&self, _: NodeId) -> f64 {
+        self.0
+    }
+}
+
+/// `style`'s progress bar's (`attributes`, 100px wide and 20px high, at the
+/// viewport's left edge), painted at `scale` with its animation at `at`: its
+/// ops, and whether it is one that moves.
+fn progress_bar(attributes: &str, style: &str, scale: f32, at: f64) -> (Vec<String>, bool) {
+    let mut page = Page::with(
+        &format!(
+            "<style>body {{ margin: 0 }}
+               progress {{ display: block; width: 100px; height: 20px; {style} }}</style>
+             <progress id=p {attributes}></progress>"
+        ),
+        page::ensure_shadow_trees,
+    );
+    let view = page.lay_out(SizeF::new(100.0, 100.0));
+    let pre = paint::pre_paint(&view, &Default::default(), scale);
+    let artifact = paint::paint(
+        &view,
+        &pre,
+        layout::document_size(&view),
+        &Animation(at),
+        &mut Default::default(),
+    );
+    let node = page.id("p");
+    let items = || artifact.items.iter().filter(|i| i.client == Some(node));
+    let moves = items().any(|item| item.kind == DisplayItemKind::AnimatedProgressBar);
+    assert_eq!(moves, artifact.has_animated_progress_bars);
+    (items().map(|item| describe(&item.op)).collect(), moves)
+}
+
+/// A progress bar: a pill half as thick as it is high, under a half
+/// transparent border, its value's part of it in the accent color: whole
+/// device pixels, two at least of what isn't nothing.
+#[test]
+fn progress_bars() {
+    let value = |attributes: &str, scale| {
+        let (ops, moves) = progress_bar(attributes, "", scale, 0.4);
+        assert!(!moves, "{attributes}");
+        assert_eq!(ops.first().unwrap(), "fill #efefef rrect 100x10 r5");
+        assert_eq!(ops.last().unwrap(), "stroke #76767680 1 rrect 99x9 r4.5");
+        ops[1..ops.len() - 1].to_vec()
+    };
+    let part = |to: &str| [format!("fill #0075ff rrect 100x10 r5 from 0 to {to}")];
+    assert_eq!(value("value=0.3", 1.0), part("30"));
+    assert_eq!(value("value=7 max=10", 1.0), part("70"));
+    assert_eq!(value("value=1", 1.0), part("100"));
+    assert_eq!(value("value=0.309", 1.0), part("30"));
+    assert_eq!(value("value=0.309", 2.0), part("30.5"));
+    assert_eq!(value("value=0.011", 1.0), part("2"));
+    assert_eq!(value("value=0.011", 2.0), part("1"));
+    assert!(value("value=0.009", 1.0).is_empty());
+    assert!(value("value=0", 1.0).is_empty());
+    // As round as it may be, in device pixels.
+    let radius = |scale| progress_bar("value=0", "height: 200px", scale, 0.0).0[0].clone();
+    assert_eq!(radius(1.0), "fill #efefef rrect 100x100 r40");
+    assert_eq!(radius(2.0), "fill #efefef rrect 100x100 r20");
+    // On whole device pixels, wherever the box is.
+    let (ops, _) = progress_bar("value=0.5", "width: 99.6px; height: 19.6px", 1.0, 0.0);
+    assert_eq!(ops[0], "fill #efefef rrect 100x10 r5");
+    assert_eq!(ops[1], "fill #0075ff rrect 100x10 r5 from 0 to 50");
+    // From its end where text goes from right to left.
+    let (ops, _) = progress_bar("value=0.3", "direction: rtl", 1.0, 0.0);
+    assert_eq!(ops[1], "fill #0075ff rrect 100x10 r5 from 70 to 100");
+}
+
+/// The part of a progress bar whose position isn't known that moves: a fifth
+/// of it, from its start to its end and back.
+#[test]
+fn progress_bars_that_move() {
+    let at = |progress: f64, style: &str| {
+        let mut page = Page::with(
+            &format!(
+                "<style>body {{ margin: 0 }}
+                   progress {{ display: block; width: 104px; height: 20px; {style} }}</style>
+                 <progress id=p></progress>"
+            ),
+            page::ensure_shadow_trees,
+        );
+        let view = page.lay_out(SizeF::new(104.0, 100.0));
+        let pre = paint::pre_paint(&view, &Default::default(), 1.0);
+        let size = layout::document_size(&view);
+        let artifact = paint::paint(
+            &view,
+            &pre,
+            size,
+            &Animation(progress),
+            &mut Default::default(),
+        );
+        assert_eq!(artifact.items.len(), 3);
+        let PaintOp::DrawRRect { rrect, flags } = &artifact.items[1].op else {
+            panic!("{:?}", artifact.items[1].op);
+        };
+        assert_eq!(flags.color, Color::rgb(0x00, 0x75, 0xFF));
+        let part = rrect.rect;
+        assert_eq!((part.y, part.width, part.height), (5.0, 20.0, 10.0));
+        assert_eq!(rrect.radii[0].width, 5.0);
+        part.x
+    };
+    // Of the 84 it can go.
+    for (progress, x) in [
+        (0.0, 0.0),
+        (0.05, 8.0),
+        (0.5, 84.0),
+        (0.55, 75.0),
+        (0.95, 8.0),
+    ] {
+        assert_eq!(at(progress, ""), x, "{progress}");
+    }
+    assert_eq!(at(0.05, "direction: rtl"), 76.0);
+    let (ops, moves) = progress_bar("", "", 1.0, 0.25);
+    assert!(moves);
+    assert_eq!(ops[1], "fill #0075ff rrect 20x10 r5");
+    // Without a native look it has none.
+    let (ops, moves) = progress_bar("", "appearance: none", 1.0, 0.25);
+    assert!(ops.is_empty() && !moves, "{ops:?}");
+}
+
+/// A progress bar has its colors by its state, as other controls.
+#[test]
+fn a_progress_bars_colors() {
+    let html = "<progress id=p value=0.5></progress>";
+    let of = |pointer| colors(&paint(html, pointer), "p");
+    assert_eq!(of(Pointer::default()), ["#efefef", "#0075ff", "#76767680"]);
+    let hovered = Pointer {
+        hovered: Some("p"),
+        ..Default::default()
+    };
+    assert_eq!(of(hovered), ["#e5e5e5", "#005cc8", "#4f4f4f80"]);
+    let pressed = Pointer {
+        pressed: Some("p"),
+        ..Default::default()
+    };
+    assert_eq!(of(pressed), ["#f5f5f5", "#3793ff", "#8d8d8d80"]);
 }
 
 /// Where text goes from right to left, so does a range: its thumb and its

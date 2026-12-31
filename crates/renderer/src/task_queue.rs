@@ -171,6 +171,9 @@ pub(crate) enum InternalTask {
     /// One or more visible animated raster images are due to advance a frame
     /// (`cc::ImageAnimationController`).
     AnimatedImage(LocalFrameToken),
+    /// A `<progress>` whose position isn't known moves (Blink's
+    /// `LayoutProgress`'s timer).
+    ProgressBars(LocalFrameToken),
     /// Periodic 50 ms autoscroll tick during an active pointer drag selection
     /// outside viewport or scroll container bounds (Blink's
     /// `AutoscrollController`).
@@ -218,6 +221,7 @@ impl InternalTask {
             | Self::RetryBlockedScripts(_)
             | Self::CaretBlink(_)
             | Self::AnimatedImage(_)
+            | Self::ProgressBars(_)
             | Self::DragAutoscroll(_)
             | Self::SyncScrollState(_)
             | Self::WheelScrollEnd(_)

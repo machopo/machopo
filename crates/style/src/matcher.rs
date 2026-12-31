@@ -90,6 +90,7 @@ pub(crate) enum SimplePseudoClass {
     InternalListBox,
     InternalMultiSelectFocus,
     InternalDetailsSummary,
+    InternalHostHasNativeLook,
 }
 
 impl SimplePseudoClass {
@@ -132,6 +133,7 @@ impl SimplePseudoClass {
             Self::InternalListBox => PseudoClass::InternalListBox,
             Self::InternalMultiSelectFocus => PseudoClass::InternalMultiSelectFocus,
             Self::InternalDetailsSummary => PseudoClass::InternalDetailsSummary,
+            Self::InternalHostHasNativeLook => PseudoClass::InternalHostHasNativeLook,
         }
     }
 }
@@ -905,6 +907,9 @@ impl BytecodeStore {
                         PseudoClass::InternalListBox => SimplePseudoClass::InternalListBox,
                         PseudoClass::InternalMultiSelectFocus => {
                             SimplePseudoClass::InternalMultiSelectFocus
+                        }
+                        PseudoClass::InternalHostHasNativeLook => {
+                            SimplePseudoClass::InternalHostHasNativeLook
                         }
                         PseudoClass::InternalDetailsSummary => {
                             SimplePseudoClass::InternalDetailsSummary

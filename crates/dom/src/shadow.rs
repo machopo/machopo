@@ -66,6 +66,9 @@ const SERIALIZABLE: u8 = 1 << 5;
 /// DOM's "declarative": the parser attached it (`<template
 /// shadowrootmode>`), and no `attachShadow` has taken it over since.
 const DECLARATIVE: u8 = 1 << 6;
+/// Its host has a native look (`ComputedStyle::effective_appearance`), as
+/// style last found it on its way into the tree.
+const HOST_HAS_NATIVE_LOOK: u8 = 1 << 7;
 
 /// The HTML elements DOM's "attach a shadow root" takes besides a valid
 /// custom element name's.
@@ -289,6 +292,27 @@ impl<'gc> Cx<'_, 'gc> {
         Some(ShadowRootInit::from_bits(
             self.shadow_data(root)?.settings.get(),
         ))
+    }
+
+    /// Notes whether the host of `root` has a native look: style's, before it
+    /// matches what is in the tree (Blink's `StyleUAShadowHostData`, which
+    /// the host's computed style has).
+    pub fn set_host_has_native_look(&self, root: NodeRef<'gc>, has: bool) {
+        if let Some(data) = self.shadow_data(root) {
+            let settings = data.settings.get() & !HOST_HAS_NATIVE_LOOK;
+            data.settings.set(if has {
+                settings | HOST_HAS_NATIVE_LOOK
+            } else {
+                settings
+            });
+        }
+    }
+
+    /// Whether `node` is in a shadow tree whose host has a native look.
+    pub fn host_has_native_look(&self, node: NodeRef<'gc>) -> bool {
+        self.containing_shadow_root(node)
+            .and_then(|root| self.shadow_data(root))
+            .is_some_and(|data| data.settings.get() & HOST_HAS_NATIVE_LOOK != 0)
     }
 
     /// The shadow root `node` is in, if it is in a shadow tree (a shadow

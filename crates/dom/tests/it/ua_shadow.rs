@@ -180,6 +180,28 @@ fn each_control_has_its_tree() {
                 "-webkit-slider-thumb"
             ]
         );
+        let [progress, meter] = ["progress", "meter"].map(|name| {
+            let gauge = cx.create_element(cx.document_of(body), QualName::html(name));
+            cx.append_child(body, gauge).unwrap();
+            gauge
+        });
+        cx.create_scheduled_shadow_trees();
+        assert_eq!(
+            parts(cx, progress),
+            [
+                "-webkit-progress-inner-element",
+                "-webkit-progress-bar",
+                "-webkit-progress-value"
+            ]
+        );
+        assert_eq!(
+            parts(cx, meter),
+            [
+                "-webkit-meter-inner-element",
+                "-webkit-meter-bar",
+                "-webkit-meter-optimum-value"
+            ]
+        );
         // A button's label: its value, else its type's; an empty one a
         // zero-width space.
         let root = |control| cx.user_agent_shadow_root(control).unwrap();

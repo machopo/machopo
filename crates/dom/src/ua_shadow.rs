@@ -15,8 +15,11 @@
 //! of its children, one of the two shown: the label where it has one
 //! (`HTMLOptionElement`). A `<details>` has a slot for its main summary,
 //! with a summary of its own for one without, and a slot for its other
-//! children (`HTMLDetailsElement`). The light children of a menu list (its options,
-//! which its popup would show) aren't rendered: nothing slots them, nor a
+//! children (`HTMLDetailsElement`). A `<progress>` and a `<meter>` have a bar
+//! with their value in it, as long as the part of it they are at
+//! (`HTMLProgressElement`, `HTMLMeterElement`). The light children of a menu
+//! list (its options, which its popup would show) aren't rendered: nothing
+//! slots them, nor a gauge's (what a browser without them shows), nor a
 //! media element's, whose tree is its controls (`media_controls`). Each
 //! element of the tree has its shadow
 //! pseudo id (its `pseudo` attribute, Blink's `ShadowPseudoId`): the
@@ -30,7 +33,8 @@
 //! `Document::ScheduleShadowTreeCreation`); one that never is has none.
 //! Once built, it follows the control at once (Blink's
 //! `SetInnerEditorValue`): the value, the placeholder, a search field's
-//! clear button's visibility, a range's thumb's ratio, a button's label,
+//! clear button's visibility, a range's thumb's ratio, a gauge's value's
+//! length and a meter's region, a button's label,
 //! a menu list's text and labels (an option's selectedness, label or text,
 //! the list of options), an option's and an optgroup's label, as each
 //! changes. A new `type` that needs another tree takes the
@@ -38,6 +42,7 @@
 //! the root itself stays, as an element has one shadow root for good.
 
 use crate::form::{INPUT, TEXTAREA};
+use crate::gauge::{GaugeRegion, value_style};
 use crate::{
     Cx, InputKind, NodeKind, NodeRef, ShadowRootInit, ShadowRootMode, SlotAssignmentMode, names,
 };
@@ -81,6 +86,16 @@ const DETAILS_DEFAULT_SUMMARY: &str = "-internal-details-default-summary";
 /// style too (`::details-content`). Blink hides it by an inline style; here
 /// the UA stylesheet does, as Firefox's.
 pub const DETAILS_CONTENT: &str = "details-content";
+/// A `<progress>`' parts, each in the one before.
+const PROGRESS_INNER: &str = "-webkit-progress-inner-element";
+const PROGRESS_BAR: &str = "-webkit-progress-bar";
+const PROGRESS_VALUE: &str = "-webkit-progress-value";
+/// A `<meter>`'s, and its value's, by the region it is in.
+const METER_INNER: &str = "-webkit-meter-inner-element";
+const METER_BAR: &str = "-webkit-meter-bar";
+const METER_OPTIMUM: &str = "-webkit-meter-optimum-value";
+const METER_SUBOPTIMUM: &str = "-webkit-meter-suboptimum-value";
+const METER_EVEN_LESS_GOOD: &str = "-webkit-meter-even-less-good-value";
 /// What it says (Chrome's in `en-US`, as `sync_label`'s).
 const DETAILS_DEFAULT_LABEL: &str = "Details";
 
@@ -108,6 +123,10 @@ enum Tree {
     Media,
     /// A `<details>`': the slot of its summary, and that of its content.
     Details,
+    /// A `<progress>`': its bar in its inner element, and its value in it.
+    Progress,
+    /// A `<meter>`'s, alike.
+    Meter,
 }
 
 impl<'gc> Cx<'_, 'gc> {
@@ -134,6 +153,12 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if self.is_details(element) {
             return Some(Tree::Details);
+        }
+        if self.is_progress(element) {
+            return Some(Tree::Progress);
+        }
+        if self.is_meter(element) {
+            return Some(Tree::Meter);
         }
         Some(match self.input_kind(element)? {
             InputKind::Text
@@ -163,6 +188,12 @@ impl<'gc> Cx<'_, 'gc> {
         }
         if self.is_part(first, OPTGROUP_LABEL) {
             return Some(Tree::OptGroup);
+        }
+        if self.is_part(first, PROGRESS_INNER) {
+            return Some(Tree::Progress);
+        }
+        if self.is_part(first, METER_INNER) {
+            return Some(Tree::Meter);
         }
         if self.is_part(first, OPTION_LABEL) {
             return Some(Tree::Option);
@@ -279,8 +310,8 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// A node connected now, from the first control on (`inserted_connected`):
-    /// an input, a textarea, a select, an optgroup, an option, an `<audio>`
-    /// or a `<details>` scheduled.
+    /// an input, a textarea, a select, an optgroup, an option, an `<audio>`,
+    /// a `<details>`, a `<progress>` or a `<meter>` scheduled.
     /// Out of line: the insertion's walk stays small.
     #[inline(never)]
     pub(crate) fn schedule_control_tree(&self, node: NodeRef<'gc>) {
@@ -290,6 +321,8 @@ impl<'gc> Cx<'_, 'gc> {
             || self.is_optgroup(node)
             || self.is_media(node)
             || self.is_details(node)
+            || self.is_progress(node)
+            || self.is_meter(node)
         {
             self.schedule_shadow_tree(node);
         }
@@ -454,6 +487,17 @@ impl<'gc> Cx<'_, 'gc> {
                 append(root, summaries);
                 append(root, slot("pseudo", DETAILS_CONTENT));
             }
+            Tree::Progress | Tree::Meter => {
+                let parts = if tree == Tree::Progress {
+                    [PROGRESS_INNER, PROGRESS_BAR, PROGRESS_VALUE]
+                } else {
+                    [METER_INNER, METER_BAR, METER_OPTIMUM]
+                };
+                let [inner, bar, value] = parts.map(|id| self.part(document, id));
+                append(bar, value);
+                append(inner, bar);
+                append(root, inner);
+            }
             Tree::Slider => {
                 let container = self.part(document, SLIDER_CONTAINER);
                 let track = self.part(document, SLIDER_TRACK);
@@ -530,13 +574,15 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// Something `element`'s UA shadow tree shows may have changed (its
-    /// value, its `placeholder`, `min`, `max` or `step`): the tree brought
-    /// up to date, if it has one.
+    /// value, its `placeholder`, `min`, `max` or `step`, what a meter goes
+    /// by): the tree brought up to date, if it has one.
     pub(crate) fn shadow_tree_changed(&self, element: NodeRef<'gc>) {
         let control = self.form_kind(element) & (INPUT | TEXTAREA) != 0
             || self.is_select(element)
             || self.is_option(element)
-            || self.is_optgroup(element);
+            || self.is_optgroup(element)
+            || self.is_progress(element)
+            || self.is_meter(element);
         if control && self.user_agent_shadow_root(element).is_some() {
             self.sync_shadow_tree(element);
         }
@@ -556,6 +602,7 @@ impl<'gc> Cx<'_, 'gc> {
             Some(Tree::OptGroup) => self.sync_optgroup_label(element, root),
             Some(Tree::Option) => self.sync_option_label(element, root),
             Some(Tree::Media) => self.sync_media_controls(element),
+            Some(tree @ (Tree::Progress | Tree::Meter)) => self.sync_gauge(element, root, tree),
             Some(Tree::ListBox | Tree::Details) | None => {}
         }
     }
@@ -674,6 +721,31 @@ impl<'gc> Cx<'_, 'gc> {
                 self.mark_layout(thumb, crate::LayoutTreeFlags::NEEDS_REATTACH);
             }
         }
+    }
+
+    /// Makes the value in a gauge's bar as long as `element`'s value (Blink's
+    /// `SetInlineSizePercentage` and `UpdateValueAppearance`), none of it for
+    /// an indeterminate `<progress>`; a meter's, the pseudo-element of the
+    /// region it is in.
+    fn sync_gauge(&self, element: NodeRef<'gc>, root: NodeRef<'gc>, tree: Tree) {
+        let value = self
+            .first_child(root)
+            .and_then(|inner| self.first_child(inner))
+            .and_then(|bar| self.first_child(bar))
+            .expect("the value in the bar");
+        let ratio = if tree == Tree::Progress {
+            self.progress_position(element).unwrap_or(0.0)
+        } else {
+            let meter = self.meter(element);
+            let id = match meter.region() {
+                GaugeRegion::Optimum => METER_OPTIMUM,
+                GaugeRegion::Suboptimum => METER_SUBOPTIMUM,
+                GaugeRegion::EvenLessGood => METER_EVEN_LESS_GOOD,
+            };
+            self.set_attribute_if_changed(value, "pseudo", Some(id));
+            meter.ratio()
+        };
+        self.set_attribute_if_changed(value, "style", Some(&value_style(ratio)));
     }
 
     /// Makes the inner editor hold `element`'s value, the placeholder

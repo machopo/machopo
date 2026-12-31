@@ -74,6 +74,11 @@ fn control_state<'gc>(
         hovered: dom.is_hovered(element),
         pressed: dom.is_active(element),
         focused: dom.is_focused(host),
+        position: if style.effective_appearance == EffectiveAppearance::ProgressBar {
+            dom.progress_position(host).unwrap_or(0.0)
+        } else {
+            0.0
+        },
     })
 }
 

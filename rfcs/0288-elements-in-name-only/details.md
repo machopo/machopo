@@ -79,7 +79,7 @@ legend 的 margin box 比邊框高時，內容從 margin box 之後開始；比�
 
 ## `<progress>` 和 `<meter>`
 
-- **`<progress>` 的原生樣子**（`native_theme_base.cc` 的 `PaintProgressBar`）：和 range 的軌道同一套比例，粗細是高度乘上軌道和把手的粗細比；先畫圓角的底，再畫值（裁在底的圓角裡，不到 2px 的畫 2px），最後畫邊框。
+- **`<progress>` 的原生樣子**（`native_theme_base.cc` 的 `PaintProgressBar`）：和 range 的軌道同一套比例，粗細是高度乘上軌道和把手的粗細比，也就是一半；先畫圓角的底（最多 40 個 device pixel），再畫值（裁在底的圓角裡，長度捨去到整個 device pixel，不到 2 個的畫 2 個），最後畫邊框。
 - **不知道進度的**（`theme_painter_default.cc`、`layout_progress.cc`）：色塊是長度的五分之一，前半輪由左到右、後半輪由右到左。
 - **`<meter>` 的原生樣子**：`ThemePainter` 什麼都不畫，UA 樣式用 `:-internal-shadow-host-has-non-auto-appearance` 換顏色：好的 `#107c10`、中間的 `#ffb900`、差的 `#d83b01`，底 `#efefef`，圓角 20px。machopo 用同樣的內部 pseudo-class，只在 UA 樣式裡認得。
 - **`<meter>` 的區間**：看 `optimum` 在 `low` 以下、`high` 以上還是中間。在中間時，值超出 `low` 到 `high` 的是中間的顏色，不會是差的。

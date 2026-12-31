@@ -513,6 +513,7 @@ fn inline_delegation_for_shadow_hosts_animations_forms_contents_and_local_recalc
                 <textarea id='ta' placeholder='hint'></textarea>
                 <select id='sel'><option id='opt' selected>O</option></select>
             </form>
+            <meter id='meter' value='1'></meter><progress id='progress' value='1'></progress>
             <details id='det'><summary id='sum'>S</summary><summary id='sum2'>T</summary></details>
             <details id='det2' open>r</details>
             <summary id='sum3'>U</summary>",

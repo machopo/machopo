@@ -527,7 +527,7 @@ fn map_to_viewport(
 
 /// Returns `true` when `visual_rect` under `state` has a non-empty geometric
 /// intersection with `viewport` after applying transforms and ancestor clips.
-fn item_intersects_viewport(
+pub(crate) fn item_intersects_viewport(
     visual_rect: RectF,
     state: &paint::PropertyTreeState,
     pre: &paint::PrePaint,

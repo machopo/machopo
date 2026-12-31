@@ -6,9 +6,11 @@
 //! Chromium's `ColorProvider` (`kColorWebNativeControl*`, light), each for
 //! the control's state: disabled, else pressed, else hovered, else normal.
 
+use std::sync::Arc;
+
 use compositor_paint::{PaintFlags, PaintOp};
 use computed_style::EffectiveAppearance;
-use gfx::{Color, Path, PointF, RRectF, RectF, SizeF};
+use gfx::{Color, NodeId, Path, PointF, RRectF, RectF, SizeF};
 use layout::{BoxFragment, ControlState};
 
 /// A part's colors in its four states (Blink's `NativeThemeBase`'s state
@@ -102,9 +104,15 @@ const CORNER_RADIUS: f32 = 2.0;
 const SLIDER_TRACK_THICKNESS: f32 = 8.0;
 /// A pill's radius: as round as the track is thick.
 const SLIDER_TRACK_RADIUS: f32 = 40.0;
+/// How much of a progress bar's height it is thick: a slider's track's part
+/// of its thumb's height.
+const PROGRESS_BAR_THICKNESS: f32 = SLIDER_TRACK_THICKNESS / 16.0;
+/// What of a progress bar whose position isn't known moves: one of this many
+/// parts of it (Blink's `kProgressActivityBlocks`).
+const PROGRESS_ACTIVITY_BLOCKS: f64 = 5.0;
 
-/// Whether `appearance` is a part this theme draws (a menu list's, a
-/// meter's and a progress bar's are drawn by CSS, for now).
+/// Whether `appearance` is a part this theme draws (a meter's is drawn by
+/// CSS, the UA stylesheet's).
 fn draws(appearance: EffectiveAppearance) -> bool {
     use EffectiveAppearance::*;
     matches!(
@@ -121,6 +129,7 @@ fn draws(appearance: EffectiveAppearance) -> bool {
             | SearchFieldCancelButton
             | InnerSpinButton
             | Menulist
+            | ProgressBar
     )
 }
 
@@ -129,11 +138,25 @@ pub(crate) fn has_native_look(fragment: &BoxFragment) -> bool {
     fragment.control_state.is_some() && draws(fragment.style.effective_appearance)
 }
 
+/// The element of `fragment`, if it is a progress bar whose position isn't
+/// known and has its native look, which moves then.
+pub(crate) fn animated_progress_bar(fragment: &BoxFragment) -> Option<NodeId> {
+    let indeterminate = fragment.style.effective_appearance == EffectiveAppearance::ProgressBar
+        && fragment.control_state?.indeterminate;
+    fragment.node.filter(|_| indeterminate)
+}
+
 /// The ops of `fragment`'s native look, its border box `rect`, if its
 /// style has one this theme draws: in place of its CSS background and
 /// border. `scale` is the device pixels per CSS pixel, which a few lines
 /// are as thick as whatever it is (Blink's, which `zoom` doesn't scale).
-pub(crate) fn ops(fragment: &BoxFragment, rect: RectF, scale: f32) -> Option<Vec<PaintOp>> {
+/// `animation` is how far an [`animated_progress_bar`]'s is.
+pub(crate) fn ops(
+    fragment: &BoxFragment,
+    rect: RectF,
+    scale: f32,
+    animation: Option<f64>,
+) -> Option<Vec<PaintOp>> {
     let appearance = fragment.style.effective_appearance;
     let state = fragment.control_state?;
     if !draws(appearance) {
@@ -154,6 +177,9 @@ pub(crate) fn ops(fragment: &BoxFragment, rect: RectF, scale: f32) -> Option<Vec
         EffectiveAppearance::SearchFieldCancelButton => cancel_button(&mut ops, rect),
         EffectiveAppearance::InnerSpinButton => spin_button(&mut ops, rect),
         EffectiveAppearance::Menulist => menu_list(&mut ops, fragment, rect, state, scale),
+        EffectiveAppearance::ProgressBar => {
+            progress_bar(&mut ops, fragment, rect, state, scale, animation)
+        }
         _ => unreachable!("drawn by CSS"),
     }
     Some(ops)
@@ -385,16 +411,7 @@ fn slider_track(ops: &mut Vec<PaintOp>, fragment: &BoxFragment, rect: RectF, sta
         let value = RectF::new(left, track.y, (right - left).max(0.0), track.height);
         fill(ops, rrect(value, radius), SLIDER.of(theme));
     }
-    let mut border = BORDER.of(theme);
-    if theme != State::Disabled {
-        border.a = 0x80;
-    }
-    stroke(
-        ops,
-        rrect(inset(track, BORDER_WIDTH * 0.5), radius),
-        border,
-        BORDER_WIDTH,
-    );
+    track_border(ops, track, radius, theme);
 }
 
 /// Where a range's native look ends its value's part, from its border box's
@@ -412,6 +429,97 @@ pub(crate) fn slider_value_end(fragment: &BoxFragment) -> Option<f32> {
         box_ = &child.fragment;
     }
     Some(at + box_.size.width / 2.0)
+}
+
+/// `NativeThemeBase::PaintProgressBar`: a pill half as thick as the box is
+/// high, across its middle, under a border as a slider's track's. Its value's
+/// part is in the accent color, from its start and cut to the pill; that of
+/// one whose position isn't known (`animation`) is a pill of its own, a fifth
+/// of it long, which goes from its start to its end and back (Blink's
+/// `ProgressValueRectFor`). Both in whole device pixels, `scale` to a CSS one.
+fn progress_bar(
+    ops: &mut Vec<PaintOp>,
+    fragment: &BoxFragment,
+    rect: RectF,
+    state: ControlState,
+    scale: f32,
+    animation: Option<f64>,
+) {
+    let theme = State::of(state, false);
+    let rect = crate::snap(rect, scale);
+    let thickness = rect.height * PROGRESS_BAR_THICKNESS;
+    let track = RectF::new(
+        rect.x,
+        rect.y + (rect.height - thickness) / 2.0,
+        rect.width,
+        thickness,
+    );
+    let radius = SLIDER_TRACK_RADIUS / scale;
+    fill(ops, rrect(track, radius), FILL.of(theme));
+    // From the bar's start, in device pixels.
+    let width = f64::from(rect.width * scale).round();
+    let (start, length) = match animation {
+        None => {
+            let length = (width * state.position).trunc();
+            (0.0, if length > 0.0 { length.max(2.0) } else { 0.0 })
+        }
+        Some(progress) => {
+            let length = (width / PROGRESS_ACTIVITY_BLOCKS).trunc();
+            let there = if progress < 0.5 {
+                progress
+            } else {
+                1.0 - progress
+            };
+            ((there * 2.0 * (width - length)).trunc(), length)
+        }
+    };
+    if length > 0.0 {
+        let start = if fragment.style.writing_direction().is_flipped_inlines() {
+            width - start - length
+        } else {
+            start
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a length in a box's: what an `f32` rounds is far below a pixel"
+        )]
+        let css = |device: f64| device as f32 / scale;
+        let value = RectF::new(rect.x + css(start), track.y, css(length), track.height);
+        let color = ACCENT.of(theme);
+        if animation.is_some() {
+            fill(ops, rrect(value, radius), color);
+        } else {
+            let (right, bottom) = (value.x + value.width, value.y + value.height);
+            ops.push(PaintOp::DrawClipped {
+                polygon: Arc::from([
+                    PointF::new(value.x, value.y),
+                    PointF::new(right, value.y),
+                    PointF::new(right, bottom),
+                    PointF::new(value.x, bottom),
+                ]),
+                op: Box::new(PaintOp::DrawRRect {
+                    rrect: rrect(track, radius),
+                    flags: PaintFlags::fill(color),
+                }),
+            });
+        }
+    }
+    track_border(ops, track, radius, theme);
+}
+
+/// The border of a slider's or a progress bar's track: half transparent, but
+/// when disabled.
+fn track_border(ops: &mut Vec<PaintOp>, track: RectF, radius: f32, theme: State) {
+    let mut border = BORDER.of(theme);
+    if theme != State::Disabled {
+        border.a = 0x80;
+    }
+    stroke(
+        ops,
+        rrect(inset(track, BORDER_WIDTH * 0.5), radius),
+        border,
+        BORDER_WIDTH,
+    );
 }
 
 /// `NativeThemeBase::PaintSliderThumb`: a circle in the slider's color.

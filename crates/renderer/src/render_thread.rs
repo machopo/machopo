@@ -1553,6 +1553,11 @@ impl RenderThread {
                     active.advance_animated_images();
                 }
             }
+            InternalTask::ProgressBars(root) => {
+                if let Some(mut active) = self.active_root(root) {
+                    active.advance_progress_bars();
+                }
+            }
             InternalTask::DragAutoscroll(root) => {
                 if let Some(mut active) = self.active_root(root) {
                     active.tick_drag_autoscroll();
@@ -4472,15 +4477,14 @@ impl ActiveRoot<'_> {
             widget.layer_tree_host.set_visible(visible);
         }
         if let Some((_, frame)) = documents::engine_frame(self.engine, self.root.root_frame)
-            && let Some(due) = frame
-                .view
-                .set_animated_images_visible(visible, Instant::now())
+            && let Some(due) = frame.view.set_visible(visible, Instant::now())
         {
             let token = self.root.token;
             self.thread
                 .scheduler
                 .post_internal_once_at(InternalTask::AnimatedImage(token), due);
         }
+        self.post_progress_bars();
         if !visible {
             self.dispatch_mouse_move();
             if let Some(widget) = self.widget_opt() {
@@ -4705,6 +4709,28 @@ impl ActiveRoot<'_> {
         }
         if changed {
             self.request_main_frame();
+        }
+    }
+
+    fn advance_progress_bars(&mut self) {
+        let Some((_, frame)) = documents::engine_frame(self.engine, self.root.root_frame) else {
+            return;
+        };
+        if frame.view.advance_progress_bars(Instant::now()) {
+            self.request_main_frame();
+        }
+        self.post_progress_bars();
+    }
+
+    /// Posts the next move of the progress bars that are seen, if any is.
+    fn post_progress_bars(&mut self) {
+        if let Some((_, frame)) = documents::engine_frame(self.engine, self.root.root_frame)
+            && let Some(due) = frame.view.next_progress_bar_due()
+        {
+            let token = self.root.token;
+            self.thread
+                .scheduler
+                .post_internal_once_at(InternalTask::ProgressBars(token), due);
         }
     }
 

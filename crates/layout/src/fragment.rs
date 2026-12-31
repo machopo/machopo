@@ -206,7 +206,7 @@ pub struct LegendOnBorder {
 /// paint): a part of a control's UA shadow tree (its clear button, its
 /// slider thumb) is checked, disabled or read-only as its control, hovered
 /// and pressed as itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ControlState {
     pub checked: bool,
     pub indeterminate: bool,
@@ -215,6 +215,9 @@ pub struct ControlState {
     pub hovered: bool,
     pub pressed: bool,
     pub focused: bool,
+    /// A progress bar's position (`Cx::progress_position`): 0 for an
+    /// `indeterminate` one, and for another control.
+    pub position: f64,
 }
 
 /// A table's collapsed borders as its layout resolved and placed them

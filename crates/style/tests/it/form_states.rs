@@ -75,7 +75,8 @@ fn indeterminate() {
     assert_eq!(width(&mut page, "alone"), Size::Auto);
     assert_eq!(
         (width(&mut page, "p"), width(&mut page, "q")),
-        (px(1.0), Size::Auto)
+        (px(1.0), px(160.0)),
+        "a `<progress>` without a value; the UA's width"
     );
     page.with("c", |cx, c| cx.set_indeterminate(c, true));
     // One of the group checked: the other too.

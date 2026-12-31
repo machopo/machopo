@@ -21,6 +21,7 @@ mod encoding;
 mod events;
 mod frame_tree;
 mod frames;
+mod gauge;
 mod gc;
 mod ids;
 mod images;

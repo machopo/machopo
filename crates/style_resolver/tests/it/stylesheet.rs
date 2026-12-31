@@ -396,7 +396,8 @@ fn internal_pseudo_classes_are_the_ua_stylesheets() {
     // A page's sheet drops a rule with one.
     let contents = StyleSheetContents::parse(
         "select:-internal-list-box { } select { } :-INTERNAL-list-box { }          option:-internal-multi-select-focus { } \
-         summary:-internal-details-summary { }",
+         summary:-internal-details-summary { } \
+         meter::-webkit-meter-bar:-internal-shadow-host-has-non-auto-appearance { }",
         None,
     );
     assert_eq!(selector_texts(contents.rules()), ["select"]);
