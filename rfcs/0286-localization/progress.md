@@ -13,7 +13,7 @@
 | 2. 網頁看到的：四個地方的語言，表單的提示、按鈕、影音控制列 | ✅ | 2026-12-30 |
 | 2b. 網頁的漢字照語言選字型 | ✅ | 2026-12-31 |
 | 3. 錯誤頁 | ✅ | 2026-12-31 |
-| 4a. machopo.org：讀翻譯、檢查、過期，選語言的按鈕，下載頁 | | |
+| 4a. machopo.org：讀翻譯、檢查、過期，選語言的按鈕，下載頁 | ✅ | 2026-12-31 |
 | 4b. machopo.org：首頁 | | |
 | 4c. machopo.org：消息，WPT 和 Benchmarks 的外框 | | |
 
@@ -44,6 +44,7 @@
 | 每一種載入的錯誤：標題、原因、有沒有按鈕，內嵌的框架只有原因；五種語言都沒有寫死的英文；沒有網站的網址不說網站的事；放進去的字不會變成標籤 | `cargo test -p browser --lib error_page::` |
 | 錯誤頁的按鈕重新載入、不多一筆歷史記錄；不准跑 script 的沙箱裡沒有按鈕；框架的原因只在滑鼠在上面、放得下時出現；用介面的語言 | `cargo test -p shell --test it error_pages::` |
 | 錯誤頁和內嵌的框架的樣子，留下截圖 | `python3 scripts/test.py scenarios error-pages` |
+| 網站：寫錯的翻譯擋下建置，過期和沒翻的顯示英文、列出來；建置出來的每一頁連結連得到、語言互相指得到、沒有漏翻的英文 | machopo.org 的 `npm run build`、`npm test` |
 | 其他 crate 不直接用 `message-format`；`l10n` 不依賴 Browser 或 renderer 的 crate | `python3 scripts/sanity.py deps` |
 
 ## 做過的檢查
@@ -237,3 +238,23 @@
 `ui-animations-tabs` 在這台 Windows 上每次都停在第 20 行：前面的分頁還沒有滑到定位，情境就按下去了，那裡還沒有分頁。`main` 自己跑三次也都一樣，真的視窗裡會過；情境沒有改。
 
 **還沒做的**：簡體中文、日文、韓文的 27 句是照 Chrome 的用詞起草的，還沒有讀那種語言的人看過。沒有在 macOS 和 Linux 上跑。
+
+### 4a. machopo.org 的下載頁（2026-12-31，Windows 11）
+
+在網站的 repo 的 branch `i18n` 上，還沒有 push。英文從頁面搬到 `locales/en-US/` 的兩個檔（`site.toml` 是每一頁都有的，`download.toml`），39 句；四種翻譯各一份，後面的 `[of]` 記下每一句是照哪一版英文翻的。`src/l10n/catalog.ts` 讀、檢查、排成 HTML，頁面、指令（`npm run l10n`）和測試共用。
+
+**做的時候才定的**：
+
+- **不用 Astro 的 i18n**，選單用 `popover` 而不是 `<details>`，理由在 README 的「網站」。後者是用 machopo 開才看到的。
+- **沒說照哪一版英文翻的**也顯示英文，和過期的分開列：補上就好，不必重翻。
+- **手機上「效能測試」有短的名稱**：日文五個連結在 360px 的手機上排不下。頁首分成兩排的界線從 640px 改成 880px，多了選單，中間的寬度放不下一排。
+- **韓文只在空格斷行**（`word-break: keep-all`），其他三種照預設。
+- **部署前跑 `npm test`**，沒過就不會上線。
+
+**看過的**：Chrome 和 machopo 各開一次，電腦和手機的寬度，深色和淺色。選單打開、按鈕關、Esc 關、點外面關、連到另一種語言，在 Chrome 上有 script 和沒有 script 都對，machopo 也對。五種語言各 25 種寬度（320 到 1600px），兩個瀏覽器都沒有放不下的（日文在 320px 時連結分成兩排）。英文的六頁和改之前比，文字一樣，連結只多了語言的。
+
+**和 Chrome 看起來不同的**，都是已知的限制：Chrome 用 Noto Sans TC 和 JP，machopo 用系統給的正黑體和 Yu Gothic，筆畫細一點（`docs/limitations.md` 的字型那一段）。
+
+**測試**：29 項，全過。**Mutation test**：47 條，抓到 46 條；沒抓到的是連到自己這一頁時用 `""` 還是 `"./"`，去的地方一樣。先前還漏掉兩條，補了測試：翻譯頁上留著一個字的英文（「News」）、相對連結多一層 `../`。
+
+**還沒做的**：簡體中文、日文、韓文是照系統和 Chrome 的用詞起草的，還沒有讀那種語言的人看過。沒有用 Firefox 和 Safari 開過。
