@@ -434,6 +434,46 @@ fn keyframes_with_cq_units_update_on_container_resize_and_safety_drain_cleans() 
     );
 }
 
+/// A size container and what is in it removed and put back before the page
+/// is styled again: its child, styled later than it is (once its size is
+/// known), doesn't transition from before, and does from what it has since.
+#[test]
+fn what_moved_inside_a_deferred_container_that_moved_transitions_afterwards() {
+    let mut page = Page::timed(
+        "<style>\
+           #outer { container-type: inline-size; }\
+           .t { width: 10px; transition: width 100s linear; }\
+           .wide .t { width: 110px; }\
+         </style>\
+         <div id=outer><div id=t class=t></div></div>\
+         <div id=q><div id=d class=t></div></div>",
+    );
+    page.set_time(0.0);
+    let _ = resolve_container(&mut page, "outer", 200.0, None);
+    page.set_class("q", "wide");
+    for id in ["t", "outer"] {
+        page.with(id, |cx, element| {
+            let parent = cx.parent(element).unwrap();
+            cx.remove(element);
+            cx.append_child(parent, element).unwrap();
+        });
+    }
+    page.set_class("outer", "wide");
+    assert!(page.engine.is_container_pending(node_id_of(&page, "outer")));
+    let _ = resolve_container(&mut page, "outer", 200.0, None);
+    assert_eq!(page.value("t", "width"), "110px", "moved: no transition");
+
+    page.set_class("outer", "");
+    let _ = resolve_container(&mut page, "outer", 200.0, None);
+    page.frame(50_000.0);
+    let _ = resolve_container(&mut page, "outer", 200.0, None);
+    assert_eq!(
+        page.value("t", "width"),
+        "60px",
+        "styled since: transitions"
+    );
+}
+
 #[test]
 fn deferred_container_consumes_direct_child_animations_moved_on_and_propagates_viewport() {
     let mut page = Page::parsed(

@@ -214,6 +214,43 @@ fn what_is_under_an_element_moved_back_doesnt_transition() {
     assert_eq!(page.value("c", "width"), "110px", "moved: no transition");
 }
 
+/// Each of an element, its parent and its grandparent removed and put
+/// back, all before the page is styled again: none transitions from before
+/// then, and all do from what they have since.
+#[test]
+fn what_moved_inside_what_moved_transitions_afterwards() {
+    let mut page = Page::timed(
+        "<style>.t { width: 10px; transition: width 100s linear } .wide .t { width: 110px }</style>
+         <div id=p><div id=c class=t><div id=g class=t><div id=x class=t></div></div></div></div>
+         <div id=q><div id=d class=t></div></div>",
+    );
+    page.set_time(0.0);
+    page.set_class("q", "wide");
+    let move_back = |page: &mut Page, id| {
+        page.with(id, |cx, element| {
+            let parent = cx.parent(element).unwrap();
+            cx.remove(element);
+            cx.append_child(parent, element).unwrap();
+        });
+    };
+    for id in ["x", "g", "c"] {
+        move_back(&mut page, id);
+    }
+    page.set_class("p", "wide");
+    for id in ["c", "g", "x"] {
+        assert_eq!(
+            page.value(id, "width"),
+            "110px",
+            "#{id} moved: no transition"
+        );
+    }
+    page.set_class("p", "");
+    page.frame(50_000.0);
+    for id in ["c", "g", "x"] {
+        assert_eq!(page.value(id, "width"), "60px", "#{id} was styled since");
+    }
+}
+
 /// Nor what is in the shadow tree of a host removed and put back.
 #[test]
 fn what_is_in_a_shadow_tree_moved_back_doesnt_transition() {

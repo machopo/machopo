@@ -1493,6 +1493,7 @@ impl StyleEngine {
             .testing
             .parallel_elements
             .wrapping_add(walk.parallel_elements);
+        cx.forget_removed(&walk.met);
         #[cfg(debug_assertions)]
         assert_tree_style_clean(cx, document, walk.containers);
         self.viewport_used |= walk.viewport_used;
@@ -1504,7 +1505,6 @@ impl StyleEngine {
         self.images.append(&mut walk.images);
         self.presentation_attributes = std::mem::take(&mut walk.presentation);
         self.whole_presentation = std::mem::take(&mut walk.whole_presentation);
-        cx.forget_removed(&walk.met);
         // Before the debug build's checks below, which match again.
         self.testing.matched_selectors = self.testing.matched_selectors.wrapping_add(walk.matched);
         self.testing.fallback_selectors = self
@@ -5673,14 +5673,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                         || (parents.changed && animation_style::animated(own))
                 })
                 .unwrap_or(false);
-        // Removed and back: its style and its subtree's are from before.
-        let moved = parents.moved || {
-            let root = self.cx.removed_since_styled(element);
-            if root {
-                self.met.push(self.cx.node_id(element));
-            }
-            root
-        };
+        // Removed and back: its style and its subtree's are from before. One
+        // that is inside another such is noted as well, or it would count as
+        // removed for ever.
+        let removed = self.cx.removed_since_styled(element);
+        if removed {
+            self.met.push(self.cx.node_id(element));
+        }
+        let moved = parents.moved || removed;
         let mut subtree = mode == Mode::Subtree || flags.contains(StyleFlags::NEEDS_STYLE_RECALC);
         let own = subtree
             || mode == Mode::Element
@@ -9227,7 +9227,7 @@ struct RestyleFrame<'gc> {
 /// Debug-build invariant check after a `StyleRecalcRoot`-rooted recalc:
 /// verifies that no reachable node in `document` (flat tree plus unassigned
 /// light-DOM children of shadow hosts) still holds dirty style flags or
-/// unconsumed moved-on animations.
+/// unconsumed moved-on animations, or counts as removed since it was styled.
 #[cfg(debug_assertions)]
 fn assert_tree_style_clean<'gc>(
     cx: &Cx<'_, 'gc>,
@@ -9246,6 +9246,11 @@ fn assert_tree_style_clean<'gc>(
             assert!(
                 !cx.animations_moved_on(node),
                 "element #{} still has animations_moved_on after style_recalc_root recalc",
+                cx.node_id(node).get()
+            );
+            assert!(
+                !cx.removed_since_styled(node),
+                "element #{} still counts as removed after style_recalc_root recalc",
                 cx.node_id(node).get()
             );
             // Deferred size containers intentionally leave their descendants dirty
