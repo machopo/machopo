@@ -114,7 +114,7 @@ fn idle_and_busy_out_of_script() {
         })
         .collect();
     // The samples in time order, a run of the same state as one: about
-    // 100 in each, 1 ms apart; a few others (the start's) aren't counted.
+    // 100 in each, 1 ms apart, but far fewer where the machine is busy.
     let mut runs: Vec<(&str, usize)> = Vec::new();
     for sample in profile["samples"].as_array().unwrap() {
         let name = names[&sample.as_u64().unwrap()];
@@ -123,10 +123,11 @@ fn idle_and_busy_out_of_script() {
             _ => runs.push((name, 1)),
         }
     }
-    let long: Vec<&str> = runs
+    // The start's own sample is from before the thread was marked.
+    let marked: Vec<&str> = runs
         .iter()
-        .filter(|(_, count)| *count >= 30)
         .map(|(name, _)| *name)
+        .skip_while(|name| *name != "(program)")
         .collect();
-    assert_eq!(long, ["(program)", "(idle)", "(program)"], "{runs:?}");
+    assert_eq!(marked, ["(program)", "(idle)", "(program)"], "{runs:?}");
 }
