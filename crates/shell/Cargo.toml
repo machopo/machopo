@@ -107,14 +107,18 @@ sunaba.workspace = true
 objc2.workspace = true
 # The system's double-click interval (`mouse`), how often what is on the
 # pasteboard changed and who may read it (`window`), the programs that open
-# other programs' URLs (`external_protocols`), and whether the user wants
-# less motion (`animation_settings`).
+# other programs' URLs (`external_protocols`), whether the user wants less
+# motion (`animation_settings`), and whether the window is in fullscreen
+# (`window`).
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSAccessibility",
+    "NSApplication",
     "NSEvent",
     "NSPasteboard",
+    "NSResponder",
     "NSRunningApplication",
+    "NSWindow",
     "NSWorkspace",
     "block2",
 ] }

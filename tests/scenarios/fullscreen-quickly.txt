@@ -1,0 +1,36 @@
+# Fullscreen left while the window is still on its way there, and entered
+# again on its way back: the page stays as it asked, and the window ends as
+# the page is. Only a real window (`--window`) takes its time.
+# By the keyboard: the window's size changes meanwhile, and with it where
+# the button is.
+window size=800x600
+navigate pages/fullscreen-quickly.html
+wait-loaded
+wait-title "out 0 800x526"
+click #toggle
+wait-text #state "in 1"
+key Enter
+wait-text #state "out 2"
+wait-title "out 2 800x526"
+key Enter
+wait-text #state "in 3"
+key Enter
+wait-text #state "out 4"
+key Enter
+wait-text #state "in 5"
+key Enter
+wait-text #state "out 6"
+key Enter
+wait-text #state "in 7"
+wait-title "in 7 screen"
+key Enter
+wait-text #state "out 8"
+wait-title "out 8 800x526"
+key Enter
+wait-text #state "in 9"
+key Enter
+wait-text #state "out 10"
+key Enter
+wait-text #state "in 11"
+key Enter
+wait-title "out 12 800x526"

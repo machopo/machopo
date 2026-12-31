@@ -6,7 +6,7 @@
 //! and Viz's own `BeginFrame`s included.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use browser::{
     ContentsEvent, ContentsEventCallback, ExternalProtocolHandler, GpuHost, GpuHostOutcome,
@@ -509,6 +509,90 @@ impl FullscreenLatch {
     }
 }
 
+/// Finds the fullscreen transitions that `winit` asked macOS for and macOS
+/// ignored.
+///
+/// `winit` keeps what is asked during a transition, and asks macOS as that
+/// one ends, from the window's delegate (`windowDidEnterFullScreen:`). macOS
+/// ignores what is asked there, but `winit` says it is so: a page left with
+/// `Escape` while its window was still entering had the browser's toolbar
+/// back, in a window that stayed in fullscreen. Chromium's
+/// `NativeWidgetNSWindowFullscreenController` asks from a task of its own
+/// instead.
+///
+/// In a transition that macOS does, the window says what it will be from
+/// its beginning. So when `winit` says it is what was asked and the window
+/// says otherwise, it has to be asked again, from outside the delegate.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenToggleWatch {
+    /// Whether fullscreen was asked for or asked to end, and when; until it
+    /// is so.
+    asked: Option<(bool, Instant)>,
+    /// When it was last asked again.
+    asked_again: Option<Instant>,
+}
+
+/// How often it is looked at: no event says that a transition ended.
+const TOGGLE_CHECK_INTERVAL: Duration = Duration::from_millis(16);
+
+/// How long until it is asked yet again: longer than a transition takes
+/// (some 0.6 s), as macOS ignores what is asked during one.
+const TOGGLE_AGAIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long it is looked at: what macOS refuses, as with the screen locked,
+/// never is so.
+const TOGGLE_WATCHED_FOR: Duration = Duration::from_secs(5);
+
+impl FullscreenToggleWatch {
+    /// `winit` was asked for fullscreen, or to end it.
+    pub fn on_asked(&mut self, fullscreen: bool, now: Instant) {
+        *self = Self {
+            asked: Some((fullscreen, now)),
+            asked_again: None,
+        };
+    }
+
+    /// Whether to toggle the window's fullscreen, as what was asked was
+    /// ignored. `winit_says` and `window_says` whether it is in fullscreen;
+    /// the latter is only asked while there is something to find.
+    pub fn is_ignored(
+        &mut self,
+        winit_says: bool,
+        window_says: impl FnOnce() -> bool,
+        now: Instant,
+    ) -> bool {
+        let Some((asked, at)) = self.asked else {
+            return false;
+        };
+        if now.saturating_duration_since(at) >= TOGGLE_WATCHED_FOR {
+            self.asked = None;
+            return false;
+        }
+        if winit_says != asked {
+            // Kept until the transition there is ends.
+            return false;
+        }
+        if window_says() == asked {
+            self.asked = None;
+            return false;
+        }
+        let too_soon = self
+            .asked_again
+            .is_some_and(|at| now.saturating_duration_since(at) < TOGGLE_AGAIN_INTERVAL);
+        if too_soon {
+            return false;
+        }
+        self.asked_again = Some(now);
+        true
+    }
+
+    /// When to look again if nothing happens before.
+    pub fn next_check(&self, now: Instant) -> Option<Instant> {
+        self.asked?;
+        now.checked_add(TOGGLE_CHECK_INTERVAL)
+    }
+}
+
 /// Makes the window's tabs, all alike (Chromium's `Browser` with the
 /// window's profile), and tells Viz of their frame sinks
 /// (`HostFrameSinkManager`).
@@ -790,5 +874,60 @@ mod tests {
         assert_eq!(async_latch.sync(false, false), FullscreenSyncAction::Exit);
         assert!(!async_latch.is_applied() && !async_latch.is_os_confirmed());
         assert_eq!(async_latch.sync(false, false), FullscreenSyncAction::None);
+    }
+
+    #[test]
+    fn a_fullscreen_transition_that_was_ignored_is_asked_again() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut watch = FullscreenToggleWatch::default();
+        // Nothing was asked: the user is on the way out by the green button.
+        assert!(!watch.is_ignored(true, || false, at(0)));
+        assert_eq!(watch.next_check(at(0)), None);
+
+        // One that is done at once.
+        watch.on_asked(true, at(0));
+        assert_eq!(watch.next_check(at(0)), Some(at(16)));
+        assert!(!watch.is_ignored(true, || true, at(20)));
+        assert_eq!(watch.next_check(at(20)), None);
+        assert!(!watch.is_ignored(true, || false, at(30)));
+
+        // Out of it while the window still enters: `winit` keeps that.
+        watch.on_asked(false, at(100));
+        assert!(!watch.is_ignored(true, || true, at(116)));
+        assert!(!watch.is_ignored(true, || false, at(600)));
+        assert_eq!(watch.next_check(at(600)), Some(at(616)));
+        // It says it is out, and the window that it isn't.
+        assert!(watch.is_ignored(false, || true, at(616)));
+        assert!(!watch.is_ignored(false, || true, at(632)));
+        assert!(!watch.is_ignored(false, || false, at(648)));
+        assert_eq!(watch.next_check(at(648)), None);
+
+        // The same the other way, and each has its own time to be asked
+        // again.
+        watch.on_asked(true, at(700));
+        assert!(!watch.is_ignored(false, || false, at(716)));
+        assert!(watch.is_ignored(true, || false, at(1300)));
+        assert!(!watch.is_ignored(true, || false, at(2299)));
+        assert!(watch.is_ignored(true, || false, at(2300)));
+        assert_eq!(watch.next_check(at(2300)), Some(at(2316)));
+        watch.on_asked(false, at(2400));
+        assert!(watch.is_ignored(false, || true, at(2416)));
+    }
+
+    #[test]
+    fn a_fullscreen_transition_refused_is_not_looked_at_for_ever() {
+        let start = Instant::now();
+        let refused = [(false, false), (true, false)];
+        for (winit_says, window_says) in refused {
+            let mut watch = FullscreenToggleWatch::default();
+            watch.on_asked(true, start);
+            let last = start + TOGGLE_WATCHED_FOR - Duration::from_millis(1);
+            watch.is_ignored(winit_says, || window_says, last);
+            assert!(watch.next_check(last).is_some());
+            let after = start + TOGGLE_WATCHED_FOR;
+            assert!(!watch.is_ignored(winit_says, || window_says, after));
+            assert_eq!(watch.next_check(after), None);
+        }
     }
 }

@@ -29,6 +29,8 @@ use protocol::renderer::CursorType;
 use protocol::viz::{BeginFrameArgs, DisplayMsg, VizMsg};
 use shell::automation_session::{AutomationSession, ClientEvent, Input, Reply};
 use shell::browser_view::{Command, UiFrameSinkEvent};
+#[cfg(target_os = "macos")]
+use shell::browser_window::FullscreenToggleWatch;
 use shell::browser_window::{
     self, BrowserWindow, FullscreenLatch, FullscreenSyncAction, RedrawGate,
 };
@@ -164,6 +166,17 @@ impl Clipboard for SystemClipboard {
     }
 }
 
+/// `window`'s `NSWindow`, whose address is `winit`'s id of it.
+#[cfg(target_os = "macos")]
+fn ns_window(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    let id = u64::from(window.id());
+    let main_thread = objc2::MainThreadMarker::new()?;
+    objc2_app_kit::NSApplication::sharedApplication(main_thread)
+        .windows()
+        .iter()
+        .find(|window| u64::try_from(objc2::rc::Retained::as_ptr(window).addr()) == Ok(id))
+}
+
 /// State that exists once the window does.
 struct Running {
     window: Arc<Window>,
@@ -183,6 +196,8 @@ struct Running {
     /// Two-phase confirmation latch for OS borderless fullscreen transitions
     /// and external OS-initiated fullscreen exits.
     fullscreen_latch: FullscreenLatch,
+    #[cfg(target_os = "macos")]
+    fullscreen_toggle_watch: FullscreenToggleWatch,
     /// Last monitor handle and logical scale used to compute `ScreenInfo`, so
     /// dragging within a single monitor avoids re-enumerating video modes.
     last_monitor: Option<(winit::monitor::MonitorHandle, u64)>,
@@ -278,7 +293,15 @@ impl Running {
     fn sync_fullscreen(&mut self) {
         let wants = self.browser.view().wants_window_fullscreen();
         let is_os = self.window.fullscreen().is_some();
-        match self.fullscreen_latch.sync(wants, is_os) {
+        let action = self.fullscreen_latch.sync(wants, is_os);
+        #[cfg(target_os = "macos")]
+        if matches!(
+            action,
+            FullscreenSyncAction::Enter | FullscreenSyncAction::Exit
+        ) {
+            self.fullscreen_toggle_watch.on_asked(wants, Instant::now());
+        }
+        match action {
             FullscreenSyncAction::None => {}
             FullscreenSyncAction::Enter => {
                 self.window
@@ -292,6 +315,36 @@ impl Running {
             FullscreenSyncAction::OsExited => {
                 self.browser.view_mut().on_os_exited_fullscreen();
             }
+        }
+    }
+
+    /// Asks macOS again for the fullscreen transition it ignored, if it did.
+    /// Only from the event loop itself: the window's events may come from
+    /// inside its delegate, where macOS ignores it.
+    #[cfg(target_os = "macos")]
+    fn toggle_ignored_fullscreen(&mut self) {
+        let now = Instant::now();
+        if self.fullscreen_toggle_watch.next_check(now).is_none() {
+            return;
+        }
+        let Some(window) = ns_window(&self.window) else {
+            return;
+        };
+        let window_says = || {
+            window
+                .styleMask()
+                .contains(objc2_app_kit::NSWindowStyleMask::FullScreen)
+        };
+        let winit_says = self.window.fullscreen().is_some();
+        if self
+            .fullscreen_toggle_watch
+            .is_ignored(winit_says, window_says, now)
+        {
+            tracing::info!(
+                fullscreen = winit_says,
+                "macOS ignored a fullscreen transition"
+            );
+            window.toggleFullScreen(None);
         }
     }
 
@@ -857,6 +910,8 @@ impl App {
             forced_scale: self.forced_scale,
             redraw_gate: RedrawGate::default(),
             fullscreen_latch: FullscreenLatch::default(),
+            #[cfg(target_os = "macos")]
+            fullscreen_toggle_watch: FullscreenToggleWatch::default(),
             last_monitor: None,
             #[cfg(target_os = "linux")]
             window_extent,
@@ -1508,8 +1563,19 @@ impl ApplicationHandler<ShellEvent> for App {
         {
             session.sync(&mut running.browser);
         }
+        #[cfg(target_os = "macos")]
+        running.toggle_ignored_fullscreen();
         running.apply();
-        if let Some(deadline) = running.browser.view().next_deadline() {
+        let deadline = running.browser.view().next_deadline();
+        #[cfg(target_os = "macos")]
+        let deadline = [
+            deadline,
+            running.fullscreen_toggle_watch.next_check(Instant::now()),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        if let Some(deadline) = deadline {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));
         } else {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);

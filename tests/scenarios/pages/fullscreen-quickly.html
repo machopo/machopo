@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<!-- A button, focused, that enters fullscreen and leaves it. #state says
+     which it is and how many times it changed, or that it changed unasked,
+     from then on. The title says the same and the viewport's size, "screen"
+     for one in fullscreen as wide as the screen. -->
+<title>loading</title>
+<style>
+  body { margin: 0; background: #fff }
+</style>
+<button id="toggle" autofocus>Fullscreen</button>
+<p id="state"></p>
+<script>
+  let wanted = false;
+  let changes = 0;
+  let unasked = false;
+  const update = () => {
+    const inside = document.fullscreenElement !== null;
+    const state = unasked ? 'changed unasked' : `${inside ? 'in' : 'out'} ${changes}`;
+    const size = inside && innerWidth === screen.width ? 'screen' : `${innerWidth}x${innerHeight}`;
+    document.getElementById('state').textContent = state;
+    document.title = `${state} ${size}`;
+  };
+  document.getElementById('toggle').onclick = () => {
+    wanted = !wanted;
+    if (wanted) document.documentElement.requestFullscreen();
+    else document.exitFullscreen();
+  };
+  document.onfullscreenchange = () => {
+    changes += 1;
+    unasked ||= (document.fullscreenElement !== null) !== wanted;
+    update();
+  };
+  onresize = update;
+  update();
+</script>
