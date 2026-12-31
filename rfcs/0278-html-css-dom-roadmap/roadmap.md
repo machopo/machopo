@@ -73,7 +73,7 @@
 | R7 | 拖放 | `DragEvent`、`DataTransfer` 的檔案和型別、從系統拖進來、拖曳的圖 | M–L |
 | R8 | `ElementInternals` | `attachInternals()`、form-associated custom element、`:state()`、customized built-in 不做 | S–M |
 | R9 | `execCommand` | `document.execCommand()`、`queryCommand*`、`designMode`，接上現有的 `contenteditable` | M–L |
-| R10：[RFC 0289](../0289-xpath/README.md)，已排程 2026-12-31 | XPath | `document.evaluate()`、`XPathResult`，DevTools 和 WebDriver 的 XPath 搜尋 | S–M |
+| R10：[RFC 0289](../0289-xpath/README.md)，做完 2027-01-01 | XPath | `document.evaluate()`、`XPathResult`，DevTools 和 WebDriver 的 XPath 搜尋 | S–M |
 | R11 | Navigation API | `navigation`、`NavigateEvent.intercept()`、`NavigationHistoryEntry` | M |
 | R12 | `@counter-style` | 自訂的 counter style、`symbols()`、預先定義的 CJK 等 | S |
 

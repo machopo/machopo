@@ -1,28 +1,28 @@
 # RFC 0289：XPath
 
 - 開始日期：2026-12-31
-- 狀態：🚧 已排程：2026-12-31
-- 細節：`details.md`
+- 狀態：✅ 已完成：2027-01-01（Windows 11；macOS 和 Linux 沒有跑過）
+- 細節：`details.md`；進度和驗收：`progress.md`
 
-[RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 R10。那一段是「碰到需要的網站才開」，現在碰到了：Google 地圖的連結和 htmx。
+[RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 R10。那一段是「碰到需要的網站才開」，碰到的是 Google 地圖的連結和 htmx。
 
 ## 摘要
 
-支援 XPath：網頁用一行路徑（例如 `//link[@rel='preload']`）找文件裡的節點，API 是 `document.evaluate()`、`XPathEvaluator`、`XPathExpression` 和 `XPathResult`。WebDriver 用 XPath 找元素、DevTools 的搜尋也接上。版本是 1.0，瀏覽器都只有這一版。解析和計算自己寫：一個新的 crate `xpath`，加上 `dom_api` 裡走 DOM 的部分。
+支援 XPath：網頁用一行路徑（例如 `//link[@rel='preload']`）找文件裡的節點，API 是 `document.evaluate()`、`XPathEvaluator`、`XPathExpression` 和 `XPathResult`。WebDriver 用 XPath 找元素、DevTools 的搜尋也用它。版本是 1.0，瀏覽器都只有這一版。解析和計算自己寫：一個新的 crate `xpath`，加上 `dom_api` 裡走 DOM 的部分。
 
 ## 動機
 
-現在這幾個名字都不存在，頁面一用就丟 `ReferenceError` 或 `TypeError`：
+做之前這幾個名字都不存在，頁面一用就丟 `ReferenceError` 或 `TypeError`：
 
-- **Google 地圖的連結打不開**：`maps/dir/…`（路線）和 `maps?q=…`（搜尋）的啟動程式用 `//link[@as='…' and @rel='…']` 找元素，丟了例外就一直停在載入中。從地圖裡面查則可以。
+- **Google 地圖的連結打不開**：`maps/dir/…`（路線）和 `maps?q=…`（搜尋）的啟動程式用 `//link[@as='…' and @rel='…']` 找元素，丟了例外就一直停在載入中。從地圖裡面查的可以。
 - **htmx 載不起來**：htmx 2 和 4 初始化時就執行 `new XPathEvaluator().createExpression(…)`，丟了例外，整個函式庫就沒有了，頁面上靠 `hx-get` 這些屬性做的事都不會發生。
-- **自動化測試**：Selenium 的 script 很常用 XPath 找元素，machopo 的 WebDriver 回答 `unsupported operation`。
+- **自動化測試**：Selenium 的 script 很常用 XPath 找元素，machopo 的 WebDriver 那時回答 `unsupported operation`。
 
 使用率（chromestatus 的公開統計，2026-12-31 查的，Chrome 載入的頁面裡呼叫過的百分比）：`document.evaluate()` 3.3%，`new XPathEvaluator()` 0.9%，它的 `createExpression()` 0.9%。
 
-目標：
+目標（都達到了，數字在 `progress.md`）：
 
-1. Google 地圖的連結和 htmx 會動；WPT 的 `domxpath/` 過，沒過的寫明原因。
+1. Google 地圖的連結和 htmx 會動；WPT 的 `domxpath/` 全過。
 2. 結果和 Chrome 一樣，除了 `details.md` 的「刻意和 Chrome 不同的」那幾處；主要是數字變成字串照規範（「已決定的事項」第 2 條），和最多 1,000 層（「解析」）。
 3. 常見的寫法不比 Chrome 慢一個數量級；網頁給什麼字串都不會讓分頁當掉。
 
@@ -71,9 +71,9 @@ let found = query.evaluate(element);
 
 | 在哪裡 | 放什麼 |
 | --- | --- |
-| 新的 crate `xpath` | 字串變成 `Expression`（lexer、parser、化簡）；數字和字串的規則；27 個內建函式裡不碰 DOM 的部分。不依賴 workspace 的其他 crate |
+| crate `xpath` | 字串變成 `Expression`（lexer、parser、化簡）；數字和字串的規則；27 個內建函式裡不碰 DOM 的部分。不依賴 workspace 的其他 crate |
 | `dom` 的 `xpath.rs` | 三個 GC 物件：`XPathEvaluator`（沒有狀態）、`XPathExpression`（解析好的運算式，名稱已經換成 DOM 的編號）和 `XPathResult`（種類、值、節點的清單；迭代器還有文件和當時改過幾次） |
-| `dom_api` 的 `xpath.rs` | 計算：沿著軸走、比對、篩選、排序；宣告表的三個 interface 和 `Document` 的三個 method；WebDriver 和 DevTools 用的入口 |
+| `dom_api` 的 `xpath.rs` | 計算：沿著軸走、比對、篩選、排序；宣告表的三個 interface 和 `Document` 的三個 method；WebDriver 和 DevTools 用的入口 `xpath_find_all` |
 
 ### 解析
 
@@ -103,23 +103,25 @@ let found = query.evaluate(element);
 
 ### WebDriver 和 DevTools
 
-- **WebDriver**：`protocol` 的 `Locator` 和 `dom_api` 的 `ElementLocator` 各多一種 `XPath`。照規範：不合法的、或找到的不是元素，都是 `invalid selector`。
-- **DevTools 的 `DOM.performSearch`**：照 Blink，除了現在的兩種（文字和 selector），再把查詢當 XPath 算一次，結果接在後面；找到屬性時給它的元素；不合法的不理。
+兩個都用 `dom_api` 的 `xpath_find_all`：從一個節點算起，照文件的順序，沒有 resolver；屬性給它的元素，不建 `Attr`。
+
+- **WebDriver**：`protocol` 的 `Locator` 和 `dom_api` 的 `ElementLocator` 各有一種 `XPath`。照規範：不合法的、或找到的不全是元素，都是 `invalid selector`。
+- **DevTools 的 `DOM.performSearch`**：照 Blink，先找 selector 和文字，再把查詢當 XPath 在每份文件上算一次，結果接在後面、不重複；找到屬性時給它的元素；不合法的不理。
 
 ### 測試
 
-- **WPT**：`domxpath/` 整個目錄加進清單，加上 `dom/xpath-result-single-node-value-nullable.html`；`dom/idlharness.window.js` 裡 XPath 的部分。
-- **和 Chrome 對照的表**：一份 HTML 和一百多條運算式，預期的答案是從 Chrome 量來的，當成 `dom_js` 的測試，刻意不同的標出來。容易弄錯的那些列在 `details.md` 的「Chrome 的答案」。
+- **WPT**：`domxpath/` 整個目錄和 `dom/xpath-result-single-node-value-nullable.html` 在清單裡，沒有預期失敗。
+- **和 Chrome 對照的表**：一份 HTML 和 902 條運算式，預期的答案是從 Chrome 量來的，是 `dom_js` 的測試，刻意不同的標出來。容易弄錯的那些列在 `details.md` 的「Chrome 的答案」。
 - **`xpath` 的單元測試**：每一條文法、運算子的優先順序、剛好 1,000 層和多一層；亂的字串和隨機組出來的運算式都不 panic（固定的 seed）。
-- **化簡對不對**：debug build 每次計算（文件不太大時）用不化簡、不提早停的做法再算一次，比對結果，和其他快取的交叉檢查一樣。
+- **化簡對不對**：debug build 每次計算之後（要走的節點不太多時），用不化簡、不提早停的做法再算一次，比對結果，和其他快取的交叉檢查一樣。
 - **提早停有沒有用**：數走過的節點，不量時間。
-- **WebDriver**：wdspec 裡用 `xpath` 的 14 個預期失敗的改成通過。**DevTools**：`shell` 的 `devtools_dom` 測試。
-- **手動**：Google 地圖的兩種連結；一個用 htmx 的網站。htmx 的那一條運算式另外寫進自動測試。
-- 畫面上沒有新的東西，不加情境，`about:demo` 也不加。
+- **WebDriver**：wdspec 裡用 `xpath` 的 14 個，`dom_api` 和 `shell` 的測試。**DevTools**：`shell` 的 `devtools_dom` 測試。
+- **手動**：Google 地圖的兩種連結；htmx 官網的一個範例。htmx 的那一條運算式另外寫進自動測試。
+- 畫面上沒有新的東西，沒有加情境，`about:demo` 也沒有加。
 
 ### 分階段
 
-1. **網頁的 API**：`xpath`、`dom`、`dom_api` 三塊、WPT、兩種網站。做完可以先收進 `main`。
+1. **網頁的 API**：`xpath`、`dom`、`dom_api` 三塊、WPT、兩種網站。
 2. **WebDriver 和 DevTools 的搜尋**。
 
 ## 缺點
@@ -130,7 +132,7 @@ let found = query.evaluate(element);
 
 ## 理由和其他做法
 
-- **不做**：Google 地圖的連結和用 htmx 的網站就是壞的，網站不會為了一個瀏覽器改。
+- **不做**：Google 地圖的連結和用 htmx 的網站就一直是壞的，網站不會為了一個瀏覽器改。
 - **用 JS 寫一份放進每個頁面**：每個頁面都要多載入它，網頁看得到、改得到，WebDriver 和 DevTools 用它也不可靠。
 - **用別人的 crate**：見「已決定的事項」第 1 條，完整的比較在 `details.md`。
 
@@ -148,12 +150,8 @@ let found = query.evaluate(element);
 
 2026-12-31，使用者決定。
 
-1. **解析和計算自己寫**。理由：三家都是自己寫的，因為計算要貼著自己的 DOM；這樣才能不先建 `Attr`、比對編號、找到就停，resolver 也能等解析完、在 DOM 的操作外問。XPath 1.0 從 1999 年之後沒有變過，寫好之後很少要改。代價：估計兩千多行，加上測試。不選 Servo 的 `servo-xpath`：照原始碼讀，步驟之間沒有去掉重複的節點（`count(//div//div)` 在三層巢狀的 `div` 會多算），沒有深度的上限，`//x` 會先收集整份文件；2026-04 到 12 月出了 14 版，介面還在變。不選 fork 它來改：要改的正是它的核心，之後每次更新都要重新套修正。
-2. **數字變成字串照規範，寫出全部的位數，不用科學記號**。理由：整數不會壞；Firefox 是這樣，Rust 印 `f64` 的結果本來就是規範要的樣子。代價：看得到小數的誤差，`string(0.1 + 0.2)` 是 `0.30000000000000004`（Chrome 是 `0.3`），和 Chrome 不同的地方要在測試裡標出來。不選照 Chrome 只留六位：七位數就變成科學記號，`string(1234567)` 是 `1.23457e+6`，拿去接字串或和頁面上的字比都會錯。不選照 Safari：位數也是全部，但是很大和很小的數用科學記號，不合規範，也沒有比較好寫。三家的對照在 `details.md`。
-
-## 待決定
-
-無。
+1. **解析和計算自己寫**。理由：三家都是自己寫的，因為計算要貼著自己的 DOM；這樣才能不先建 `Attr`、比對編號、找到就停，resolver 也能等解析完、在 DOM 的操作外問。XPath 1.0 從 1999 年之後沒有變過，寫好之後很少要改。代價：估計兩千多行，加上測試（做完是約 3,600 行，不算測試）。不選 Servo 的 `servo-xpath`：照原始碼讀，步驟之間沒有去掉重複的節點（`count(//div//div)` 在三層巢狀的 `div` 會多算），沒有深度的上限，`//x` 會先收集整份文件；2026-04 到 12 月出了 14 版，介面還在變。不選 fork 它來改：要改的正是它的核心，之後每次更新都要重新套修正。
+2. **數字變成字串照規範，寫出全部的位數，不用科學記號**。理由：整數不會壞；Firefox 是這樣，Rust 印 `f64` 的結果本來就是規範要的樣子。代價：看得到小數的誤差，`string(0.1 + 0.2)` 是 `0.30000000000000004`（Chrome 是 `0.3`），和 Chrome 不同的地方在測試裡標出來。不選照 Chrome 只留六位：七位數就變成科學記號，`string(1234567)` 是 `1.23457e+6`，拿去接字串或和頁面上的字比都會錯。不選照 Safari：位數也是全部，但是很大和很小的數用科學記號，不合規範，也沒有比較好寫。三家的對照在 `details.md`。
 
 ## 之後的可能
 

@@ -137,7 +137,7 @@ Rust 的 `f64` 印出來就是規範要的樣子（最短、不用科學記號�
 | `a[a[a[…]]]` | 0.7 ms | 5.6 ms | 沒有再試 |
 | `not(not(…))` | 0.4 ms | 5.2 ms | 沒有再試 |
 
-1,000 層的上限離真的會用到的很遠：WPT 裡最複雜的那一份（產生出來的一長串）也只有 18 層。renderer 的 main thread 的 stack 是 8 MB，每一層在 debug build 用多少，做的時候量，確認離用完還很遠。
+1,000 層的上限離真的會用到的很遠：WPT 裡最複雜的那一份（產生出來的一長串）也只有 18 層。renderer 的 main thread 的 stack 是 8 MB：六種包法的 1,000 層在 debug build 裡都算得完（`dom_js` 的 `deep_expressions_fit_the_main_threads_stack`）。
 
 ### 速度
 
@@ -154,7 +154,7 @@ Rust 的 `f64` 印出來就是規範要的樣子（最短、不用科學記號�
 | `//span/following::a[1]` | **1.47 秒** |
 | `./p/a` | 2 µs |
 
-這是定目標用的參考，不是驗收的數字：驗收數走過的節點。
+這是開工前定目標用的；做完之後和 machopo 同一天、同一個頁面比的在 `progress.md` 的「速度」。測試不量時間，數走過的節點。
 
 ## 刻意和 Chrome 不同的
 
