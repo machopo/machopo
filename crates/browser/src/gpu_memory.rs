@@ -6,7 +6,8 @@
 use gfx::Size;
 use protocol::gpu_raster::IMAGE_MEMORY_PER_CLIENT;
 use protocol::viz::{
-    DEFAULT_TILE_MEMORY_LIMIT, SHARED_IMAGES_PER_CLIENT, SharedImageLimits, VIDEO_MEMORY_PER_CLIENT,
+    CANVAS_MEMORY_PER_CLIENT, DEFAULT_TILE_MEMORY_LIMIT, SHARED_IMAGES_PER_CLIENT,
+    SharedImageLimits, VIDEO_MEMORY_PER_CLIENT,
 };
 
 /// The screen Chromium measured 1152 MB on (2056 x 1329 at a scale of 2),
@@ -42,7 +43,8 @@ pub fn tile_memory_limit(screen: Size, physical_memory: Option<u64>) -> u64 {
 /// and a renderer's tiles that go as others come: one local root's
 /// visible tiles come before another lets its prepainted ones go),
 /// [`VIDEO_MEMORY_PER_CLIENT`] of its videos' pictures besides, whatever
-/// the screen (a picture is as large as its video),
+/// the screen (a picture is as large as its video), and
+/// [`CANVAS_MEMORY_PER_CLIENT`] of its 2D canvases',
 /// [`SHARED_IMAGES_PER_CLIENT`] images a client process, what
 /// [`raster_image_memory_limit`] gives those its tiles are drawn with, and half
 /// the machine's `physical_memory` together (none when it isn't known).
@@ -53,6 +55,7 @@ pub fn shared_image_limits(
     SharedImageLimits {
         bytes_per_client: tile_memory_limit.saturating_mul(2),
         video_bytes_per_client: VIDEO_MEMORY_PER_CLIENT,
+        canvas_bytes_per_client: CANVAS_MEMORY_PER_CLIENT,
         images_per_client: SHARED_IMAGES_PER_CLIENT,
         raster_image_bytes_per_client: raster_image_memory_limit(physical_memory),
         bytes: physical_memory.map_or(u64::MAX, |bytes| bytes / 2),
@@ -123,6 +126,7 @@ mod tests {
             SharedImageLimits {
                 bytes_per_client: GIB,
                 video_bytes_per_client: 512 * MIB,
+                canvas_bytes_per_client: GIB,
                 images_per_client: SHARED_IMAGES_PER_CLIENT,
                 raster_image_bytes_per_client: 256 * MIB,
                 bytes: 32 * GIB,

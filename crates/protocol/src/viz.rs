@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::bounded::{checked_add, checked_mul, varint_max_len};
 use crate::control_channel::{ChannelLink, SendError, send_over, to_browser};
 use crate::frame_sink_channel::VizChannel;
-use crate::gpu_raster::{GpuRasterClient, GpuRasterMsg, IMAGE_MEMORY_PER_CLIENT};
+use crate::gpu_raster::{GpuRasterClient, IMAGE_MEMORY_PER_CLIENT, ToGpuRaster};
 use crate::message_name::Named;
 use crate::webgl::WebGlAsk;
 use crate::{BigBuffer, LocalFrameToken, MaxWireLen};
@@ -1091,8 +1091,22 @@ pub const VIDEO_MEMORY_PER_PROCESS: u64 = VIDEO_MEMORY_PER_CLIENT / 2;
 /// with its tiles, still no more than Viz takes.
 pub const VIDEO_IMAGES_PER_PROCESS: usize = SHARED_IMAGES_PER_CLIENT / 4;
 
+/// The bytes of its 2D canvases' pictures, those that the GPU draws, that Viz
+/// takes of a client process.
+pub const CANVAS_MEMORY_PER_CLIENT: u64 = 1 << 30;
+
+/// And what a renderer process keeps to, as it does with its videos': a canvas
+/// that there is no room for is drawn on the CPU.
+pub const CANVAS_MEMORY_PER_PROCESS: u64 = CANVAS_MEMORY_PER_CLIENT / 2;
+
+/// The most pictures of canvases a renderer process keeps, however small.
+pub const CANVAS_IMAGES_PER_PROCESS: usize = SHARED_IMAGES_PER_CLIENT / 8;
+
 const _: () = assert!(
-    TILE_IMAGES_PER_PROCESS.saturating_add(VIDEO_IMAGES_PER_PROCESS) <= SHARED_IMAGES_PER_CLIENT
+    TILE_IMAGES_PER_PROCESS
+        .saturating_add(VIDEO_IMAGES_PER_PROCESS)
+        .saturating_add(CANVAS_IMAGES_PER_PROCESS)
+        <= SHARED_IMAGES_PER_CLIENT
 );
 
 /// How much of the GPU's memory Viz lets clients' shared images take
@@ -1103,15 +1117,17 @@ const _: () = assert!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct SharedImageLimits {
     /// The bytes of a client process's images, all its frame sinks', but
-    /// its videos'.
+    /// its videos' and canvases'.
     pub bytes_per_client: u64,
     /// The bytes of its videos' pictures, apart from the rest, so that
     /// neither a page's tiles nor its videos leave the other without.
     pub video_bytes_per_client: u64,
-    /// How many a client process has, videos' among them.
+    /// The bytes of its 2D canvases' pictures, apart from both.
+    pub canvas_bytes_per_client: u64,
+    /// How many a client process has, videos' and canvases' among them.
     pub images_per_client: usize,
-    /// The bytes of the images that its tiles are drawn with, where the GPU
-    /// draws them ([`crate::gpu_raster`]): apart from the rest too.
+    /// The bytes of the images that what each of its recorders has the GPU draw
+    /// is drawn with ([`crate::gpu_raster`]): apart from the rest too.
     pub raster_image_bytes_per_client: u64,
     /// The bytes of every client's together, those among them.
     pub bytes: u64,
@@ -1124,6 +1140,7 @@ impl Default for SharedImageLimits {
         Self {
             bytes_per_client: DEFAULT_TILE_MEMORY_LIMIT.saturating_mul(2),
             video_bytes_per_client: VIDEO_MEMORY_PER_CLIENT,
+            canvas_bytes_per_client: CANVAS_MEMORY_PER_CLIENT,
             images_per_client: SHARED_IMAGES_PER_CLIENT,
             raster_image_bytes_per_client: IMAGE_MEMORY_PER_CLIENT,
             bytes: u64::MAX,
@@ -2068,10 +2085,10 @@ pub enum VizMsg {
     /// channel is over, and what was kept for its tiles goes.
     GpuRasterClient(ChildProcessId, Option<GpuRasterClient>),
     /// A renderer process's tiles to draw, checked can be right
-    /// ([`GpuRasterMsg::check`]) as it was read: Viz takes them as their sink's
+    /// ([`ToGpuRaster::check`]) as it was read: Viz takes them as their sink's
     /// if the browser let the process have it. Those of a sink that is gone are
     /// drawn for no one: the next batch builds on what glyphs they left.
-    GpuRasterFrom(ChildProcessId, GpuRasterMsg),
+    GpuRasterFrom(ChildProcessId, ToGpuRaster),
     /// What the browser lets a renderer process do, or no longer.
     Grant(ChildProcessId, SinkGrant),
     /// Whether there may be the WebGL context that the GPU process asked for
@@ -2529,11 +2546,11 @@ impl CompositorFrameSinkSender {
     /// order with what is sent by this sender and those of the process's other
     /// sinks; it needn't be bound to one. Fails where there is no GPU process
     /// apart, and once it has gone.
-    pub fn send_gpu_raster(&self, msg: GpuRasterMsg) -> Result<(), SendError> {
-        let _span = trace_event::trace_event!("Send", message = %Named(&msg));
+    pub fn send_gpu_raster(&self, to_raster: ToGpuRaster) -> Result<(), SendError> {
+        let _span = trace_event::trace_event!("Send", message = %Named(&to_raster.msg));
         match &self.0 {
             Way::Local { .. } | Way::Channel(..) => Err(SendError::Gone),
-            Way::Direct(channel, _) => channel.send_gpu_raster(msg),
+            Way::Direct(channel, _) => channel.send_gpu_raster(to_raster),
         }
     }
 
@@ -2603,6 +2620,7 @@ impl std::fmt::Debug for CompositorFrameSinkSender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu_raster::{GpuRasterMsg, RasterRecorder};
 
     fn quad(shared_quad_state: usize, material: Material) -> DrawQuad {
         DrawQuad {
@@ -3615,7 +3633,10 @@ mod tests {
             ]
         );
         // Within a process, there is no other to draw its tiles.
-        let to_gpu = sender.send_gpu_raster(GpuRasterMsg::LetGo);
+        let to_gpu = sender.send_gpu_raster(ToGpuRaster {
+            recorder: RasterRecorder::Tiles,
+            msg: GpuRasterMsg::LetGo,
+        });
         assert_eq!(to_gpu, Err(SendError::Gone));
         drop(rx);
         assert_eq!(

@@ -29,7 +29,7 @@ use protocol::gpu_channel::{
     self, BufferId, BufferReleased, GpuDebug, GpuInit, GpuOutput, GpuRasterDrivers,
     RendererChannel, ToClient, ToGpu, to_browser, to_gpu,
 };
-use protocol::gpu_raster::{GpuRasterClient, GpuRasterMsg, InvalidGpuRasterMsg};
+use protocol::gpu_raster::{GpuRasterClient, InvalidGpuRasterMsg, ToGpuRaster};
 use protocol::message_name::Named;
 use protocol::video_decoder::ToVideoDecoder;
 #[cfg(target_os = "macos")]
@@ -487,12 +487,12 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
                 VizMsg::RetiredAckFrom(self.process, message.decode::<u64>()?)
             }
             frame_sink_channel::to_gpu::GPU_RASTER => {
-                let msg = message.decode::<GpuRasterMsg>()?;
-                if let Err(InvalidGpuRasterMsg) = msg.check() {
+                let to_raster = message.decode::<ToGpuRaster>()?;
+                if let Err(InvalidGpuRasterMsg) = to_raster.check() {
                     self.refused = Some(FrameSinkBadMessage::GpuRaster);
                     return Err(BadMessage::Rejected);
                 }
-                VizMsg::GpuRasterFrom(self.process, msg)
+                VizMsg::GpuRasterFrom(self.process, to_raster)
             }
             // Past Viz, whose threads have no part in it.
             frame_sink_channel::to_gpu::VIDEO_DECODER => {
@@ -1195,7 +1195,7 @@ mod tests {
     use crossbeam_channel::{Receiver, unbounded};
     use ipc::core::channel::{MAX_QUEUED_BYTES, waiting_len};
     use ipc::local::{self, Local};
-    use protocol::gpu_raster::GpuRasterClientMsg;
+    use protocol::gpu_raster::{DrawnOver, GpuRasterClientMsg, GpuRasterMsg, RasterRecorder};
     use protocol::video_decoder::{
         DecodedBy, FromVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderConfig,
         VideoDecoderMsg,
@@ -1696,19 +1696,24 @@ mod tests {
     }
 
     /// A batch of one tile, of no commands.
-    fn tiles(size: gfx::Size) -> GpuRasterMsg {
+    fn tiles(size: gfx::Size) -> ToGpuRaster {
         let tile = protocol::gpu_raster::BatchTile {
             mailbox: protocol::viz::Mailbox(1),
             size,
-            part: None,
+            over: DrawnOver::Nothing,
         };
-        GpuRasterMsg::Draw(protocol::gpu_raster::TileBatch {
+        of_tiles(GpuRasterMsg::Draw(protocol::gpu_raster::TileBatch {
             sink: SINK,
             tiles: protocol::BoundedVec::try_new(vec![tile]).unwrap(),
             images: Default::default(),
             words: 0,
             commands: Default::default(),
-        })
+        }))
+    }
+
+    fn of_tiles(msg: GpuRasterMsg) -> ToGpuRaster {
+        let recorder = RasterRecorder::Tiles;
+        ToGpuRaster { recorder, msg }
     }
 
     /// A renderer process's tiles go to Viz as its, and it hears whether the
@@ -1718,7 +1723,13 @@ mod tests {
     fn a_renderer_s_tiles_go_to_viz_by_its_channel() {
         let gpu = Gpu::new();
         let (renderer, heard) = gpu.renderer(PROCESS, true, None);
-        for msg in [tiles(gfx::Size::new(256, 256)), GpuRasterMsg::LetGo] {
+        // What no tile is, a canvas's picture may be.
+        let picture = ToGpuRaster {
+            recorder: RasterRecorder::Canvases,
+            ..tiles(gfx::Size::new(8192, 8192))
+        };
+        let tile = tiles(gfx::Size::new(256, 256));
+        for msg in [tile, picture, of_tiles(GpuRasterMsg::LetGo)] {
             renderer
                 .send(frame_sink_channel::to_gpu::GPU_RASTER, &msg)
                 .unwrap();
@@ -1733,13 +1744,23 @@ mod tests {
             client.send(told);
             assert_eq!(next(&heard), Heard::GpuRaster(told));
         }
-        let VizMsg::GpuRasterFrom(PROCESS, GpuRasterMsg::Draw(batch)) = next(&gpu.viz) else {
-            panic!("not the tiles");
+        let next_from = |of| {
+            let VizMsg::GpuRasterFrom(PROCESS, ToGpuRaster { recorder, msg }) = next(&gpu.viz)
+            else {
+                panic!("not what a recorder sent");
+            };
+            assert_eq!(recorder, of);
+            msg
         };
-        assert_eq!((batch.sink, batch.tiles.len()), (SINK, 1));
+        for recorder in [RasterRecorder::Tiles, RasterRecorder::Canvases] {
+            let GpuRasterMsg::Draw(batch) = next_from(recorder) else {
+                panic!("not the tiles");
+            };
+            assert_eq!((batch.sink, batch.tiles.len()), (SINK, 1));
+        }
         assert!(matches!(
-            next(&gpu.viz),
-            VizMsg::GpuRasterFrom(PROCESS, GpuRasterMsg::LetGo)
+            next_from(RasterRecorder::Tiles),
+            GpuRasterMsg::LetGo
         ));
         renderer.close();
         assert!(matches!(

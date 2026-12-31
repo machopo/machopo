@@ -37,8 +37,8 @@ use viz_platform::{DeviceNeeds, FrameTarget, PlatformPresenter, SurfacePresenter
 use crate::bsp_tree::BspTree;
 use crate::decoded_pictures::DecodedPictures;
 use crate::display::{
-    BeforeTiles, CopyFailure, DirectRenderer, Pixels, SharedImageFailure, SharedImageHandle, Tiles,
-    TilesNotDrawn,
+    BeforeTiles, CopyFailure, DirectRenderer, NoMoreTiles, Pixels, RecorderId, SharedImageFailure,
+    SharedImageHandle, Tiles, TilesNotDrawn,
 };
 use crate::draw_polygon::{DrawPolygon, NEAR_W_EPS};
 use crate::filters::{
@@ -1023,10 +1023,25 @@ pub(crate) fn shared_image_of_tile(gpu: &GpuContext, tile: UploadedResource) -> 
     })
 }
 
+/// `picture`, a canvas's drawn on `gpu`, as a shared image.
+pub(crate) fn shared_image_of_canvas(
+    gpu: &GpuContext,
+    picture: UploadedResource,
+) -> SharedImageHandle {
+    gpu.pool.add_canvas(&picture);
+    Arc::new(SharedImageBacking {
+        generation: gpu.generation,
+        uploaded: picture,
+        whose: TextureOwner::Canvases(Arc::downgrade(&gpu.pool)),
+    })
+}
+
 /// Who has a shared image's texture again when the image is let go.
 enum TextureOwner {
     /// Its device's pool, while there is that device.
     Pool(Weak<crate::gpu_context::TexturePool>),
+    /// The pool too, among canvases' pictures.
+    Canvases(Weak<crate::gpu_context::TexturePool>),
     /// Another that draws to it, which has it again as this is dropped.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Another(#[expect(dead_code, reason = "it is dropped")] Box<dyn std::any::Any + Send + Sync>),
@@ -1061,6 +1076,11 @@ impl Drop for SharedImageBacking {
             TextureOwner::Pool(pool) => {
                 if let Some(pool) = pool.upgrade() {
                     pool.put(self.uploaded.clone());
+                }
+            }
+            TextureOwner::Canvases(pool) => {
+                if let Some(pool) = pool.upgrade() {
+                    pool.put_canvas(self.uploaded.clone());
                 }
             }
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -2719,8 +2739,12 @@ impl DirectRenderer for WgpuRenderer {
         self.gpu_raster.draw(&self.context, tiles)
     }
 
-    fn before_tiles(&mut self, process: ChildProcessId, what: BeforeTiles) -> bool {
-        self.gpu_raster.before_tiles(&self.context, process, what)
+    fn before_tiles(&mut self, of: RecorderId, what: BeforeTiles) -> bool {
+        self.gpu_raster.before_tiles(&self.context, of, what)
+    }
+
+    fn no_more_tiles(&mut self, process: ChildProcessId, why: NoMoreTiles) {
+        self.gpu_raster.no_more_tiles(process, why);
     }
 
     fn compiling(&self) -> Option<&Receiver<Infallible>> {

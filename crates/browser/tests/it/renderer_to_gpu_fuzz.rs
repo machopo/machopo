@@ -43,7 +43,7 @@ use ipc::endpoint::{self, Handler, IoLoop, Link, LoopHandle, Received};
 use ipc::local::{self, Local};
 use protocol::frame_sink_channel::{self, to_renderer};
 use protocol::gpu_channel::{self, RendererChannel, ToGpu, to_browser, to_gpu};
-use protocol::gpu_raster::GpuRasterMsg;
+use protocol::gpu_raster::{GpuRasterMsg, ToGpuRaster};
 use protocol::video_decoder::{
     DecodedBy::Hardware, FromVideoDecoder, PictureSamples, ToVideoDecoder, VideoDecoderClientMsg,
     VideoDecoderConfig, VideoDecoderMsg,
@@ -336,7 +336,7 @@ impl Gpu {
             Checked::Take(VizMsg::GpuRasterFrom(process, msg)) => {
                 assert_eq!(process, TAKEN_OVER, "another's: {msg:?}");
                 assert_eq!(msg.check(), Ok(()), "Viz took {msg:?}");
-                if let GpuRasterMsg::Draw(batch) = &msg {
+                if let GpuRasterMsg::Draw(batch) = &msg.msg {
                     assert!(
                         self.owned_ever.contains(&batch.sink),
                         "Viz took tiles for a sink the renderer was never given: {batch:?}"
@@ -678,7 +678,7 @@ pub fn run(data: &[u8]) -> Outcome {
                     given: &gpu.given,
                     page: None,
                 };
-                if let Some(msg) = generate::<GpuRasterMsg>(bytes, &context) {
+                if let Some(msg) = generate::<ToGpuRaster>(bytes, &context) {
                     let wrong = msg.check().is_err();
                     let sent = gpu.send(frame_sink_channel::to_gpu::GPU_RASTER, &msg);
                     if sent && wrong {

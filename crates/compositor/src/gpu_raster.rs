@@ -17,9 +17,10 @@ use gfx::Size;
 use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::TILE_REGION_LEN;
 use protocol::gpu_raster::{
-    BatchImage, BatchTile, GLYPH_PAGE_SIDE, GLYPH_PAGES, GpuRasterClientMsg, GpuRasterMsg,
-    ImagePart, ImagePixels, LAYER_SIZE, LAYER_TEXTURES, MAX_BATCH_BYTES, MAX_BATCH_COMMANDS,
-    MAX_BATCH_IMAGES, MAX_BATCH_REGIONS, MAX_BATCH_TILES, MAX_IMAGE_PARTS, MAX_IMAGES, TileBatch,
+    BatchImage, BatchTile, DrawnOver, GLYPH_PAGE_SIDE, GLYPH_PAGES, GpuRasterClientMsg,
+    GpuRasterMsg, ImagePart, ImagePixels, LAYER_TEXTURES, MAX_BATCH_BYTES, MAX_BATCH_COMMANDS,
+    MAX_BATCH_IMAGES, MAX_BATCH_REGIONS, MAX_BATCH_TILES, MAX_IMAGE_PARTS, MAX_IMAGES,
+    RasterRecorder, TileBatch, ToGpuRaster,
 };
 use protocol::viz::{FrameSinkId, MAX_TEXTURE_SIZE, NoRegion};
 use protocol::{BoundedVec, RegionBuffer, SharedBufferWriter};
@@ -52,7 +53,7 @@ fn limits(image_bytes: usize) -> GpuRasterLimits {
         glyph_pages: GLYPH_PAGES,
         glyph_page_side: GLYPH_PAGE_SIDE,
         layer_textures: LAYER_TEXTURES,
-        layer_size: LAYER_SIZE,
+        layer_size: RasterRecorder::Tiles.layer_size(),
         batch_commands: MAX_BATCH_COMMANDS,
         batch_bytes: MAX_BATCH_BYTES,
         image_bytes,
@@ -63,7 +64,7 @@ fn limits(image_bytes: usize) -> GpuRasterLimits {
 
 /// A renderer process's way to the GPU process that draws its tiles.
 pub struct GpuRasterLink {
-    send: Box<dyn Fn(GpuRasterMsg) -> Result<(), SendError> + Send + Sync>,
+    send: Box<dyn Fn(ToGpuRaster) -> Result<(), SendError> + Send + Sync>,
     wait_region: Box<dyn Fn(usize) -> Result<SharedBufferWriter, NoRegion> + Send + Sync>,
 }
 
@@ -73,7 +74,7 @@ impl GpuRasterLink {
     /// that shows a tile comes after it. `wait_region` gives a region of the
     /// same channel to write in, waiting for one to be free.
     pub fn new(
-        send: impl Fn(GpuRasterMsg) -> Result<(), SendError> + Send + Sync + 'static,
+        send: impl Fn(ToGpuRaster) -> Result<(), SendError> + Send + Sync + 'static,
         wait_region: impl Fn(usize) -> Result<SharedBufferWriter, NoRegion> + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -159,7 +160,7 @@ fn batch_tile(images: &SharedImages, drawn: Size, part: Option<PartOfTile>) -> B
     BatchTile {
         mailbox: images.next_mailbox(),
         size: part.map_or(drawn, |part| part.tile_size),
-        part: part.map(|part| part.part),
+        over: part.map_or(DrawnOver::Nothing, |part| DrawnOver::Part(part.part)),
     }
 }
 
@@ -540,7 +541,8 @@ impl GpuRaster {
     /// with none there, the local roots are told their context is lost.
     fn send(&mut self, msg: GpuRasterMsg) -> Result<(), NotSent> {
         let link = self.link.as_ref().ok_or(NotSent::Gone)?;
-        match (link.send)(msg) {
+        let recorder = RasterRecorder::Tiles;
+        match (link.send)(ToGpuRaster { recorder, msg }) {
             Ok(()) => return Ok(()),
             Err(SendError::Gone) => {}
             Err(SendError::Refused) => {
