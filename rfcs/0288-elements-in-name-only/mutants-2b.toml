@@ -142,3 +142,11 @@ file = "crates/paint/src/lib.rs"
 from = '''        let around = item.visual_rect.union(&cutout).inset(-1.0);'''
 to = '''        let around = item.visual_rect.inset(-1.0);'''
 test = ["cargo", "test", "-q", "-p", "paint", "--test", "it", "--", "fieldset::"]
+
+[[mutant]]
+name = "a legend that moves leaves its gap behind"
+file = "crates/paint/src/paint_controller.rs"
+from = '''                    && a.legend_on_border == b.legend_on_border
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]

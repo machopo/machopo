@@ -360,11 +360,13 @@ impl Previous {
                 // sized by its content box). Not the gradient it shows,
                 // which is the style's. A native look paints its
                 // control's state too, which isn't in its style, and a
-                // range's how far its thumb is.
+                // range's how far its thumb is; a fieldset's border has a gap
+                // where its legend is.
                 let same = a.lines.is_empty()
                     && a.layout_box == b.layout_box
                     && Arc::ptr_eq(&a.style, &b.style)
                     && a.size == b.size
+                    && a.legend_on_border == b.legend_on_border
                     && a.image == b.image
                     && a.svg_image == b.svg_image
                     && a.control_state == b.control_state

@@ -626,6 +626,25 @@ fn a_controls_state_paints_it_again() {
     );
 }
 
+/// A fieldset's border goes around its legend, wherever that is, though the
+/// fieldset's own style and size are the same. (Each paint is checked against
+/// one from scratch.)
+#[test]
+fn a_fieldsets_legend_that_moves_paints_its_border_again() {
+    let mut page = Page::new(
+        "<style>fieldset { width: 200px; height: 100px; border: 4px solid; background: lime }
+           legend { padding: 0; width: 50px; height: 20px }</style>
+         <fieldset id=f><legend id=l></legend></fieldset>",
+    );
+    let (fieldset, legend) = (page.id("f"), page.id("l"));
+    for style in ["justify-self: end", "height: 40px", "display: none", ""] {
+        let painted = page.set_style("l", style);
+        assert!(painted.repainted().contains(&Some(fieldset)), "{style}");
+    }
+    let painted = page.set_style("l", "background: red");
+    assert_eq!(painted.repainted(), [Some(legend)].into());
+}
+
 /// A box given a transform (a node of its own) doesn't make another box's
 /// nodes other ones: the later box keeps its node's id, and its items.
 #[test]
