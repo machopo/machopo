@@ -2742,6 +2742,41 @@
         });
       })();
     </script>
+    <div class="script" id="broken-image-demo">
+      <p>An image that doesn't load shows an icon and its <code>alt</code>, which take the room
+         they need; one without an <code>alt</code>, a frame as big as the image would be. The
+         button mends both and breaks them again.</p>
+      <p>The shop: <a href="#broken-image-demo"><img id="demo-alt" src="data:,"
+         alt="its front door, with a sign" width="120" height="48"></a> and
+         <img id="demo-frame" src="data:," width="120" height="48"> from the back.</p>
+      <p><button id="demo-mend">Mend</button> <span id="broken-image-note">Broken.</span></p>
+    </div>
+    <script>
+      (() => {
+        const door = "data:image/svg+xml," + encodeURIComponent(
+          `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="48">
+             <rect width="120" height="48" fill="#e8f0fe"/>
+             <rect x="12" y="8" width="96" height="10" fill="#1a73e8"/>
+             <rect x="50" y="22" width="20" height="26" fill="#5f6368"/></svg>`);
+        const images = ["demo-alt", "demo-frame"].map((id) => document.getElementById(id));
+        const button = document.getElementById("demo-mend");
+        const note = document.getElementById("broken-image-note");
+        images[0].parentNode.addEventListener("click", () => {
+          note.textContent = "The link was followed.";
+        });
+        const settled = (image) => new Promise((done) => { image.onload = image.onerror = done; });
+        button.addEventListener("click", async () => {
+          const mending = button.textContent === "Mend";
+          const both = Promise.all(images.map(settled));
+          for (const image of images) image.src = mending ? door : "data:,";
+          await both;
+          const [alt, frame] = images.map((image) => image.width);
+          note.textContent = mending ? `Mended: ${alt} and ${frame}px wide.`
+            : `Broken again: ${alt > 120 ? "wider" : "no wider"} and ${frame}px wide.`;
+          button.textContent = mending ? "Break" : "Mend";
+        });
+      })();
+    </script>
     <div class="script form-demo" id="text-editing-demo">
       <p>Text control editing: <code>&lt;input type="email"&gt;</code> and
          <code>&lt;input type="number"&gt;</code> (including <code>validity.badInput</code>

@@ -1,0 +1,21 @@
+# Images that fail to load, on about:demo: one shows an icon and its alt, as
+# wide as they are, the other a frame in the image's size, till the images
+# come. How they look is checked in the screenshots.
+window size=800x600
+navigate about:demo
+wait-loaded
+scroll-to #broken-image-demo
+wait-text #broken-image-note "Broken."
+capture broken
+screenshot broken
+click #demo-mend
+wait-text #broken-image-note "Mended: 120 and 120px wide."
+expect-differs broken #demo-alt
+expect-differs broken #demo-frame
+screenshot mended
+click #demo-mend
+wait-text #broken-image-note "Broken again: wider and 120px wide."
+screenshot again
+# The link around one is its icon's and its text's too.
+click #demo-alt
+wait-text #broken-image-note "The link was followed."

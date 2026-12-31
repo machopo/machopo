@@ -9723,3 +9723,17 @@ html/rendering/non-replaced-elements/hidden-elements.html
 html/rendering/the-details-element/
 html/semantics/interactive-elements/the-details-element/
 html/semantics/interactive-elements/the-summary-element/
+css/css-multicol/multicol-on-broken-image-alt-text.html
+css/css-overflow/overflow-img-scroll-non-replaced.html
+css/css-sizing/aspect-ratio/replaced-element-028.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/content-aspect-ratio.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/img-alt-crash-001.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/img-aspect-ratio-lazy.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/img-aspect-ratio.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/img-dim.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/img-empty-alt-replaced-block.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/img-empty-alt-replaced.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/img-no-alt-replaced.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/img-replaced-box-while-loading.html
+html/rendering/replaced-elements/attributes-for-embedded-content-and-images/img-title-only-w-sizing.html
+html/rendering/replaced-elements/images/

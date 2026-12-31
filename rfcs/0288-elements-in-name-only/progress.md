@@ -19,7 +19,8 @@
 | 3b. `<progress>` 的原生樣子 | ✅ | 2026-12-31 |
 | 3c. 不知道進度的 `<progress>` 的動畫 | ✅ | 2026-12-31 |
 | 3d. WPT 的清單、reftest、情境、`about:demo`、文件，整段的檢查 | ✅ | 2026-12-31 |
-| 4. 載入失敗的圖片 | ⬜ | |
+| 4a. 載入失敗的 `<img>`：圖示和 `alt` 的字，大小和灰框 | ✅ | 2026-12-31 |
+| 4b. WPT 的清單、reftest、情境、`about:demo`、文件，整段的檢查 | ✅ | 2026-12-31 |
 
 ## 驗收
 
@@ -58,6 +59,14 @@
 | 3d：`<meter>` 的原生樣子、網頁給 `<progress>` 的 part 寫的樣式 | `python3 scripts/test.py reftest forms/` |
 | 3d：在 `about:demo` 改值、變成不知道進度 | `python3 scripts/test.py scenarios progress` |
 | 3d：WPT 的目錄 | `python3 scripts/test.py wpt html/semantics/forms/the-meter-element html/semantics/forms/the-progress-element html/rendering/widgets css/css-ui` |
+| 4a：什麼時候有圖示和字，字是哪個屬性的，換了 `src`、`alt`、`title` 之後 | `cargo test -p dom --test it ua_shadow::an_image` |
+| 4a：什麼時候有圖示、什麼時候是灰框，quirks 模式 | `cargo test -p style --test it parts::a_broken_image` |
+| 4a：大小、灰框、換行、比例、`content` 的圖、換到載得到的圖 | `cargo test -p layout --test it alt_text::`；`cargo test -p computed_style an_image_that_failed` |
+| 4a：圖示的形狀，灰框裡的字點不到 | `cargo test -p paint --test it broken_image` |
+| 4a：真的載入失敗之後的大小、`elementFromPoint`、選取、點連結 | `cargo test -p shell --test it images::an_image_that_fails` |
+| 4b：太小的、灰框的邊 | `python3 scripts/test.py reftest images/` |
+| 4b：在 `about:demo` 修好再弄壞、點圖示所在的連結 | `python3 scripts/test.py scenarios broken-image` |
+| 4b：WPT 的目錄和零散的檔案 | `python3 scripts/test.py wpt html/rendering/replaced-elements html/semantics/embedded-content/the-img-element` |
 | 2a：`legend.align` | `cargo test -p dom_js --test it html_elements::` |
 | 1e：WPT 的清單和標記 | `python3 scripts/test.py wpt css/css-lists/ css/CSS2/lists/ css/CSS2/generated-content/ css/css-pseudo/ html/rendering/non-replaced-elements/lists/ html/rendering/the-details-element/` |
 
@@ -251,3 +260,36 @@
 - **整段的檢查**：`cargo test --workspace` 通過（12152 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。
 
 **不穩定的測試**（和這份無關，沒有改）：`shell` 的 `devtools_lifecycle::a_subresource_on_its_way_keeps_the_network_busy` 和 WPT 同時跑時失敗過一次，單獨跑 10 次都過。原因：它等主 frame 的 `networkIdle`，但沒有看是哪一次載入的；機器忙時起始的 `about:blank` 的那一個晚到，被當成新頁面的。
+
+### 4a（2026-12-31，同一台）
+
+**和 Chrome 160 比大小**：5 個頁面約 140 種情形（有沒有 `alt`、`title`、`src`、寬高、比例、`max-width`、quirks 模式、float、flex、表格裡），加上 script 改屬性的一頁。照做的都一樣，刻意不照的在 `details.md` 的「失敗的圖片」。剩下的差別是早就有的：Ahem 的行高取整、直排、`white-space: nowrap` 的字在 float 旁邊被推到下一行（Chrome 和 Firefox 不推）。
+
+**測試抓到的**：
+
+- 裝圖示和字的 `<div>` 帶著 UA 的 `unicode-bidi: isolate`，行尾的空白因此不能懸掛，某些寬度的字會掉到圖示下面。改成 `normal`（Blink 的是 `<span>`，本來就沒有）。懸掛的錯是早就有的，`<bdi>` 也會碰到，沒有改。
+- 為了很扁的圖設過最小高度 20px，拿掉了（`details.md`）。
+
+**mutation test**（`mutants-4.toml`）：第一輪 65 條抓到 55 條。漏掉的 10 條：
+
+- 9 條是測試不夠，補上了：要過的圖才算失敗、字放不下時的省略號、`content` 的圖有指定大小、灰框裡的字點不到、灰框裁掉放不下的字、拿掉 `src` 之後馬上量、沒有來源的改了別的屬性、根元素是 `display: none` 的 `<img>`；`<video>` 的那一條只是跑錯了測試。
+- 1 條弄壞的是多餘的程式：一行裡的和自己一塊的，盒子用不同的 `display`。盒子在不在一行裡由父元素決定，改成一樣。
+補完之後 65 條都抓到。
+
+### 4b（2026-12-31，同一台）
+
+**WPT**（和圖片有關的 1318 個檔案，和 4a 之前比）：6 個變好，6 個變差，其他一樣。變好的是 `multicol-on-broken-image-alt-text`、`overflow-img-scroll-non-replaced`、`replaced-element-028`、`img-aspect-ratio`、`img-empty-alt-replaced`、`current-pixel-density/error`（7 項）。變差的都是原本因為失敗的圖沒有大小、什麼都不畫才過的：
+
+- `grid-lanes` 底下 4 個：它們的 `pink-image.png` 在 WPT 裡不存在，而 machopo 沒有 grid lanes。
+- `contain-inline-size-replaced.html` 的 1 項：直排。
+- `image-fallback-respect-max-width.html`：照比例只有 2px 高的圖，參考頁沒有 `max-width`，被邊框和 padding 撐到 4px。有 `max-width` 時 machopo 不套用這個最小高度，早就有的錯。
+
+清單加了 `html/rendering/replaced-elements/images` 整個目錄，和零散的 13 個；沒過的 3 個原因寫在 `.ini` 裡。`intersection-observer`、`css-lists`、`css-content` 清單裡的沒有退步。
+
+**reftest**：`images/m5-broken.html` 原本說失敗的圖什麼都不畫，改成現在的樣子（太小的不畫、灰框、只有圖示那麼高的）。
+
+**情境**：新的 `broken-image`，過。
+
+**整段的檢查**：`cargo test --workspace` 通過（12174 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**不穩定的測試**（和這份無關，沒有改）：`shell` 的 `eventsource::cross_origin_credentials_without_preflight_and_fatal_status_and_mime_errors` 整套跑時失敗過一次（超過 30 秒），單獨跑 60 次都過。原因：測試的伺服器說回應有 31 個 byte，實際只有 30 個，第一個連線因此算錯誤，要等 3 秒以上重連；機器忙時等得更久。
