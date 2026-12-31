@@ -57,7 +57,7 @@
 
 ### 弄壞程式
 
-一共 417 條，最後都抓到：`<details>` 和藏住內容 126、符號 31、`<fieldset>` 129、`<progress>` 和 `<meter>` 66、圖片 65。清單做完就刪了，在 git 的歷史裡（`mutants-*.toml`）。
+一共 441 條，最後都抓到：`<details>` 和藏住內容 126、符號 31、`<fieldset>` 129、`<progress>` 和 `<meter>` 66、圖片 65、修效能的改動 24。清單做完就刪了，在 git 的歷史裡（`mutants-*.toml`）。
 
 - 第一輪漏掉的多半是測試不夠，補上了。約十條弄壞的是多餘的程式，拿掉了；其中一條拿錯了（`contain: size` 時不替 legend 留高度），WPT 抓到之後放回去、補了測試。
 - 三條弄壞的才是對的，照 Chrome 量過之後改了程式：`max-height` 放不下時內容的百分比、`inline-flex` 的 `<fieldset>` 的 baseline、`<fieldset>` 自己不捲時裡面 `sticky` 的元素。
@@ -88,6 +88,31 @@
 - **`<progress>` 和 `<meter>`**：差別只有圓角的反鋸齒，和行內盒子不到 0.5px 的高低（`docs/limitations.md`）。
 - **失敗的圖片**：約 140 種情形的大小，除了 `details.md` 寫的都一樣。
 
+### 效能
+
+做完之後和做之前（`origin/main` 的 `ab106af1c`）比，Fedora 45，`perf` profile，兩個版本輪流跑。
+
+第一次量到變慢，原因有三個，都改了：
+
+- **UA shadow tree 的 part 的規則放在同一堆**，每個 part 一條一條比。這份加了 `<progress>`、`<meter>` 和圖片的規則，別的控制項的 part 也要跟著比。改成照 part 的名稱分（Blink 的做法），之後再加控制項也不會拖慢別的。
+- **修 `calc()` 時每個盒子都多了檢查**，沒有 `calc()` 的也付。改成先看有沒有，沒有的走原來的路。
+- **每個盒子多存了進度條的位置**，`BoxFragment` 從 400 byte 變 432。和 legend 的位置合成一個指標（`BoxFragment::rare`），現在是 416。
+
+| 頁面（時間，和做之前比） | 改之前 | 改之後 |
+| --- | --- | --- |
+| 八個錄好的網站和三個離線頁面，排版的中位數（各 3 輪） | +3%（-5% 到 +6%） | +1%（-2% 到 +4%） |
+| 同上，算樣式的中位數 | 0% | +1%（-5% 到 +5%） |
+| 圓點清單：建立、改樣式、改寬度 | -30%、-32%、-19% | 沒有再動到 |
+| 1800 個表單控制項，改寬度 | +7.7% | +1.5% |
+| 1500 個 flex 盒子，改寬度 | +7.0% | +3.3% |
+| 4000 個有文字的盒子，改寬度 | +3.3% | +0.2% |
+| 60 個表格，改寬度 | +7.9% | 0% |
+| 1800 個表單控制項，改樣式的指令數 | +12% | -32% |
+
+- 清單變快是因為符號不再當成文字排。
+- 改寬度的指令數還多 1% 到 4%，分散在很多地方，主要是照規範算 `calc()` 要看的，沒有再追。
+- **單次 DOM 呼叫**：`bench.py calls` 的 13 種幾乎沒變（指令數）：`setAttribute` 962 → 964，`appendChild` 1830 → 1835，其他一樣或更少。
+
 ### 過程中找到、改掉的錯
 
 - `<details open>` 在沒有 window 的文件裡不發 `toggle`：parser 建那些文件時還不知道它們沒有 window。
@@ -101,7 +126,7 @@
 
 ### 整個 workspace
 
-2026-12-31，移到有 RFC 0282 的 `main` 之後，Fedora 45：`cargo test --workspace` 通過（12,306 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。machopo 的 reftest 由 GPU process 畫也都過（`--gpu-raster`，172 個），情境 `broken-image`、`progress`、`details`、`fieldset`、`demo-forms` 都過。上面那些 WPT 目錄加上 `intersection-observer`（1323 個檔案）有 6 個檔案和預期不同，在 `main` 上就是這樣，和這幾個元素無關。
+2026-12-31，移到有 RFC 0282 的 `main` 之後，Fedora 45：`cargo test --workspace` 通過（12,308 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。machopo 的 reftest 由 GPU process 畫也都過（`--gpu-raster`，172 個），情境 `broken-image`、`progress`、`details`、`fieldset`、`demo-forms` 都過。上面那些 WPT 目錄加上 `intersection-observer`（1323 個檔案）有 6 個檔案和預期不同，在 `main` 上就是這樣，和這幾個元素無關。改效能之後再跑 `html/rendering`、`html/semantics/forms`、`css/css-pseudo`、`css/css-values`、`css/css-flexbox` 等（2147 個檔案），多出來的 3 個也是。
 
 - **其他平台**：沒有在 macOS 和 Windows 上跑。這份只動 HTML、CSS、排版和繪圖共用的程式，沒有哪一段是某個平台才編的。
 - **不穩定的測試**（和這份無關，沒有改），原因都找到了：`devtools_lifecycle::a_subresource_on_its_way_keeps_the_network_busy` 等主 frame 的 `networkIdle` 時沒有看是哪一次載入的，機器忙時會拿到 `about:blank` 的；`eventsource::cross_origin_credentials_without_preflight_and_fatal_status_and_mime_errors` 的伺服器說回應有 31 個 byte、實際 30 個，第一個連線算錯誤，要等 3 秒以上重連。
