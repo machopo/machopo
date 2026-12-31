@@ -104,9 +104,6 @@ const METER_EVEN_LESS_GOOD: &str = "-webkit-meter-even-less-good-value";
 /// element (Blink's `alttext-image` in its `alttext-container`).
 const ALT_TEXT: &str = "-internal-alt-text";
 const BROKEN_IMAGE: &str = "-internal-broken-image";
-/// What a `<details>`' own summary says (Chrome's in `en-US`, as
-/// `sync_label`'s).
-const DETAILS_DEFAULT_LABEL: &str = "Details";
 
 /// The tree a control has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,7 +507,8 @@ impl<'gc> Cx<'_, 'gc> {
                 };
                 let summary = self.create_element(document, crate::QualName::html("summary"));
                 self.set_attribute(summary, "pseudo", DETAILS_DEFAULT_SUMMARY);
-                append(summary, self.create_text(document, DETAILS_DEFAULT_LABEL));
+                let label = self.ua_text(l10n::UiStrings::details);
+                append(summary, self.create_text(document, &label));
                 let summaries = slot("name", crate::details::SUMMARY_SLOT);
                 append(summaries, summary);
                 append(root, summaries);

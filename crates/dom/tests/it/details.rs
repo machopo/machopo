@@ -126,6 +126,33 @@ fn its_tree_has_a_slot_for_the_summary_and_one_for_the_rest() {
     });
 }
 
+/// What its own summary says is in the language the user reads.
+#[test]
+fn its_own_summary_is_in_the_users_language() {
+    for (language, text) in [
+        ("en-GB", "Details"),
+        ("zh-TW", "詳細資料"),
+        ("zh-CN", "详情"),
+        ("ja-JP", "詳細"),
+        ("ko", "세부정보"),
+        // Nothing is translated to it yet.
+        ("de", "Details"),
+    ] {
+        let mut dom = Dom::new();
+        crate::user_reads(&mut dom, language);
+        dom.mutate(|cx| {
+            let body = page(cx);
+            let document = cx.document_of(body);
+            let details = add(cx, document, body, "details", &[]);
+            cx.create_scheduled_shadow_trees();
+            let (summary, _) = slots(cx, details);
+            let own = cx.first_child(summary).expect("its own summary");
+            let shown = cx.first_child(own).and_then(|text| cx.data(text)).unwrap();
+            assert_eq!(shown.to_str(), text, "{language}");
+        });
+    }
+}
+
 /// What a slot's assignment changing marks: the child that moved is styled
 /// again (the UA's rules for a main summary are for the main one alone), and
 /// the slot it left as the one it came to have their boxes built again.

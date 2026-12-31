@@ -5,6 +5,10 @@
 submit = "Submit"
 reset = "Reset"
 
+# What a part of a page that can be folded away says to open it, where the page
+# gives it no words of its own.
+details = "Details"
+
 # The menu of a video's or an audio's controls. The normal speed is among
 # others that are numbers: 0.5, 1.25.
 media-fullscreen = "Fullscreen"

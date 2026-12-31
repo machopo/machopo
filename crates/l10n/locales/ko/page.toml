@@ -2,6 +2,8 @@
 submit = "제출"
 reset = "초기화"
 
+details = "세부정보"
+
 media-fullscreen = "전체 화면"
 media-exit-fullscreen = "전체 화면 종료"
 media-mute = "음소거"

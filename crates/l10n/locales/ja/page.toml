@@ -2,6 +2,8 @@
 submit = "送信"
 reset = "リセット"
 
+details = "詳細"
+
 media-fullscreen = "全画面表示"
 media-exit-fullscreen = "全画面表示を終了"
 media-mute = "ミュート"

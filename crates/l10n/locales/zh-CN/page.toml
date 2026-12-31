@@ -2,6 +2,8 @@
 submit = "提交"
 reset = "重置"
 
+details = "详情"
+
 media-fullscreen = "全屏"
 media-exit-fullscreen = "退出全屏"
 media-mute = "静音"
