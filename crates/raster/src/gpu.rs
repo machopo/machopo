@@ -22,6 +22,7 @@ use vello_gpu::{
 
 use crate::context::Context;
 use crate::gpu_images::{CellOf, GpuImages, ImageChanges, NoRoom};
+use crate::vello_backend::gpu_canvas::{CanvasDrawing, build_canvas_scene};
 use crate::{ImageDecodeRequest, PlaybackOptions, PlaybackParams, RasterCache, vello_backend};
 
 /// What the GPU process has of a renderer process's from one batch to the
@@ -163,6 +164,8 @@ pub enum NotRecorded {
     CpuOnly,
     /// It may fit into the next batch, once this one is finished.
     BatchFull,
+    /// It is too much for a batch, even alone: as one, only a CPU draws it.
+    TooLarge,
     /// The recorder is broken, and so is its batch: the GPU process's half
     /// has to be replaced with it.
     Broken,
@@ -283,17 +286,8 @@ impl TileRecorder {
         cache: &RasterCache,
         options: PlaybackOptions,
     ) -> Result<Vec<ImageDecodeRequest>, NotRecorded> {
-        if self.broken {
-            return Err(NotRecorded::Broken);
-        }
         let size = crate::playback_size(params);
-        let side = |side: u32| {
-            let side = u16::try_from(side).ok()?;
-            (1..=self.max_texture_side).contains(&side).then_some(side)
-        };
-        let (Some(width), Some(height)) = (side(size.width), side(size.height)) else {
-            return Err(NotRecorded::CpuOnly);
-        };
+        let of_scene = self.begin(size)?;
         let _span = trace_event::trace_event!(
             "raster::record",
             w = size.width,
@@ -301,15 +295,8 @@ impl TileRecorder {
             ops = ops.len(),
             of = list.ops().len()
         );
-        if self.is_batch_full() {
-            return Err(NotRecorded::BatchFull);
-        }
         let result = crate::caught(cache, || {
-            self.on_gpu.images.begin_tile();
-            self.scene.reset_with(ResetOptions {
-                size: Some((width, height)),
-                shrink: false,
-            });
+            self.reset_scene(of_scene);
             let (cpu_only, skipped) = vello_backend::build_scene(
                 &mut self.scene,
                 &mut self.on_gpu,
@@ -323,14 +310,85 @@ impl TileRecorder {
             self.on_gpu.end_tile(recorded.is_ok());
             recorded.map(|()| skipped)
         });
-        match result {
-            Ok(recorded) => recorded,
-            Err(message) => {
-                tracing::error!(%message, "raster: recording a tile panicked");
-                self.broken = true;
-                Err(NotRecorded::Broken)
-            }
+        self.unless_panicked(result)
+    }
+
+    /// Records what `drawing` says as the batch's `target`th tile: a canvas's
+    /// next picture, as large as the canvas. If the one it has shows in it, what
+    /// is returned is what the batch calls that, for the GPU process to have it
+    /// be drawn with. [`TooLarge`](NotRecorded::TooLarge), it may be recorded in
+    /// [parts](CanvasDrawing::part).
+    pub fn record_canvas(
+        &mut self,
+        target: u32,
+        drawing: &CanvasDrawing<'_>,
+        cache: &RasterCache,
+    ) -> Result<Option<u64>, NotRecorded> {
+        let size = drawing.size;
+        let of_scene = self.begin(size)?;
+        let _span = trace_event::trace_event!(
+            "raster::record_canvas",
+            w = size.width,
+            h = size.height,
+            ops = drawing.part.len(),
+            of = drawing.ops.len()
+        );
+        let result = crate::caught(cache, || {
+            self.reset_scene(of_scene);
+            let picture = drawing
+                .shows_picture()
+                .then(|| self.on_gpu.images.picture(of_scene));
+            let cpu_only = build_canvas_scene(
+                &mut self.scene,
+                &mut self.on_gpu,
+                drawing,
+                picture,
+                &cache.vello,
+            );
+            let recorded = self.record_scene(target, Color::TRANSPARENT, cpu_only);
+            self.on_gpu.end_tile(recorded.is_ok());
+            recorded.map(|()| picture.map(|id| id.0))
+        });
+        self.unless_panicked(result)
+    }
+
+    /// The sides of the scene of a tile of `size`, if it may be in this batch.
+    fn begin(&self, size: Size) -> Result<(u16, u16), NotRecorded> {
+        if self.broken {
+            return Err(NotRecorded::Broken);
         }
+        let side = |side: u32| {
+            let side = u16::try_from(side).ok()?;
+            (1..=self.max_texture_side).contains(&side).then_some(side)
+        };
+        let (Some(width), Some(height)) = (side(size.width), side(size.height)) else {
+            return Err(NotRecorded::CpuOnly);
+        };
+        if self.is_batch_full() {
+            return Err(NotRecorded::BatchFull);
+        }
+        Ok((width, height))
+    }
+
+    /// Has nothing drawn yet of the next tile, whose sides are `size`.
+    fn reset_scene(&mut self, size: (u16, u16)) {
+        self.on_gpu.images.begin_tile();
+        self.scene.reset_with(ResetOptions {
+            size: Some(size),
+            shrink: false,
+        });
+    }
+
+    /// What was recorded, unless it panicked, with this `message`.
+    fn unless_panicked<T>(
+        &mut self,
+        recorded: Result<Result<T, NotRecorded>, String>,
+    ) -> Result<T, NotRecorded> {
+        recorded.unwrap_or_else(|message| {
+            tracing::error!(%message, "raster: recording a tile panicked");
+            self.broken = true;
+            Err(NotRecorded::Broken)
+        })
     }
 
     /// Whether the next tile is for another batch.
@@ -344,19 +402,9 @@ impl TileRecorder {
     /// [`record`](Self::record) left to the CPU. They go as an image that no
     /// other tile draws.
     pub fn record_pixels(&mut self, target: u32, pixels: &TilePixels) -> Result<(), NotRecorded> {
-        if self.broken {
-            return Err(NotRecorded::Broken);
-        }
-        if self.is_batch_full() {
-            return Err(NotRecorded::BatchFull);
-        }
+        let (width, height) = self.begin(pixels.size())?;
+        self.reset_scene((width, height));
         let TilePixels(pixels) = pixels;
-        let (width, height) = (pixels.width(), pixels.height());
-        self.on_gpu.images.begin_tile();
-        self.scene.reset_with(ResetOptions {
-            size: Some((width, height)),
-            shrink: false,
-        });
         if let Some(id) = self.on_gpu.images.texture_once(pixels) {
             let paint = vello_backend::texture_paint(id);
             let all = Rect::new(0.0, 0.0, width.into(), height.into());
@@ -383,12 +431,14 @@ impl TileRecorder {
         }
         match self.on_gpu.images.no_room() {
             Some(NoRoom::InBatch) if !first => return Err(NotRecorded::BatchFull),
-            Some(NoRoom::InBatch | NoRoom::AtAll) => return Err(NotRecorded::CpuOnly),
+            Some(NoRoom::InBatch) => return Err(NotRecorded::TooLarge),
+            Some(NoRoom::AtAll) => return Err(NotRecorded::CpuOnly),
             None => {}
         }
         let _record = trace_event::trace_event!("raster::batch");
         let not_recorded = |error: RenderError| match error {
-            RenderError::BatchTooLarge if !first => NotRecorded::BatchFull,
+            RenderError::BatchTooLarge if first => NotRecorded::TooLarge,
+            RenderError::BatchTooLarge => NotRecorded::BatchFull,
             RenderError::GlyphsNotDrawn(_) => {
                 tracing::error!(%error, "raster: the glyph cache is broken");
                 NotRecorded::Broken

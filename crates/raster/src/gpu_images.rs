@@ -254,6 +254,9 @@ pub(crate) struct GpuImages {
     batch_draws: Vec<DrawnImage>,
     drew_before: usize,
     gone: Vec<u64>,
+    /// The picture that the canvas being recorded has, which is the GPU
+    /// process's own: what the batch calls it, and its size.
+    picture: Option<(TextureId, (u16, u16))>,
 }
 
 impl GpuImages {
@@ -276,6 +279,7 @@ impl GpuImages {
             batch_draws: Vec::new(),
             drew_before: 0,
             gone: Vec::new(),
+            picture: None,
         }
     }
 
@@ -300,6 +304,7 @@ impl GpuImages {
 
     pub(crate) fn begin_tile(&mut self) {
         self.tile = self.tiles.get_next();
+        self.picture = None;
         self.drawn.clear();
         self.no_room = None;
         self.new_before = self.new.len();
@@ -343,6 +348,14 @@ impl GpuImages {
         let of = None;
         self.new.push(NewImage { id, pixels, of });
         Some(id)
+    }
+
+    /// What the batch calls the picture of `size` that the canvas being
+    /// recorded has, for its next to be drawn over. It isn't sent, nor counted.
+    pub(crate) fn picture(&mut self, size: (u16, u16)) -> TextureId {
+        let id = TextureId(self.ids.get_next());
+        self.picture = Some((id, size));
+        id
     }
 
     /// The texture of `cell`, if there is one, for the tile to draw.
@@ -485,6 +498,9 @@ impl GpuImages {
 
     /// The size of a texture this tile draws.
     pub(crate) fn size(&self, id: TextureId) -> Option<(u16, u16)> {
+        if let Some((_, size)) = self.picture.filter(|&(picture, _)| picture == id) {
+            return Some(size);
+        }
         let key = self.drawn.get(&id)?;
         self.textures.get(key).map(|texture| texture.size)
     }

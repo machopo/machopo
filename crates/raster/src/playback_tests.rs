@@ -4095,7 +4095,6 @@ fn a_playback_tells_what_only_a_cpu_draws() {
         },
     };
     for op in [
-        PaintOp::ClearRect { rect: square },
         color(BlendMode::Src),
         filled(square, RED_COLOR, BlendMode::DstIn),
         shadow(BlendMode::SrcIn),
@@ -4115,6 +4114,7 @@ fn a_playback_tells_what_only_a_cpu_draws() {
         assert!(cpu_only(vec![red(), op]));
     }
     for op in [
+        PaintOp::ClearRect { rect: square },
         color(BlendMode::Multiply),
         filled(square, RED_COLOR, BlendMode::DstOut),
         shadow(BlendMode::SrcOver),

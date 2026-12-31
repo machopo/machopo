@@ -1,0 +1,241 @@
+# Canvases' recordings as scenes for the GPU: `raster`.
+test = ["cargo", "test", "-q", "-p", "raster", "playback_tests"]
+timeout = 120
+
+[[mutant]]
+name = "the picture always shows"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''self.has_picture && (self.part.start > 0 || !begins_anew(self.ops, self.size))'''
+to = '''self.has_picture'''
+
+[[mutant]]
+name = "a later part begins anew"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''self.has_picture && (self.part.start > 0 || !begins_anew(self.ops, self.size))'''
+to = '''self.has_picture && !begins_anew(self.ops, self.size)'''
+
+[[mutant]]
+name = "a part ends inside a layer"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''if ends_here && !saves.contains(&true) {'''
+to = '''if ends_here {'''
+
+[[mutant]]
+name = "a layer doesn't end a part"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''PaintOp::Restore => saves.pop().unwrap_or(false),'''
+to = '''PaintOp::Restore => {
+                    saves.pop();
+                    false
+                }'''
+
+[[mutant]]
+name = "the matrix covers nothing"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''let covered = matrix.map_rect(rect);'''
+to = '''let covered = rect;'''
+
+[[mutant]]
+name = "a skewed rect covers"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''return b == 0.0
+            && c == 0.0'''
+to = '''return c == 0.0'''
+
+[[mutant]]
+name = "a translucent rect covers"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''&& flags.color.a == u8::MAX'''
+to = ''''''
+
+[[mutant]]
+name = "a pattern covers"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''if flags.shader.is_none()
+                    && flags.color.a'''
+to = '''if flags.color.a'''
+
+[[mutant]]
+name = "an outline covers"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''&& flags.style == PaintStyle::Fill'''
+to = ''''''
+
+[[mutant]]
+name = "xor on a layer"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        | BlendMode::Xor
+        | BlendMode::Plus
+        | BlendMode::Screen => How::Blended,'''
+to = '''        | BlendMode::Plus
+        | BlendMode::Screen => How::Blended,
+        BlendMode::Xor => How::OnLayer,'''
+
+[[mutant]]
+name = "all share a layer"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''&& !self.drawn.iter().any(meets);'''
+to = ''';'''
+
+[[mutant]]
+name = "none shares a layer"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''&& self.drawn.len() < MOST_ON_A_LAYER'''
+to = '''&& self.drawn.is_empty()'''
+
+[[mutant]]
+name = "a layer for any mode"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''let takes = self.mode == mode
+            && self'''
+to = '''let takes = self'''
+
+[[mutant]]
+name = "bounds without the matrix"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''let to_canvas = self.player.transform;'''
+to = '''let to_canvas = Affine::IDENTITY;'''
+
+[[mutant]]
+name = "no pixel shared at the edges"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''seen.inflate(1.0, 1.0)'''
+to = '''seen'''
+
+[[mutant]]
+name = "the matrix goes with the layer"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''            self.player.transform = transform;
+'''
+to = ''''''
+
+[[mutant]]
+name = "opaque lets through"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''self.lets_through |= self.opaque;'''
+to = ''''''
+
+[[mutant]]
+name = "with alpha is filled"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''self.lets_through |= self.opaque;'''
+to = '''self.lets_through = true;'''
+
+[[mutant]]
+name = "opaque begins with nothing"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''} else if drawing.opaque {'''
+to = '''} else if drawing.opaque && false {'''
+
+[[mutant]]
+name = "always blank"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''self.is_blank &= is_state(&op);'''
+to = ''''''
+
+[[mutant]]
+name = "blank after a color"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''            self.fill(all, color, BlendMode::Plus);
+            self.is_blank = false;'''
+to = '''            self.fill(all, color, BlendMode::Plus);'''
+
+[[mutant]]
+name = "blank after pixels"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        self.player.push_clips_again();
+        self.is_blank = false;'''
+to = '''        self.player.push_clips_again();'''
+
+[[mutant]]
+name = "blank over a picture"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''is_blank: picture.is_none() && !drawing.opaque,'''
+to = '''is_blank: !drawing.opaque,'''
+
+[[mutant]]
+name = "copy leaves the clip's edge"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''if self.clips() == 0 {'''
+to = '''if self.clips() < 99 {'''
+
+[[mutant]]
+name = "clear on opaque takes away"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''How::Clearing if self.opaque =>'''
+to = '''How::Clearing if false =>'''
+
+[[mutant]]
+name = "clear by an image's colors"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''if let PaintOp::DrawImage { dst, .. } = op {'''
+to = '''if let PaintOp::DrawImage { dst, .. } = op && false {'''
+
+[[mutant]]
+name = "clear by a color's alpha"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        flags.color = Color::BLACK;
+'''
+to = ''''''
+
+[[mutant]]
+name = "clear by a pattern's alpha"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        flags.shader = None;
+'''
+to = ''''''
+
+[[mutant]]
+name = "copy in a hidden clip"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        if self.player.hidden > 0 {
+            return;
+        }
+        let all'''
+to = '''        let all'''
+
+[[mutant]]
+name = "pixels in the clip"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        for _ in 0..self.clips() {
+            self.player.context.pop_clip();
+        }'''
+to = ''''''
+
+[[mutant]]
+name = "no clip after pixels"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        self.player.push_clips_again();
+'''
+to = ''''''
+
+[[mutant]]
+name = "pixels over what is there"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        self.clear(rect);
+        let pixmap'''
+to = '''        let pixmap'''
+
+[[mutant]]
+name = "a passed layer is left out"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''PaintOp::SaveLayer { .. } | PaintOp::SaveLayerAlpha { .. } => self.player.save(),'''
+to = '''PaintOp::SaveLayer { .. } | PaintOp::SaveLayerAlpha { .. } => {}'''
+
+[[mutant]]
+name = "a passed layer is one"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''PaintOp::SaveLayer { .. } | PaintOp::SaveLayerAlpha { .. } => self.player.save(),'''
+to = ''''''
+
+[[mutant]]
+name = "too large is the CPU's"
+file = "crates/raster/src/gpu.rs"
+from = '''RenderError::BatchTooLarge if first => NotRecorded::TooLarge,'''
+to = '''RenderError::BatchTooLarge if first => NotRecorded::CpuOnly,'''
+
+[[mutant]]
+name = "images too large are the CPU's"
+file = "crates/raster/src/gpu.rs"
+from = '''Some(NoRoom::InBatch) => return Err(NotRecorded::TooLarge),'''
+to = '''Some(NoRoom::InBatch) => return Err(NotRecorded::CpuOnly),'''
