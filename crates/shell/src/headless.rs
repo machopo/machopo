@@ -1430,6 +1430,7 @@ mod tests {
         display.set_shared_image_limits(protocol::viz::SharedImageLimits {
             bytes_per_client: 100,
             video_bytes_per_client: 0,
+            canvas_bytes_per_client: 0,
             images_per_client: 1,
             raster_image_bytes_per_client: 0,
             bytes: 4,

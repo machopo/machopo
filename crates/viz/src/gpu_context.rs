@@ -373,11 +373,23 @@ fn tolerating_validation() -> bool {
 /// It keeps the newest, up to `POOL_BYTES` and `POOL_TEXTURES`: a window
 /// resized leaves tiles of many sizes that are never asked for again.
 /// Videos' pictures, each a few megabytes, are kept as much apart: they
-/// would push out every tile's.
+/// would push out every tile's. So are canvases' ([`FreeCanvases`]).
 #[derive(Default)]
 pub(crate) struct TexturePool {
     free: Mutex<FreeTextures<UploadedResource>>,
     videos: Mutex<FreeTextures<UploadedVideo>>,
+    canvases: Mutex<FreeCanvases>,
+}
+
+/// The textures of 2D canvases' pictures. A canvas that is drawn on has another
+/// picture each frame, of its size, while the last is shown: as many bytes are kept
+/// as there are pictures, however large they are, and none once the canvases are
+/// gone.
+#[derive(Default)]
+struct FreeCanvases {
+    free: FreeTextures<UploadedResource>,
+    /// The bytes of the pictures that there are.
+    pictures: usize,
 }
 
 struct FreeTextures<T> {
@@ -447,15 +459,15 @@ impl<T: Pooled> FreeTextures<T> {
         Some(texture)
     }
 
-    fn put(&mut self, texture: T) {
+    /// Adds `texture`, and lets the oldest go till `most` bytes are left.
+    fn put(&mut self, texture: T, most: usize) {
         let bytes = texture.bytes();
         // Not one that would push everything else out.
-        if bytes > POOL_BYTES {
-            return;
+        if bytes <= most {
+            self.bytes = self.bytes.saturating_add(bytes);
+            self.textures.push_back(texture);
         }
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.textures.push_back(texture);
-        while self.bytes > POOL_BYTES || self.textures.len() > POOL_TEXTURES {
+        while self.bytes > most || self.textures.len() > POOL_TEXTURES {
             let Some(oldest) = self.textures.pop_front() else {
                 break;
             };
@@ -501,6 +513,10 @@ impl TexturePool {
         self.videos.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn canvases(&self) -> std::sync::MutexGuard<'_, FreeCanvases> {
+        self.canvases.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A texture of `size` made for `usage` to write over, the one put last.
     pub(crate) fn take(&self, size: Size, usage: wgpu::TextureUsages) -> Option<UploadedResource> {
         self.free().take(size, usage)
@@ -509,7 +525,7 @@ impl TexturePool {
     /// Keeps `texture`, which nothing draws any more, letting the oldest
     /// go to stay within what the pool keeps.
     pub(crate) fn put(&self, texture: UploadedResource) {
-        self.free().put(texture);
+        self.free().put(texture, POOL_BYTES);
     }
 
     /// As [`Self::take`], a video's picture's planes'.
@@ -519,13 +535,29 @@ impl TexturePool {
 
     /// As [`Self::put`], a video's picture's planes'.
     pub(crate) fn put_video(&self, video: UploadedVideo) {
-        self.videos().put(video);
+        self.videos().put(video, POOL_BYTES);
+    }
+
+    /// `texture` is a canvas's picture from now on, till it is
+    /// [put back](Self::put_canvas).
+    pub(crate) fn add_canvas(&self, texture: &UploadedResource) {
+        let mut canvases = self.canvases();
+        canvases.pictures = canvases.pictures.saturating_add(texture.bytes());
+    }
+
+    /// As [`Self::put`], a canvas's picture's.
+    pub(crate) fn put_canvas(&self, texture: UploadedResource) {
+        let mut canvases = self.canvases();
+        let pictures = canvases.pictures.saturating_sub(texture.bytes());
+        canvases.pictures = pictures;
+        canvases.free.put(texture, pictures);
     }
 
     /// Lets every texture go (the GPU's memory is out).
     pub(crate) fn clear(&self) {
         *self.free() = FreeTextures::default();
         *self.videos() = FreeTextures::default();
+        self.canvases().free = FreeTextures::default();
     }
 
     #[cfg(test)]
@@ -536,6 +568,12 @@ impl TexturePool {
     #[cfg(test)]
     pub(crate) fn video_sizes(&self) -> Vec<Size> {
         self.videos().textures.iter().map(|t| t.size).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn canvas_sizes(&self) -> Vec<Size> {
+        let canvases = self.canvases();
+        canvases.free.textures.iter().map(|t| t.size).collect()
     }
 }
 
@@ -1132,10 +1170,19 @@ impl GpuContext {
     /// A texture that a client's tile of `size` is drawn on, all of it: what it
     /// has may be another's.
     pub(crate) fn tile(&self, size: Size) -> UploadedResource {
-        self.pool.take(size, DRAWN_ON).unwrap_or_else(|| {
-            let texture = texture(&self.device, size, RENDER_PASS_FORMAT, DRAWN_ON);
-            self.sampled(size, texture)
-        })
+        let free = self.pool.take(size, DRAWN_ON);
+        free.unwrap_or_else(|| self.drawn_on(size))
+    }
+
+    /// As [`Self::tile`], a canvas's picture.
+    pub(crate) fn canvas(&self, size: Size) -> UploadedResource {
+        let free = self.pool.canvases().free.take(size, DRAWN_ON);
+        free.unwrap_or_else(|| self.drawn_on(size))
+    }
+
+    fn drawn_on(&self, size: Size) -> UploadedResource {
+        let texture = texture(&self.device, size, RENDER_PASS_FORMAT, DRAWN_ON);
+        self.sampled(size, texture)
     }
 
     /// A texture that an image of a client's is drawn on, for its tiles to be

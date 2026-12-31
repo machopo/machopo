@@ -29,8 +29,8 @@ use gfx::Size;
 use ipc::TimeTicks;
 use protocol::SharedBuffer;
 use protocol::gpu_raster::{
-    BatchImage, BatchTile, GpuRasterClient, GpuRasterClientMsg, GpuRasterMsg, ImagePixels,
-    TileBatch,
+    BatchImage, BatchTile, DrawnOver, GpuRasterClient, GpuRasterClientMsg, GpuRasterMsg,
+    ImagePixels, PictureUnder, TileBatch, TilePart, ToGpuRaster,
 };
 use protocol::message_name::Named;
 use protocol::viz::{
@@ -42,8 +42,8 @@ use protocol::viz::{
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
 use crate::display::{
-    BeforeTiles, DisplayCore, PartToDraw, Pixels, SharedImageFailure, SharedImageHandle,
-    TileToDraw, Tiles, TilesNotDrawn,
+    BeforeTiles, DisplayCore, NoMoreTiles, Pixels, RecorderId, SharedImageFailure,
+    SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn,
 };
 use crate::gpu_watchdog::WatchedThread;
 use crate::raster_images::ImagesRefused;
@@ -86,8 +86,8 @@ struct TileToMake {
     /// What it is an image as, if it is one: one of a sink that is gone is
     /// drawn for the glyphs that are drawn with it, which later ones have.
     id: Option<SharedImageId>,
-    /// What it was, if only a part of it is drawn and there is that image. It
-    /// is released after, however soon its client lets go of it.
+    /// What it is drawn over, if there is that image. It is released after,
+    /// however soon its client lets go of it.
     was: Option<SharedImageId>,
 }
 
@@ -184,9 +184,9 @@ enum VizToGpu {
         picture: DecodedPictureId,
         color_space: YuvColorSpace,
     },
-    /// Tiles of `process`'s for the GPU to draw.
+    /// Tiles of a recorder's for the GPU to draw.
     DrawTiles {
-        process: ChildProcessId,
+        of: RecorderId,
         sink: FrameSinkId,
         tiles: Vec<TileToMake>,
         images: Vec<BatchImage>,
@@ -197,7 +197,9 @@ enum VizToGpu {
     /// `CrGpuMain` finds it so as it waits for one.
     Compiled,
     /// `DirectRenderer::before_tiles`.
-    BeforeTiles(ChildProcessId, BeforeTiles),
+    BeforeTiles(RecorderId, BeforeTiles),
+    /// `DirectRenderer::no_more_tiles`.
+    NoMoreTiles(ChildProcessId, NoMoreTiles),
     FlushSharedImages,
     ReleaseSharedImage(SharedImageId),
     /// Nobody draws one of WebGL's any more.
@@ -530,7 +532,7 @@ fn run_gpu_main<R: DirectRenderer>(
                 }
             },
             VizToGpu::DrawTiles {
-                process,
+                of,
                 sink,
                 tiles,
                 images,
@@ -539,13 +541,11 @@ fn run_gpu_main<R: DirectRenderer>(
             } => {
                 let to_draw = |to_make: &TileToMake| TileToDraw {
                     size: to_make.tile.size,
-                    part: to_make.tile.part.map(|part| PartToDraw {
-                        rect: part.rect,
-                        of: to_make.was.and_then(|was| gpu_images.get(&was)),
-                    }),
+                    over: to_make.tile.over,
+                    was: to_make.was.and_then(|was| gpu_images.get(&was)),
                 };
                 let drawn = renderer.draw_tiles(Tiles {
-                    process,
+                    of,
                     tiles: &tiles.iter().map(to_draw).collect::<Vec<_>>(),
                     images: &images,
                     words,
@@ -576,9 +576,11 @@ fn run_gpu_main<R: DirectRenderer>(
                     None | Some(TilesNotDrawn::Dropped) => {}
                     Some(TilesNotDrawn::Invalid) => {
                         let bad = FrameSinkBadMessage::GpuRaster;
-                        host(VizHostMsg::BadMessage(process, bad));
+                        host(VizHostMsg::BadMessage(of.process, bad));
                     }
-                    Some(TilesNotDrawn::Failed) => told.push(GpuToViz::GpuRasterFailed(process)),
+                    Some(TilesNotDrawn::Failed) => {
+                        told.push(GpuToViz::GpuRasterFailed(of.process));
+                    }
                 }
                 if told.into_iter().any(|told| tx.send(told).is_err()) {
                     break;
@@ -590,13 +592,14 @@ fn run_gpu_main<R: DirectRenderer>(
                     break;
                 }
             }
-            VizToGpu::BeforeTiles(process, what) => {
-                if !renderer.before_tiles(process, what)
-                    && tx.send(GpuToViz::GpuRasterFailed(process)).is_err()
+            VizToGpu::BeforeTiles(of, what) => {
+                if !renderer.before_tiles(of, what)
+                    && tx.send(GpuToViz::GpuRasterFailed(of.process)).is_err()
                 {
                     break;
                 }
             }
+            VizToGpu::NoMoreTiles(process, why) => renderer.no_more_tiles(process, why),
             VizToGpu::FlushSharedImages => {
                 // Coalesce back-to-back flushes while more commands (e.g. more
                 // `CreateSharedImage` uploads or a `DrawFrame`) are already
@@ -946,7 +949,7 @@ where
                     }
                     ImagesRefused::NoMemory => raster_failed(process, core, gpu_raster, clients),
                 }
-                VizToGpu::BeforeTiles(process, BeforeTiles::Refuse)
+                VizToGpu::NoMoreTiles(process, NoMoreTiles::Refused)
             };
 
             let handle_gpu_msg = |msg: GpuToViz,
@@ -1214,14 +1217,18 @@ where
                             gpu_raster.set(process, client);
                             if gone {
                                 core.lose_raster_images(process);
-                                let remove = VizToGpu::BeforeTiles(process, BeforeTiles::Remove);
-                                if to_gpu.send(remove).is_err() {
+                                let gone = VizToGpu::NoMoreTiles(process, NoMoreTiles::Gone);
+                                if to_gpu.send(gone).is_err() {
                                     break 'run;
                                 }
                             }
                         }
-                        VizMsg::GpuRasterFrom(process, msg) => match before_tiles(msg) {
+                        VizMsg::GpuRasterFrom(
+                            process,
+                            ToGpuRaster { recorder, msg },
+                        ) => match before_tiles(msg) {
                             Err(batch) => {
+                                let of = RecorderId { process, recorder };
                                 let TileBatch {
                                     sink,
                                     tiles,
@@ -1229,7 +1236,7 @@ where
                                     words,
                                     commands,
                                 } = batch;
-                                if let Err(why) = core.draw_raster_images(process, &images) {
+                                if let Err(why) = core.draw_raster_images(of, &images) {
                                     let refuse = images_refused(
                                         process,
                                         why,
@@ -1243,16 +1250,19 @@ where
                                 }
                                 let mut to_make = Vec::with_capacity(tiles.len());
                                 for tile in tiles {
-                                    let format = SharedImageFormat::Rgba8Premul;
-                                    let bytes = tile.size.checked_byte_size().unwrap_or(usize::MAX);
-                                    let BatchTile { mailbox, size, part } = tile;
+                                    let BatchTile { mailbox, size, over } = tile;
+                                    let was = match over {
+                                        DrawnOver::Nothing => None,
+                                        DrawnOver::Part(TilePart { of, .. })
+                                        | DrawnOver::Picture(PictureUnder { of, .. }) => Some(of),
+                                    };
                                     // Before it is one itself.
-                                    let was = part
-                                        .and_then(|part| core.shared_image(sink, part.of))
+                                    let was = was
+                                        .and_then(|was| core.shared_image(sink, was))
                                         .and_then(|was| was.downcast_ref::<SharedImageLease>())
                                         .map(|was| was.id);
                                     let id = match core
-                                        .validate_shared_image(sink, mailbox, size, format, bytes)
+                                        .validate_drawn_image(recorder, sink, mailbox, size)
                                     {
                                         Ok(charge) => {
                                             let (id, lease) = new_shared_image();
@@ -1272,7 +1282,7 @@ where
                                     to_make.push(TileToMake { tile, id, was });
                                 }
                                 let draw = VizToGpu::DrawTiles {
-                                    process,
+                                    of,
                                     sink,
                                     tiles: to_make,
                                     images: images.into_inner(),
@@ -1284,9 +1294,10 @@ where
                                 }
                             }
                             Ok(what) => {
-                                let command = match core.before_tiles(process, &what) {
+                                let of = RecorderId { process, recorder };
+                                let command = match core.before_tiles(of, &what) {
                                     Ok(is_for_gpu) => {
-                                        is_for_gpu.then_some(VizToGpu::BeforeTiles(process, what))
+                                        is_for_gpu.then_some(VizToGpu::BeforeTiles(of, what))
                                     }
                                     Err(why) => Some(images_refused(
                                         process,
@@ -2084,6 +2095,7 @@ mod tests {
         let limits = protocol::viz::SharedImageLimits {
             bytes_per_client: 100,
             video_bytes_per_client: 0,
+            canvas_bytes_per_client: 0,
             images_per_client: 1,
             raster_image_bytes_per_client: 0,
             bytes: 4,

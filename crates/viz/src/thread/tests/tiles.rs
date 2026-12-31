@@ -6,7 +6,9 @@ use std::convert::Infallible;
 
 use gfx::Rect;
 use protocol::BoundedVec;
-use protocol::gpu_raster::{BatchImage, ImagePart, TilePart};
+use protocol::gpu_raster::{
+    BatchImage, DrawnOver, ImagePart, PictureUnder, RasterRecorder, TilePart,
+};
 use protocol::viz::{SharedImageLimits, SinkGrant};
 
 use super::*;
@@ -32,7 +34,7 @@ struct Tiling {
 #[derive(Debug, PartialEq)]
 enum Did {
     Draw {
-        process: ChildProcessId,
+        of: RecorderId,
         /// Each tile's.
         widths: Vec<u32>,
         /// Of those a part of which is drawn, how wide what they were was, if
@@ -43,12 +45,11 @@ enum Did {
         words: u32,
         commands: Vec<Vec<u8>>,
     },
-    Begin(ChildProcessId),
-    LetGoOfImages(ChildProcessId, Vec<u64>),
-    Images(ChildProcessId, Vec<ImagePart>, Vec<u8>),
-    LetGo(ChildProcessId),
-    Refuse(ChildProcessId),
-    Remove(ChildProcessId),
+    Begin(RecorderId),
+    LetGoOfImages(RecorderId, Vec<u64>),
+    Images(RecorderId, Vec<ImagePart>, Vec<u8>),
+    LetGo(RecorderId),
+    NoMore(ChildProcessId, NoMoreTiles),
     /// It was asked whether its shaders are compiled.
     Compiled,
     /// A tile this wide was let go of.
@@ -102,10 +103,11 @@ impl DirectRenderer for Tiling {
         &mut self,
         tiles: Tiles<'_>,
     ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
-        let was = |part: &PartToDraw<'_>| Some(part.of?.downcast_ref::<Tile>().unwrap().0);
-        let parts = tiles.tiles.iter().filter_map(|tile| tile.part.as_ref());
+        let was = |tile: &TileToDraw<'_>| Some(tile.was?.downcast_ref::<Tile>().unwrap().0);
+        let is_over = |tile: &&TileToDraw<'_>| tile.over != DrawnOver::Nothing;
+        let parts = tiles.tiles.iter().filter(is_over);
         let did = Did::Draw {
-            process: tiles.process,
+            of: tiles.of,
             widths: tiles.tiles.iter().map(|tile| tile.size.width).collect(),
             parts: parts.map(was).collect(),
             images: tiles.images.to_vec(),
@@ -115,8 +117,8 @@ impl DirectRenderer for Tiling {
         self.did.send(did).unwrap();
         self.results.pop_front().unwrap_or(Ok(())).map(|()| {
             let made = |tile: &TileToDraw<'_>| {
-                if let Some(part) = &tile.part {
-                    part.of?;
+                if let DrawnOver::Part(_) = tile.over {
+                    tile.was?;
                 }
                 let made = Tile(tile.size.width, self.did.clone());
                 Some(Arc::new(made) as SharedImageHandle)
@@ -124,18 +126,19 @@ impl DirectRenderer for Tiling {
             tiles.tiles.iter().map(made).collect()
         })
     }
-    fn before_tiles(&mut self, process: ChildProcessId, what: BeforeTiles) -> bool {
+    fn no_more_tiles(&mut self, process: ChildProcessId, why: NoMoreTiles) {
+        self.did.send(Did::NoMore(process, why)).unwrap();
+    }
+    fn before_tiles(&mut self, of: RecorderId, what: BeforeTiles) -> bool {
         let mut is_made = true;
         let did = match what {
-            BeforeTiles::Begin => Did::Begin(process),
-            BeforeTiles::LetGoOfImages(images) => Did::LetGoOfImages(process, images),
+            BeforeTiles::Begin => Did::Begin(of),
+            BeforeTiles::LetGoOfImages(images) => Did::LetGoOfImages(of, images),
             BeforeTiles::Images { parts, pixels } => {
                 is_made = parts.iter().all(|part| part.size.width != NOT_MADE);
-                Did::Images(process, parts, bytes_of(&pixels))
+                Did::Images(of, parts, bytes_of(&pixels))
             }
-            BeforeTiles::LetGo => Did::LetGo(process),
-            BeforeTiles::Refuse => Did::Refuse(process),
-            BeforeTiles::Remove => Did::Remove(process),
+            BeforeTiles::LetGo => Did::LetGo(of),
         };
         self.did.send(did).unwrap();
         is_made
@@ -279,23 +282,39 @@ impl Viz {
         tiles: &[(u64, u32, Option<u64>)],
         images: &[BatchImage],
     ) {
+        let over = |of| {
+            let rect = Rect::new(0, 0, 1, 1);
+            DrawnOver::Part(TilePart { of, rect })
+        };
         let tile = |&(mailbox, width, of): &(_, _, Option<_>)| BatchTile {
             mailbox: Mailbox(mailbox),
             size: Size::new(width, 1),
-            part: of.map(|of| TilePart {
-                of: Mailbox(of),
-                rect: Rect::new(0, 0, 1, 1),
-            }),
+            over: of.map_or(DrawnOver::Nothing, |of| over(Mailbox(of))),
         };
+        self.batch_of(
+            tiles_of(process),
+            sink,
+            tiles.iter().map(tile).collect(),
+            images,
+        );
+    }
+
+    fn batch_of(
+        &self,
+        of: RecorderId,
+        sink: FrameSinkId,
+        tiles: Vec<BatchTile>,
+        images: &[BatchImage],
+    ) {
         let region = |bytes: &'static [u8]| bytes::Bytes::from_static(bytes).into();
         let batch = TileBatch {
             sink,
-            tiles: BoundedVec::try_new(tiles.iter().map(tile).collect()).unwrap(),
+            tiles: BoundedVec::try_new(tiles).unwrap(),
             images: BoundedVec::try_new(images.to_vec()).unwrap(),
             words: 3,
             commands: BoundedVec::try_new(vec![region(&[1; 8]), region(&[2; 4])]).unwrap(),
         };
-        self.send(VizMsg::GpuRasterFrom(process, GpuRasterMsg::Draw(batch)));
+        self.says_as(of, GpuRasterMsg::Draw(batch));
     }
 
     /// The renderer's next is to draw such a batch.
@@ -320,8 +339,18 @@ impl Viz {
         parts: &[Option<u32>],
         images: &[(u64, u32)],
     ) {
+        self.drew_batch_of(tiles_of(process), widths, parts, images);
+    }
+
+    fn drew_batch_of(
+        &self,
+        of: RecorderId,
+        widths: &[u32],
+        parts: &[Option<u32>],
+        images: &[(u64, u32)],
+    ) {
         let batch = Did::Draw {
-            process,
+            of,
             widths: widths.to_vec(),
             parts: parts.to_vec(),
             images: drawn(images),
@@ -333,13 +362,18 @@ impl Viz {
 
     /// `process` says `msg` before its tiles.
     fn says(&self, process: ChildProcessId, msg: GpuRasterMsg) {
+        self.says_as(tiles_of(process), msg);
+    }
+
+    fn says_as(&self, RecorderId { process, recorder }: RecorderId, msg: GpuRasterMsg) {
+        let msg = ToGpuRaster { recorder, msg };
         self.send(VizMsg::GpuRasterFrom(process, msg));
     }
 
     /// `process` begins anew, and its renderer with it.
     fn begins(&self, process: ChildProcessId) {
         self.says(process, GpuRasterMsg::Begin);
-        self.did(Did::Begin(process));
+        self.did(Did::Begin(tiles_of(process)));
     }
 
     /// It lets go of these images.
@@ -357,7 +391,11 @@ impl Viz {
     fn made(&self, process: ChildProcessId, images: &[(u64, u32, u32)]) {
         let ImagePixels { parts, pixels } = pixels(images);
         let pixels = bytes_of(&pixels.into());
-        self.did(Did::Images(process, parts.into_iter().collect(), pixels));
+        self.did(Did::Images(
+            tiles_of(process),
+            parts.into_iter().collect(),
+            pixels,
+        ));
     }
 
     /// The shaders of the device that it is on are compiled.
@@ -390,6 +428,12 @@ impl Viz {
         self.thread.join().unwrap();
         assert_eq!(self.told.try_iter().collect::<Vec<_>>(), []);
     }
+}
+
+/// The recorder of `process`'s tiles.
+const fn tiles_of(process: ChildProcessId) -> RecorderId {
+    let recorder = RasterRecorder::Tiles;
+    RecorderId { process, recorder }
 }
 
 /// Images that a batch draws, each this wide.
@@ -453,10 +497,10 @@ fn a_processs_tiles_are_drawn_and_are_its_images() {
     viz.drew(ONE, &[50]);
     viz.did(Did::Drop(50));
 
-    viz.send(VizMsg::GpuRasterFrom(ONE, GpuRasterMsg::LetGo));
-    viz.did(Did::LetGo(ONE));
+    viz.says(ONE, GpuRasterMsg::LetGo);
+    viz.did(Did::LetGo(tiles_of(ONE)));
     viz.send(VizMsg::GpuRasterClient(ONE, None));
-    viz.did(Did::Remove(ONE));
+    viz.did(Did::NoMore(ONE, NoMoreTiles::Gone));
     // Who is gone hears nothing.
     viz.send(VizMsg::Display(DisplayMsg::LoseContext));
     draw(&viz);
@@ -580,7 +624,7 @@ fn a_processs_images_are_made_once_it_has_begun() {
     };
     let built = || {
         viz.made(ONE, &images);
-        viz.did(Did::LetGoOfImages(ONE, vec![4]));
+        viz.did(Did::LetGoOfImages(tiles_of(ONE), vec![4]));
         viz.made(ONE, &[(6, 1, 3)]);
     };
     // It builds on what isn't there.
@@ -592,11 +636,11 @@ fn a_processs_images_are_made_once_it_has_begun() {
         built();
     }
     viz.says(ONE, GpuRasterMsg::LetGo);
-    viz.did(Did::LetGo(ONE));
+    viz.did(Did::LetGo(tiles_of(ONE)));
     build();
     viz.begins(ONE);
     viz.send(VizMsg::GpuRasterClient(ONE, None));
-    viz.did(Did::Remove(ONE));
+    viz.did(Did::NoMore(ONE, NoMoreTiles::Gone));
     build();
     viz.begins(OTHER);
     viz.end();
@@ -619,7 +663,7 @@ fn images_past_a_processs_limit_are_its_bad_message() {
         for _ in 0..2 {
             viz.begins(ONE);
             viz.sends(ONE, wrong);
-            viz.did(Did::Refuse(ONE));
+            viz.did(Did::NoMore(ONE, NoMoreTiles::Refused));
             viz.lets_go(ONE, &[7]);
         }
         viz.begins(OTHER);
@@ -654,7 +698,7 @@ fn images_that_batches_draw_are_their_processs_too() {
         viz.with_images(ONE, TAB, (1, 10), &[(8, 2), (3, 1)]);
         viz.drew_images(ONE, 10, &[(8, 2), (3, 1)]);
         viz.lets_go(ONE, &[8]);
-        viz.did(Did::LetGoOfImages(ONE, vec![8]));
+        viz.did(Did::LetGoOfImages(tiles_of(ONE), vec![8]));
         viz.with_images(ONE, SUBFRAME, (1, 20), &[(8, 1)]);
         viz.drew_images(ONE, 20, &[(8, 1)]);
         let bad = |why| Told::BadMessage(ONE, why);
@@ -666,13 +710,123 @@ fn images_that_batches_draw_are_their_processs_too() {
             viz.told(bad(FrameSinkBadMessage::SharedImagesPastLimit));
         }
         viz.with_images(ONE, TAB, (2, 30), wrong);
-        viz.did(Did::Refuse(ONE));
+        viz.did(Did::NoMore(ONE, NoMoreTiles::Refused));
         viz.drew_images(ONE, 30, wrong);
         if is_told {
             viz.told(bad(FrameSinkBadMessage::GpuRaster));
         }
         viz.end();
     }
+}
+
+/// A process's recorders each have images of their own, called as they like and as
+/// many bytes as its limit, and let go of them apart. What one of them is refused for,
+/// none of them is drawn for any more; nor is any once the channel is over.
+#[test]
+fn a_processs_recorders_have_their_images_apart() {
+    let limits = SharedImageLimits {
+        raster_image_bytes_per_client: 16,
+        ..SharedImageLimits::default()
+    };
+    let of = |recorder| RecorderId {
+        process: ONE,
+        recorder,
+    };
+    let recorders = [RasterRecorder::Tiles, RasterRecorder::Canvases].map(of);
+    let [tiles, canvases] = recorders;
+    let viz = Viz::new(true, limits, []);
+    viz.connect(ONE);
+    let sends = |of, images| {
+        viz.says_as(of, GpuRasterMsg::Images(pixels(images)));
+    };
+    let made = |of, images| {
+        let ImagePixels { parts, pixels } = pixels(images);
+        let pixels = bytes_of(&pixels.into());
+        viz.did(Did::Images(of, parts.into_iter().collect(), pixels));
+    };
+    let begins = |of| {
+        viz.says_as(of, GpuRasterMsg::Begin);
+        viz.did(Did::Begin(of));
+    };
+    for of in recorders {
+        begins(of);
+        sends(of, &[(7, 1, 4)]);
+        made(of, &[(7, 1, 4)]);
+    }
+    viz.says_as(tiles, GpuRasterMsg::LetGo);
+    viz.did(Did::LetGo(tiles));
+    // What builds on what isn't there, and the other's image, which still is.
+    sends(tiles, &[(8, 1, 1)]);
+    let gone = BoundedVec::try_new(vec![7]).unwrap();
+    viz.says_as(canvases, GpuRasterMsg::LetGoOfImages(gone));
+    viz.did(Did::LetGoOfImages(canvases, vec![7]));
+    begins(tiles);
+    sends(tiles, &[(9, 1, 1)]);
+    made(tiles, &[(9, 1, 1)]);
+    // Past the canvases' limit.
+    sends(canvases, &[(1, 1, 5)]);
+    viz.did(Did::NoMore(ONE, NoMoreTiles::Refused));
+    viz.told(Told::BadMessage(ONE, FrameSinkBadMessage::GpuRaster));
+    sends(tiles, &[(10, 1, 1)]);
+    for of in recorders {
+        begins(of);
+    }
+    viz.send(VizMsg::GpuRasterClient(ONE, None));
+    viz.did(Did::NoMore(ONE, NoMoreTiles::Gone));
+    for of in recorders {
+        sends(of, &[(2, 1, 1)]);
+    }
+    viz.begins(OTHER);
+    viz.end();
+}
+
+/// Canvases' pictures are their process's images, as its tiles are, within a limit of
+/// their own. The next of one is drawn over the one it had, however soon after that is
+/// let go of, and is a picture whether that is there or not.
+#[test]
+fn a_canvass_picture_is_drawn_over_the_one_it_had() {
+    // Room for two of them, each as large as a tile.
+    let limits = SharedImageLimits {
+        bytes_per_client: 40,
+        canvas_bytes_per_client: 80,
+        ..SharedImageLimits::default()
+    };
+    let viz = Viz::new(true, limits, []);
+    let canvases = RecorderId {
+        process: ONE,
+        recorder: RasterRecorder::Canvases,
+    };
+    let picture = |mailbox, of: Option<u64>| BatchTile {
+        mailbox: Mailbox(mailbox),
+        size: Size::new(10, 1),
+        over: of.map_or(DrawnOver::Nothing, |of| {
+            let of = Mailbox(of);
+            DrawnOver::Picture(PictureUnder { of, image: 3 })
+        }),
+    };
+    let draws = |pictures| viz.batch_of(canvases, TAB, pictures, &[]);
+    let destroy = |mailbox| {
+        let mailbox = Mailbox(mailbox);
+        let destroy = CompositorFrameSinkMsg::DestroySharedImage { mailbox };
+        viz.send(VizMsg::FrameSink(TAB, destroy));
+    };
+    viz.tiles(ONE, TAB, &[(1, 10)]);
+    viz.drew(ONE, &[10]);
+    draws(vec![picture(2, None)]);
+    viz.drew_batch_of(canvases, &[10], &[], &[]);
+    draws(vec![picture(3, Some(2))]);
+    destroy(2);
+    viz.drew_batch_of(canvases, &[10], &[Some(10)], &[]);
+    viz.did(Did::Drop(10));
+    draws(vec![picture(4, Some(2))]);
+    viz.drew_batch_of(canvases, &[10], &[None], &[]);
+    // It is there for the next, and one more is one too many.
+    draws(vec![picture(5, Some(4))]);
+    viz.drew_batch_of(canvases, &[10], &[Some(10)], &[]);
+    viz.did(Did::Drop(10));
+    let bad = FrameSinkBadMessage::SharedImagesPastLimit;
+    viz.told(Told::BadMessage(ONE, bad));
+    viz.end();
 }
 
 /// Images that there is no room for, with everyone's tiles and images, or that the
@@ -712,12 +866,12 @@ fn a_process_whose_images_have_no_room_draws_its_tiles_itself() {
         if is_batchs {
             let images = images.map(|(image, width, _)| (image, width));
             viz.with_images(ONE, TAB, (2, 1), &images);
-            viz.did(Did::Refuse(ONE));
+            viz.did(Did::NoMore(ONE, NoMoreTiles::Refused));
             viz.drew_images(ONE, 1, &images);
         } else {
             viz.sends(ONE, &images);
             if is_past {
-                viz.did(Did::Refuse(ONE));
+                viz.did(Did::NoMore(ONE, NoMoreTiles::Refused));
             } else {
                 viz.made(ONE, &images);
             }

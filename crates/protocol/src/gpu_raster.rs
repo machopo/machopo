@@ -1,15 +1,14 @@
-//! Tiles that the GPU process fills: a renderer works out their shapes, its
-//! glyphs and paints, and writes them down as commands (`raster`'s
+//! Tiles that the GPU process fills, and canvases' pictures: a renderer works out
+//! their shapes, its glyphs and paints, and writes them down as commands (`raster`'s
 //! `TileRecorder`); the GPU process checks the commands and has the GPU
 //! carry them out (Chromium's `mojom::RasterCHROMIUM`, whose commands are
 //! paint ops: there the GPU process works out the shapes too).
 //!
-//! Both ends keep to one renderer process's glyph cache, the renderer where
-//! each glyph is in it and the GPU process the pixels, and to the images that
-//! its tiles draw, each sent once, before the first batch that does
-//! (Chromium's transfer cache). So each batch builds on those before it: they
-//! come in order, by the one channel, whichever of the process's sinks their
-//! tiles are for.
+//! Both ends keep to one recorder's glyph cache, the renderer where each glyph
+//! is in it and the GPU process the pixels, and to the images that its tiles
+//! draw, each sent once, before the first batch that does (Chromium's transfer
+//! cache). So each batch builds on those before it: they come in order, by the
+//! one channel, whichever of the process's sinks their tiles are for.
 
 use std::sync::Arc;
 
@@ -42,20 +41,18 @@ pub const MAX_BATCH_BYTES: usize = MAX_BATCH_REGIONS * TILE_REGION_LEN;
 /// process is at one batch.
 pub const MAX_BATCH_COMMANDS: u32 = 16_384;
 
-/// The glyph cache of a renderer process: how many pages at most, and a
-/// page's side in pixels (of four bytes).
+/// The glyph cache of a recorder: how many pages at most, and a page's side in
+/// pixels (of four bytes).
 pub const GLYPH_PAGES: u8 = 4;
 pub const GLYPH_PAGE_SIDE: u16 = 1024;
 
-/// What the layers of a process's tiles are drawn into before they are drawn
-/// into the tiles: how many textures at most, and how wide and high one may be,
-/// in pixels (of four bytes); each is as large as a layer has needed. One that
-/// is blurred is larger than its tile by what is blurred into it. A tile with
-/// layers past them is drawn on the CPU.
+/// What the layers of a recorder's tiles are drawn into before they are drawn
+/// into the tiles: how many textures at most, and how wide and high one may be
+/// ([`RasterRecorder::layer_size`]), in pixels (of four bytes); each is as large
+/// as a layer has needed. A tile with layers past them is drawn on the CPU.
 pub const LAYER_TEXTURES: u8 = 8;
-pub const LAYER_SIZE: (u16, u16) = (4096, 2048);
 
-/// How many images the GPU process keeps for a renderer process at most, each
+/// How many images the GPU process keeps for a recorder at most, each
 /// a texture (Chromium's `kNormalMaxItemsInCacheForGpu`, about as many).
 pub const MAX_IMAGES: usize = 2048;
 
@@ -71,8 +68,43 @@ pub const IMAGE_MEMORY_PER_CLIENT: u64 = 256 << 20;
 /// The most parts of images that come in one region.
 pub const MAX_IMAGE_PARTS: usize = 256;
 
+/// The most pixels that a batch's canvases have together: as many as the
+/// largest one, whose sides are [`MAX_TEXTURE_SIZE`]. The GPU has memory for what
+/// it draws a batch on, whether or not it is anyone's after.
+pub const MAX_CANVAS_PIXELS: usize = 8192 * 8192;
+
+/// What a renderer process records with, each of its own: what it draws needn't
+/// wait for the others, which are on other threads. The GPU process keeps as many
+/// glyph caches, and as many images, for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub enum RasterRecorder {
+    /// Its pages' tiles.
+    Tiles,
+    /// Its pages' 2D canvases: a [`BatchTile`] is one's next picture.
+    Canvases,
+}
+
+impl RasterRecorder {
+    /// How wide and high what its layers are drawn into may be. A layer that is
+    /// blurred is larger than its tile by what is blurred into it.
+    pub fn layer_size(self) -> (u16, u16) {
+        match self {
+            Self::Tiles => (4096, 2048),
+            Self::Canvases => (8192, 8192),
+        }
+    }
+}
+
 /// Renderer -> GPU process
-/// ([`to_gpu::GPU_RASTER`](crate::frame_sink_channel::to_gpu::GPU_RASTER)).
+/// ([`to_gpu::GPU_RASTER`](crate::frame_sink_channel::to_gpu::GPU_RASTER)): what
+/// one of its recorders sends.
+#[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
+pub struct ToGpuRaster {
+    pub recorder: RasterRecorder,
+    pub msg: GpuRasterMsg,
+}
+
+/// What a recorder sends the GPU process, each in its turn.
 #[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 #[wire_len(check_message_limit)]
 pub enum GpuRasterMsg {
@@ -165,36 +197,64 @@ pub struct TileBatch {
 pub struct BatchTile {
     pub mailbox: Mailbox,
     pub size: gfx::Size,
-    /// If only this of it is to be drawn.
-    pub part: Option<TilePart>,
+    pub over: DrawnOver,
+}
+
+/// What there is of a [`BatchTile`] that the commands don't draw: another of the
+/// same sink's, from an earlier batch, as large. It stays as it is, as a frame may
+/// show it yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum DrawnOver {
+    /// They draw all of it.
+    Nothing,
+    Part(TilePart),
+    Picture(PictureUnder),
 }
 
 /// A part of a tile, which the commands draw as one of its size: the rest is as
 /// it was (Chromium's partial raster).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct TilePart {
-    /// What it was: a tile of the same sink's from an earlier batch, as large. It
-    /// stays as it is, as a frame may show it yet.
+    /// What it was.
     pub of: Mailbox,
     /// Where in the tile.
     pub rect: gfx::Rect,
 }
 
+/// The picture that a canvas had, which its next is drawn with first: what is
+/// drawn after blends with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct PictureUnder {
+    pub of: Mailbox,
+    /// What the commands call it, as an image that is there for this batch alone,
+    /// and is none of those that are kept.
+    pub image: u64,
+}
+
 impl BatchTile {
-    /// Whether a tile can be so large, and the part, if it is one, is of it.
-    fn check(&self) -> bool {
+    /// Whether `recorder` can have one so large, and what it is drawn over.
+    fn check(&self, recorder: RasterRecorder) -> bool {
         let gfx::Size { width, height } = self.size;
+        let most = match recorder {
+            RasterRecorder::Tiles => MAX_TILE_SIZE,
+            RasterRecorder::Canvases => gfx::Size::new(MAX_TEXTURE_SIZE, MAX_TEXTURE_SIZE),
+        };
         let is_in = |start: i32, length: u32, side: u32| {
             let end = u32::try_from(start)
                 .ok()
                 .and_then(|start| start.checked_add(length));
             length > 0 && end.is_some_and(|end| end <= side)
         };
-        (1..=MAX_TILE_SIZE.width).contains(&width)
-            && (1..=MAX_TILE_SIZE.height).contains(&height)
-            && self.part.is_none_or(|TilePart { rect, .. }| {
+        let over = match (self.over, recorder) {
+            (DrawnOver::Nothing, _) => true,
+            (DrawnOver::Part(TilePart { rect, .. }), RasterRecorder::Tiles) => {
                 is_in(rect.x, rect.width, width) && is_in(rect.y, rect.height, height)
-            })
+            }
+            (DrawnOver::Picture(_), RasterRecorder::Canvases) => true,
+            (DrawnOver::Part(_), RasterRecorder::Canvases)
+            | (DrawnOver::Picture(_), RasterRecorder::Tiles) => false,
+        };
+        (1..=most.width).contains(&width) && (1..=most.height).contains(&height) && over
     }
 }
 
@@ -202,13 +262,13 @@ impl BatchTile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidGpuRasterMsg;
 
-impl GpuRasterMsg {
+impl ToGpuRaster {
     /// Whether the message can be right, whatever came before it.
     pub fn check(&self) -> Result<(), InvalidGpuRasterMsg> {
-        match self {
-            Self::Begin | Self::LetGoOfImages(_) | Self::LetGo => Ok(()),
-            Self::Images(images) => images.check(),
-            Self::Draw(batch) => batch.check(),
+        match &self.msg {
+            GpuRasterMsg::Begin | GpuRasterMsg::LetGoOfImages(_) | GpuRasterMsg::LetGo => Ok(()),
+            GpuRasterMsg::Images(images) => images.check(),
+            GpuRasterMsg::Draw(batch) => batch.check(self.recorder),
         }
     }
 }
@@ -229,20 +289,28 @@ impl ImagePixels {
 }
 
 impl TileBatch {
-    /// Whether every tile is one that Viz can make, no larger than any is
-    /// ([`MAX_TILE_SIZE`]), the images have a place among them, and the commands
+    /// Whether every tile is one that Viz can make, no larger than any of
+    /// `recorder`'s is, the images have a place among them, and the commands
     /// are all in the regions. What they say is the GPU process's to check, once
     /// it has copied them.
-    fn check(&self) -> Result<(), InvalidGpuRasterMsg> {
+    fn check(&self, recorder: RasterRecorder) -> Result<(), InvalidGpuRasterMsg> {
         let lens = || self.commands.iter().map(RegionBuffer::len);
         let len = lens().fold(0, usize::saturating_add);
         let words = usize::try_from(self.words).unwrap_or(usize::MAX);
         let images = &self.images;
         let after = |image: &BatchImage| usize::try_from(image.after).unwrap_or(usize::MAX);
         let last = images.iter().next_back();
+        let mut sizes = self.tiles.iter().map(|tile| tile.size);
+        let pixels = sizes.try_fold(0usize, |sum, size| sum.checked_add(size.checked_area()?));
+        let fits = match recorder {
+            // As many of the largest as a batch has.
+            RasterRecorder::Tiles => true,
+            RasterRecorder::Canvases => pixels.is_some_and(|pixels| pixels <= MAX_CANVAS_PIXELS),
+        };
         if words.saturating_mul(size_of::<u32>()) <= len
             && lens().all(|len| len <= TILE_REGION_LEN)
-            && self.tiles.iter().all(BatchTile::check)
+            && fits
+            && self.tiles.iter().all(|tile| tile.check(recorder))
             && images.iter().all(|image| is_texture(image.size))
             && images.iter().is_sorted_by_key(|image| image.after)
             && last.is_none_or(|image| after(image) <= self.tiles.len())
@@ -309,11 +377,23 @@ mod tests {
 
     use super::*;
 
+    impl GpuRasterMsg {
+        /// Whether it can be right as one of the tiles' recorder.
+        fn check(self) -> Result<(), InvalidGpuRasterMsg> {
+            self.check_as(RasterRecorder::Tiles)
+        }
+
+        fn check_as(self, recorder: RasterRecorder) -> Result<(), InvalidGpuRasterMsg> {
+            let msg = self;
+            ToGpuRaster { recorder, msg }.check()
+        }
+    }
+
     fn batch(tiles: &[Size], commands: &[usize], words: u32) -> GpuRasterMsg {
         let tile = |(number, &size)| BatchTile {
             mailbox: Mailbox(number),
             size,
-            part: None,
+            over: DrawnOver::Nothing,
         };
         let buffer = |&len| ipc::local::writer(len).unwrap().into();
         GpuRasterMsg::Draw(TileBatch {
@@ -382,7 +462,7 @@ mod tests {
             let rect = gfx::Rect::new(x, y, width, height);
             let of = Mailbox(9);
             let mut tile = tiles[0];
-            tile.part = Some(TilePart { of, rect });
+            tile.over = DrawnOver::Part(TilePart { of, rect });
             *tiles = BoundedVec::try_new(vec![tile]).unwrap();
             msg.check()
         };
@@ -408,6 +488,60 @@ mod tests {
                 "{x}, {y}: {width} by {height}"
             );
         }
+    }
+
+    /// A canvas is as large as a texture, those of a batch no larger together than
+    /// the largest one, and what one is drawn over is a picture and no part.
+    #[test]
+    fn a_batch_of_canvases_is_checked_as_one() {
+        let check = |sizes: &[(u32, u32)], over, recorder| {
+            let sizes: Vec<_> = sizes.iter().map(|&(w, h)| Size::new(w, h)).collect();
+            let mut msg = batch(&sizes, &[], 0);
+            let GpuRasterMsg::Draw(TileBatch { tiles, .. }) = &mut msg else {
+                unreachable!("a batch");
+            };
+            let with = tiles.iter().map(|&tile| BatchTile { over, ..tile });
+            *tiles = BoundedVec::try_new(with.collect()).unwrap();
+            msg.check_as(recorder)
+        };
+        let most = MAX_TEXTURE_SIZE;
+        let of = Mailbox(9);
+        let picture = DrawnOver::Picture(PictureUnder { of, image: 1 });
+        let part = DrawnOver::Part(TilePart {
+            of,
+            rect: gfx::Rect::new(0, 0, 1, 1),
+        });
+        for sizes in [
+            &[(1, 1)][..],
+            &[(most, most)],
+            &[(most, most / 2), (most / 4, most), (most / 4, most)],
+        ] {
+            for over in [DrawnOver::Nothing, picture] {
+                let checked = check(sizes, over, RasterRecorder::Canvases);
+                assert_eq!(checked, Ok(()), "{sizes:?} over {over:?}");
+            }
+            let checked = check(sizes, part, RasterRecorder::Canvases);
+            assert_eq!(checked, Err(InvalidGpuRasterMsg), "{sizes:?}");
+        }
+        for sizes in [
+            &[(0, 1)][..],
+            &[(1, 0)],
+            &[(most + 1, 1)],
+            &[(1, most + 1)],
+            &[(most, most), (1, 1)],
+            &[(most, most); 256],
+            &[(u32::MAX, u32::MAX); 3],
+        ] {
+            let checked = check(sizes, picture, RasterRecorder::Canvases);
+            assert_eq!(checked, Err(InvalidGpuRasterMsg), "{sizes:?}");
+        }
+        let tile = [(256, 256)];
+        let checked = |over| check(&tile, over, RasterRecorder::Tiles);
+        assert_eq!(checked(part), Ok(()));
+        assert_eq!(checked(picture), Err(InvalidGpuRasterMsg));
+        let tiles = [(MAX_TILE_SIZE.width, MAX_TILE_SIZE.height); MAX_BATCH_TILES];
+        let checked = check(&tiles, DrawnOver::Nothing, RasterRecorder::Tiles);
+        assert_eq!(checked, Ok(()));
     }
 
     /// The images that a batch draws are as large as any, each at a place among its

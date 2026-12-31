@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use base::SequenceNumber;
 use crossbeam_channel::Receiver;
-use gfx::{Rect, Size};
+use gfx::Size;
 use ipc::TimeTicks;
-use protocol::gpu_raster::{BatchImage, ImagePart};
+use protocol::gpu_raster::{BatchImage, DrawnOver, ImagePart, RasterRecorder};
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameSinkClientMsg,
     CopyOutputRequestId, CopyOutputResult, DecodedPictureId, FrameSinkBadMessage, FrameSinkClient,
@@ -42,8 +42,16 @@ pub enum SharedImageFailure {
     NoPicture,
 }
 
-/// What is done for a renderer process before its next tiles are drawn, if any
-/// are (`protocol::gpu_raster::GpuRasterMsg`).
+/// One of the recorders of a renderer process, which has what its tiles are drawn
+/// with to itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RecorderId {
+    pub process: ChildProcessId,
+    pub recorder: RasterRecorder,
+}
+
+/// What is done for a recorder before its next tiles are drawn, if any are
+/// (`protocol::gpu_raster::GpuRasterMsg`).
 #[derive(Debug)]
 pub enum BeforeTiles {
     /// What comes builds on nothing that came before.
@@ -54,18 +62,24 @@ pub enum BeforeTiles {
         parts: Vec<ImagePart>,
         pixels: SharedBuffer,
     },
-    /// The process keeps nothing of what its tiles were drawn with.
+    /// It keeps nothing of what its tiles were drawn with.
     LetGo,
-    /// None are drawn any more, begun anew or not.
-    Refuse,
-    /// Its channel is over.
-    Remove,
 }
 
-/// Tiles that a renderer process recorded for the GPU to draw
-/// (`protocol::gpu_raster::TileBatch`).
+/// Why no tiles of a renderer process's are drawn any more, whichever of its
+/// recorders' they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoMoreTiles {
+    /// It draws them itself, for as long as it has its channel: its recorders are
+    /// refused, begun anew or not.
+    Refused,
+    /// Its channel is over.
+    Gone,
+}
+
+/// Tiles that a recorder has the GPU draw (`protocol::gpu_raster::TileBatch`).
 pub struct Tiles<'a> {
-    pub process: ChildProcessId,
+    pub of: RecorderId,
     pub tiles: &'a [TileToDraw<'a>],
     /// What the commands draw between them, for these and later ones to be
     /// drawn with: [`BeforeTiles::LetGoOfImages`] lets go of them too.
@@ -78,15 +92,9 @@ pub struct Tiles<'a> {
 /// A tile of [`Tiles`].
 pub struct TileToDraw<'a> {
     pub size: Size,
-    pub part: Option<PartToDraw<'a>>,
-}
-
-/// A part of a tile, which the commands draw: the rest is as it was.
-pub struct PartToDraw<'a> {
-    /// Within the tile.
-    pub rect: Rect,
-    /// What the tile was, if it is there.
-    pub of: Option<&'a SharedImageHandle>,
+    pub over: DrawnOver,
+    /// What it is drawn over, if that is there.
+    pub was: Option<&'a SharedImageHandle>,
 }
 
 /// Why none of a batch's tiles are drawn.
@@ -194,11 +202,13 @@ pub trait DirectRenderer {
     ) -> Result<SharedImageHandle, SharedImageFailure> {
         Err(SharedImageFailure::NoPicture)
     }
-    /// Does `what` before the next of `process`'s tiles are drawn: false, if
-    /// the GPU couldn't, and no more of them are.
-    fn before_tiles(&mut self, _process: ChildProcessId, _what: BeforeTiles) -> bool {
+    /// Does `what` before the next of `of`'s tiles are drawn: false, if the GPU
+    /// couldn't, and no more of its process's are.
+    fn before_tiles(&mut self, _of: RecorderId, _what: BeforeTiles) -> bool {
         true
     }
+    /// Draws no more of `process`'s tiles.
+    fn no_more_tiles(&mut self, _process: ChildProcessId, _why: NoMoreTiles) {}
     /// Draws `tiles`, and gives each one's shared image, or says why not. None
     /// for one a part of which is drawn, if what it was isn't there.
     fn draw_tiles(
@@ -258,9 +268,9 @@ pub trait DirectRenderer {
 #[derive(Default)]
 struct SharedImageUsage {
     by_process: HashMap<ChildProcessId, ProcessImages>,
-    /// The images that each process's tiles are drawn with, of those that have
+    /// The images that each recorder's tiles are drawn with, of those that have
     /// begun to have some there.
-    raster_images: HashMap<ChildProcessId, RasterImages>,
+    raster_images: HashMap<RecorderId, RasterImages>,
     /// All of these together.
     bytes: u64,
     /// The most each process's have taken, for the log.
@@ -279,9 +289,11 @@ struct SharedImageUsage {
 struct ProcessImages {
     /// The bytes of its videos' pictures.
     video_bytes: u64,
+    /// Those of its canvases'.
+    canvas_bytes: u64,
     /// Those of the rest: its tiles.
     bytes: u64,
-    /// How many, of both.
+    /// How many, of all of them.
     images: usize,
 }
 
@@ -289,15 +301,16 @@ impl ProcessImages {
     /// The bytes those of `charge`'s kind take, which have a limit of
     /// their own.
     fn bytes_as(&mut self, charge: SharedImageCharge) -> &mut u64 {
-        if charge.video {
-            &mut self.video_bytes
-        } else {
-            &mut self.bytes
+        match charge.kind {
+            ImageKind::Tile => &mut self.bytes,
+            ImageKind::Video => &mut self.video_bytes,
+            ImageKind::Canvas => &mut self.canvas_bytes,
         }
     }
 
     fn all_bytes(&self) -> u64 {
-        self.bytes.saturating_add(self.video_bytes)
+        let tiles_and_videos = self.bytes.saturating_add(self.video_bytes);
+        tiles_and_videos.saturating_add(self.canvas_bytes)
     }
 }
 
@@ -338,13 +351,23 @@ pub(crate) enum NotMade {
     NoMemory(ChildProcessId),
 }
 
-/// What a shared image is counted as: whose, its bytes, and whether they
-/// are a video's picture's, which are counted apart from the rest.
+/// What a client's shared image is, of the kinds that are counted apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageKind {
+    Tile,
+    /// A video's picture.
+    Video,
+    /// A 2D canvas's picture, which the GPU draws: one that a CPU did is in the
+    /// tiles that show it.
+    Canvas,
+}
+
+/// What a shared image is counted as: whose, its bytes, and what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SharedImageCharge {
     process: ChildProcessId,
     bytes: u64,
-    video: bool,
+    kind: ImageKind,
     /// In the order they are made, of every process's; 0 till it is.
     number: u64,
 }
@@ -364,13 +387,16 @@ impl SharedImageUsage {
             .get(&charge.process)
             .copied()
             .unwrap_or_default();
-        let (most, past) = if charge.video {
-            (
+        let (most, past) = match charge.kind {
+            ImageKind::Tile => (limits.bytes_per_client, "the client's bytes"),
+            ImageKind::Video => (
                 limits.video_bytes_per_client,
                 "the client's videos' pictures' bytes",
-            )
-        } else {
-            (limits.bytes_per_client, "the client's bytes")
+            ),
+            ImageKind::Canvas => (
+                limits.canvas_bytes_per_client,
+                "the client's canvases' pictures' bytes",
+            ),
         };
         if process.images >= limits.images_per_client {
             Some(Past::Process("the client's images"))
@@ -690,6 +716,40 @@ impl DisplayCore {
         format: SharedImageFormat,
         pixel_bytes: usize,
     ) -> Result<SharedImageCharge, NotMade> {
+        let kind = match format {
+            SharedImageFormat::I420(_) => ImageKind::Video,
+            _ => ImageKind::Tile,
+        };
+        self.validate_as(kind, sink, mailbox, size, format, pixel_bytes)
+    }
+
+    /// As [`Self::validate_shared_image`], for one that `recorder` has the GPU
+    /// draw.
+    pub(crate) fn validate_drawn_image(
+        &self,
+        recorder: RasterRecorder,
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+        size: Size,
+    ) -> Result<SharedImageCharge, NotMade> {
+        let kind = match recorder {
+            RasterRecorder::Tiles => ImageKind::Tile,
+            RasterRecorder::Canvases => ImageKind::Canvas,
+        };
+        let format = SharedImageFormat::Rgba8Premul;
+        let bytes = size.checked_byte_size().unwrap_or(usize::MAX);
+        self.validate_as(kind, sink, mailbox, size, format, bytes)
+    }
+
+    fn validate_as(
+        &self,
+        kind: ImageKind,
+        sink: FrameSinkId,
+        mailbox: Mailbox,
+        size: Size,
+        format: SharedImageFormat,
+        pixel_bytes: usize,
+    ) -> Result<SharedImageCharge, NotMade> {
         if !is_shared_image(size, format, pixel_bytes) {
             tracing::error!(
                 ?sink,
@@ -701,8 +761,7 @@ impl DisplayCore {
             return Err(NotMade::Invalid);
         }
         let bytes = format.texture_bytes(size).unwrap_or(u64::MAX);
-        let video = matches!(format, SharedImageFormat::I420(_));
-        self.room_for(sink, mailbox, bytes, video)
+        self.room_for(sink, mailbox, bytes, kind)
     }
 
     /// As [`Self::validate_shared_image`], for `CreateDecodedImage`. The
@@ -713,17 +772,17 @@ impl DisplayCore {
         sink: FrameSinkId,
         mailbox: Mailbox,
     ) -> Result<SharedImageCharge, NotMade> {
-        self.room_for(sink, mailbox, 0, true)
+        self.room_for(sink, mailbox, 0, ImageKind::Video)
     }
 
-    /// What one more image of `sink`'s, `mailbox`, of `bytes` (of a video's
-    /// or not), is counted as, if the sink may have it.
+    /// What one more image of `sink`'s, `mailbox`, of `bytes`, is counted as, if
+    /// the sink may have it.
     fn room_for(
         &self,
         sink: FrameSinkId,
         mailbox: Mailbox,
         bytes: u64,
-        video: bool,
+        kind: ImageKind,
     ) -> Result<SharedImageCharge, NotMade> {
         // The root's too: its images are counted with its process's.
         let Some(&process) = self.surfaces.processes.get(&sink) else {
@@ -737,7 +796,7 @@ impl DisplayCore {
         let charge = SharedImageCharge {
             process,
             bytes,
-            video,
+            kind,
             number: 0,
         };
         match self.usage.past(charge, &self.limits) {
@@ -777,7 +836,7 @@ impl DisplayCore {
         let process = self.surfaces.processes.get(&sink);
         let image = process.and_then(|&process| self.webgl_images.take(process, picture));
         let lease = image.map(|image| PromisedImageLease::new(image, Arc::clone(&self.let_go)));
-        let charge = match self.room_for(sink, mailbox, 0, false) {
+        let charge = match self.room_for(sink, mailbox, 0, ImageKind::Tile) {
             Ok(charge) => charge,
             Err(not_made) => return self.refuse(not_made),
         };
@@ -824,31 +883,32 @@ impl DisplayCore {
         }
     }
 
-    /// Counts what `what` does to the images that `process`'s tiles are drawn
-    /// with: whether it is for the GPU to do. It isn't where it builds on
-    /// something that isn't there any more. Once refused, there are none, and
-    /// the GPU is to draw nothing for it.
+    /// Counts what `what` does to the images that `of`'s tiles are drawn with:
+    /// whether it is for the GPU to do. It isn't where it builds on something that
+    /// isn't there any more. Once refused, its process has none, and the GPU is to
+    /// draw nothing for it.
     pub(crate) fn before_tiles(
         &mut self,
-        process: ChildProcessId,
+        of: RecorderId,
         what: &BeforeTiles,
     ) -> Result<bool, ImagesRefused> {
         match what {
             BeforeTiles::Begin => {
-                self.lose_raster_images(process);
+                self.lose_raster_images_of(of);
                 let none = RasterImages::default();
-                self.usage.raster_images.insert(process, none);
+                self.usage.raster_images.insert(of, none);
                 Ok(true)
             }
-            BeforeTiles::LetGo | BeforeTiles::Refuse | BeforeTiles::Remove => {
-                self.lose_raster_images(process);
+            BeforeTiles::LetGo => {
+                self.lose_raster_images_of(of);
                 Ok(true)
             }
             BeforeTiles::LetGoOfImages(gone) => {
-                self.count_raster_images(process, |images, _, _| images.let_go(gone))
+                self.count_raster_images(of, |images, _, _| images.let_go(gone))
             }
-            BeforeTiles::Images { parts, .. } => self
-                .count_raster_images(process, |images, most, room| images.take(parts, most, room)),
+            BeforeTiles::Images { parts, .. } => {
+                self.count_raster_images(of, |images, most, room| images.take(parts, most, room))
+            }
         }
     }
 
@@ -856,21 +916,21 @@ impl DisplayCore {
     /// tiles draws itself.
     pub(crate) fn draw_raster_images(
         &mut self,
-        process: ChildProcessId,
+        of: RecorderId,
         images: &[BatchImage],
     ) -> Result<bool, ImagesRefused> {
-        self.count_raster_images(process, |all, most, room| all.draw(images, most, room))
+        self.count_raster_images(of, |all, most, room| all.draw(images, most, room))
     }
 
-    /// Has `count` count, with how many bytes the process's may be and how many
+    /// Has `count` count, with how many bytes the recorder's may be and how many
     /// there is room for.
     fn count_raster_images(
         &mut self,
-        process: ChildProcessId,
+        of: RecorderId,
         count: impl FnOnce(&mut RasterImages, u64, u64) -> Result<(), ImagesRefused>,
     ) -> Result<bool, ImagesRefused> {
         let room = self.limits.bytes.saturating_sub(self.usage.bytes);
-        let Some(images) = self.usage.raster_images.get_mut(&process) else {
+        let Some(images) = self.usage.raster_images.get_mut(&of) else {
             return Ok(false);
         };
         let had = images.bytes();
@@ -880,22 +940,14 @@ impl DisplayCore {
         let Err(refused) = done else {
             return Ok(true);
         };
-        self.lose_raster_images(process);
+        self.lose_raster_images(of.process);
         match refused {
             ImagesRefused::NoMemory => {
                 let all = self.usage.bytes;
-                tracing::warn!(
-                    ?process,
-                    all,
-                    "viz: no memory for a process's tiles' images"
-                );
+                tracing::warn!(?of, all, "viz: no memory for a process's tiles' images");
             }
             ImagesRefused::Invalid(why) => {
-                tracing::error!(
-                    ?process,
-                    why,
-                    "viz: a process's tiles' images: a bad message"
-                );
+                tracing::error!(?of, why, "viz: a process's tiles' images: a bad message");
             }
         }
         Err(refused)
@@ -907,10 +959,22 @@ impl DisplayCore {
         self.usage.tell_bad_message(process)
     }
 
-    /// The images that `process`'s tiles are drawn with are gone, and none
-    /// builds on them.
+    /// The images that `process`'s tiles are drawn with are gone, whichever of its
+    /// recorders' they are, and none builds on them.
     pub(crate) fn lose_raster_images(&mut self, process: ChildProcessId) {
-        if let Some(images) = self.usage.raster_images.remove(&process) {
+        let recorders = self.usage.raster_images.keys();
+        let its: Vec<_> = recorders
+            .copied()
+            .filter(|of| of.process == process)
+            .collect();
+        for of in its {
+            self.lose_raster_images_of(of);
+        }
+    }
+
+    /// As [`Self::lose_raster_images`], of one recorder's.
+    fn lose_raster_images_of(&mut self, of: RecorderId) {
+        if let Some(images) = self.usage.raster_images.remove(&of) {
             self.usage.bytes = self.usage.bytes.saturating_sub(images.bytes());
         }
     }
@@ -1014,7 +1078,7 @@ impl DisplayCore {
     /// `mailbox`, counted as `charge`, is the client's no more: no video of
     /// its shows it, or comes to it.
     fn no_video_shows(&mut self, sink: FrameSinkId, mailbox: Mailbox, charge: SharedImageCharge) {
-        if charge.video {
+        if charge.kind == ImageKind::Video {
             self.surfaces.videos.image_gone(sink, mailbox);
         }
     }
@@ -1037,12 +1101,12 @@ impl DisplayCore {
         let next = frames.iter().filter_map(|frame| {
             let mailbox = frame.image;
             match images.get(&(sink, mailbox)) {
-                Some((image, charge)) if charge.video => Some(Picture {
+                Some((image, charge)) if charge.kind == ImageKind::Video => Some(Picture {
                     mailbox,
                     image: image.clone(),
                     show_at: frame.show_at,
                 }),
-                // One of a lost GPU, one not made, or a tile.
+                // One of a lost GPU, one not made, or no video's.
                 _ => {
                     tracing::debug!(?sink, ?stream, ?mailbox, "viz: no such picture of a video");
                     None
@@ -2342,6 +2406,7 @@ mod tests {
         display.set_shared_image_limits(SharedImageLimits {
             bytes_per_client: 40,
             video_bytes_per_client: 0,
+            canvas_bytes_per_client: 0,
             images_per_client: 3,
             raster_image_bytes_per_client: 0,
             bytes: 56,
@@ -2388,6 +2453,7 @@ mod tests {
         display.set_shared_image_limits(SharedImageLimits {
             bytes_per_client: 40,
             video_bytes_per_client: 0,
+            canvas_bytes_per_client: 0,
             images_per_client: 3,
             raster_image_bytes_per_client: 0,
             bytes: 1000,
@@ -2444,6 +2510,7 @@ mod tests {
         display.set_shared_image_limits(SharedImageLimits {
             bytes_per_client: 40,
             video_bytes_per_client: 0,
+            canvas_bytes_per_client: 0,
             images_per_client: 2,
             raster_image_bytes_per_client: 0,
             bytes: 1000,
@@ -2548,6 +2615,7 @@ mod tests {
         let limits = SharedImageLimits {
             bytes_per_client: 20,
             video_bytes_per_client: 12,
+            canvas_bytes_per_client: 0,
             images_per_client: 100,
             raster_image_bytes_per_client: 0,
             bytes: 1000,
@@ -2617,6 +2685,37 @@ mod tests {
         assert_eq!(display.shared_image_count(TAB), 2);
     }
 
+    /// What a client's tiles, its videos' pictures and its canvases' take is counted
+    /// apart: with one kind at its limit, there is room for the others still.
+    #[test]
+    fn each_kind_of_image_has_room_of_its_own() {
+        let limits = SharedImageLimits {
+            bytes_per_client: 1,
+            video_bytes_per_client: 1,
+            canvas_bytes_per_client: 1,
+            images_per_client: 100,
+            raster_image_bytes_per_client: 0,
+            bytes: 1000,
+        };
+        let of = |kind| SharedImageCharge {
+            process: ChildProcessId(1),
+            bytes: 1,
+            kind,
+            number: 0,
+        };
+        let kinds = [ImageKind::Tile, ImageKind::Video, ImageKind::Canvas];
+        for full in kinds {
+            let mut usage = SharedImageUsage::default();
+            usage.add(&mut of(full));
+            for kind in kinds {
+                let past = usage.past(of(kind), &limits);
+                assert_eq!(past.is_some(), kind == full, "{kind:?} after {full:?}");
+            }
+            usage.remove(of(full));
+            assert_eq!(usage.past(of(full), &limits), None);
+        }
+    }
+
     /// A picture a decoder left is an image of its client's, to show as any
     /// other, but of no bytes: they are its decoder's. None is made for a
     /// sink Viz doesn't know, of a number the client has an image of, or
@@ -2644,6 +2743,7 @@ mod tests {
         display.set_shared_image_limits(SharedImageLimits {
             bytes_per_client: 16,
             video_bytes_per_client: 6,
+            canvas_bytes_per_client: 0,
             images_per_client: 4,
             raster_image_bytes_per_client: 0,
             bytes: 22,
@@ -2710,6 +2810,7 @@ mod tests {
         core.set_shared_image_limits(SharedImageLimits {
             bytes_per_client: 0,
             video_bytes_per_client: 0,
+            canvas_bytes_per_client: 0,
             images_per_client: 2,
             raster_image_bytes_per_client: 0,
             bytes: 0,
@@ -3181,6 +3282,7 @@ mod tests {
         display.set_shared_image_limits(SharedImageLimits {
             bytes_per_client: 1000,
             video_bytes_per_client: 0,
+            canvas_bytes_per_client: 0,
             images_per_client: 100,
             raster_image_bytes_per_client: 0,
             bytes: 48,
@@ -3220,6 +3322,7 @@ mod tests {
         display.set_shared_image_limits(SharedImageLimits {
             bytes_per_client: 1000,
             video_bytes_per_client: 0,
+            canvas_bytes_per_client: 0,
             images_per_client: 100,
             raster_image_bytes_per_client: 0,
             bytes,
@@ -3267,6 +3370,7 @@ mod tests {
         display.set_shared_image_limits(SharedImageLimits {
             bytes_per_client: 16,
             video_bytes_per_client: 0,
+            canvas_bytes_per_client: 0,
             images_per_client: 1,
             raster_image_bytes_per_client: 0,
             bytes: 32,

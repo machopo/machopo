@@ -51,7 +51,11 @@ struct GpuEnd(Sender<Option<GpuRasterMsg>>);
 impl Handler<Local> for GpuEnd {
     fn message(&mut self, mut message: Received<'_, Local>) -> Result<(), BadMessage> {
         let msg = match message.destination() {
-            to_gpu::GPU_RASTER => Some(message.decode::<GpuRasterMsg>()?),
+            to_gpu::GPU_RASTER => {
+                let ToGpuRaster { recorder, msg } = message.decode()?;
+                assert_eq!(recorder, RasterRecorder::Tiles);
+                Some(msg)
+            }
             _ => None,
         };
         self.0.send(msg).unwrap();
@@ -323,8 +327,10 @@ impl Kept {
     fn take(&mut self, messages: Vec<GpuRasterMsg>) -> (usize, usize) {
         let (mut regions, mut batches) = (0, 0);
         for msg in messages {
-            assert_eq!(msg.check(), Ok(()));
-            match msg {
+            let recorder = RasterRecorder::Tiles;
+            let sent = ToGpuRaster { recorder, msg };
+            assert_eq!(sent.check(), Ok(()));
+            match sent.msg {
                 GpuRasterMsg::Begin | GpuRasterMsg::LetGo => *self = Self::default(),
                 GpuRasterMsg::LetGoOfImages(gone) => {
                     assert!(!gone.is_empty());
@@ -503,7 +509,7 @@ fn a_batch_is_what_its_tiles_are_recorded_as() {
             .map(|(image, job)| BatchTile {
                 mailbox: image.as_ref().unwrap().mailbox(),
                 size: raster::playback_size(&job.params),
-                part: None,
+                over: DrawnOver::Nothing,
             })
             .collect();
         assert_eq!(batch.tiles[..], tiles);
@@ -566,7 +572,11 @@ fn what_a_batch_has_no_room_for_goes_in_the_next() {
         assert_eq!(batches[0].commands.len() > 1, more);
         for batch in batches {
             words(&batch);
-            assert_eq!(GpuRasterMsg::Draw(batch.batch).check(), Ok(()));
+            let sent = ToGpuRaster {
+                recorder: RasterRecorder::Tiles,
+                msg: GpuRasterMsg::Draw(batch.batch),
+            };
+            assert_eq!(sent.check(), Ok(()));
         }
     }
 }
@@ -618,7 +628,7 @@ fn what_the_cpu_drew_goes_as_images() {
             }) => BatchTile {
                 mailbox: image.mailbox(),
                 size: *size,
-                part: None,
+                over: DrawnOver::Nothing,
             },
             _ => panic!("drawn there"),
         })
@@ -672,7 +682,7 @@ fn what_the_cpu_drew_of_a_part_goes_whatever_it_is() {
     let tile = BatchTile {
         mailbox: image.mailbox(),
         size: tile_size,
-        part: Some(part),
+        over: DrawnOver::Part(part),
     };
     assert_eq!(tiles, Some(vec![tile]));
 }
@@ -1244,7 +1254,7 @@ impl Tall {
         let tiles = batches.iter().flat_map(|batch| batch.tiles.iter());
         let drawn = |tile: &BatchTile| {
             assert_eq!(tile.size.width, 500);
-            (tile.mailbox, tile.part.map(|part| (part.rect, part.of)))
+            (tile.mailbox, part_of(tile).map(|part| (part.rect, part.of)))
         };
         tiles.map(drawn).collect()
     }
@@ -1322,7 +1332,7 @@ fn only_what_changed_of_a_tile_is_drawn_again() {
     ];
     let tiles = [0, 1].map(|at| (Size::new(500, 128), rects[at], before[at]));
     let of = |tile: &BatchTile| {
-        let TilePart { of, rect } = tile.part.unwrap();
+        let TilePart { of, rect } = part_of(tile).unwrap();
         (tile.size, rect, of)
     };
     assert!(batch.tiles.iter().map(of).eq(tiles));
@@ -1558,11 +1568,18 @@ fn the_cpu_draws_no_more_of_a_tile_than_the_part() {
     let sizes: Vec<_> = images.parts.iter().map(|part| part.size).collect();
     assert_eq!(sizes, [Size::new(64, 64)]);
     let rect = gfx::Rect::new(0, 0, 64, 64);
-    let part = Some(TilePart {
-        of: before[0],
-        rect,
-    });
-    assert!(batch.tiles.iter().map(|tile| tile.part).eq([part]));
+    let of = before[0];
+    let part = Some(TilePart { of, rect });
+    assert!(batch.tiles.iter().map(part_of).eq([part]));
+}
+
+/// What is drawn of `tile`, if it isn't all of it.
+fn part_of(tile: &BatchTile) -> Option<TilePart> {
+    match tile.over {
+        DrawnOver::Nothing => None,
+        DrawnOver::Part(part) => Some(part),
+        DrawnOver::Picture(_) => panic!("a tile over a canvas's picture"),
+    }
 }
 
 fn mailboxes(batches: &[Batch]) -> Vec<Mailbox> {

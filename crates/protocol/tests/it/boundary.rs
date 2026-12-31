@@ -14,8 +14,8 @@ use protocol::bounded::{MAX_MESSAGE_WIRE_LEN, ROUTED_ENVELOPE_MAX_LEN, WireBudge
 use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostRequest};
 use protocol::gpu_channel::{GpuInit, ToClient, ToGpu, VSyncTick};
 use protocol::gpu_raster::{
-    BatchImage, BatchTile, GpuRasterClientMsg, GpuRasterMsg, MAX_BATCH_IMAGES, MAX_BATCH_TILES,
-    MAX_IMAGES, TileBatch, TilePart,
+    BatchImage, BatchTile, DrawnOver, GpuRasterClientMsg, GpuRasterMsg, MAX_BATCH_IMAGES,
+    MAX_BATCH_TILES, MAX_IMAGES, PictureUnder, RasterRecorder, TileBatch, TilePart, ToGpuRaster,
 };
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
@@ -102,7 +102,7 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     crosses_wire::<ToWebGl>();
     crosses_wire::<FromWebGl>();
     // Renderer <-> what draws its tiles in the GPU process.
-    crosses_wire::<GpuRasterMsg>();
+    crosses_wire::<ToGpuRaster>();
     crosses_wire::<GpuRasterClientMsg>();
     // Viz -> browser.
     crosses_wire::<VizHostMsg>();
@@ -468,14 +468,22 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
             BatchTile {
                 mailbox: Mailbox(7),
                 size: gfx::Size::new(256, 128),
-                part: None,
+                over: DrawnOver::Nothing,
             },
             BatchTile {
                 mailbox: Mailbox(u64::MAX),
                 size: gfx::Size::new(3, 2),
-                part: Some(TilePart {
+                over: DrawnOver::Part(TilePart {
                     of: Mailbox(7),
                     rect: gfx::Rect::new(2, 1, 1, 1),
+                }),
+            },
+            BatchTile {
+                mailbox: Mailbox(1),
+                size: gfx::Size::new(8192, 5),
+                over: DrawnOver::Picture(PictureUnder {
+                    of: Mailbox(8),
+                    image: u64::MAX,
                 }),
             },
         ])
@@ -512,6 +520,12 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
         }),
     ] {
         assert!(is_it(round_trip(&msg)), "{msg:?}");
+    }
+    for recorder in [RasterRecorder::Tiles, RasterRecorder::Canvases] {
+        let msg = GpuRasterMsg::LetGo;
+        let came = round_trip(&ToGpuRaster { recorder, msg });
+        assert_eq!(came.recorder, recorder);
+        assert!(matches!(came.msg, GpuRasterMsg::LetGo));
     }
     let on = GpuRasterClientMsg::On {
         image_bytes: 1 << 28,
@@ -854,7 +868,13 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
             CompositorFrameSinkMsg::SetNeedsBeginFrame(true),
         ),
         VizMsg::RetiredAckFrom(process, 3),
-        VizMsg::GpuRasterFrom(process, GpuRasterMsg::LetGo),
+        VizMsg::GpuRasterFrom(
+            process,
+            ToGpuRaster {
+                recorder: RasterRecorder::Canvases,
+                msg: GpuRasterMsg::LetGo,
+            },
+        ),
         VizMsg::GpuRasterClient(process, None),
     ] {
         let before = format!("{msg:?}");
@@ -983,6 +1003,7 @@ fn what_viz_starts_with_round_trips() {
         shared_image_limits: SharedImageLimits {
             bytes_per_client: 1 << 30,
             video_bytes_per_client: 1 << 29,
+            canvas_bytes_per_client: 1 << 28,
             images_per_client: 512,
             raster_image_bytes_per_client: 1 << 28,
             bytes: u64::MAX,

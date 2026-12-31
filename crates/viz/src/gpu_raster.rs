@@ -1,15 +1,16 @@
-//! Clients' tiles drawn on Viz's device (`protocol::gpu_raster`; Chromium's
-//! `RasterDecoder`): what a renderer process's recorder wrote is checked and
-//! encoded by its player (`vello_gpu::remote`), which has the glyphs drawn for
-//! the batches before, beside the images that were sent for them
-//! (`ServiceTransferCache`).
+//! Clients' tiles, and their canvases' pictures, drawn on Viz's device
+//! (`protocol::gpu_raster`; Chromium's `RasterDecoder`): what a renderer process's
+//! recorder wrote is checked and encoded by its player (`vello_gpu::remote`), which
+//! has the glyphs drawn for the batches before, beside the images that were sent
+//! for them (`ServiceTransferCache`).
 //!
 //! A batch is untrusted: whatever its words are, it draws nothing but its own
-//! tiles, its glyph cache and its layers, with nothing but its process's
-//! images, all of whose pixels have come. What goes wrong in drawing one is no
-//! one's but that process's: it draws its tiles itself from then on.
+//! tiles, its glyph cache and its layers, with nothing but its recorder's
+//! images, all of whose pixels have come, and the pictures that its tiles are
+//! drawn over. What goes wrong in drawing one is no one's but its process's: that
+//! draws all of its tiles itself from then on.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -19,16 +20,20 @@ use crossbeam_channel::Receiver;
 use protocol::SharedBuffer;
 use protocol::gpu_channel::GpuRasterDrivers;
 use protocol::gpu_raster::{
-    BatchImage, GLYPH_PAGE_SIDE, GLYPH_PAGES, ImagePart, LAYER_SIZE, LAYER_TEXTURES,
-    MAX_BATCH_BYTES, MAX_BATCH_COMMANDS,
+    BatchImage, DrawnOver, GLYPH_PAGE_SIDE, GLYPH_PAGES, ImagePart, LAYER_TEXTURES,
+    MAX_BATCH_BYTES, MAX_BATCH_COMMANDS, RasterRecorder,
 };
 use protocol::viz::ChildProcessId;
 use vello_gpu::remote::{BatchLimits, PlayError, Player, PlayerPrograms};
 use vello_gpu::{MemorySettings, RenderSettings, SizeU16, TextureBindings, TextureId};
 
-use crate::display::{BeforeTiles, SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn};
+use crate::display::{
+    BeforeTiles, NoMoreTiles, RecorderId, SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn,
+};
 use crate::gpu_context::{DRAWN_ON, GpuContext, GpuError, ImageRows, RENDER_PASS_FORMAT};
-use crate::wgpu_renderer::{UploadedResource, shared_image_of_tile, uploaded};
+use crate::wgpu_renderer::{
+    UploadedResource, shared_image_of_canvas, shared_image_of_tile, uploaded,
+};
 
 #[cfg(test)]
 mod tests;
@@ -45,7 +50,10 @@ const MAX_WAITING_BYTES: usize = 8 << 20;
 pub(crate) struct GpuRaster {
     drivers: GpuRasterDrivers,
     programs: Programs,
-    clients: HashMap<ChildProcessId, Client>,
+    clients: HashMap<RecorderId, Drawn>,
+    /// The processes that draw their tiles themselves, for as long as they have
+    /// their channels: none of their recorders is a client.
+    refused: HashSet<ChildProcessId>,
     /// What a batch is copied into, out of the memory its renderer can write,
     /// before it is checked.
     words: Vec<u32>,
@@ -58,7 +66,7 @@ enum Programs {
     #[default]
     None,
     Compiling(Compiling),
-    Compiled(PlayerPrograms),
+    Compiled(Box<PlayerPrograms>),
 }
 
 /// The thread that compiles them, which others don't wait for: the renderers
@@ -69,14 +77,7 @@ struct Compiling {
     over: Receiver<Infallible>,
 }
 
-/// A renderer process whose tiles are drawn here.
-enum Client {
-    Drawn(Box<Drawn>),
-    /// It draws them itself, for as long as it has its channel.
-    Refused,
-}
-
-/// What a process's next tiles build on.
+/// What a recorder's next tiles build on.
 struct Drawn {
     player: Player,
     /// Its images, by what it calls them.
@@ -142,7 +143,7 @@ impl GpuRaster {
             // A panic is told by the thread's own message.
             && let Ok(Some(programs)) = thread.join()
         {
-            self.programs = Programs::Compiled(programs);
+            self.programs = Programs::Compiled(Box::new(programs));
             return true;
         }
         tracing::warn!("viz: no tiles are drawn on the GPU: its shaders didn't compile");
@@ -151,8 +152,7 @@ impl GpuRaster {
 
     /// The device was lost, and what was on it goes.
     pub(crate) fn lose_device(&mut self) {
-        self.clients
-            .retain(|_, client| matches!(client, Client::Refused));
+        self.clients.clear();
         if let Programs::Compiling(Compiling { thread, .. }) = std::mem::take(&mut self.programs) {
             // It holds the device, which is to be gone before the next is made.
             drop(thread.join());
@@ -164,70 +164,59 @@ impl GpuRaster {
         self.open(gpu, self.drivers);
     }
 
-    /// Does `what` for `process`: false, if the GPU couldn't, and it draws its
+    /// Draws no more of `process`'s tiles.
+    pub(crate) fn no_more_tiles(&mut self, process: ChildProcessId, why: NoMoreTiles) {
+        self.clients.retain(|of, _| of.process != process);
+        match why {
+            NoMoreTiles::Refused => self.refused.insert(process),
+            NoMoreTiles::Gone => self.refused.remove(&process),
+        };
+    }
+
+    /// Does `what` for `of`: false, if the GPU couldn't, and its process draws its
     /// tiles itself from now on.
     pub(crate) fn before_tiles(
         &mut self,
         gpu: &GpuContext,
-        process: ChildProcessId,
+        of: RecorderId,
         what: BeforeTiles,
     ) -> bool {
-        match what {
-            BeforeTiles::Remove => {
-                self.clients.remove(&process);
-                return true;
-            }
-            BeforeTiles::Refuse => {
-                self.clients.insert(process, Client::Refused);
-                return true;
-            }
-            _ => {}
+        // Whoever was refused still is.
+        if self.refused.contains(&of.process) {
+            return true;
         }
-        // Whoever was refused still is, and what builds on something that is
-        // gone does nothing.
-        let mut drawn = match (self.clients.remove(&process), &what) {
-            (Some(Client::Refused), _) => {
-                self.clients.insert(process, Client::Refused);
-                return true;
-            }
-            (last, BeforeTiles::Begin) => {
-                // Its textures go before others are made.
-                drop(last);
-                let Programs::Compiled(programs) = &self.programs else {
-                    return true;
-                };
-                Box::new(Drawn {
-                    player: Player::new(programs, settings(), LIMITS),
+        if let BeforeTiles::Begin | BeforeTiles::LetGo = what {
+            // Its textures go before others are made.
+            self.clients.remove(&of);
+        }
+        // What builds on something that is gone does nothing.
+        match (what, &self.programs, self.clients.get_mut(&of)) {
+            (BeforeTiles::Begin, Programs::Compiled(programs), _) => {
+                let begun = Drawn {
+                    player: Player::new(programs, settings(of.recorder), LIMITS),
                     images: TextureBindings::new(),
                     coming: None,
                     copies: None,
-                })
+                };
+                self.clients.insert(of, begun);
             }
-            (_, BeforeTiles::LetGo) | (None, _) => return true,
-            (Some(Client::Drawn(drawn)), _) => drawn,
-        };
-        match what {
-            BeforeTiles::LetGoOfImages(images) => drawn.let_go_of(&images),
-            BeforeTiles::Images { parts, pixels } => {
+            (BeforeTiles::LetGoOfImages(images), _, Some(drawn)) => drawn.let_go_of(&images),
+            (BeforeTiles::Images { parts, pixels }, _, Some(drawn)) => {
                 let _images = trace_event::trace_event!("GpuRaster::Images", parts = parts.len());
                 let ((), error) = gpu.scoped("images of tiles", || {
                     drawn.add_images(gpu, &parts, &pixels);
                 });
-                if gpu.is_lost() {
-                    return true;
-                }
-                if error.is_some() {
+                if error.is_some() && !gpu.is_lost() {
                     tracing::error!(
-                        ?process,
+                        ?of,
                         "viz: a process's tiles aren't drawn on the GPU any more: no images"
                     );
-                    self.clients.insert(process, Client::Refused);
+                    self.no_more_tiles(of.process, NoMoreTiles::Refused);
                     return false;
                 }
             }
             _ => {}
         }
-        self.clients.insert(process, Client::Drawn(drawn));
         true
     }
 
@@ -237,49 +226,40 @@ impl GpuRaster {
         gpu: &GpuContext,
         tiles: Tiles<'_>,
     ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
-        let Programs::Compiled(programs) = &self.programs else {
-            return Err(TilesNotDrawn::Dropped);
-        };
         let Tiles {
-            process,
+            of,
             tiles,
             images,
             words,
             commands,
         } = tiles;
-        let mut client = match self.clients.remove(&process) {
-            Some(Client::Drawn(client)) => client,
-            Some(Client::Refused) => {
-                self.clients.insert(process, Client::Refused);
-                return Err(TilesNotDrawn::Dropped);
-            }
-            // What it builds on is gone.
-            None => return Err(TilesNotDrawn::Dropped),
+        let (Programs::Compiled(programs), Some(client)) =
+            (&self.programs, self.clients.get_mut(&of))
+        else {
+            // It was refused, or what it builds on is gone.
+            return Err(TilesNotDrawn::Dropped);
         };
         let _draw = trace_event::trace_event!("GpuRaster::Draw", tiles = tiles.len());
         let copied = copy(&commands, words, &mut self.words);
         // The renderer writes its next into them.
         drop(commands);
         let drawn = if copied {
-            client.draw(gpu, programs, &self.words, tiles, images)
+            client.draw(gpu, programs, of.recorder, &self.words, tiles, images)
         } else {
             Err(TilesNotDrawn::Invalid)
         };
         self.words.truncate(KEPT_WORDS);
         self.words.shrink_to(KEPT_WORDS);
         match &drawn {
-            Ok(_) => {
-                self.clients.insert(process, Client::Drawn(client));
-            }
-            // The player goes: it isn't as its recorder has it any more.
-            Err(TilesNotDrawn::Dropped) => {}
+            // What is on a lost device goes with it.
+            Ok(_) | Err(TilesNotDrawn::Dropped) => {}
             Err(why @ (TilesNotDrawn::Invalid | TilesNotDrawn::Failed)) => {
                 tracing::error!(
-                    ?process,
+                    ?of,
                     ?why,
                     "viz: a process's tiles aren't drawn on the GPU any more"
                 );
-                self.clients.insert(process, Client::Refused);
+                self.no_more_tiles(of.process, NoMoreTiles::Refused);
             }
         }
         drawn
@@ -313,14 +293,14 @@ const LIMITS: BatchLimits = BatchLimits {
     bytes: MAX_BATCH_BYTES,
 };
 
-/// What a process's glyphs and layers are kept in: what its recorder is made with
+/// What `recorder`'s glyphs and layers are kept in: what it is made with
 /// (`raster::GpuRasterLimits`).
-fn settings() -> RenderSettings {
+fn settings(recorder: RasterRecorder) -> RenderSettings {
     let mut memory = MemorySettings::default();
     memory.glyph_atlas_config.max_atlases = GLYPH_PAGES.into();
     memory.glyph_atlas_config.atlas_size = (GLYPH_PAGE_SIDE, GLYPH_PAGE_SIDE);
     memory.layers_config.max_textures = Some(LAYER_TEXTURES.into());
-    let (width, height) = LAYER_SIZE;
+    let (width, height) = recorder.layer_size();
     memory.layers_config.max_texture_size = SizeU16::from_wh(width, height);
     RenderSettings::default().with_memory_settings(memory)
 }
@@ -416,30 +396,65 @@ impl Drawn {
         views
     }
 
+    /// The pictures that `tiles` are drawn over are there to draw with, as the
+    /// commands call them: false, if one is called as another image that is there,
+    /// kept or the batch's own.
+    fn add_pictures(
+        &mut self,
+        gpu: &GpuContext,
+        tiles: &[TileToDraw<'_>],
+        added: &mut Vec<TextureId>,
+    ) -> bool {
+        for tile in tiles {
+            let DrawnOver::Picture(picture) = tile.over else {
+                continue;
+            };
+            let id = TextureId(picture.image);
+            if self.images.contains(id) {
+                return false;
+            }
+            let view = match tile.was.and_then(|was| uploaded(gpu, was)) {
+                Some(was) => was.view.clone(),
+                // Whoever lost it hears of that. Nothing is empty, as none of it
+                // has been written.
+                None => {
+                    let nothing = gpu.raster_image(gfx::Size::new(1, 1));
+                    nothing.create_view(&wgpu::TextureViewDescriptor::default())
+                }
+            };
+            self.images.insert(id, view);
+            added.push(id);
+        }
+        true
+    }
+
     /// Has the GPU draw what `words` say as `tiles`, and as `images`, which Viz
     /// has let in.
     fn draw(
         &mut self,
         gpu: &GpuContext,
         programs: &PlayerPrograms,
+        recorder: RasterRecorder,
         words: &[u32],
         tiles: &[TileToDraw<'_>],
         images: &[BatchImage],
     ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
-        if !tiles.iter().all(|tile| is_of_a_tile(gpu, tile)) {
-            tracing::warn!("viz: a part of what isn't such a tile");
+        if !tiles.iter().all(|tile| is_over_a_tile(gpu, tile)) {
+            tracing::warn!("viz: drawn over what isn't such a tile");
             return Err(TilesNotDrawn::Invalid);
         }
         let (played, error) = gpu.scoped("a batch of tiles", || {
-            let drawn_on = |tile: &TileToDraw<'_>| {
-                gpu.tile(
-                    tile.part
-                        .as_ref()
-                        .map_or(tile.size, |part| part.rect.size()),
-                )
+            let drawn_on = |tile: &TileToDraw<'_>| match (recorder, tile.over) {
+                (_, DrawnOver::Part(part)) => gpu.tile(part.rect.size()),
+                (RasterRecorder::Tiles, _) => gpu.tile(tile.size),
+                (RasterRecorder::Canvases, _) => gpu.canvas(tile.size),
             };
             let drawn: Vec<_> = tiles.iter().map(drawn_on).collect();
             let views = self.views(gpu, &drawn, images);
+            let mut pictures = Vec::new();
+            if !self.add_pictures(gpu, tiles, &mut pictures) {
+                return None;
+            }
             let mut encoder = gpu
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -451,16 +466,21 @@ impl Drawn {
                 self.player
                     .play(programs, &mut encoder, words, &views, &self.images)
             }));
+            // Each is another's to draw on again, and called so by this batch alone.
+            self.player.forget(&pictures);
+            for picture in pictures {
+                self.images.remove(picture);
+            }
             let mut made = Vec::with_capacity(tiles.len());
             let mut parts = Vec::new();
             if let Ok(Ok(())) = played {
                 for (tile, drawn) in tiles.iter().zip(drawn) {
-                    let Some(part) = &tile.part else {
+                    let DrawnOver::Part(part) = tile.over else {
                         made.push(Some(drawn));
                         continue;
                     };
-                    let of = part.of.and_then(|of| uploaded(gpu, of));
-                    made.push(of.map(|of| with_part(gpu, &mut encoder, of, &drawn, part.rect)));
+                    let was = tile.was.and_then(|was| uploaded(gpu, was));
+                    made.push(was.map(|was| with_part(gpu, &mut encoder, was, &drawn, part.rect)));
                     parts.push(drawn);
                 }
                 let copies = self.copies.take().map(|(copies, _)| copies);
@@ -468,16 +488,24 @@ impl Drawn {
                 let _submitting = gpu.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
                 gpu.queue.submit(commands.map(wgpu::CommandEncoder::finish));
             }
-            played.map(|played| played.map(|()| (made, parts)))
+            Some(played.map(|played| played.map(|()| (made, parts))))
         });
         if gpu.is_lost() {
             return Err(TilesNotDrawn::Dropped);
         }
+        let Some(played) = played else {
+            tracing::warn!("viz: a picture called as another image is");
+            return Err(TilesNotDrawn::Invalid);
+        };
         match (played, error) {
             (Ok(Ok((made, parts))), None) => {
                 // They are where they are shown.
                 parts.into_iter().for_each(|part| gpu.pool.put(part));
-                let image = |tile: Option<_>| tile.map(|tile| shared_image_of_tile(gpu, tile));
+                let shared = match recorder {
+                    RasterRecorder::Tiles => shared_image_of_tile,
+                    RasterRecorder::Canvases => shared_image_of_canvas,
+                };
+                let image = |tile: Option<_>| tile.map(|tile| shared(gpu, tile));
                 Ok(made.into_iter().map(image).collect())
             }
             (Ok(Err(error)), None) => Err(invalid(error)),
@@ -487,11 +515,11 @@ impl Drawn {
     }
 }
 
-/// Whether what `tile` was, if a part of it is drawn and that is on `gpu`, is a
-/// tile as large, that can be copied.
-fn is_of_a_tile(gpu: &GpuContext, tile: &TileToDraw<'_>) -> bool {
-    let of = tile.part.as_ref().and_then(|part| uploaded(gpu, part.of?));
-    of.is_none_or(|of| of.size == tile.size && of.texture.usage() == DRAWN_ON)
+/// Whether what `tile` is drawn over, if that is on `gpu`, is a tile as large, that
+/// was drawn as this one is.
+fn is_over_a_tile(gpu: &GpuContext, tile: &TileToDraw<'_>) -> bool {
+    let was = tile.was.and_then(|was| uploaded(gpu, was));
+    was.is_none_or(|was| was.size == tile.size && was.texture.usage() == DRAWN_ON)
 }
 
 /// What `of` is once `part` is what it is in `rect`, as another tile: a frame

@@ -12,7 +12,7 @@
 | 1 頁面裡的畫布 | | |
 | 1a　fork：內建的混色，每種底都對 | ✅ | 2027-01-01 |
 | 1b　`raster`：把畫布錄下來的指令算成 GPU 的形狀 | ✅ | 2027-01-01 |
-| 1c　`protocol` 和 `viz`：送過去、檢查、畫在畫布上、算記憶體 | | |
+| 1c　`protocol` 和 `viz`：送過去、檢查、畫在畫布上、算記憶體 | ✅ | 2027-01-01 |
 | 1d　`renderer` 和 `compositor`：哪些用 GPU、自己的 layer、太大的一格分段 | | |
 | 1e　讀回，兩邊搬來搬去 | | |
 | 1f　GPU process 換掉：清空、`contextlost` 和 `contextrestored` | | |
@@ -70,3 +70,12 @@
   - `lighter` 在邊緣的像素最多差 64：CPU 先夾到白色再乘上覆蓋率，GPU 反過來，Skia 的兩種畫法也是反過來。
   - `color-dodge` 和 `color-burn` 畫半透明的圖片時最多差 40：公式要除以一個可能接近 0 的數，圖層的顏色只有 8 位元。
 - mutation test 36 個都抓到（`mutants-raster.toml`）；第一輪漏掉 9 個，一個是多餘的程式，刪掉了，其他的補了測試。
+
+**1c，`protocol` 和 `viz`**（2027-01-01）。畫布還沒有接上，頁面的行為沒有變：
+
+- 一個 renderer process 有兩個記錄的人：`RasterRecorder::Tiles` 和 `Canvases`，每則訊息帶著是哪一個（`ToGpuRaster`）。各有自己的字、圖片和中間的 texture（第 6 條），各自開始、各自放掉；其中一個送了壞的，兩個都不再畫。
+- `BatchTile::over` 說畫在什麼上面：什麼都沒有、tile 的一塊（只有 tile 可以），或畫布的上一張（只有畫布可以）。上一張在那一批裡是一張有編號的圖片，畫完編號就作廢；已經不在的當成空的。
+- 畫布的圖和 tile、影片分開算：一個 process 在 Viz 最多 1 GiB，renderer 自己守一半，張數最多是全部的八分之一。這些數字先用著，第 4 段之前再定。
+- 放掉的畫布的 texture 留給下一張用，另外放，不和 tile 的混在一起；留著的不超過正在用的那些的大小。
+- `viz` 523 個測試在 Radeon 上過，`gpu_raster` 的 23 個在 lavapipe 上也過；`protocol`、`compositor`、`browser`、`renderer`，和 `shell` 的 `--lib` 都過。clippy 和八項 `sanity.py` 都過。`test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗。
+- mutation test 38 個都抓到（`mutants-viz.toml`、`mutants-protocol.toml`）。第一輪 39 個漏掉 3 個：兩個補了測試；一個是「畫布的上一張和同一批的圖片用了同一個編號」，那個檢查併進「和留著的圖片用了同一個編號」，不再是分開的程式。

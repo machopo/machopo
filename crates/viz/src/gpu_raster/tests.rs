@@ -11,34 +11,44 @@ use compositor_paint::{
 use gfx::{Affine, Color, FontData, ImageData, PointF, RectF, Size, SizeF, Vector2dF};
 use protocol::SharedBuffer;
 use protocol::frame_sink_channel::TILE_REGION_LEN;
-use protocol::gpu_raster::{IMAGE_MEMORY_PER_CLIENT, MAX_BATCH_IMAGES, MAX_IMAGES};
-use protocol::viz::MAX_TEXTURE_SIZE;
+use protocol::gpu_raster::{
+    IMAGE_MEMORY_PER_CLIENT, MAX_BATCH_IMAGES, MAX_IMAGES, PictureUnder, TilePart,
+};
+use protocol::viz::{MAX_TEXTURE_SIZE, Mailbox};
 use raster::{
-    DrawnImage, GpuRasterLimits, ImageChanges, NewImage, PlaybackOptions, PlaybackParams,
-    RasterCache, TileRecorder,
+    CanvasDrawing, DrawnImage, GpuRasterLimits, ImageChanges, NewImage, PlaybackOptions,
+    PlaybackParams, RasterCache, TileRecorder,
 };
 
 use super::*;
-use crate::display::{DirectRenderer, PartToDraw};
+use crate::display::DirectRenderer;
 use crate::wgpu_renderer::drawing_tests;
 use crate::{GpuSharedImages, WgpuRenderer};
 
 static LATO: &[u8] = include_bytes!("../../../../resources/test_fonts/Lato-Medium.ttf");
 
-const ONE: ChildProcessId = ChildProcessId(1);
-const OTHER: ChildProcessId = ChildProcessId(2);
+const ONE: RecorderId = tiles_of(1);
+const OTHER: RecorderId = tiles_of(2);
+
+/// The recorder of a process's tiles.
+const fn tiles_of(process: u64) -> RecorderId {
+    RecorderId {
+        process: ChildProcessId(process),
+        recorder: RasterRecorder::Tiles,
+    }
+}
 
 /// Longer than the shaders take to compile on a machine as busy as it gets.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// What a renderer process's recorder is made with.
-fn limits() -> GpuRasterLimits {
+/// What a recorder is made with.
+fn limits(recorder: RasterRecorder) -> GpuRasterLimits {
     GpuRasterLimits {
         max_texture_side: MAX_TEXTURE_SIZE.try_into().unwrap(),
         glyph_pages: GLYPH_PAGES,
         glyph_page_side: GLYPH_PAGE_SIDE,
         layer_textures: LAYER_TEXTURES,
-        layer_size: LAYER_SIZE,
+        layer_size: recorder.layer_size(),
         batch_commands: MAX_BATCH_COMMANDS,
         batch_bytes: MAX_BATCH_BYTES,
         image_bytes: IMAGE_MEMORY_PER_CLIENT.try_into().unwrap(),
@@ -49,18 +59,18 @@ fn limits() -> GpuRasterLimits {
 
 /// A renderer process: what records its tiles, and whether it has yet to.
 struct Process {
-    id: ChildProcessId,
+    id: RecorderId,
     recorder: TileRecorder,
     first: bool,
     cache: RasterCache,
 }
 
 impl Process {
-    fn new(id: ChildProcessId) -> Self {
-        Self::with(id, &limits())
+    fn new(id: RecorderId) -> Self {
+        Self::with(id, &limits(id.recorder))
     }
 
-    fn with(id: ChildProcessId, limits: &GpuRasterLimits) -> Self {
+    fn with(id: RecorderId, limits: &GpuRasterLimits) -> Self {
         Self {
             id,
             recorder: TileRecorder::new(limits),
@@ -174,30 +184,47 @@ fn regions(words: &[u32]) -> Vec<SharedBuffer> {
         .collect()
 }
 
+/// A tile, all of which is drawn.
+fn whole(size: Size) -> TileToDraw<'static> {
+    TileToDraw {
+        size,
+        over: DrawnOver::Nothing,
+        was: None,
+    }
+}
+
+/// A tile of which `rect` is drawn, over `was` if that is there.
+fn part_of(size: Size, rect: gfx::Rect, was: Option<&SharedImageHandle>) -> TileToDraw<'_> {
+    let of = Mailbox(1);
+    TileToDraw {
+        size,
+        over: DrawnOver::Part(TilePart { of, rect }),
+        was,
+    }
+}
+
 fn draw_words(
     renderer: &mut WgpuRenderer,
-    process: ChildProcessId,
+    of: RecorderId,
     sizes: &[Size],
     words: &[u32],
 ) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
-    let whole = |&size: &Size| TileToDraw { size, part: None };
-    let tiles: Vec<_> = sizes.iter().map(whole).collect();
-    let drawn = draw_parts(renderer, process, &tiles, words)?;
+    let tiles: Vec<_> = sizes.iter().copied().map(whole).collect();
+    let drawn = draw_parts(renderer, of, &tiles, words)?;
     Ok(drawn.into_iter().map(Option::unwrap).collect())
 }
 
 /// As [`draw_words`], with `images` drawn among the tiles.
 fn draw_images(
     renderer: &mut WgpuRenderer,
-    process: ChildProcessId,
+    of: RecorderId,
     sizes: &[Size],
     images: &[BatchImage],
     words: &[u32],
 ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
-    let whole = |&size: &Size| TileToDraw { size, part: None };
     renderer.draw_tiles(Tiles {
-        process,
-        tiles: &sizes.iter().map(whole).collect::<Vec<_>>(),
+        of,
+        tiles: &sizes.iter().copied().map(whole).collect::<Vec<_>>(),
         images,
         words: words.len().try_into().unwrap(),
         commands: regions(words),
@@ -207,12 +234,12 @@ fn draw_images(
 /// As [`draw_words`], of `tiles` that may have been there before.
 fn draw_parts(
     renderer: &mut WgpuRenderer,
-    process: ChildProcessId,
+    of: RecorderId,
     tiles: &[TileToDraw<'_>],
     words: &[u32],
 ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
     renderer.draw_tiles(Tiles {
-        process,
+        of,
         tiles,
         images: &[],
         words: words.len().try_into().unwrap(),
@@ -223,12 +250,12 @@ fn draw_parts(
 /// As [`draw_words`], of a process that begins anew.
 fn draw_anew(
     renderer: &mut WgpuRenderer,
-    process: ChildProcessId,
+    of: RecorderId,
     sizes: &[Size],
     words: &[u32],
 ) -> Result<Vec<SharedImageHandle>, TilesNotDrawn> {
-    assert!(renderer.before_tiles(process, BeforeTiles::Begin));
-    draw_words(renderer, process, sizes, words)
+    assert!(renderer.before_tiles(of, BeforeTiles::Begin));
+    draw_words(renderer, of, sizes, words)
 }
 
 /// A renderer whose shaders for tiles are compiled.
@@ -357,7 +384,7 @@ fn a_batch_without_those_before_it_isnt_drawn() {
     let forgets: [fn(&mut WgpuRenderer); 3] = [
         |_| {},
         |renderer| assert!(renderer.before_tiles(ONE, BeforeTiles::LetGo)),
-        |renderer| assert!(renderer.before_tiles(ONE, BeforeTiles::Remove)),
+        |renderer| renderer.no_more_tiles(ONE.process, NoMoreTiles::Gone),
     ];
     let mut process = Process::new(ONE);
     process.first = false;
@@ -481,7 +508,7 @@ fn tiles_of_images_that_arent_there_are_refused() {
         (vec![sent(8), gone()], false),
         (vec![sent(8), BeforeTiles::Begin], false),
     ]) {
-        let id = ChildProcessId(n);
+        let id = tiles_of(n);
         assert!(renderer.before_tiles(id, BeforeTiles::Begin));
         for what in before {
             assert!(renderer.before_tiles(id, what));
@@ -593,7 +620,7 @@ fn images_that_a_batch_draws_wrong_are_refused() {
         // No texture is as large.
         (changed(|own| own.size.width = 1 << 20), Some(failed)),
     ]) {
-        let process = ChildProcessId(n);
+        let process = tiles_of(n);
         assert!(renderer.before_tiles(process, BeforeTiles::Begin));
         crate::gpu_context::TOLERATE_VALIDATION.store(why == Some(failed), Ordering::Release);
         let made = draw_images(&mut renderer, process, &size, &drawn, &words);
@@ -628,7 +655,7 @@ fn images_that_fail_are_their_processs_last() {
     for refused in [false, true] {
         Process::new(ONE).draw(&mut renderer, &tiles).unwrap();
         if refused {
-            assert!(renderer.before_tiles(ONE, BeforeTiles::Refuse));
+            renderer.no_more_tiles(ONE.process, NoMoreTiles::Refused);
         } else {
             crate::gpu_context::TOLERATE_VALIDATION.store(true, Ordering::Release);
             let made = renderer.before_tiles(ONE, too_large());
@@ -641,7 +668,7 @@ fn images_that_fail_are_their_processs_last() {
             let drawn = Process::new(ONE).draw(&mut renderer, &tiles);
             assert_eq!(drawn.err(), Some(TilesNotDrawn::Dropped));
         }
-        assert!(renderer.before_tiles(ONE, BeforeTiles::Remove));
+        renderer.no_more_tiles(ONE.process, NoMoreTiles::Gone);
     }
     let drawn = other.draw(&mut renderer, &tiles).unwrap();
     assert_is(&images, &drawn[0], &other.on_cpu(&page, &tiles[0].1));
@@ -694,7 +721,7 @@ fn a_batch_past_what_was_agreed_on_is_refused() {
             .map(|line| glyphs(20.0 + f32::from(line), 40.0 * f32::from(line), Color::BLACK))
             .collect(),
     );
-    let agreed = limits();
+    let agreed = limits(RasterRecorder::Tiles);
     let layer = layer();
     for (n, (limits, tiles)) in (10..).zip([
         (
@@ -712,10 +739,14 @@ fn a_batch_past_what_was_agreed_on_is_refused() {
             (&text, params(0.0, 0.0, 512.0, 512.0)),
         ),
     ]) {
-        let id = ChildProcessId(n);
+        let id = tiles_of(n);
         let drawn = Process::with(id, &limits).draw(&mut renderer, &[tiles]);
         assert_eq!(drawn.err(), Some(TilesNotDrawn::Invalid), "{limits:?}");
     }
+    // A canvas's may be as large.
+    let mut canvases = Process::new(CANVASES);
+    let tiles = [(&layer, params(0.0, 0.0, 4100.0, 8.0))];
+    canvases.draw(&mut renderer, &tiles).unwrap();
     // No list has a recorder want so many textures for layers: the words that say how
     // many, after the scene's size and theirs, are changed.
     let (mut words, _) = Process::new(ONE).batch(&[(&layer, params(0.0, 0.0, 64.0, 64.0))]);
@@ -765,7 +796,7 @@ fn words_of_no_recorder_are_refused() {
         (&[], std::mem::take(&mut words)),
     ];
     for (n, (sizes, words)) in (10..).zip(wrong) {
-        let id = ChildProcessId(n);
+        let id = tiles_of(n);
         let drawn = draw_anew(&mut renderer, id, sizes, &words);
         assert_eq!(drawn.err(), Some(TilesNotDrawn::Invalid), "{n}");
         assert!(renderer.before_tiles(id, BeforeTiles::LetGo));
@@ -778,11 +809,11 @@ fn words_of_no_recorder_are_refused() {
     // Words that aren't there aren't those of the batch before.
     let (words, _) = Process::new(ONE).batch(&tiles);
     draw_anew(&mut renderer, ONE, &[size], &words).unwrap();
-    let process = ChildProcessId(20);
-    assert!(renderer.before_tiles(process, BeforeTiles::Begin));
+    let of = tiles_of(20);
+    assert!(renderer.before_tiles(of, BeforeTiles::Begin));
     let drawn = renderer.draw_tiles(Tiles {
-        process,
-        tiles: &[TileToDraw { size, part: None }],
+        of,
+        tiles: &[whole(size)],
         images: &[],
         words: words.len().try_into().unwrap(),
         commands: Vec::new(),
@@ -874,14 +905,8 @@ fn a_part_of_a_tile_is_drawn_over_what_it_was() {
         (&after, part)
     };
     let (words, _) = process.batch(&[part(rects[0]), (&after, whole), part(rects[1])]);
-    let of = |rect| TileToDraw {
-        size,
-        part: Some(PartToDraw {
-            rect,
-            of: Some(&was[0]),
-        }),
-    };
-    let tiles = [of(rects[0]), TileToDraw { size, part: None }, of(rects[1])];
+    let of = |rect| part_of(size, rect, Some(&was[0]));
+    let tiles = [of(rects[0]), self::whole(size), of(rects[1])];
     let drawn = draw_parts(&mut renderer, ONE, &tiles, &words).unwrap();
     let expected = |rect: gfx::Rect| {
         let mut expected = old.clone();
@@ -909,6 +934,265 @@ fn a_part_of_a_tile_is_drawn_over_what_it_was() {
     assert_eq!(pooled(rects[0].size()), 1);
 }
 
+/// The recorder of the canvases of the process that has [`ONE`].
+const CANVASES: RecorderId = RecorderId {
+    process: ONE.process,
+    recorder: RasterRecorder::Canvases,
+};
+
+/// A 2D canvas, and what the CPU draws it as.
+struct Canvas {
+    size: Size,
+    picture: Option<SharedImageHandle>,
+    pixels: Vec<u8>,
+}
+
+impl Canvas {
+    fn new(size: Size) -> Self {
+        Self {
+            size,
+            picture: None,
+            pixels: vec![0; size.checked_byte_size().unwrap()],
+        }
+    }
+
+    /// The words of a batch that draws `ops` on it, and what it is.
+    fn batch(&mut self, process: &mut Process, ops: &[PaintOp]) -> (Vec<u32>, ImageChanges, u64) {
+        let drawing = CanvasDrawing {
+            ops,
+            part: 0..ops.len(),
+            size: self.size,
+            opaque: false,
+            has_picture: true,
+        };
+        let recorded = process.recorder.record_canvas(0, &drawing, &process.cache);
+        let mut words = Vec::new();
+        let changes = process.recorder.finish(&mut words);
+        raster::draw_into(
+            &list(ops.to_vec()),
+            &process.cache,
+            self.size,
+            false,
+            &mut self.pixels,
+        );
+        (words, changes, recorded.unwrap().unwrap())
+    }
+
+    /// Has it be drawn with `ops`, over the picture it has.
+    fn draw(&mut self, renderer: &mut WgpuRenderer, process: &mut Process, ops: &[PaintOp]) {
+        let (words, changes, image) = self.batch(process, ops);
+        if std::mem::take(&mut process.first) {
+            assert!(renderer.before_tiles(process.id, BeforeTiles::Begin));
+        }
+        process.send(renderer, &changes);
+        let tile = picture_over(self.size, image, self.picture.as_ref());
+        let mut drawn = draw_parts(renderer, process.id, &[tile], &words).unwrap();
+        self.picture = Some(drawn.remove(0).unwrap());
+    }
+
+    fn assert_is_drawn(&self, images: &GpuSharedImages) {
+        assert_is(images, self.picture.as_ref().unwrap(), &self.pixels);
+    }
+}
+
+/// A canvas's next picture, over `was`, which its batch calls `image`.
+fn picture_over(size: Size, image: u64, was: Option<&SharedImageHandle>) -> TileToDraw<'_> {
+    let of = Mailbox(1);
+    TileToDraw {
+        size,
+        over: DrawnOver::Picture(PictureUnder { of, image }),
+        was,
+    }
+}
+
+/// A square that is a half of `color` over what there is.
+fn half(x: f32, color: Color) -> PaintOp {
+    let [r, g, b] = [color.r, color.g, color.b];
+    PaintOp::DrawRect {
+        rect: RectF::new(x, 6.0, 20.0, 20.0),
+        flags: PaintFlags::fill(Color::rgba(r, g, b, 128)),
+    }
+}
+
+/// A canvas's picture is drawn over the one before it, which stays as it is, by a
+/// recorder that has its own glyphs and images: the tiles' of the same process may be
+/// called the same.
+#[test]
+fn a_canvas_is_drawn_over_its_picture() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let mut process = [ONE, CANVASES].map(Process::new);
+    let [tiles, canvases] = &mut process;
+    let mut canvas = Canvas::new(Size::new(80, 60));
+    let shows = |seed| {
+        vec![
+            shown(&picture(Size::new(9, 8), seed), 40.0, 3.0),
+            glyphs(14.0, 26.0, Color::BLACK),
+        ]
+    };
+    let (page, frames) = (list(shows(200)), [shows(1), shows(2)]);
+    let tile = [(&page, params(0.0, 0.0, 64.0, 64.0))];
+    for (n, frame) in frames.into_iter().enumerate() {
+        let drawn = tiles.draw(&mut renderer, &tile).unwrap();
+        assert_is(&images, &drawn[0], &tiles.on_cpu(&page, &tile[0].1));
+        let (was, before) = (canvas.picture.clone(), canvas.pixels.clone());
+        let x = 4.0 + 8.0 * n as f32;
+        let ops = [frame, vec![half(x, Color::rgb(0, 90, 200))]].concat();
+        canvas.draw(&mut renderer, canvases, &ops);
+        canvas.assert_is_drawn(&images);
+        if let Some(was) = was {
+            assert_ne!(before, canvas.pixels);
+            assert_is(&images, &was, &before);
+        }
+    }
+    // One goes, and the other has what it had.
+    assert!(renderer.before_tiles(ONE, BeforeTiles::LetGo));
+    canvas.draw(&mut renderer, canvases, &[half(50.0, Color::BLACK)]);
+    canvas.assert_is_drawn(&images);
+    let drawn = tiles.draw(&mut renderer, &tile);
+    assert_eq!(drawn.err(), Some(TilesNotDrawn::Dropped));
+}
+
+/// What a batch calls a picture is that one for as long as it is drawn: the next may
+/// call another so, and is drawn over that.
+#[test]
+fn a_picture_is_called_so_by_one_batch() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let size = Size::new(80, 60);
+    let mut canvases = Process::new(CANVASES);
+    let under = [Color::rgb(200, 0, 0), Color::rgb(0, 200, 0)].map(|color| {
+        let mut canvas = Canvas::new(size);
+        canvas.draw(&mut renderer, &mut canvases, &[half(4.0, color)]);
+        canvas
+    });
+    let mut canvases = Process::new(CANVASES);
+    assert!(renderer.before_tiles(CANVASES, BeforeTiles::Begin));
+    for mut canvas in under {
+        // Each time the same words.
+        let ops = [half(12.0, Color::rgb(0, 0, 200))];
+        let was = canvas.picture.take();
+        let (words, _, image) = canvas.batch(&mut canvases, &ops);
+        let tile = [picture_over(size, image, was.as_ref())];
+        let drawn = draw_parts(&mut renderer, CANVASES, &tile, &words).unwrap();
+        assert_is(&images, drawn[0].as_ref().unwrap(), &canvas.pixels);
+        canvases = Process::new(CANVASES);
+    }
+}
+
+/// A picture that isn't there is an empty one; one of another size, or that isn't
+/// drawn as a tile is, no recorder said was a canvas's, nor that it is called as an
+/// image that there is, or that comes with it. Then the tiles of its process aren't
+/// drawn either.
+#[test]
+fn a_picture_that_isnt_the_canvass_is_refused() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let size = Size::new(80, 60);
+    let ops = [half(4.0, Color::BLACK)];
+    // Over nothing, as its first is.
+    let mut canvas = Canvas::new(size);
+    let mut canvases = Process::new(CANVASES);
+    canvas.draw(&mut renderer, &mut canvases, &ops);
+    canvas.assert_is_drawn(&images);
+
+    let made = canvas.picture.unwrap();
+    let copied = images.create_shared_image(size, &[9; 80 * 60 * 4]).unwrap();
+    let kept = ImagePart {
+        image: 0,
+        size: Size::new(1, 1),
+        rows: 1,
+    };
+    let page = page(Color::BLACK);
+    let tiles = [(&page, params(0.0, 0.0, 64.0, 64.0))];
+    let wide = Size::new(81, 60);
+    for (n, (size, was, called, why)) in (10..).zip([
+        (size, &made, None, None),
+        (wide, &made, None, Some(TilesNotDrawn::Invalid)),
+        (size, &copied, None, Some(TilesNotDrawn::Invalid)),
+        (size, &made, Some(true), Some(TilesNotDrawn::Invalid)),
+        (size, &made, Some(false), Some(TilesNotDrawn::Invalid)),
+    ]) {
+        let [of_tiles, id] = [tiles_of(n), CANVASES].map(|of| RecorderId {
+            process: ChildProcessId(n),
+            ..of
+        });
+        let mut other = Process::new(of_tiles);
+        other.draw(&mut renderer, &tiles).unwrap();
+        let (words, _, image) = Canvas::new(size).batch(&mut Process::new(id), &ops);
+        assert!(renderer.before_tiles(id, BeforeTiles::Begin));
+        let mut its_own = Vec::new();
+        match called {
+            None => {}
+            Some(true) => {
+                let parts = vec![ImagePart { image, ..kept }];
+                let pixels = Bytes::from_static(&[1; 4]).into();
+                let sent = BeforeTiles::Images { parts, pixels };
+                assert!(renderer.before_tiles(id, sent));
+            }
+            Some(false) => its_own.push(BatchImage {
+                image,
+                size: kept.size,
+                after: 0,
+            }),
+        }
+        let drawn = renderer.draw_tiles(Tiles {
+            of: id,
+            tiles: &[picture_over(size, image, Some(was))],
+            images: &its_own,
+            words: words.len().try_into().unwrap(),
+            commands: regions(&words),
+        });
+        assert_eq!(drawn.err(), why, "{n}");
+        let drawn = other.draw(&mut renderer, &tiles).err();
+        assert_eq!(drawn, why.map(|_| TilesNotDrawn::Dropped), "{n}");
+    }
+}
+
+/// A canvas's picture let go of gives its texture to the next: as many bytes are kept
+/// as there are pictures, none once they are gone, and none of a tile's.
+#[test]
+fn a_canvass_textures_go_with_it() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let pool = images.gpu().unwrap().pool.clone();
+    let tiles = pool.sizes().len();
+    let mut canvases = Process::new(CANVASES);
+    let ops = [half(4.0, Color::BLACK)];
+    // Larger than all that is kept of the tiles'.
+    let size = Size::new(4096, 2050);
+    assert!(size.checked_byte_size().unwrap() > crate::gpu_context::POOL_BYTES);
+    let mut canvas = Canvas::new(size);
+    canvas.draw(&mut renderer, &mut canvases, &ops);
+    assert_eq!(pool.canvas_sizes(), []);
+    canvas.draw(&mut renderer, &mut canvases, &ops);
+    assert_eq!(pool.canvas_sizes(), [size]);
+    canvas.draw(&mut renderer, &mut canvases, &ops);
+    assert_eq!(pool.canvas_sizes(), [size], "the one there was is drawn on");
+    // One of the tiles' is as large as the next canvas, and stays theirs.
+    let small = Size::new(40, 30);
+    pool.put(images.gpu().unwrap().tile(small));
+    let mut other = Canvas::new(small);
+    for _ in 0..2 {
+        other.draw(&mut renderer, &mut canvases, &ops);
+    }
+    assert_eq!(pool.canvas_sizes(), [size, small]);
+    // There is as much of the other alone.
+    drop(canvas);
+    assert_eq!(pool.canvas_sizes(), [small]);
+    assert_eq!(pool.sizes().len(), tiles + 1);
+    pool.clear();
+    assert_eq!(pool.canvas_sizes(), []);
+    other.draw(&mut renderer, &mut canvases, &ops);
+    assert_eq!(pool.canvas_sizes(), [small]);
+    drop(other);
+    assert_eq!(pool.canvas_sizes(), []);
+}
+
 /// Where what a tile was isn't there, or is on a device that is lost, there is no
 /// tile, and the others are drawn; where it is of another size, or no tile, no
 /// recorder said so.
@@ -923,15 +1207,12 @@ fn a_part_of_what_isnt_that_tile_is_none() {
     let size = Size::new(64, 64);
     let rect = gfx::Rect::new(8, 8, 32, 16);
     let part = (&page, params(8.0, 8.0, 32.0, 16.0));
-    let of = |of| TileToDraw {
-        size,
-        part: Some(PartToDraw { rect, of }),
-    };
+    let of = |was| part_of(size, rect, was);
     let mut process = Process::new(ONE);
     let was = process.draw(display.renderer_mut(), &[whole]).unwrap();
     let none_and_whole = |renderer: &mut WgpuRenderer, process: &mut Process, was| {
         let (words, _) = process.batch(&[part, whole]);
-        let tiles = [of(was), TileToDraw { size, part: None }];
+        let tiles = [of(was), self::whole(size)];
         let drawn = draw_parts(renderer, ONE, &tiles, &words).unwrap();
         assert!(drawn[0].is_none());
         let expected = process.on_cpu(whole.0, &whole.1);
@@ -942,7 +1223,7 @@ fn a_part_of_what_isnt_that_tile_is_none() {
     let narrower = (&page, params(0.0, 0.0, 63.0, 64.0));
     let narrower = process.draw(display.renderer_mut(), &[narrower]).unwrap();
     let copied = images.create_shared_image(size, &[9; 64 * 64 * 4]).unwrap();
-    for (id, was) in (3..).map(ChildProcessId).zip([&narrower[0], &copied]) {
+    for (id, was) in (3..).map(tiles_of).zip([&narrower[0], &copied]) {
         let (words, _) = Process::new(id).batch(&[part]);
         let renderer = display.renderer_mut();
         assert!(renderer.before_tiles(id, BeforeTiles::Begin));
@@ -972,7 +1253,7 @@ fn a_new_device_draws_tiles_begun_anew() {
     let tiles = [(&page, params(0.0, 0.0, 64.0, 64.0))];
     let mut process = Process::new(ONE);
     process.draw(display.renderer_mut(), &tiles).unwrap();
-    let mut idle = Process::new(ChildProcessId(3));
+    let mut idle = Process::new(tiles_of(3));
     idle.draw(display.renderer_mut(), &tiles).unwrap();
     let refused = draw_anew(display.renderer_mut(), OTHER, &[], &[]);
     assert_eq!(refused.err(), Some(TilesNotDrawn::Invalid));

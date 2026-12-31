@@ -1,0 +1,207 @@
+# What the GPU process does with canvases' pictures: `viz`. Most need a GPU.
+test = ["cargo", "test", "-q", "-p", "viz"]
+timeout = 240
+
+[[mutant]]
+name = "a canvas's layers are as large as a tile's"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''let (width, height) = recorder.layer_size();'''
+to = '''let (width, height) = RasterRecorder::Tiles.layer_size();'''
+
+[[mutant]]
+name = "a refused process's recorders stay"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''self.clients.retain(|of, _| of.process != process);'''
+to = ''''''
+
+[[mutant]]
+name = "everyone's recorders go"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''self.clients.retain(|of, _| of.process != process);'''
+to = '''self.clients.clear();'''
+
+[[mutant]]
+name = "one that was refused may begin anew"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''NoMoreTiles::Refused => self.refused.insert(process),'''
+to = '''NoMoreTiles::Refused => false,'''
+
+[[mutant]]
+name = "one that was refused is for good"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''NoMoreTiles::Gone => self.refused.remove(&process),'''
+to = '''NoMoreTiles::Gone => false,'''
+
+[[mutant]]
+name = "what is let go of stays"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''if let BeforeTiles::Begin | BeforeTiles::LetGo = what {'''
+to = '''if let BeforeTiles::Begin = what {'''
+
+[[mutant]]
+name = "a picture is called as another image"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''            if self.images.contains(id) {
+                return false;'''
+to = '''            if false {
+                return false;'''
+
+[[mutant]]
+name = "a picture's name is remembered by the player"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''self.player.forget(&pictures);'''
+to = ''''''
+
+[[mutant]]
+name = "a picture's name is taken for good"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''                self.images.remove(picture);'''
+to = '''                let _ = picture;'''
+
+[[mutant]]
+name = "over a tile of another size"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''was.size == tile.size && was.texture'''
+to = '''was.texture'''
+
+[[mutant]]
+name = "over what isn't drawn on"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''was.size == tile.size && was.texture.usage() == DRAWN_ON'''
+to = '''was.size == tile.size'''
+
+[[mutant]]
+name = "the same words, whatever the picture"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''Some(was) => was.view.clone(),'''
+to = '''Some(_) => {
+                    let nothing = gpu.raster_image(gfx::Size::new(1, 1));
+                    nothing.create_view(&wgpu::TextureViewDescriptor::default())
+                }'''
+
+[[mutant]]
+name = "a canvas is drawn on a tile's texture"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''(RasterRecorder::Canvases, _) => gpu.canvas(tile.size),'''
+to = '''(RasterRecorder::Canvases, _) => gpu.tile(tile.size),'''
+
+[[mutant]]
+name = "a canvas's texture goes among the tiles'"
+file = "crates/viz/src/gpu_raster.rs"
+from = '''RasterRecorder::Canvases => shared_image_of_canvas,'''
+to = '''RasterRecorder::Canvases => shared_image_of_tile,'''
+
+[[mutant]]
+name = "canvases' textures aren't counted"
+file = "crates/viz/src/gpu_context.rs"
+from = '''canvases.pictures = canvases.pictures.saturating_add(texture.bytes());'''
+to = '''let _ = &mut canvases.pictures;'''
+
+[[mutant]]
+name = "canvases' textures stay for good"
+file = "crates/viz/src/gpu_context.rs"
+from = '''        canvases.pictures = pictures;
+'''
+to = ''''''
+
+[[mutant]]
+name = "as much is kept of canvases as of tiles"
+file = "crates/viz/src/gpu_context.rs"
+from = '''canvases.free.put(texture, pictures);'''
+to = '''canvases.free.put(texture, POOL_BYTES);'''
+
+[[mutant]]
+name = "one that isn't kept has no other go"
+file = "crates/viz/src/gpu_context.rs"
+from = '''        if bytes <= most {
+            self.bytes = self.bytes.saturating_add(bytes);
+            self.textures.push_back(texture);
+        }
+'''
+to = '''        if bytes > most {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.textures.push_back(texture);
+'''
+
+[[mutant]]
+name = "one too large has the others go"
+file = "crates/viz/src/gpu_context.rs"
+from = '''        if bytes <= most {'''
+to = '''        if bytes <= usize::MAX {'''
+
+[[mutant]]
+name = "canvases' textures stay as the memory is out"
+file = "crates/viz/src/gpu_context.rs"
+from = '''self.canvases().free = FreeTextures::default();'''
+to = ''''''
+
+[[mutant]]
+name = "a canvas is counted as a tile"
+file = "crates/viz/src/display.rs"
+from = '''RasterRecorder::Canvases => ImageKind::Canvas,'''
+to = '''RasterRecorder::Canvases => ImageKind::Tile,'''
+
+[[mutant]]
+name = "a canvas's bytes are among the videos'"
+file = "crates/viz/src/display.rs"
+from = '''ImageKind::Canvas => &mut self.canvas_bytes,'''
+to = '''ImageKind::Canvas => &mut self.video_bytes,'''
+
+[[mutant]]
+name = "a tile's bytes are among the canvases'"
+file = "crates/viz/src/display.rs"
+from = '''ImageKind::Tile => &mut self.bytes,'''
+to = '''ImageKind::Tile => &mut self.canvas_bytes,'''
+
+[[mutant]]
+name = "canvases have the videos' limit"
+file = "crates/viz/src/display.rs"
+from = '''limits.canvas_bytes_per_client,'''
+to = '''limits.video_bytes_per_client,'''
+
+[[mutant]]
+name = "a recorder that is refused loses its own images"
+file = "crates/viz/src/display.rs"
+from = '''self.lose_raster_images(of.process);'''
+to = '''self.lose_raster_images_of(of);'''
+
+[[mutant]]
+name = "a process that is gone loses everyone's images"
+file = "crates/viz/src/display.rs"
+from = '''.filter(|of| of.process == process)'''
+to = '''.filter(|_| true)'''
+
+[[mutant]]
+name = "a recorder lets go of all its process's images"
+file = "crates/viz/src/display.rs"
+from = '''            BeforeTiles::LetGo => {
+                self.lose_raster_images_of(of);'''
+to = '''            BeforeTiles::LetGo => {
+                self.lose_raster_images(of.process);'''
+
+[[mutant]]
+name = "a recorder that begins has the others' images go"
+file = "crates/viz/src/display.rs"
+from = '''            BeforeTiles::Begin => {
+                self.lose_raster_images_of(of);'''
+to = '''            BeforeTiles::Begin => {
+                self.lose_raster_images(of.process);'''
+
+[[mutant]]
+name = "the picture under a canvas isn't looked up"
+file = "crates/viz/src/thread.rs"
+from = '''                                        DrawnOver::Nothing => None,
+                                        DrawnOver::Part(TilePart { of, .. })
+                                        | DrawnOver::Picture(PictureUnder { of, .. }) => Some(of),'''
+to = '''                                        DrawnOver::Nothing
+                                        | DrawnOver::Picture(PictureUnder { .. }) => None,
+                                        DrawnOver::Part(TilePart { of, .. }) => Some(of),'''
+
+[[mutant]]
+name = "a canvas is refused as Viz's IO thread checks it for a tile"
+file = "crates/viz/src/viz_main.rs"
+from = '''if let Err(InvalidGpuRasterMsg) = to_raster.check() {'''
+to = '''let to_raster = ToGpuRaster { recorder: protocol::gpu_raster::RasterRecorder::Tiles, ..to_raster };
+                if let Err(InvalidGpuRasterMsg) = to_raster.check() {'''

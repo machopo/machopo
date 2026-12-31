@@ -351,18 +351,18 @@ impl SinkGrants {
                     Err(bad) => refuse(auth, process, bad),
                 }
             }
-            VizMsg::GpuRasterFrom(process, msg) => {
+            VizMsg::GpuRasterFrom(process, to_raster) => {
                 let auth = self.processes.entry(process).or_default();
                 if auth.refused {
                     return Checked::Drop;
                 }
-                match &msg {
+                match &to_raster.msg {
                     // For a sink that is gone too: the tiles after are drawn
                     // with the glyphs that it brings.
                     GpuRasterMsg::Draw(batch) if !auth.had(batch.sink) => {
                         refuse(auth, process, FrameSinkBadMessage::UnknownFrameSink)
                     }
-                    _ => Checked::Take(VizMsg::GpuRasterFrom(process, msg)),
+                    _ => Checked::Take(VizMsg::GpuRasterFrom(process, to_raster)),
                 }
             }
             msg => Checked::Take(msg),
@@ -381,6 +381,7 @@ fn refuse(auth: &mut SinkAuth, process: ChildProcessId, bad: FrameSinkBadMessage
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protocol::gpu_raster::{RasterRecorder, ToGpuRaster};
     use protocol::viz::{
         CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, HitTestFlags,
         HitTestRegion, HitTestRegionList, LocalSurfaceId, Material, RenderPassId, SharedQuadState,
@@ -1112,14 +1113,22 @@ mod tests {
                 commands: Default::default(),
             })
         };
-        let send = |grants: &mut SinkGrants, process, msg| match grants
-            .check(VizMsg::GpuRasterFrom(process, msg))
-        {
-            Checked::Take(VizMsg::GpuRasterFrom(of, _)) if of == process => Done::Taken,
-            Checked::Take(msg) => panic!("taken as another's: {msg:?}"),
-            Checked::Drop => Done::Dropped,
-            Checked::Refuse(VizHostMsg::BadMessage(process, bad)) => Done::Refused(process, bad),
-            Checked::Refuse(msg) => panic!("told the browser {msg:?}"),
+        let send = |grants: &mut SinkGrants, process, msg| {
+            // Whichever of its recorders it is.
+            let recorder = RasterRecorder::Canvases;
+            let msg = VizMsg::GpuRasterFrom(process, ToGpuRaster { recorder, msg });
+            match grants.check(msg) {
+                Checked::Take(VizMsg::GpuRasterFrom(of, msg)) if of == process => {
+                    assert_eq!(msg.recorder, recorder);
+                    Done::Taken
+                }
+                Checked::Take(msg) => panic!("taken as another's: {msg:?}"),
+                Checked::Drop => Done::Dropped,
+                Checked::Refuse(VizHostMsg::BadMessage(process, bad)) => {
+                    Done::Refused(process, bad)
+                }
+                Checked::Refuse(msg) => panic!("told the browser {msg:?}"),
+            }
         };
         let mut grants = SinkGrants::default();
         for sink in [PARENT, CHILD, OTHER_CHILD] {
