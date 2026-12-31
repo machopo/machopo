@@ -14,6 +14,8 @@ use crate::{
     NotRecorded, PlaybackOptions, TilePixels, TileRecorder,
 };
 
+mod canvas;
+
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 const LIMITS: GpuRasterLimits = GpuRasterLimits {
@@ -197,6 +199,18 @@ impl Halves {
 
     /// Plays what was recorded, onto tiles of `sizes`.
     fn finish(&mut self, gpu: &Gpu, sizes: &[Size]) -> Vec<Vec<u8>> {
+        let tiles = self.play(gpu, sizes, &[]);
+        tiles.iter().map(|tile| gpu.pixels(tile)).collect()
+    }
+
+    /// As [`finish`](Self::finish), with `pictures` for the batch's canvases,
+    /// each by what the batch calls it.
+    fn play(
+        &mut self,
+        gpu: &Gpu,
+        sizes: &[Size],
+        pictures: &[(u64, &wgpu::Texture)],
+    ) -> Vec<wgpu::Texture> {
         let mut words = Vec::new();
         let ImageChanges { gone, new, drawn } = self.recorder.finish(&mut words);
         for id in &gone {
@@ -222,20 +236,37 @@ impl Halves {
             .collect();
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let mut bindings = TextureBindings::new();
-        for (&id, image) in &self.images {
+        let pictures = pictures.iter().copied();
+        for (id, image) in self
+            .images
+            .iter()
+            .map(|(&id, image)| (id, image))
+            .chain(pictures)
+        {
             bindings.insert(TextureId(id), image.create_view(&Default::default()));
         }
         self.player
             .play(&gpu.programs, &mut encoder, &words, &views, &bindings)
             .unwrap();
         gpu.queue.submit([encoder.finish()]);
-        tiles.iter().map(|tile| gpu.pixels(tile)).collect()
+        tiles
     }
 
     /// `list` as `params` say, a batch of its own.
     fn draw(&mut self, gpu: &Gpu, list: &DisplayItemList, params: &PlaybackParams) -> Vec<u8> {
         self.record(0, list, params).unwrap();
         self.finish(gpu, &[crate::playback_size(params)]).remove(0)
+    }
+}
+
+/// What only a CPU draws: `rect` cleared, by a mode that no page's draw has.
+fn cpus_alone(rect: RectF) -> PaintOp {
+    PaintOp::DrawRect {
+        rect,
+        flags: PaintFlags {
+            blend_mode: BlendMode::Clear,
+            ..PaintFlags::fill(Color::BLACK)
+        },
     }
 }
 
@@ -525,9 +556,7 @@ fn a_batch_has_several_tiles() {
     let gpu = gpu();
     let mut halves = Halves::new(&gpu, &LIMITS);
     let mut ops = page_of_text().ops().to_vec();
-    let cleared = PaintOp::ClearRect {
-        rect: RectF::new(140.0, 10.0, 20.0, 10.0),
-    };
+    let cleared = cpus_alone(RectF::new(140.0, 10.0, 20.0, 10.0));
     ops.extend([square_at(205.0, 5.0), cleared, square_at(70.0, 90.0)]);
     let list = list_of(ops);
     let all = [
@@ -621,7 +650,7 @@ fn a_full_batch_is_finished_and_a_tile_too_large_for_one_is_the_cpus() {
     assert_eq!(halves.finish(&gpu, &[Size::new(32, 32)])[0], play_square());
     for _ in 0..2 {
         let alone = halves.record(0, &many, &params_of_one);
-        assert_eq!(alone, Err(NotRecorded::CpuOnly));
+        assert_eq!(alone, Err(NotRecorded::TooLarge));
     }
     // The next is drawn as ever.
     assert_eq!(halves.draw(&gpu, &list, &params_of_one), play_square());
@@ -658,7 +687,7 @@ fn a_tile_of_the_cpus_has_no_image_decoded_for_the_gpu() {
     let square = RectF::new(4.0, 4.0, 16.0, 16.0);
     let green_blue = ImageData::new(GREEN_BLUE);
     let list = list_of(vec![
-        PaintOp::ClearRect { rect: square },
+        cpus_alone(square),
         picture(&green_blue, None, square, FilterQuality::Medium),
     ]);
     let params = params(0.0, 0.0, 32.0, 1.0);
@@ -946,9 +975,7 @@ fn a_pattern_without_room_is_the_cpus() {
             patterned(recorded(vec![op], side), square, 0.0),
         ])
     };
-    let cleared = PaintOp::ClearRect {
-        rect: RectF::new(0.0, 0.0, 3.0, 3.0),
-    };
+    let cleared = cpus_alone(RectF::new(0.0, 0.0, 3.0, 3.0));
     for list in [of(square_at(0.0, 0.0), 21.0), of(cleared, 9.0)] {
         assert_eq!(halves.record(0, &list, &params), Err(NotRecorded::CpuOnly));
         assert_eq!(halves.finish(&gpu, &[]), Vec::<Vec<u8>>::new());
@@ -1097,6 +1124,7 @@ fn tiles_of_the_cpus_stay_within_the_images() {
         batch_commands: 1,
         ..limits
     });
+    let too_large = Err(NotRecorded::TooLarge);
     assert_eq!(recorder.record_pixels(0, &tile(32)), too_large);
     assert!(recorder.finish(&mut Vec::new()).new.is_empty());
 }
@@ -1224,7 +1252,7 @@ fn a_batch_ends_where_images_have_no_room() {
         assert_eq!(halves.images.len(), 2);
         let all = list(&[&a, &b, &c]);
         for _ in 0..2 {
-            assert_eq!(halves.record(0, &all, &params), Err(NotRecorded::CpuOnly));
+            assert_eq!(halves.record(0, &all, &params), Err(NotRecorded::TooLarge));
         }
         assert_eq!(halves.draw(&gpu, &list(&[&a, &b]), &params), blue);
     }

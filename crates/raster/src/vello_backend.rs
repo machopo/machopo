@@ -52,6 +52,8 @@ use crate::{
     PlaybackParams, should_decode_async,
 };
 
+pub(crate) mod gpu_canvas;
+
 /// Default decoded image + mipmap cache budget per compositor (128 MiB,
 /// matching Chromium's `cc::SoftwareImageDecodeCache::kNormalMaxDecodedImageBytes`).
 pub(crate) const DEFAULT_IMAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -1653,6 +1655,24 @@ fn flags_mut(op: &mut PaintOp) -> Option<&mut PaintFlags> {
     }
 }
 
+/// Whether `op` draws nothing itself: those after it draw by it.
+fn is_state(op: &PaintOp) -> bool {
+    matches!(
+        op,
+        PaintOp::Save
+            | PaintOp::Restore
+            | PaintOp::Translate { .. }
+            | PaintOp::Concat { .. }
+            | PaintOp::SetMatrix { .. }
+            | PaintOp::ClipRect { .. }
+            | PaintOp::ClipRRect { .. }
+            | PaintOp::ClipPath { .. }
+            | PaintOp::ClipPaths { .. }
+            | PaintOp::SaveLayer { .. }
+            | PaintOp::SaveLayerAlpha { .. }
+    )
+}
+
 /// The flags an op is drawn with, if it has any to blur it by.
 fn flags(op: &PaintOp) -> Option<&PaintFlags> {
     match op {
@@ -1677,10 +1697,9 @@ fn mask_blur(op: &PaintOp) -> Option<f32> {
 /// where it draws nothing itself.
 ///
 /// vello: none of these on a GPU's draw, only on a layer. Pages have them
-/// on layers alone; a canvas, which a CPU draws, has them on any op.
+/// on layers alone; a canvas has them on any op ([`gpu_canvas`]).
 fn draws_destructively(op: &PaintOp) -> bool {
     let mode = match op {
-        PaintOp::ClearRect { .. } => BlendMode::Clear,
         PaintOp::DrawColor { blend_mode, .. } => *blend_mode,
         PaintOp::DrawShadow { flags, .. } => flags.blend_mode,
         _ => match flags(op) {
@@ -2332,21 +2351,7 @@ impl<'a, C: Context> Player<'a, C> {
         {
             return;
         }
-        let state = matches!(
-            op,
-            PaintOp::Save
-                | PaintOp::Restore
-                | PaintOp::Translate { .. }
-                | PaintOp::Concat { .. }
-                | PaintOp::SetMatrix { .. }
-                | PaintOp::ClipRect { .. }
-                | PaintOp::ClipRRect { .. }
-                | PaintOp::ClipPath { .. }
-                | PaintOp::ClipPaths { .. }
-                | PaintOp::SaveLayer { .. }
-                | PaintOp::SaveLayerAlpha { .. }
-        );
-        if self.hidden > 0 && !state {
+        if self.hidden > 0 && !is_state(op) {
             return;
         }
         if let Some(sigma) = mask_blur(op) {
@@ -2423,8 +2428,9 @@ impl<'a, C: Context> Player<'a, C> {
                 self.draw_shape(rect(*r), Fill::NonZero, flags);
             }
             PaintOp::ClearRect { rect: r } => {
+                // As `Clear` does, black being opaque; and a GPU has it.
                 let clear = PaintRef::from(peniko::Color::BLACK)
-                    .with_blend_mode(peniko::BlendMode::new(Mix::Normal, Compose::Clear));
+                    .with_blend_mode(blend_mode(BlendMode::DstOut));
                 self.context
                     .fill(FillDraw::new(rect(*r), clear).with_transform(self.transform));
             }

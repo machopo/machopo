@@ -7090,8 +7090,12 @@ mod tests {
             filter: compositor_paint::FilterQuality::Low,
             flags: None,
         };
-        let cleared = |x: f32, y: f32| PaintOp::ClearRect {
+        let cleared = |x: f32, y: f32| PaintOp::DrawRect {
             rect: RectF::new(x, y, 12.0, 4.0),
+            flags: PaintFlags {
+                blend_mode: compositor_paint::BlendMode::Clear,
+                ..PaintFlags::fill(Color::BLACK)
+            },
         };
         for (x, y) in [(10.0, 10.0), (74.0, 10.0), (10.0, 74.0), (74.0, 74.0)] {
             list.push_op(PaintOp::DrawRect {

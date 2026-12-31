@@ -1005,7 +1005,7 @@ fn reaches_past_its_content(op: &PaintOp, told: bool) -> bool {
 }
 
 /// What `op` draws on, as its geometry says; `None` for state ops.
-fn op_bounds(op: &PaintOp) -> Option<RectF> {
+pub fn op_bounds(op: &PaintOp) -> Option<RectF> {
     match op {
         PaintOp::DrawRect { rect, flags }
         | PaintOp::DrawRRect {

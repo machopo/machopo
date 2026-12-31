@@ -324,6 +324,7 @@ pub use encode::{encode_jpeg, encode_png, encode_webp};
 pub use gpu::{GpuRasterLimits, NotRecorded, TilePixels, TileRecorder};
 pub use gpu_images::{DrawnImage, ImageChanges, NewImage};
 pub use image_decode::{ResizeFilter, decode_rgba8, image_size, resize_rgba8};
+pub use vello_backend::gpu_canvas::CanvasDrawing;
 
 /// A CPU bitmap, RGBA8 premultiplied, `stride == width * 4`.
 #[derive(Clone, PartialEq, Eq)]

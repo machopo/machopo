@@ -311,7 +311,7 @@ impl GpuRaster {
                     skipped,
                 }),
                 // One that no batch has room for is the CPU's too.
-                Err(NotRecorded::CpuOnly | NotRecorded::BatchFull) => {}
+                Err(NotRecorded::CpuOnly | NotRecorded::TooLarge | NotRecorded::BatchFull) => {}
                 Err(NotRecorded::Broken) => {
                     // Those recorded since the last batch went with it.
                     recorded.clear();

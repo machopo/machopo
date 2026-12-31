@@ -10,6 +10,14 @@
 | --- | --- | --- |
 | 0 原型（不合併） | ✅ | 2027-01-01 |
 | 1 頁面裡的畫布 | | |
+| 1a　fork：內建的混色，每種底都對 | ✅ | 2027-01-01 |
+| 1b　`raster`：把畫布錄下來的指令算成 GPU 的形狀 | ✅ | 2027-01-01 |
+| 1c　`protocol` 和 `viz`：送過去、檢查、畫在畫布上、算記憶體 | | |
+| 1d　`renderer` 和 `compositor`：哪些用 GPU、自己的 layer、太大的一格分段 | | |
+| 1e　讀回，兩邊搬來搬去 | | |
+| 1f　GPU process 換掉：清空、`contextlost` 和 `contextrestored` | | |
+| 1g　很多重疊的 `multiply` 這類 | | |
+| 1h　收尾：reftest、重新量、文件 | | |
 | 2 來源：圖片、另一個畫布、影片、WebGL | | |
 | 3 worker 的 `OffscreenCanvas` | | |
 | 4 記憶體和三個平台 | | |
@@ -41,6 +49,24 @@
 - worker 的畫布。
 - 一格裡畫非常多筆時，不會先送一部分。
 - 新的行為還沒有自己的測試，也沒跑 mutation test。
-- fork 的內建混色在底不是透明時不對（`details.md` 的「原型量到的」最後）。
+- fork 的內建混色在底不是透明時不對（`details.md` 的「原型量到的」最後；1a 修好了）。
 
 **跑過的測試**：machopo 的 `raster`、`compositor`、`compositor_paint`、`viz`、`protocol`、`renderer` 都過；`browser`、`shell`、reftest 和 WPT 沒有跑。fork 的 `vello_common`、`vello_cpu`、`vello_gpu`、`glifo` 都過；`vello_tests` 在 lavapipe 上，直接畫和拆成兩半畫各 7,180 個，都過；在 Radeon 上有四個濾鏡的測試不過，沒改的 `cf63c046` 也一樣。fork 給瀏覽器用的 WebGL 那一版沒有編過。
+
+### 第 1 段
+
+在同一台機器上，`0290` 這個 branch。做完之前要先 push fork、換 `Cargo.toml` 的 `rev`，再把換 `rev` 的 commit 排到用到它的前面；在那之前，這個 branch 要接上本機的 fork 才能過測試（`python3 scripts/ci.py fork vello`）。
+
+**1a，fork**（2027-01-01，本機的 branch `canvas-blend`，沒有 push）：
+
+- 底不是透明時，有用到內建混色的那一張先畫進一個圖層，再貼回去；底是透明的（畫布都是）直接畫，不多花時間。
+- `vello_gpu` 160 個測試、`vello_common`、`vello_cpu` 和 `glifo` 都過。`vello_tests` 在 lavapipe 上 7,204 個都過，直接畫和拆成兩半畫各一次。給瀏覽器用的 WebGL 那一版編得過，沒有跑。
+- mutation test 8 個：一開始 7 個抓到，漏掉的是「混色的路徑被當成不透明」，補了一個測試之後抓到。
+
+**1b，`raster`**（2027-01-01）：
+
+- `TileRecorder::record_canvas` 錄一張畫布的下一張圖。一批放不下時回報 `TooLarge`，`CanvasDrawing::middle` 說從哪裡切成兩段，一段畫在另一段上面。
+- 27 種模式，配上有沒有 alpha、五種畫的東西、三種剪裁，都和 CPU 畫的比，在 Radeon 和 lavapipe 上都過。大部分差 4 以內，兩種例外：
+  - `lighter` 在邊緣的像素最多差 64：CPU 先夾到白色再乘上覆蓋率，GPU 反過來，Skia 的兩種畫法也是反過來。
+  - `color-dodge` 和 `color-burn` 畫半透明的圖片時最多差 40：公式要除以一個可能接近 0 的數，圖層的顏色只有 8 位元。
+- mutation test 36 個都抓到（`mutants-raster.toml`）；第一輪漏掉 9 個，一個是多餘的程式，刪掉了，其他的補了測試。
