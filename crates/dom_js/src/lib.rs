@@ -44,6 +44,7 @@ mod state;
 mod streams;
 pub mod strings;
 mod templates;
+mod wasm_response;
 mod webdriver;
 mod window;
 mod window_properties;

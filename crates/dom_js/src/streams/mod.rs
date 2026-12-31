@@ -26,7 +26,7 @@ pub(crate) use common::{StreamsCache, install};
 pub(crate) use fetch_body::{
     body_stream_state, disturb_and_lock_body_stream, inspect_readable_stream,
     install_dummy_body_stream, install_request_body_getter, install_response_body_getter,
-    start_body_stream_read, tee_body_stream,
+    start_body_stream_read, stream_to_wasm, tee_body_stream,
 };
 pub(crate) use source::{
     bind_fetch_response_stream, cancel_fetch_stream, cancel_unbound_fetch_response,

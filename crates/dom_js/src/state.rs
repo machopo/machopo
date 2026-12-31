@@ -421,6 +421,9 @@ pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
         crate::conditional_features::string_compilation_allowed,
         crate::conditional_features::wasm_compilation_allowed,
     );
+    // `WebAssembly.compileStreaming` and `instantiateStreaming`, which V8
+    // gives the realms made after this.
+    isolate.set_wasm_streaming_callback(crate::wasm_response::compile_streaming);
 }
 
 /// `scope`, if its isolate has the DOM (checked once).

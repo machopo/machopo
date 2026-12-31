@@ -3024,6 +3024,30 @@ fn compression_streams_strict_errors_shared_reject_and_cleanup() {
     );
 }
 
+/// A `WebAssembly.compileStreaming()` whose response's stream nothing can
+/// go on with any more is given up when a later body is read: V8, told so
+/// outside any borrow of the state, may run anything then.
+#[test]
+fn a_module_whose_stream_is_collected_is_given_up() {
+    let mut engine = new_transfer_test_engine();
+    exec_and_drain(
+        &mut engine,
+        "var of = body => new Response(body, { headers: { 'Content-Type': 'application/wasm' } });
+         (() => { for (var i = 0; i < 3; i++) {
+             WebAssembly.compileStreaming(of(new ReadableStream({
+                 start(c) { c.enqueue(new Uint8Array([0, 97, 115, 109])); }
+             }))).then(() => 0, () => 0);
+         } })();",
+    );
+    exec_and_drain(&mut engine, "gc(); gc(); gc();");
+    exec_and_drain(
+        &mut engine,
+        "new Response(new ReadableStream({ start(c) { c.close(); } })).text()
+             .then(text => testRunner.reportHarnessResults('read ' + text.length));",
+    );
+    assert_eq!(engine.take_harness_results().expect("reported"), "read 0");
+}
+
 fn new_transfer_test_engine() -> crate::TestEngine {
     let mut engine = crate::TestEngine::new(EngineSettings { web_tests: true });
     let top = engine.top_frame();

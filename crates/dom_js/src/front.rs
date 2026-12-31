@@ -3046,7 +3046,7 @@ pub(crate) fn dictionary<'s>(
 }
 
 /// The value an `ApiError` rejects a promise with, made in `scope`.
-fn rejection<'s>(
+pub(crate) fn rejection<'s>(
     scope: &mut Scope<'_, 's, '_>,
     error: &ApiError,
 ) -> Option<v8::Local<'s, v8::Value>> {

@@ -99,6 +99,7 @@ mod video_decoders;
 mod video_element;
 mod videos;
 mod wasm_documents;
+mod wasm_streaming;
 mod web_animations;
 mod web_fonts;
 mod webdriver;

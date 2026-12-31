@@ -193,6 +193,7 @@ pub use blob::{
     BlobPullResult, BlobReadEvent, BlobReadKind, PendingRemoteBlobRead, RemoteBlobConsumer,
     StreamSink, handle_blob_read_finish, handle_blob_read_progress, settle_body_read_bytes,
 };
+pub use body::{WasmBody, WasmSource, wasm_source};
 pub use canvas::flush_dirty_placeholders;
 pub use computed_style::{computed_style_for_devtools, computed_values_for_devtools};
 pub use cookie::{CookieCall, CookieHost, CookieReply};

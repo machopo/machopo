@@ -244,6 +244,69 @@ fn consume_async<H: ScriptHost, T>(
     }
 }
 
+/// A `Response` that WebAssembly compiles as it comes ([`wasm_source`]).
+pub struct WasmSource {
+    /// The response's URL, which the module's functions are said to be of;
+    /// empty for one script made.
+    pub url: String,
+    pub body: WasmBody,
+}
+
+/// A [`WasmSource`]'s bytes, no longer the response's to give.
+pub enum WasmBody {
+    /// All of them: of a body that is no stream.
+    Static(BodyData),
+    /// This response's `ReadableStream` gives them.
+    Stream(ObjectRoot),
+}
+
+/// What `WebAssembly.compileStreaming()` and `instantiateStreaming()` make a
+/// module of, of the `Response` they were given (WebAssembly Web API's
+/// "compile a potential WebAssembly response", Blink's
+/// `StreamFromResponseCallback`): one whose status is ok, which an opaque
+/// one's isn't, and whose `Content-Type` is exactly WebAssembly's, with no
+/// parameter; and its body is read from now on.
+pub fn wasm_source<H: ScriptHost>(
+    host: &mut H,
+    response: Persistent<Response>,
+) -> Result<WasmSource, ApiError> {
+    let refuse = |why: &str| {
+        ApiError::type_error(format!(
+            "Failed to execute 'compile' on 'WebAssembly': {why}"
+        ))
+    };
+    let body = BodyRoot::Response(response);
+    let (url, is_ok, content_type) = host.read(|cx| {
+        let BodyRoot::Response(response) = &body else {
+            unreachable!();
+        };
+        let response = response.get(cx.gc);
+        let (url, status) = cx.with_response_data(response, |data| (data.url.clone(), data.status));
+        let is_ok = (200..=299).contains(&status);
+        (url, is_ok, body.content_type_values(cx).join(", "))
+    });
+    if !is_ok {
+        return Err(refuse("HTTP status code is not ok"));
+    }
+    if !content_type.eq_ignore_ascii_case("application/wasm") {
+        return Err(refuse(
+            "Incorrect response MIME type. Expected 'application/wasm'.",
+        ));
+    }
+    if check_usable(host, &body).2 {
+        return Err(refuse(
+            "Cannot compile WebAssembly.Module from an already read Response",
+        ));
+    }
+    Ok(WasmSource {
+        url: url.unwrap_or_default(),
+        body: match consume(host, &body, "compile")? {
+            ConsumeSource::Static(data) => WasmBody::Static(data),
+            ConsumeSource::Stream(target) => WasmBody::Stream(target),
+        },
+    })
+}
+
 /// Encoding's "UTF-8 decode": a leading BOM goes, an invalid sequence is
 /// U+FFFD.
 fn utf8_decode(bytes: &[u8]) -> DomString {

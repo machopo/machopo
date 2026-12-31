@@ -49,10 +49,74 @@ const COL_FIELDS: usize = 5;
 const _: () = assert!(COL_ID_LO == 0 && COL_ID_HI == 1);
 
 struct BodyCollectorEntry {
-    promise_id: u64,
-    kind: BlobReadKind,
-    bytes: Vec<u8>,
+    sink: BodySink,
     _weak: v8::Weak<v8::Object>,
+}
+
+/// Where a body goes as it is read.
+enum BodySink {
+    /// All of it together, once it is over, to the `kind` of read whose
+    /// promise is `promise_id`.
+    Promise {
+        promise_id: u64,
+        kind: BlobReadKind,
+        bytes: Vec<u8>,
+    },
+    /// Each piece to V8, which compiles it as it comes (Blink's
+    /// `FetchDataLoaderForWasmStreaming`). None while V8 takes one: nothing
+    /// of the isolate's state is borrowed then.
+    Wasm(Option<v8::WasmStreaming<false>>),
+}
+
+impl BodySink {
+    /// The body can't be read: a `TypeError` that says so for who waits for
+    /// it, and for the stream `reader` reads, if it had one already.
+    fn fail(
+        self,
+        scope: &mut v8::PinScope<'_, '_>,
+        reader: Option<v8::Local<'_, v8::Object>>,
+        message: &str,
+    ) {
+        let promise = match self {
+            Self::Promise { promise_id, .. } => state::scope(scope).and_then(|mut dom_scope| {
+                let (st, mut no_gc) = dom_scope.state();
+                let resolver = st.when_defined.get(&promise_id)?;
+                Some(no_gc.local(resolver))
+            }),
+            Self::Wasm(_) => None,
+        };
+        let realm = match promise {
+            Some(resolver) => {
+                let promise = resolver.get_promise(scope);
+                relevant_context(scope, promise.into())
+            }
+            None => scope.get_current_context(),
+        };
+        let cs = &mut v8::ContextScope::new(scope, realm);
+        let err = type_error(cs, message);
+        if let Some(reader) = reader
+            && let Some(cancel) = reader_generic_cancel(cs, reader, err)
+        {
+            cancel.mark_as_handled();
+        }
+        self.reject(cs, err);
+    }
+
+    /// The body broke off with `error`.
+    fn reject(self, scope: &mut v8::PinScope<'_, '_>, error: v8::Local<'_, v8::Value>) {
+        match self {
+            Self::Promise { promise_id, .. } => {
+                let resolver = state::scope(scope).and_then(|mut dom_scope| {
+                    dom_scope.state_mut().0.when_defined.remove(&promise_id)
+                });
+                if let Some(resolver) = resolver {
+                    let _ = v8::Local::new(scope, resolver).reject(scope, error);
+                }
+            }
+            Self::Wasm(Some(streaming)) => streaming.abort(Some(error)),
+            Self::Wasm(None) => {}
+        }
+    }
 }
 
 /// Isolate-scoped table of active native `READ_REQ_COLLECT_BYTES` buffers.
@@ -91,13 +155,25 @@ impl BodyCollectors {
         }
     }
 
-    fn prune(&mut self, when_defined: &mut FxHashMap<u64, v8::Global<v8::PromiseResolver>>) {
+    /// Lets go of the reads nothing can go on with any more. V8 has yet to
+    /// be told, once nothing of the state is borrowed, that what it compiles
+    /// of those returned won't be all there.
+    fn prune(
+        &mut self,
+        when_defined: &mut FxHashMap<u64, v8::Global<v8::PromiseResolver>>,
+    ) -> Vec<v8::WasmStreaming<false>> {
         let dead: Vec<u64> = self.dead.borrow_mut().drain(..).collect();
+        let mut compiling = Vec::new();
         for id in dead {
-            if let Some(entry) = self.entries.remove(&id) {
-                when_defined.remove(&entry.promise_id);
+            match self.entries.remove(&id).map(|entry| entry.sink) {
+                Some(BodySink::Promise { promise_id, .. }) => {
+                    when_defined.remove(&promise_id);
+                }
+                Some(BodySink::Wasm(streaming)) => compiling.extend(streaming),
+                None => {}
             }
         }
+        compiling
     }
 
     pub(super) fn clear(&mut self) {
@@ -438,20 +514,6 @@ pub(crate) fn tee_body_stream(
     Ok(())
 }
 
-fn reject_pending_type_error(scope: &mut v8::PinScope<'_, '_>, promise_id: u64, message: &str) {
-    let resolver_global = state::scope(scope)
-        .and_then(|mut dom_scope| dom_scope.state_mut().0.when_defined.remove(&promise_id));
-    let Some(resolver_global) = resolver_global else {
-        return;
-    };
-    let resolver = v8::Local::new(scope, resolver_global);
-    let promise = resolver.get_promise(scope);
-    let realm = relevant_context(scope, promise.into());
-    let cs = &mut v8::ContextScope::new(scope, realm);
-    let err = type_error(cs, message);
-    let _ = resolver.reject(cs, err);
-}
-
 /// Acquires an internal default reader on `target`'s `body_stream` and collects
 /// `Uint8Array` chunks via `READ_REQ_COLLECT_BYTES`, bypassing JS prototype
 /// methods (`getReader`, `read`, and `Promise.prototype.then`).
@@ -461,16 +523,53 @@ pub(crate) fn start_body_stream_read(
     promise_id: u64,
     kind: BlobReadKind,
 ) {
-    let Some(stream) = load_body_stream(scope, target) else {
-        reject_pending_type_error(scope, promise_id, "Failed to read body");
-        return;
+    let sink = BodySink::Promise {
+        promise_id,
+        kind,
+        bytes: Vec::new(),
     };
+    match load_body_stream(scope, target) {
+        Some(stream) => collect(scope, stream, sink),
+        None => sink.fail(scope, None, "Failed to read body"),
+    }
+}
+
+/// Has V8 compile `body` as it is read, and settle the promise `streaming`
+/// is for once it is over (`WebAssembly.compileStreaming()`).
+pub(crate) fn stream_to_wasm(
+    scope: &mut v8::PinScope<'_, '_>,
+    body: dom_api::WasmBody,
+    mut streaming: v8::WasmStreaming<false>,
+) {
+    let stream = match &body {
+        dom_api::WasmBody::Static(dom::BodyData::Bytes(bytes)) => {
+            streaming.on_bytes_received(bytes);
+            streaming.finish();
+            return;
+        }
+        // Read from where a `Blob`'s bytes are, as a stream of it is.
+        dom_api::WasmBody::Static(data) => create_host_stream(
+            scope,
+            HostByteSource::from_body_data(data),
+            StreamKind::Bytes,
+        ),
+        dom_api::WasmBody::Stream(target) => load_body_stream(scope, target),
+    };
+    let sink = BodySink::Wasm(Some(streaming));
+    match stream {
+        Some(stream) => collect(scope, stream, sink),
+        None => sink.fail(scope, None, "Failed to read body"),
+    }
+}
+
+/// Reads all of `stream`, which nothing else does, into `sink`.
+fn collect(scope: &mut v8::PinScope<'_, '_>, stream: v8::Local<'_, v8::Object>, sink: BodySink) {
     let reader = {
         v8::tc_scope!(let tc, scope);
         acquire_default_reader(tc, stream)
     };
     let Some(reader) = reader else {
-        reject_pending_type_error(scope, promise_id, "Failed to read body: stream is locked");
+        sink.fail(scope, None, "Failed to read body: stream is locked");
         return;
     };
     // Errors are surfaced on the caller's body-consumption promise, not on this
@@ -478,30 +577,23 @@ pub(crate) fn start_body_stream_read(
     mark_reader_closed_handled(scope, reader);
 
     let Some(state_rec) = new_record(scope, COL_FIELDS) else {
-        let err = type_error(scope, "Failed to read body");
-        if let Some(cancel) = reader_generic_cancel(scope, reader, err) {
-            cancel.mark_as_handled();
-        }
-        reject_pending_type_error(scope, promise_id, "Failed to read body");
+        sink.fail(scope, Some(reader), "Failed to read body");
         return;
     };
+    let mut abandoned = Vec::new();
     let alloc = state::scope(scope).and_then(|mut dom_scope| {
         let (st, _) = dom_scope.state_mut();
-        st.caches
-            .hosts
-            .streams
-            .body_collectors
-            .prune(&mut st.when_defined);
-        let id = st.caches.hosts.streams.body_collectors.alloc_id()?;
-        let dead = Rc::downgrade(&st.caches.hosts.streams.body_collectors.dead);
-        Some((id, dead))
+        let collectors = &mut st.caches.hosts.streams.body_collectors;
+        abandoned = collectors.prune(&mut st.when_defined);
+        let id = collectors.alloc_id()?;
+        Some((id, Rc::downgrade(&collectors.dead)))
     });
+    for streaming in abandoned {
+        // Its promise stays as it is: nothing is left that would tell.
+        streaming.abort(None);
+    }
     let Some((collect_id, dead_weak)) = alloc else {
-        let err = type_error(scope, "Failed to read body");
-        if let Some(cancel) = reader_generic_cancel(scope, reader, err) {
-            cancel.mark_as_handled();
-        }
-        reject_pending_type_error(scope, promise_id, "Failed to read body");
+        sink.fail(scope, Some(reader), "Failed to read body");
         return;
     };
     let (lo, hi) = encode_source_id(collect_id);
@@ -529,15 +621,7 @@ pub(crate) fn start_body_stream_read(
             .streams
             .body_collectors
             .entries
-            .insert(
-                collect_id,
-                BodyCollectorEntry {
-                    promise_id,
-                    kind,
-                    bytes: Vec::new(),
-                    _weak: weak,
-                },
-            );
+            .insert(collect_id, BodyCollectorEntry { sink, _weak: weak });
     }
     pump_collect_bytes(scope, state_rec);
 }
@@ -588,29 +672,8 @@ fn fail_collector(
     };
     clear_field(scope, state_rec, COL_READER);
     set_bool(scope, state_rec, COL_CONTINUE, false);
-    let entry = take_collector_entry(scope, state_rec);
-    let resolver_global = entry.and_then(|entry| {
-        state::scope(scope)?
-            .state_mut()
-            .0
-            .when_defined
-            .remove(&entry.promise_id)
-    });
-    if let Some(resolver_global) = resolver_global {
-        let resolver = v8::Local::new(scope, resolver_global);
-        let promise = resolver.get_promise(scope);
-        let realm = relevant_context(scope, promise.into());
-        let cs = &mut v8::ContextScope::new(scope, realm);
-        let err = type_error(cs, message);
-        if let Some(cancel) = reader_generic_cancel(cs, reader, err) {
-            cancel.mark_as_handled();
-        }
-        let _ = resolver.reject(cs, err);
-    } else {
-        let err = type_error(scope, message);
-        if let Some(cancel) = reader_generic_cancel(scope, reader, err) {
-            cancel.mark_as_handled();
-        }
+    if let Some(entry) = take_collector_entry(scope, state_rec) {
+        entry.sink.fail(scope, Some(reader), message);
     }
 }
 
@@ -650,37 +713,63 @@ pub(super) fn collect_on_chunk(
         return;
     }
     let collect_id = decode_source_id(scope, state_rec);
-    let appended = state::scope(scope).map(|mut dom_scope| {
-        let entry = dom_scope
-            .state_mut()
-            .0
-            .caches
-            .hosts
-            .streams
-            .body_collectors
-            .entries
-            .get_mut(&collect_id)?;
-        Some(bindings::with_view_bytes(&view, |slice| {
-            if entry.bytes.try_reserve(slice.len()).is_err() {
-                return false;
-            }
-            entry.bytes.extend_from_slice(slice);
-            true
-        }))
-    });
-    match appended {
-        Some(Some(true)) => {}
-        Some(Some(false)) => {
+    match take_chunk(scope, collect_id, &view) {
+        Some(true) => {}
+        Some(false) => {
             fail_collector(scope, state_rec, "Failed to read body: allocation failed");
             return;
         }
-        _ => return,
+        None => return,
     }
     if get_bool(scope, state_rec, COL_IN_PUMP) {
         set_bool(scope, state_rec, COL_CONTINUE, true);
     } else {
         pump_collect_bytes(scope, state_rec);
     }
+}
+
+/// `view`'s bytes go where collector `id`'s do: whether there was room for
+/// them. None if there is no such collector.
+fn take_chunk(
+    scope: &mut v8::PinScope<'_, '_>,
+    id: u64,
+    view: &v8::ArrayBufferView,
+) -> Option<bool> {
+    let mut streaming = {
+        let mut dom_scope = state::scope(scope)?;
+        let (st, _) = dom_scope.state_mut();
+        let entry = st
+            .caches
+            .hosts
+            .streams
+            .body_collectors
+            .entries
+            .get_mut(&id)?;
+        match &mut entry.sink {
+            BodySink::Promise { bytes, .. } => {
+                return Some(bindings::with_view_bytes(view, |slice| {
+                    if bytes.try_reserve(slice.len()).is_err() {
+                        return false;
+                    }
+                    bytes.extend_from_slice(slice);
+                    true
+                }));
+            }
+            BodySink::Wasm(streaming) => streaming.take()?,
+        }
+    };
+    bindings::with_view_bytes(view, |slice| streaming.on_bytes_received(slice));
+    let mut dom_scope = state::scope(scope)?;
+    let (st, _) = dom_scope.state_mut();
+    let entry = st
+        .caches
+        .hosts
+        .streams
+        .body_collectors
+        .entries
+        .get_mut(&id)?;
+    entry.sink = BodySink::Wasm(Some(streaming));
+    Some(true)
 }
 
 pub(super) fn collect_on_close(
@@ -695,9 +784,22 @@ pub(super) fn collect_on_close(
     let Some(entry) = take_collector_entry(scope, state_rec) else {
         return;
     };
+    let (promise_id, kind, bytes) = match entry.sink {
+        BodySink::Promise {
+            promise_id,
+            kind,
+            bytes,
+        } => (promise_id, kind, bytes),
+        BodySink::Wasm(streaming) => {
+            if let Some(streaming) = streaming {
+                streaming.finish();
+            }
+            return;
+        }
+    };
     let promise_local = state::scope(scope).and_then(|mut dom_scope| {
         let (st, mut no_gc) = dom_scope.state();
-        let resolver = st.when_defined.get(&entry.promise_id)?;
+        let resolver = st.when_defined.get(&promise_id)?;
         Some(no_gc.local(resolver))
     });
     let Some(resolver) = promise_local else {
@@ -711,9 +813,9 @@ pub(super) fn collect_on_close(
             &mut crate::listeners::Host {
                 scope: &mut dom_scope,
             },
-            entry.promise_id,
-            entry.kind,
-            entry.bytes,
+            promise_id,
+            kind,
+            bytes,
         );
     }
 }
@@ -731,15 +833,5 @@ pub(super) fn collect_on_error(
     let Some(entry) = take_collector_entry(scope, state_rec) else {
         return;
     };
-    let resolver_global = state::scope(scope).and_then(|mut dom_scope| {
-        dom_scope
-            .state_mut()
-            .0
-            .when_defined
-            .remove(&entry.promise_id)
-    });
-    if let Some(resolver_global) = resolver_global {
-        let resolver = v8::Local::new(scope, resolver_global);
-        let _ = resolver.reject(scope, error);
-    }
+    entry.sink.reject(scope, error);
 }
