@@ -15,6 +15,7 @@ use ui::{
 
 use crate::browser_view::Command;
 use crate::chrome::{BrowserUi, UiMessage};
+use crate::tab_strip::fade_out;
 use crate::theme::{BrowserTheme, ColorToken, SizeToken, motion};
 
 /// How wide the band in the middle of the edge's gap that drags is.
@@ -24,8 +25,6 @@ const CLOSE: f32 = 16.0;
 const CLOSE_MARGIN: f32 = 10.0;
 /// Where a row's text starts.
 const TEXT_X: f32 = 12.0;
-/// How many steps a title too long fades out in.
-const FADE_STEPS: u8 = 8;
 
 /// Whether the sidebar floats over the page (it is collapsed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,11 +131,13 @@ enum Part {
 }
 
 /// A tab's row: its title, and a close button while the pointer is over it
-/// or it is the tab shown, which fades out as it goes (Safari's). The
-/// primary button down on it shows it; its close button closes it on the up
-/// on it; the middle button closes it.
+/// or it is the tab shown, which fades out as it goes (Safari's). A new
+/// tab's fades in. The primary button down on it shows it; its close button
+/// closes it on the up on it; the middle button closes it.
 pub struct SidebarTab {
     props: SidebarTabProps,
+    /// How much of the row shows.
+    opacity: Animated,
     hovered: bool,
     /// How much of the close button shows: 1 while there is one to press.
     close_opacity: Animated,
@@ -189,6 +190,7 @@ impl Component<BrowserUi> for SidebarTab {
     fn create(props: &SidebarTabProps, _: &mut CreateCtx<'_, BrowserUi>) -> Self {
         Self {
             props: props.clone(),
+            opacity: Animated::new(1.0),
             hovered: false,
             close_opacity: Animated::new(if props.active { 1.0 } else { 0.0 }),
             over_close: false,
@@ -216,9 +218,23 @@ impl View<BrowserUi> for SidebarTab {
         SizeF::new(0.0, ctx.theme().size(SizeToken::SidebarRowHeight))
     }
 
+    fn on_added(&mut self, ctx: &mut EventCtx<'_, BrowserUi>) {
+        self.opacity.snap_to(0.0);
+        ctx.animate(&mut self.opacity, 1.0, motion::FADE);
+    }
+
     fn paint(&mut self, ctx: &mut PaintCtx<'_, BrowserUi>, list: &mut DisplayItemList) {
         let size = ctx.size();
         let row = RectF::from_size(size);
+        // As one: its title fades out into its background.
+        let opacity = self.opacity.value().clamp(0.0, 1.0);
+        let fades = opacity < 1.0;
+        if fades {
+            list.push_op(PaintOp::SaveLayerAlpha {
+                bounds: Some(row),
+                alpha: opacity,
+            });
+        }
         let (text, theme) = ctx.text_and_theme();
         let background = if self.props.active {
             Some(theme.color(ColorToken::SidebarTabActive))
@@ -282,10 +298,14 @@ impl View<BrowserUi> for SidebarTab {
                 Some(button),
             );
         }
+        if fades {
+            list.push_op(PaintOp::Restore);
+        }
     }
 
     fn on_animation_frame(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, step: AnimationStep) {
-        if ctx.advance(&mut self.close_opacity, step) {
+        let faded = ctx.advance(&mut self.opacity, step);
+        if ctx.advance(&mut self.close_opacity, step) || faded {
             ctx.request_paint();
         }
     }
@@ -575,36 +595,8 @@ fn paint_label(
         theme.color(ColorToken::TabTitle),
     );
     if layout.width() > area.width {
-        // As the horizontal tabs do: steps of the background, each more
-        // opaque.
         let fade = theme.size(SizeToken::TabFade);
-        let step = fade / f32::from(FADE_STEPS);
-        for i in 0..FADE_STEPS {
-            #[expect(
-                clippy::arithmetic_side_effects,
-                clippy::cast_possible_truncation,
-                reason = "i < FADE_STEPS: (i + 1) * 255 / FADE_STEPS is 255 at most"
-            )]
-            let alpha = (u16::from(i + 1) * 255 / u16::from(FADE_STEPS)) as u8;
-            let rect = RectF::new(
-                area.right() - fade + f32::from(i) * step,
-                area.y,
-                step,
-                area.height,
-            );
-            list.push(
-                PaintOp::DrawRect {
-                    rect,
-                    flags: PaintFlags::fill(Color::rgba(
-                        background.r,
-                        background.g,
-                        background.b,
-                        alpha,
-                    )),
-                },
-                Some(rect),
-            );
-        }
+        fade_out(list, area, fade, background);
     }
     list.push_op(PaintOp::Restore);
 }

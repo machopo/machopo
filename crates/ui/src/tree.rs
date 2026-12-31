@@ -6,7 +6,7 @@
 //! dispatches the user's events.
 
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use compositor_paint::DisplayItemList;
@@ -20,7 +20,7 @@ use taffy::{
     compute_oof_layout_for_area,
 };
 
-use crate::animation::{AnimationMode, AnimationStep};
+use crate::animation::{Animated, AnimationMode, AnimationStep, Motion};
 use crate::element::{AnyProps, Element, ElementKey};
 use crate::event::{
     Clipboard, Cursor, Handled, ImeEvent, Key, KeyEvent, Modifiers, NamedKey, PointerButton,
@@ -61,6 +61,14 @@ struct Node {
     /// Its bounds as last laid out, in its containing block's coordinates
     /// (unmoved by its scroll offset).
     bounds: RectF,
+    /// It was shown when last laid out.
+    shown: bool,
+    /// How it goes to where it is laid out next ([`Element::animate_moves`]);
+    /// `None`: it is there at once.
+    moves: Option<Motion>,
+    /// Where its left and its top are drawn, in the coordinates of `bounds`,
+    /// while they are on their way there.
+    on_its_way: Option<(Animated, Animated)>,
     /// How far its children reach, as last laid out (the far edges of
     /// taffy's scrollable overflow).
     content_size: SizeF,
@@ -69,6 +77,17 @@ struct Node {
     /// What it recorded last, and where in the tree's coordinates it was
     /// put: what the next paint keeps, if it is still asked for.
     painted: Option<Painted>,
+}
+
+impl Node {
+    /// Where its top left is drawn, in its containing block's coordinates:
+    /// `bounds`', or on the way there.
+    fn drawn_at(&self) -> PointF {
+        match &self.on_its_way {
+            Some((x, y)) => PointF::new(x.value(), y.value()),
+            None => PointF::new(self.bounds.x, self.bounds.y),
+        }
+    }
 }
 
 struct Painted {
@@ -196,6 +215,8 @@ pub struct ViewTree<A: App> {
     focused: Option<AnyViewId>,
     /// The views with a value on its way, which hear of the next frame.
     animating: Vec<AnyViewId>,
+    /// The views on their way to where they are laid out.
+    moving: Vec<AnyViewId>,
     /// When the last frame they heard of was for; `None` while none is.
     last_frame_ms: Option<f64>,
     /// Every paint checks that no view's kept recording is stale (debug
@@ -235,6 +256,7 @@ impl<A: App> ViewTree<A> {
             captured: None,
             focused: None,
             animating: Vec::new(),
+            moving: Vec::new(),
             last_frame_ms: None,
             check_recordings: cfg!(debug_assertions),
             described: Vec::new(),
@@ -326,6 +348,9 @@ impl<A: App> ViewTree<A> {
             cache: Cache::new(),
             grid_info: DetailedLayoutInfo::None,
             bounds: RectF::default(),
+            shown: false,
+            moves: None,
+            on_its_way: None,
             content_size: SizeF::default(),
             needs_paint: true,
             painted: None,
@@ -412,6 +437,12 @@ impl<A: App> ViewTree<A> {
             child != self.root && !self.is_ancestor(child, parent),
             "a view can't go under itself"
         );
+        if self.parent(child) != Some(parent) {
+            // Where it was says nothing there.
+            let node = self.node_mut(child).expect("checked");
+            node.shown = false;
+            node.on_its_way = None;
+        }
         self.detach(child);
         let node = self.node_mut(parent).expect("checked");
         let index = index.min(node.children.len());
@@ -517,12 +548,12 @@ impl<A: App> ViewTree<A> {
         // removed view: what reads them asks whether it is still there,
         // and its id finds nothing (not even a later view in its slot).
         // Not so what was on its way: no frame is wanted for it.
-        if !self.animating.is_empty() {
-            let mut animating = std::mem::take(&mut self.animating);
-            animating.retain(|&id| self.contains(id));
-            self.animating = animating;
-            self.rest_clock_if_still();
-        }
+        let mut animating = std::mem::take(&mut self.animating);
+        let mut moving = std::mem::take(&mut self.moving);
+        animating.retain(|&id| self.contains(id));
+        moving.retain(|&id| self.contains(id));
+        (self.animating, self.moving) = (animating, moving);
+        self.rest_clock_if_still();
     }
 
     pub fn style(&self, id: impl Into<AnyViewId>) -> Option<&Style> {
@@ -540,27 +571,32 @@ impl<A: App> ViewTree<A> {
         }
     }
 
-    /// `id`'s bounds as last laid out, in its parent's coordinates.
+    /// `id`'s bounds as last laid out, in its parent's coordinates: where it
+    /// is, or is on its way to ([`Element::animate_moves`]).
     pub fn bounds(&self, id: impl Into<AnyViewId>) -> Option<RectF> {
         Some(self.node(id.into())?.bounds)
     }
 
     /// `id`'s bounds as last laid out, in the tree's coordinates: moved by
-    /// the scroll offsets of the views around it, but not by how a layer
-    /// comes in ([`View::layer_transition`]).
+    /// the scroll offsets of the views around it, but not by what is on its
+    /// way there ([`Element::animate_moves`], [`View::layer_transition`]).
     pub fn absolute_bounds(&self, id: impl Into<AnyViewId>) -> Option<RectF> {
         let id = id.into();
         let bounds = self.node(id)?.bounds;
-        let origin = self.absolute_origin(id)?;
+        let laid_out = |node: &Node| PointF::new(node.bounds.x, node.bounds.y);
+        let origin = self.absolute_origin(id, laid_out)?;
         Some(RectF::new(origin.x, origin.y, bounds.width, bounds.height))
     }
 
-    fn absolute_origin(&self, mut id: AnyViewId) -> Option<PointF> {
+    /// `id`'s top left in the tree's coordinates, each view's in its
+    /// containing block's as `at` says.
+    fn absolute_origin(&self, mut id: AnyViewId, at: impl Fn(&Node) -> PointF) -> Option<PointF> {
         let mut origin = PointF::new(0.0, 0.0);
         loop {
             let node = self.node(id)?;
-            origin.x += node.bounds.x;
-            origin.y += node.bounds.y;
+            let at = at(node);
+            origin.x += at.x;
+            origin.y += at.y;
             match node.containing_block.or(node.parent) {
                 Some(parent) => {
                     if let Some(offset) = self.scroll_offset(parent) {
@@ -690,17 +726,19 @@ impl<A: App> ViewTree<A> {
         self.shared.animation_mode
     }
 
-    /// Whether a view has something on its way, or a layer is: whoever
+    /// Whether a view has something on its way, or is itself: whoever
     /// drives the tree calls [`ViewTree::animation_frame`] at the display's
     /// next frame, then paints. While nothing is, no frame is needed.
     pub fn wants_animation_frame(&self) -> bool {
-        !self.animating.is_empty() || self.is_layer_in_transition()
+        !self.animating.is_empty() || self.is_moving()
     }
 
-    /// Whether a layer is on its way in or out ([`View::layer_transition`]):
-    /// what is under a point may change with the next frame.
-    pub fn is_layer_in_transition(&self) -> bool {
-        self.transitions.iter().any(Transition::is_running)
+    /// Whether a view is on its way to another place
+    /// ([`Element::animate_moves`]), or a layer in or out
+    /// ([`View::layer_transition`]): what is under a point may change with
+    /// the next frame.
+    pub fn is_moving(&self) -> bool {
+        !self.moving.is_empty() || self.transitions.iter().any(Transition::is_running)
     }
 
     /// A frame for `time_ms`, on any clock that goes on from one to the
@@ -727,6 +765,19 @@ impl<A: App> ViewTree<A> {
             // Those not there yet ask for the next.
             self.call(id, |view, ctx| view.on_animation_frame(ctx, step));
         }
+        let mut moving = std::mem::take(&mut self.moving);
+        moving.retain(|&id| {
+            let Some(node) = self.node_mut(id) else {
+                return false;
+            };
+            node.on_its_way = node.on_its_way.and_then(|(mut x, mut y)| {
+                x.advance(step);
+                y.advance(step);
+                (x.is_running() || y.is_running()).then_some((x, y))
+            });
+            node.on_its_way.is_some()
+        });
+        self.moving = moving;
         for transition in &mut self.transitions {
             transition.step(step);
         }
@@ -788,12 +839,17 @@ impl<A: App> ViewTree<A> {
     ) -> Vec<Mounted<A>> {
         let mut keyed: HashMap<ElementKey, Mounted<A>> = HashMap::new();
         let mut unkeyed: VecDeque<Mounted<A>> = VecDeque::new();
+        // Those not described anymore go first: what is after them is then
+        // where it belongs among its siblings, and isn't put there anew.
+        let keys: HashSet<&ElementKey> = new.iter().filter_map(|new| new.key.as_ref()).collect();
+        let without_key = new.iter().filter(|new| new.key.is_none()).count();
         for mounted in old {
             match mounted.key.clone() {
-                Some(key) => {
+                Some(key) if keys.contains(&key) => {
                     keyed.insert(key, mounted);
                 }
-                None => unkeyed.push_back(mounted),
+                None if unkeyed.len() < without_key => unkeyed.push_back(mounted),
+                _ => self.remove(mounted.id),
             }
         }
         let mut out = Vec::with_capacity(new.len());
@@ -812,13 +868,14 @@ impl<A: App> ViewTree<A> {
                 }
                 None => self.mount(element),
             };
+            let is_new = self.parent(mounted.id).is_none();
             if self.children(parent).get(index) != Some(&mounted.id) {
                 self.insert_child(parent, index, mounted.id);
             }
+            if is_new {
+                self.call(mounted.id, |view, ctx| view.on_added(ctx));
+            }
             out.push(mounted);
-        }
-        for mounted in keyed.into_values().chain(unkeyed) {
-            self.remove(mounted.id);
         }
         out
     }
@@ -830,6 +887,7 @@ impl<A: App> ViewTree<A> {
         });
         let id = self.insert_boxed(view);
         self.set_style(id, element.style.clone());
+        self.set_moves(id, element.moves);
         let children = element
             .children
             .into_iter()
@@ -856,6 +914,7 @@ impl<A: App> ViewTree<A> {
             self.set_style(id, element.style.clone());
             mounted.style = element.style;
         }
+        self.set_moves(id, element.moves);
         if !element.props.same(&*mounted.props) {
             let props = &element.props;
             self.call(id, |view, ctx| props.update(view, ctx));
@@ -864,6 +923,12 @@ impl<A: App> ViewTree<A> {
         mounted.name = element.name;
         mounted.children = self.reconcile_children(id, mounted.children, element.children);
         mounted
+    }
+
+    fn set_moves(&mut self, id: AnyViewId, moves: Option<Motion>) {
+        if let Some(node) = self.node_mut(id) {
+            node.moves = moves;
+        }
     }
 
     // --- Layout -------------------------------------------------------------
@@ -911,9 +976,22 @@ impl<A: App> ViewTree<A> {
         // it. One whose size changed paints again; one whose size or
         // content's changed hears it.
         let mut resized = Vec::new();
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
+        // Those that go to where they are now, rather than being there, and
+        // where they were drawn.
+        let mut moves = Vec::new();
+        let mut stack = vec![(root, true)];
+        while let Some((id, shown)) = stack.pop() {
             let node = self.node_mut(id).expect("a child of the tree");
+            let shown = shown && node.style.display != Display::None;
+            if let Some(motion) = node.moves
+                && shown
+                && node.shown
+            {
+                moves.push((id, motion, node.drawn_at()));
+            } else {
+                node.on_its_way = None;
+            }
+            node.shown = shown;
             let bounds = if id == root {
                 RectF::new(0.0, 0.0, width, height)
             } else {
@@ -937,11 +1015,50 @@ impl<A: App> ViewTree<A> {
             }
             node.bounds = bounds;
             node.content_size = content_size;
-            stack.extend(node.children.iter().copied());
+            stack.extend(node.children.iter().map(|&child| (child, shown)));
         }
+        let scrolled = moves.iter().map(|&(id, ..)| self.scroll_offset_around(id));
+        let scrolled: Vec<PointF> = scrolled.collect();
         for id in resized {
             self.call(id, |view, ctx| view.on_layout(ctx));
         }
+        // With a new size, everything is where it belongs at once.
+        let mode = if self.needs_full_paint {
+            AnimationMode::Off
+        } else {
+            self.shared.animation_mode
+        };
+        self.moving.clear();
+        for ((id, motion, from), scrolled) in moves.into_iter().zip(scrolled) {
+            // A list that got too short to be scrolled that far went back:
+            // what it scrolls goes on from where it was seen.
+            let now = self.scroll_offset_around(id);
+            let node = self.node_mut(id).expect("just laid out");
+            let to = node.bounds;
+            let (mut x, mut y) = node
+                .on_its_way
+                .unwrap_or_else(|| (Animated::new(from.x), Animated::new(from.y)));
+            x.shift(now.x - scrolled.x);
+            y.shift(now.y - scrolled.y);
+            x.go_to(to.x, motion, mode);
+            y.go_to(to.y, motion, mode);
+            let running = x.is_running() || y.is_running();
+            node.on_its_way = running.then_some((x, y));
+            if running {
+                self.moving.push(id);
+            }
+        }
+        self.rest_clock_if_still();
+    }
+
+    /// How far what `id` is in scrolls it.
+    fn scroll_offset_around(&self, id: AnyViewId) -> PointF {
+        let around = self
+            .node(id)
+            .and_then(|node| node.containing_block.or(node.parent));
+        around
+            .and_then(|around| self.scroll_offset(around))
+            .unwrap_or_default()
     }
 
     // --- Painting -----------------------------------------------------------
@@ -1000,10 +1117,8 @@ impl<A: App> ViewTree<A> {
                 }
                 continue;
             }
-            let mut origin = PointF::new(
-                parent_origin.x + node.bounds.x,
-                parent_origin.y + node.bounds.y,
-            );
+            let at = node.drawn_at();
+            let mut origin = PointF::new(parent_origin.x + at.x, parent_origin.y + at.y);
             // A view that paints to a layer starts one, at its top left.
             let mut layer = layer;
             if self.paints_to_layer(id) {
@@ -1372,14 +1487,14 @@ impl<A: App> ViewTree<A> {
         if node.style.display == Display::None {
             return None;
         }
-        // Its layer may be on its way in: what is hit is where it is drawn.
+        // It, or its layer, may be on its way: what is hit is where it is
+        // drawn.
+        let at = node.drawn_at();
         let point = match self.transitions.iter().find(|t| t.view == id) {
-            Some(transition) => {
-                transition.to_layout(point, PointF::new(node.bounds.x, node.bounds.y))?
-            }
+            Some(transition) => transition.to_layout(point, at)?,
             None => point,
         };
-        let local = PointF::new(point.x - node.bounds.x, point.y - node.bounds.y);
+        let local = PointF::new(point.x - at.x, point.y - at.y);
         let in_bounds = RectF::from_size(node.bounds.size()).contains(local);
         let scroll = self.scroll_offset(id);
         // A scroll container clips everything inside it, including hoisted
@@ -1414,15 +1529,15 @@ impl<A: App> ViewTree<A> {
         view.hit_test(local).then_some((id, local))
     }
 
-    /// `point`, in the tree's coordinates, in `id`'s, where its layer is
-    /// drawn now.
+    /// `point`, in the tree's coordinates, in `id`'s, where it is drawn now.
     fn to_local(&self, id: AnyViewId, mut point: PointF) -> Option<PointF> {
         for transition in &self.transitions {
             if self.is_within(id, transition.view) {
-                point = transition.to_layout(point, self.absolute_origin(transition.view)?)?;
+                let origin = self.absolute_origin(transition.view, Node::drawn_at)?;
+                point = transition.to_layout(point, origin)?;
             }
         }
-        let origin = self.absolute_origin(id)?;
+        let origin = self.absolute_origin(id, Node::drawn_at)?;
         Some(PointF::new(point.x - origin.x, point.y - origin.y))
     }
 

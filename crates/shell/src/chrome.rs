@@ -34,7 +34,7 @@ use crate::sidebar::{
 };
 use crate::storage_access_bubble::{self, StorageAccessBubbleState, StorageAccessIndicator};
 use crate::tab_strip::{TabStrip, TabStripProps};
-use crate::theme::{BrowserTheme, ColorMode, SizeToken};
+use crate::theme::{BrowserTheme, ColorMode, SizeToken, motion};
 use crate::toolbar::{self, Button, NavButton, NavButtonProps, ToolbarRow};
 
 /// What the browser UI's views share: they send [`UiMessage`]s and paint
@@ -51,12 +51,9 @@ impl ui::App for BrowserUi {
 pub enum UiMessage {
     /// What a shortcut would do too.
     Command(Command),
-    /// Close the tab at this index (its close button, or the middle
-    /// button on it, in the tab strip).
-    CloseTab(usize),
-    /// Show this tab (its row in the sidebar).
+    /// Show this tab, in the tab strip or the sidebar.
     SelectTabById(TabId),
-    /// Close this tab (its row's close button, or the middle button on it).
+    /// Close this tab (its close button, or the middle button on it).
     CloseTabById(TabId),
     /// Enter in the address field: go to what was typed, as typed.
     Navigate(String),
@@ -213,6 +210,7 @@ pub fn horizontal(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
         })
         .child(
             Element::new::<TabStrip>(TabStripProps {
+                tabs: state.tabs.clone(),
                 titles: state.titles.clone(),
                 active: state.active,
             })
@@ -284,6 +282,7 @@ pub fn sidebar(state: &UiState, theme: &BrowserTheme) -> Element<BrowserUi> {
                 active: index == state.active,
             })
             .key(u64::from(tab.0))
+            .animate_moves(motion::TAB)
             .style(fixed(
                 ui::taffy::Dimension::auto(),
                 ui::taffy::Dimension::auto(),
@@ -1445,6 +1444,7 @@ mod tests {
     fn the_tab_strip_sends_what_its_clicks_ask() {
         let mut chrome = chrome();
         chrome.update(UiState {
+            tabs: vec![TabId(1), TabId(2)],
             titles: vec!["a".into(), "b".into()],
             ..state()
         });
@@ -1459,9 +1459,9 @@ mod tests {
         assert_eq!(
             chrome.tree.take_messages(),
             [
-                UiMessage::Command(Command::SelectTab(1)),
-                UiMessage::CloseTab(0),
-                UiMessage::CloseTab(1),
+                UiMessage::SelectTabById(TabId(2)),
+                UiMessage::CloseTabById(TabId(1)),
+                UiMessage::CloseTabById(TabId(2)),
                 UiMessage::Command(Command::NewTab),
             ]
         );
@@ -1496,6 +1496,7 @@ mod description_tests {
     fn the_horizontal_ui_is_the_strip_then_the_toolbar_from_the_state() {
         let mut chrome = Chrome::new(true, Box::new(NoClipboard));
         let state = UiState {
+            tabs: vec![TabId(1), TabId(2)],
             titles: vec!["one".into(), "two".into()],
             active: 1,
             url: "https://a.test/".into(),
@@ -1524,6 +1525,7 @@ mod description_tests {
         // The same views, told what changed.
         let views = (chrome.tab_strip, chrome.omnibox, chrome.buttons);
         chrome.update(UiState {
+            tabs: vec![TabId(1)],
             titles: vec!["one".into()],
             active: 0,
             url: "https://b.test/".into(),
@@ -1917,6 +1919,113 @@ mod sidebar_tests {
         assert_eq!(painted(&mut chrome).0, [255, 46]);
         chrome.tree.animation_frame(1000.0, 100.0);
         assert_eq!(painted(&mut chrome).0, [255]);
+    }
+
+    /// How far down each row is drawn in the list, and how much of it shows.
+    fn rows_seen(chrome: &mut Chrome) -> Vec<(f32, f32)> {
+        let frame = chrome.tree.paint().expect("a frame");
+        let layer = frame.layers.iter().find(|layer| layer.clip.is_some());
+        let mut seen = Vec::new();
+        for op in layer.expect("the rows scroll").display_list.ops() {
+            match op {
+                PaintOp::Translate { dy, .. } => seen.push((*dy, 1.0)),
+                PaintOp::SaveLayerAlpha { alpha, .. } => seen.last_mut().unwrap().1 = *alpha,
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_new_tab_s_row_fades_in_where_it_is_and_the_others_make_room() {
+        let mut chrome = chrome(state());
+        chrome.tree.set_animation_mode(ui::AnimationMode::Full);
+        // What is left of the way after 100 ms of a fade's 200, and of a
+        // tab's 210.
+        let left = |duration: f32| {
+            let t = std::f32::consts::TAU * 100.0 / duration;
+            (1.0 + t) * (-t).exp()
+        };
+        let faded = 1.0 - left(200.0);
+        let moved = |from: f32, to: f32| to + (from - to) * left(210.0);
+        chrome.update(UiState {
+            tabs: vec![TabId(1), TabId(4), TabId(2), TabId(3)],
+            titles: ["one", "four", "two", "three"].map(String::from).to_vec(),
+            ..state()
+        });
+        assert_eq!(
+            rows_seen(&mut chrome),
+            [(0.0, 1.0), (38.0, 0.0), (38.0, 1.0), (76.0, 1.0)]
+        );
+        chrome.tree.animation_frame(0.0, 100.0);
+        let seen = rows_seen(&mut chrome);
+        let expected = [
+            (0.0, 1.0),
+            (38.0, faded),
+            (moved(38.0, 76.0), 1.0),
+            (moved(76.0, 114.0), 1.0),
+        ];
+        for (seen, expected) in std::iter::zip(&seen, &expected) {
+            let close = |a: f32, b: f32, by| (a - b).abs() < by;
+            let same = close(seen.0, expected.0, 0.05) && close(seen.1, expected.1, 0.001);
+            assert!(same, "{seen:?}, not {expected:?}");
+        }
+        chrome.tree.animation_frame(1000.0, 100.0);
+        assert_eq!(
+            rows_seen(&mut chrome),
+            [(0.0, 1.0), (38.0, 1.0), (76.0, 1.0), (114.0, 1.0)]
+        );
+        assert!(!chrome.tree.wants_animation_frame());
+    }
+
+    #[test]
+    fn a_closed_tab_s_row_is_gone_at_once_and_those_under_it_move_up() {
+        let mut chrome = chrome(state());
+        chrome.tree.set_animation_mode(ui::AnimationMode::Full);
+        let third = rows(&chrome)[2];
+        chrome.update(UiState {
+            tabs: vec![TabId(1), TabId(3)],
+            titles: vec!["one".into(), "three".into()],
+            ..state()
+        });
+        assert_eq!(rows_seen(&mut chrome), [(0.0, 1.0), (76.0, 1.0)]);
+        // It is pressed where it is drawn.
+        let at = PointF::new(100.0, 126.0 + 76.0 + 18.0);
+        click(&mut chrome, at, PointerButton::Primary);
+        assert_eq!(
+            chrome.tree.take_messages(),
+            [UiMessage::SelectTabById(TabId(3))]
+        );
+        assert_eq!(rows(&chrome)[1], third);
+        chrome.tree.animation_frame(0.0, 1000.0);
+        assert_eq!(rows_seen(&mut chrome), [(0.0, 1.0), (38.0, 1.0)]);
+        assert!(!chrome.tree.wants_animation_frame());
+    }
+
+    #[test]
+    fn a_sidebar_just_laid_out_has_its_rows_there() {
+        let mut chrome = chrome(UiState {
+            layout: UiLayout::Horizontal,
+            ..state()
+        });
+        chrome.tree.set_animation_mode(ui::AnimationMode::Full);
+        chrome.update(state());
+        let there = [(0.0, 1.0), (38.0, 1.0), (76.0, 1.0)];
+        assert_eq!(rows_seen(&mut chrome), there);
+        assert!(!chrome.tree.wants_animation_frame());
+        // Nor do the rows come from anywhere in one that was hidden while a
+        // tab closed.
+        let collapsed = |floating| UiState {
+            sidebar_collapsed: true,
+            sidebar_floating: floating,
+            tabs: vec![TabId(1), TabId(3)],
+            titles: vec!["one".into(), "three".into()],
+            ..state()
+        };
+        chrome.update(collapsed(false));
+        chrome.tree.paint();
+        chrome.update(collapsed(true));
+        assert_eq!(rows_seen(&mut chrome), there[..2]);
     }
 
     #[test]

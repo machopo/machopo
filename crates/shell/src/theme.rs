@@ -297,6 +297,8 @@ pub mod motion {
 
     /// What shows or hides where it is.
     pub const FADE: Motion = Motion::fades(200.0);
+    /// A tab, to its new place, and as wide as it is there.
+    pub const TAB: Motion = Motion::moves(210.0);
     /// The sidebar, over the page and away.
     pub const SIDEBAR: Motion = Motion::moves(350.0);
     /// A bubble out of its icon.

@@ -2676,6 +2676,106 @@ fn the_sidebar_slides_over_the_page_and_back() {
 }
 
 #[test]
+fn tabs_slide_and_the_next_close_button_comes_under_the_pointer() {
+    let server = server(&[("/", GREEN_PAGE)]);
+    // Room for 432 of tabs, from 8 on.
+    let mut window = Window::open(Size::new(476, 300), 1.0);
+    window.load(&server.url("/"));
+    for _ in 0..2 {
+        window.shortcut("t");
+        window.load(&server.url("/"));
+    }
+    window.until_pixel(400, 200, GREEN);
+    window.view.set_animation_mode(ui::AnimationMode::Full);
+    // Where the active tab is, along a line under its title.
+    let active = |copy: &CopyOutputResult| {
+        let row = (32 * copy.size.width * 4) as usize;
+        let row = copy.pixels[row..].as_chunks::<4>().0.iter();
+        let row = (0..copy.size.width).zip(row.take(copy.size.width as usize));
+        let mut its = row.filter(|(_, pixel)| **pixel == TOOLBAR);
+        let left = its.next().map(|(x, _)| x);
+        left.map(|left| (left, its.next_back().map_or(left, |(x, _)| x) + 1))
+    };
+    assert_eq!(active(&window.drawn()), Some((296, 440)));
+
+    // The fourth comes in from where they end.
+    window.shortcut("t");
+    assert_eq!(active(&window.drawn()), None);
+    let updates = window.view.ui_updates_for_testing();
+    let mut seen = Vec::new();
+    while let Some(copy) = window.next_ui_frame() {
+        seen.push(active(&copy).expect("it shows"));
+    }
+    assert!(seen.is_sorted_by(|a, b| a.0 >= b.0), "{seen:?}");
+    assert!(seen.iter().all(|tab| tab.1 == 440), "{seen:?}");
+    // 210 ms at 60 Hz, and the spring's slow end; fewer if the new page asks
+    // for frames of its own meanwhile.
+    assert!((5..=24).contains(&seen.len()), "{seen:?}");
+    let on_the_way = |tab: &(u32, u32)| (345..435).contains(&tab.0);
+    assert!(seen.iter().any(on_the_way), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(332, 440)));
+    assert_eq!(window.view.ui_updates_for_testing(), updates);
+
+    // The first's close button. The next one's comes to the same place: the
+    // pointer stays, and presses that.
+    window.click(100.0, 20.0);
+    assert_eq!(window.view.tab_count(), 3);
+    while window.next_ui_frame().is_some() {}
+    assert_eq!(active(&window.drawn()), Some((224, 332)));
+    window.view.mouse_input(MouseButton::Left, true);
+    window.view.mouse_input(MouseButton::Left, false);
+    assert_eq!(window.view.tab_count(), 2);
+    while window.next_ui_frame().is_some() {}
+    assert_eq!(active(&window.drawn()), Some((116, 224)));
+
+    // Over the page, they get wider.
+    window.view.pointer_moved(PointF::new(200.0, 200.0));
+    let mut seen = vec![active(&window.drawn()).unwrap()];
+    while let Some(copy) = window.next_ui_frame() {
+        seen.push(active(&copy).unwrap());
+    }
+    assert_eq!(seen[0], (116, 224));
+    assert!(seen.is_sorted(), "{seen:?}");
+    assert!((5..=24).contains(&seen.len()), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(224, 440)));
+    window.close();
+}
+
+#[test]
+fn a_tab_s_row_slides_up_under_the_pointer() {
+    let server = server(&[("/", GREEN_PAGE)]);
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    window.load(&server.url("/"));
+    for _ in 0..2 {
+        window.shortcut("t");
+        window.load(&server.url("/"));
+    }
+    window.toggle_sidebar();
+    window.until_pixel(280, 20, GREEN);
+    window.view.set_animation_mode(ui::AnimationMode::Full);
+    // The first row's close button.
+    let cross = (8 + 244 - 18, 126 + 18);
+    window.click(cross.0 as f32, cross.1 as f32);
+    assert_eq!(window.view.tab_count(), 2);
+    // Its place is empty until the next one is there.
+    assert_eq!(window.pixel(cross.0, cross.1), SIDEBAR);
+    let updates = window.view.ui_updates_for_testing();
+    let mut frames = 0;
+    while window.next_ui_frame().is_some() {
+        frames += 1;
+    }
+    assert!((5..=22).contains(&frames), "{frames}");
+    assert_eq!(window.view.ui_updates_for_testing(), updates);
+    // It came under the pointer: the button shows, and is there to press.
+    let [dark, ..] = window.pixel(cross.0, cross.1);
+    assert!(dark < 128, "{dark}");
+    window.view.mouse_input(MouseButton::Left, true);
+    window.view.mouse_input(MouseButton::Left, false);
+    assert_eq!(window.view.tab_count(), 1);
+    window.close();
+}
+
+#[test]
 fn a_bubble_grows_out_of_its_icon_and_fades_out() {
     let page = "<style>html{height:100%;background:#008000}</style>\
         <script>open('/p1');\

@@ -1,0 +1,402 @@
+# The third stage: views that go to where they are laid out, and the tabs of the
+# tab strip and of the sidebar.
+test = ["cargo", "test", "-q", "-p", "ui"]
+timeout = 240
+
+[[mutant]]
+name = "moves: drawn where they are laid out"
+file = "crates/ui/src/tree.rs"
+from = '''Some((x, y)) => PointF::new(x.value(), y.value()),'''
+to = '''Some(_) => PointF::new(self.bounds.x, self.bounds.y),'''
+
+[[mutant]]
+name = "moves: one from another parent comes from where it was"
+file = "crates/ui/src/tree.rs"
+from = '''            node.shown = false;
+            node.on_its_way = None;'''
+to = '''            node.on_its_way = None;'''
+
+[[mutant]]
+name = "moves: a removed one is waited for"
+file = "crates/ui/src/tree.rs"
+from = '''moving.retain(|&id| self.contains(id));'''
+to = ''''''
+
+[[mutant]]
+name = "moves: laid out bounds are the drawn ones"
+file = "crates/ui/src/tree.rs"
+from = '''let origin = self.absolute_origin(id, laid_out)?;'''
+to = '''let _ = laid_out;
+        let origin = self.absolute_origin(id, Node::drawn_at)?;'''
+
+[[mutant]]
+name = "moves: no frame is wanted for one"
+file = "crates/ui/src/tree.rs"
+from = '''!self.animating.is_empty() || self.is_moving()'''
+to = '''!self.animating.is_empty() || self.transitions.iter().any(Transition::is_running)'''
+
+[[mutant]]
+name = "moves: what is under a point is said to stay"
+file = "crates/ui/src/tree.rs"
+from = '''!self.moving.is_empty() || self.transitions.iter().any(Transition::is_running)'''
+to = '''self.transitions.iter().any(Transition::is_running)'''
+
+[[mutant]]
+name = "moves: done once its left is there"
+file = "crates/ui/src/tree.rs"
+from = '''(x.is_running() || y.is_running()).then_some((x, y))'''
+to = '''x.is_running().then_some((x, y))'''
+
+[[mutant]]
+name = "moves: those not described go last"
+file = "crates/ui/src/tree.rs"
+from = '''Some(key) if keys.contains(&key) => {'''
+to = '''Some(key) if keys.contains(&key) || true => {'''
+
+[[mutant]]
+name = "moves: views without keys left over stay"
+file = "crates/ui/src/tree.rs"
+from = '''None if unkeyed.len() < without_key => unkeyed.push_back(mounted),'''
+to = '''None if unkeyed.len() <= without_key => unkeyed.push_back(mounted),'''
+
+[[mutant]]
+name = "added: every description says so"
+file = "crates/ui/src/tree.rs"
+from = '''let is_new = self.parent(mounted.id).is_none();'''
+to = '''let is_new = true;'''
+
+[[mutant]]
+name = "added: never said"
+file = "crates/ui/src/tree.rs"
+from = '''let is_new = self.parent(mounted.id).is_none();'''
+to = '''let is_new = false;'''
+
+[[mutant]]
+name = "moves: told only as it is made"
+file = "crates/ui/src/tree.rs"
+from = '''        self.set_moves(id, element.moves);
+        if !element'''
+to = '''        if !element'''
+
+[[mutant]]
+name = "moves: what is in what is hidden is shown"
+file = "crates/ui/src/tree.rs"
+from = '''let shown = shown && node.style.display != Display::None;'''
+to = '''let shown = node.style.display != Display::None;'''
+
+[[mutant]]
+name = "moves: a new one comes from the corner"
+file = "crates/ui/src/tree.rs"
+from = '''                && shown
+                && node.shown
+'''
+to = '''                && shown
+'''
+
+[[mutant]]
+name = "moves: hidden on its way, it goes on from there"
+file = "crates/ui/src/tree.rs"
+from = '''            } else {
+                node.on_its_way = None;
+            }
+            node.shown = shown;'''
+to = '''            }
+            node.shown = shown;'''
+
+[[mutant]]
+name = "moves: a new size is no reason to be there"
+file = "crates/ui/src/tree.rs"
+from = '''let mode = if self.needs_full_paint {'''
+to = '''let mode = if false {'''
+
+[[mutant]]
+name = "moves: a list that scrolls back takes them with it"
+file = "crates/ui/src/tree.rs"
+from = '''y.shift(now.y - scrolled.y);'''
+to = ''''''
+
+[[mutant]]
+name = "moves: scrolled back the other way"
+file = "crates/ui/src/tree.rs"
+from = '''y.shift(now.y - scrolled.y);'''
+to = '''y.shift(scrolled.y - now.y);'''
+
+[[mutant]]
+name = "moves: from rest at each layout"
+file = "crates/ui/src/tree.rs"
+from = '''            let (mut x, mut y) = node
+                .on_its_way
+                .unwrap_or_else(|| (Animated::new(from.x), Animated::new(from.y)));'''
+to = '''            let (mut x, mut y) = (Animated::new(from.x), Animated::new(from.y));'''
+
+[[mutant]]
+name = "moves: pressed at where it is laid out"
+file = "crates/ui/src/tree.rs"
+from = '''let origin = self.absolute_origin(id, Node::drawn_at)?;'''
+to = '''let origin = self.absolute_origin(id, |node| PointF::new(node.bounds.x, node.bounds.y))?;'''
+
+[[mutant]]
+name = "moves: hit where it is laid out"
+file = "crates/ui/src/tree.rs"
+from = '''        // drawn.
+        let at = node.drawn_at();'''
+to = '''        // drawn.
+        let at = PointF::new(node.bounds.x, node.bounds.y);'''
+
+[[mutant]]
+name = "moves: their old list keeps the kept ones"
+file = "crates/ui/src/tree.rs"
+from = '''        self.moving.clear();
+'''
+to = ''''''
+
+[[mutant]]
+name = "strip: a new width moves the tabs there"
+file = "crates/shell/src/tab_strip.rs"
+from = '''            self.kept_width = None;
+            self.lay_out(Animated::snap_to);'''
+to = '''            self.kept_width = None;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: a new width keeps that of the closed ones"
+file = "crates/shell/src/tab_strip.rs"
+from = '''            self.kept_width = None;
+            self.lay_out(Animated::snap_to);'''
+to = '''            self.lay_out(Animated::snap_to);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the hover waits for the pointer to move (a new width)"
+file = "crates/shell/src/tab_strip.rs"
+from = '''            self.lay_out(Animated::snap_to);
+            self.update_hover();'''
+to = '''            self.lay_out(Animated::snap_to);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the hover waits for the pointer to move (other tabs)"
+file = "crates/shell/src/tab_strip.rs"
+from = '''        self.update_hover();
+        true
+    }'''
+to = '''        true
+    }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the hover waits for the pointer to move (a frame)"
+file = "crates/shell/src/tab_strip.rs"
+from = '''        if changed {
+            self.update_hover();
+        }
+        changed'''
+to = '''        changed'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: titles are kept"
+file = "crates/shell/src/tab_strip.rs"
+from = '''tab.title.clone_from(title);'''
+to = '''let _ = (&tab, title);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the first tabs come in"
+file = "crates/shell/src/tab_strip.rs"
+from = '''let first = self.tabs.is_empty();'''
+to = '''let first = false;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the click is remembered after the tabs changed"
+file = "crates/shell/src/tab_strip.rs"
+from = '''            self.closing = None;
+            let first'''
+to = '''            let first'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the last one closed keeps the width too"
+file = "crates/shell/src/tab_strip.rs"
+from = '''let keeps = self.tabs.last()?.id != closing && others.eq(tabs.iter().copied());'''
+to = '''let keeps = others.eq(tabs.iter().copied());'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: any tab closed after the click keeps the width"
+file = "crates/shell/src/tab_strip.rs"
+from = '''let keeps = self.tabs.last()?.id != closing && others.eq(tabs.iter().copied());'''
+to = '''let keeps = self.tabs.last()?.id != closing && others.count() == tabs.len();'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: a new tab comes in at its place"
+file = "crates/shell/src/tab_strip.rs"
+from = '''                    x: after,
+'''
+to = '''                    x: self.end,
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: a new tab is stretched"
+file = "crates/shell/src/tab_strip.rs"
+from = '''width: Animated::new(width),'''
+to = '''width: Animated::new(width * 0.0),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: a new tab comes from the end of what is before"
+file = "crates/shell/src/tab_strip.rs"
+from = '''            after = tab.x;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the button jumps"
+file = "crates/shell/src/tab_strip.rs"
+from = '''let mut changed = advance(&mut self.end);'''
+to = '''let mut changed = false;
+        self.end.snap_to(self.end.target());'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: one coming in covers the next"
+file = "crates/shell/src/tab_strip.rs"
+from = '''let width = tab.width.min(next - tab.x).max(0.0);'''
+to = '''let width = tab.width;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: a tab can be pressed past where they end"
+file = "crates/shell/src/tab_strip.rs"
+from = '''if point.x >= self.tabs_right() {'''
+to = '''if false {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: hit where all of a tab would be"
+file = "crates/shell/src/tab_strip.rs"
+from = '''self.shown_rect(*index).contains(point)'''
+to = '''self.tab_rect(*index).contains(point)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the pointer is still there once it left"
+file = "crates/shell/src/tab_strip.rs"
+from = '''        self.pointer = None;
+        self.closing'''
+to = '''        self.closing'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the click is remembered once the pointer left"
+file = "crates/shell/src/tab_strip.rs"
+from = '''        self.pointer = None;
+        self.closing = None;'''
+to = '''        self.pointer = None;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the tabs jump once the pointer leaves"
+file = "crates/shell/src/tab_strip.rs"
+from = '''        if widens {
+            self.lay_out(go);
+        }'''
+to = '''        let _ = go;
+        if widens {
+            self.lay_out(Animated::snap_to);
+        }'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the width is kept for good"
+file = "crates/shell/src/tab_strip.rs"
+from = '''let widens = self.kept_width.take().is_some();'''
+to = '''let widens = self.kept_width.is_some();'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: a click on another tab's button closes"
+file = "crates/shell/src/tab_strip.rs"
+from = '''        if tab != at {
+            return None;
+        }'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: a mouse click is as a key"
+file = "crates/shell/src/tab_strip.rs"
+from = '''        self.closing = Some(tab);
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: what is hidden of a title shows"
+file = "crates/shell/src/tab_strip.rs"
+from = '''let hides = shown != self.tab_rect(index);'''
+to = '''let hides = false;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: every title is cut"
+file = "crates/shell/src/tab_strip.rs"
+from = '''let hides = shown != self.tab_rect(index);'''
+to = '''let hides = true;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the title fades out where it starts"
+file = "crates/shell/src/tab_strip.rs"
+from = '''let start = PointF::new(area.right() - fade, area.y);'''
+to = '''let start = PointF::new(area.x, area.y);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "strip: the fade ends where the title does"
+file = "crates/shell/src/tab_strip.rs"
+from = '''RectF::new(start.x, start.y, fade + 1.0, area.height)'''
+to = '''RectF::new(start.x, start.y, fade, area.height)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "sidebar: a new row is there at once"
+file = "crates/shell/src/sidebar.rs"
+from = '''        self.opacity.snap_to(0.0);
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "sidebar: a new row never shows"
+file = "crates/shell/src/sidebar.rs"
+from = '''ctx.animate(&mut self.opacity, 1.0, motion::FADE);'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "sidebar: a row that fades in isn't painted"
+file = "crates/shell/src/sidebar.rs"
+from = '''if ctx.advance(&mut self.close_opacity, step) || faded {'''
+to = '''let _ = faded;
+        if ctx.advance(&mut self.close_opacity, step) {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "sidebar: rows jump"
+file = "crates/shell/src/chrome.rs"
+from = '''            .animate_moves(motion::TAB)
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib"]
+
+[[mutant]]
+name = "window: what slides under the pointer isn't hovered"
+file = "crates/shell/src/browser_view.rs"
+from = '''let moves = self.chrome.tree.is_moving();'''
+to = '''let moves = false;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::a_tab_s_row", "browser_view::tabs_slide"]

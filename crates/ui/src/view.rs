@@ -58,6 +58,12 @@ pub trait View<A: App>: Any {
         true
     }
 
+    /// The view was described into a parent there before it, a new row of a
+    /// list, say: not one that came with the list.
+    fn on_added(&mut self, ctx: &mut EventCtx<'_, A>) {
+        let _ = ctx;
+    }
+
     /// The pointer: over the view, or anywhere while the view has captured
     /// it (by handling a press). One not handled goes on to the parent.
     fn on_pointer(&mut self, ctx: &mut EventCtx<'_, A>, event: &PointerEvent) -> Handled {

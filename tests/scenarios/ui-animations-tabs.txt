@@ -1,0 +1,42 @@
+# The tab strip's tabs animated, as a person has them: what is pressed on the
+# way is what is drawn there by then. Each press on a tab is where that tab is
+# both before and after it moves, so it doesn't matter how far it has come.
+# There is room for 756 of tabs, from 8 on: three are 240 wide, four 189.
+window size=800x600 ui-animations=on
+navigate pages/tab-one.html
+wait-loaded
+wait-text #name "one"
+key primary+t
+navigate pages/tab-two.html
+wait-loaded
+wait-text #name "two"
+key primary+t
+navigate pages/tab-long.html
+wait-loaded
+wait-text #name "long"
+# A fourth makes them narrower. The second goes from 248-488 to 197-386.
+key primary+t
+click-at 300 20
+wait-text #name "two"
+# With another width of the window they are where they belong at once: with
+# room for 768, four are 192 wide.
+resize 812 600
+# The first closed with the mouse, at its close button: the others keep their
+# width and move up, the second to 8-200.
+click-at 184 20
+key primary+1
+wait-text #name "two"
+# Off the strip they get wider: it is 240 wide, the next goes from 200-392 to
+# 248-488.
+hover-at 500 300
+click-at 20 20
+wait-text #name "two"
+click-at 380 20
+wait-text #name "long"
+hover-at 500 300
+# One closed with a key: the first is still the second's.
+key primary+w
+key primary+1
+wait-text #name "two"
+hover-at 500 300
+screenshot ui-animations-tabs

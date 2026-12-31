@@ -12,6 +12,7 @@ use std::marker::PhantomData;
 
 use taffy::Style;
 
+use crate::animation::Motion;
 use crate::view::{App, Container, CreateCtx, EventCtx, View};
 
 /// A view an element can make and update: its props are all an element
@@ -72,6 +73,7 @@ pub struct Element<A: App> {
     pub(crate) key: Option<ElementKey>,
     pub(crate) name: Option<&'static str>,
     pub(crate) style: Style,
+    pub(crate) moves: Option<Motion>,
     pub(crate) props: Box<dyn AnyProps<A>>,
     pub(crate) children: Vec<Element<A>>,
 }
@@ -83,6 +85,7 @@ impl<A: App> Element<A> {
             key: None,
             name: None,
             style: Style::default(),
+            moves: None,
             props: Box::new(PropsOf::<A, V> {
                 props,
                 _types: PhantomData,
@@ -98,6 +101,15 @@ impl<A: App> Element<A> {
 
     pub fn style(mut self, style: Style) -> Self {
         self.style = style;
+        self
+    }
+
+    /// Laid out at another place in its parent, it goes there from where it
+    /// is, by `motion`, instead of being there at once (what the web calls
+    /// FLIP). It is laid out there from the start, and what it drew is only
+    /// moved. Its parent's own move, or a scroll, is no other place.
+    pub fn animate_moves(mut self, motion: Motion) -> Self {
+        self.moves = Some(motion);
         self
     }
 

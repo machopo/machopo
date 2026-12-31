@@ -2027,8 +2027,9 @@ impl BrowserView {
         }
 
         let animates = self.chrome.tree.wants_animation_frame();
+        let _span = animates.then(|| trace_event::trace_event!("BrowserView::AnimateUi"));
         if animates {
-            let moves = self.chrome.tree.is_layer_in_transition();
+            let moves = self.chrome.tree.is_moving();
             self.chrome
                 .tree
                 .animation_frame(args.frame_time, args.interval_ms);
@@ -2667,10 +2668,6 @@ impl BrowserView {
         for message in self.chrome.tree.take_messages() {
             match message {
                 UiMessage::Command(command) => self.run(command),
-                UiMessage::CloseTab(index) => {
-                    self.close_tab(index);
-                    self.sync_ui();
-                }
                 UiMessage::SelectTabById(tab) => {
                     if let Some(index) = self.tabs.position(|c| c.tab() == tab) {
                         self.run(Command::SelectTab(index));

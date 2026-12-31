@@ -1084,10 +1084,15 @@ struct TileProps {
     color: Color,
 }
 
-/// A leaf made from its props, counting the props it was given after.
+/// A leaf made from its props, counting the props it was given after, how
+/// often it painted, and heard it was added.
 struct Tile {
     props: TileProps,
     sets: u32,
+    paints: u32,
+    added: u32,
+    /// Where it was pressed last.
+    pressed: Option<PointF>,
 }
 
 impl View<TestApp> for Tile {
@@ -1100,7 +1105,17 @@ impl View<TestApp> for Tile {
         SizeF::new(self.props.width, 10.0)
     }
 
+    fn on_added(&mut self, _: &mut EventCtx<'_, TestApp>) {
+        self.added += 1;
+    }
+
+    fn on_pointer(&mut self, _: &mut EventCtx<'_, TestApp>, event: &PointerEvent) -> Handled {
+        self.pressed = Some(event.position());
+        Handled::Yes
+    }
+
     fn paint(&mut self, ctx: &mut PaintCtx<'_, TestApp>, list: &mut DisplayItemList) {
+        self.paints += 1;
         list.push_op(PaintOp::DrawRect {
             rect: RectF::from_size(ctx.size()),
             flags: PaintFlags::fill(self.props.color),
@@ -1115,6 +1130,9 @@ impl crate::Component<TestApp> for Tile {
         Self {
             props: props.clone(),
             sets: 0,
+            paints: 0,
+            added: 0,
+            pressed: None,
         }
     }
 
@@ -2381,7 +2399,7 @@ fn a_layer_comes_in_from_where_its_view_says_and_is_painted_once() {
         (PointF::new(40.0, 0.0), false)
     );
     assert_eq!(first.invalidation, None);
-    assert!(tree.wants_animation_frame() && tree.is_layer_in_transition());
+    assert!(tree.wants_animation_frame() && tree.is_moving());
 
     tree.animation_frame(500.0, 10.0);
     tree.animation_frame(530.0, 10.0);
@@ -2403,7 +2421,7 @@ fn a_layer_comes_in_from_where_its_view_says_and_is_painted_once() {
     let last = next_layer(&mut tree);
     assert_eq!((last.effect, last.leaving), (None, false));
     assert_eq!(last.invalidation.as_deref(), Some(&[][..]));
-    assert!(!tree.wants_animation_frame() && !tree.is_layer_in_transition());
+    assert!(!tree.wants_animation_frame() && !tree.is_moving());
     assert!(tree.paint().is_none());
     assert_eq!(tree.get(id).unwrap().paints, 1);
     assert_fresh(&mut tree);
@@ -2691,4 +2709,314 @@ fn a_view_that_only_changes_layers_doesn_t_come_in_or_go_out() {
     });
     assert_eq!(tree.paint().unwrap().layers.len(), 1);
     assert!(!tree.wants_animation_frame());
+}
+
+// --- Views that move ----------------------------------------------------------
+
+/// A column of tiles, 50 × 10 each, by their keys, that go to a new place.
+fn moving_tiles(keys: &[u64]) -> El {
+    let tiles = keys.iter().map(|&key| tile(50.0).key(key));
+    El::container()
+        .style(Style {
+            flex_direction: FlexDirection::Column,
+            ..row()
+        })
+        .children(tiles.map(|tile| tile.animate_moves(MOVE)))
+}
+
+/// A tree that animates everything, with such a column for its root, painted.
+fn with_tiles(keys: &[u64]) -> (ViewTree<TestApp>, Vec<AnyViewId>) {
+    let mut tree = tree();
+    tree.set_animation_mode(AnimationMode::Full);
+    tree.describe(moving_tiles(keys));
+    tree.paint();
+    assert!(!tree.wants_animation_frame());
+    let tiles = ids(&tree);
+    (tree, tiles)
+}
+
+/// The tops a layer draws its tiles at, in paint order.
+fn tops(layer: &crate::FrameLayer) -> Vec<f32> {
+    let ops = layer.display_list.ops();
+    let mut at = 0.0;
+    ops.iter()
+        .filter_map(|op| match op {
+            PaintOp::Translate { dy, .. } => {
+                at = *dy;
+                None
+            }
+            PaintOp::DrawRect { .. } => Some(at),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The next frame's.
+fn next_tops(tree: &mut ViewTree<TestApp>) -> Vec<f32> {
+    tops(tree.paint().expect("a frame").layers.last().unwrap())
+}
+
+fn get_tile(tree: &ViewTree<TestApp>, id: AnyViewId) -> &Tile {
+    tree.get(ViewId::<Tile>::new(id)).unwrap()
+}
+
+#[test]
+fn a_view_laid_out_elsewhere_goes_there_from_where_it_was() {
+    let (mut tree, tiles) = with_tiles(&[1, 2, 3, 4]);
+    tree.describe(moving_tiles(&[1, 3, 4]));
+    // Laid out where it goes, and drawn where it was.
+    assert_eq!(next_tops(&mut tree), [0.0, 20.0, 30.0]);
+    let there = Some(RectF::new(0.0, 10.0, 50.0, 10.0));
+    assert_eq!(
+        (tree.bounds(tiles[2]), tree.absolute_bounds(tiles[2])),
+        (there, there)
+    );
+    assert!(tree.wants_animation_frame() && tree.is_moving());
+    tree.animation_frame(0.0, 40.0);
+    let by_40 = on_the_way(20.0, 10.0, MOVE, &[40.0]);
+    let frame = tree.paint().unwrap();
+    assert_eq!(tops(&frame.layers[0])[..2], [0.0, by_40]);
+    // Where it was and where it is, and the one after it.
+    let damage = frame.layers[0].invalidation.as_deref().unwrap();
+    assert_eq!(damage[0], RectF::new(0.0, 20.0, 50.0, 10.0));
+    assert_eq!(damage[1], RectF::new(0.0, by_40, 50.0, 10.0));
+    assert_eq!(damage.len(), 4);
+    until_still(&mut tree);
+    assert_eq!(next_tops(&mut tree), [0.0, 10.0, 20.0]);
+    assert!(!tree.wants_animation_frame() && !tree.is_moving());
+    // Only moved, all the while.
+    assert_eq!(get_tile(&tree, tiles[2]).paints, 1);
+    assert_fresh(&mut tree);
+}
+
+#[test]
+fn a_view_on_its_way_that_is_sent_elsewhere_goes_on_from_there() {
+    let (mut tree, _) = with_tiles(&[1, 2, 3]);
+    tree.describe(moving_tiles(&[2, 3]));
+    tree.paint();
+    tree.animation_frame(0.0, 40.0);
+    // Laid out again where it goes already, it goes on.
+    tree.describe(moving_tiles(&[2, 3]).child(tile(5.0)));
+    tree.paint();
+    tree.describe(moving_tiles(&[3]));
+    let mut value = Animated::new(20.0);
+    value.set_target(10.0, MOVE);
+    value.advance(AnimationStep::new(40.0, AnimationMode::Full));
+    assert_eq!(next_tops(&mut tree), [value.value()]);
+    // As fast as it went.
+    value.set_target(0.0, MOVE);
+    tree.animation_frame(30.0, 40.0);
+    value.advance(AnimationStep::new(30.0, AnimationMode::Full));
+    assert_eq!(next_tops(&mut tree), [value.value()]);
+    until_still(&mut tree);
+    assert_eq!(next_tops(&mut tree), [0.0]);
+}
+
+#[test]
+fn views_that_change_places_both_go_there() {
+    let (mut tree, tiles) = with_tiles(&[1, 2]);
+    tree.describe(moving_tiles(&[2, 1]));
+    assert_eq!(ids(&tree), [tiles[1], tiles[0]]);
+    assert_eq!(next_tops(&mut tree), [10.0, 0.0]);
+    until_still(&mut tree);
+    assert_eq!(next_tops(&mut tree), [0.0, 10.0]);
+}
+
+#[test]
+fn what_is_hit_is_where_a_view_on_its_way_is_drawn() {
+    let (mut tree, tiles) = with_tiles(&[1, 2, 3]);
+    tree.describe(moving_tiles(&[1, 3]));
+    tree.paint();
+    let hit = |tree: &ViewTree<TestApp>, y| tree.hit_test(PointF::new(5.0, y));
+    assert_eq!(hit(&tree, 15.0), None, "where the closed one was");
+    assert_eq!(
+        hit(&tree, 23.0),
+        Some((tiles[2], PointF::new(5.0, 3.0))),
+        "where it still is"
+    );
+    tree.pointer(down(5.0, 23.0));
+    let pressed = |tree: &ViewTree<TestApp>| get_tile(tree, tiles[2]).pressed;
+    assert_eq!(pressed(&tree), Some(PointF::new(5.0, 3.0)));
+    until_still(&mut tree);
+    assert_eq!(hit(&tree, 23.0), None);
+    // Captured, it hears of a point off it from where it is now.
+    tree.pointer(up(5.0, 23.0));
+    assert_eq!(pressed(&tree), Some(PointF::new(5.0, 13.0)));
+}
+
+#[test]
+fn a_view_that_wasn_t_shown_is_there_at_once() {
+    let (mut tree, tiles) = with_tiles(&[1, 2]);
+    // A new one, over the others, which make room.
+    tree.describe(moving_tiles(&[3, 1, 2]));
+    assert_eq!(next_tops(&mut tree), [0.0, 0.0, 10.0]);
+    until_still(&mut tree);
+    // Hidden on its way, then shown elsewhere; so is what is in what hides.
+    let hide = |tree: &mut ViewTree<TestApp>, id: AnyViewId, hidden: bool| {
+        let display = if hidden {
+            taffy::Display::None
+        } else {
+            taffy::Display::Flex
+        };
+        let style = tree.style(id).unwrap().clone();
+        tree.set_style(id, Style { display, ..style });
+    };
+    tree.describe(moving_tiles(&[1, 2]));
+    tree.paint();
+    tree.animation_frame(0.0, 40.0);
+    hide(&mut tree, tiles[1], true);
+    assert_eq!(next_tops(&mut tree).len(), 1);
+    hide(&mut tree, tiles[1], false);
+    assert_eq!(next_tops(&mut tree)[1], 10.0);
+    until_still(&mut tree);
+    let root = tree.root();
+    hide(&mut tree, root, true);
+    tree.paint();
+    assert!(!tree.wants_animation_frame());
+    hide(&mut tree, root, false);
+    assert_eq!(next_tops(&mut tree), [0.0, 10.0]);
+    assert!(!tree.wants_animation_frame());
+    // In another parent, where it was says nothing.
+    let group = tree.insert(crate::Container);
+    tree.set_style(
+        group,
+        Style {
+            padding: taffy::Rect {
+                top: length(7.0),
+                ..taffy::Rect::zero()
+            },
+            ..row()
+        },
+    );
+    tree.append_child(root, group);
+    tree.append_child(group, tiles[1]);
+    assert_eq!(next_tops(&mut tree), [0.0, 17.0]);
+    assert!(!tree.wants_animation_frame());
+}
+
+#[test]
+fn a_view_s_way_to_its_place_is_only_what_the_mode_has() {
+    for (mode, top) in [
+        (AnimationMode::Off, 0.0),
+        (AnimationMode::Reduced, 0.0),
+        (AnimationMode::Full, 10.0),
+    ] {
+        let (mut tree, _) = with_tiles(&[1, 2]);
+        tree.set_animation_mode(mode);
+        tree.describe(moving_tiles(&[2]));
+        assert_eq!(next_tops(&mut tree), [top], "{mode:?}");
+        assert_eq!(tree.wants_animation_frame(), top != 0.0);
+    }
+    // Nor does one that wasn't told to.
+    let (mut tree, _) = with_tiles(&[1, 2]);
+    let still = El::container().style(row()).child(tile(50.0).key(2));
+    tree.describe(still);
+    assert_eq!(next_tops(&mut tree), [0.0]);
+    // Told to later, it does.
+    tree.describe(moving_tiles(&[2]));
+    tree.paint();
+    tree.describe(moving_tiles(&[3, 2]));
+    assert_eq!(next_tops(&mut tree), [0.0, 0.0]);
+    assert!(tree.wants_animation_frame());
+}
+
+#[test]
+fn with_a_new_size_views_are_where_they_belong_at_once() {
+    let (mut tree, _) = with_tiles(&[1, 2, 3]);
+    tree.describe(moving_tiles(&[2, 3]));
+    tree.paint();
+    tree.animation_frame(0.0, 40.0);
+    tree.set_size(SizeF::new(300.0, 100.0));
+    assert_eq!(next_tops(&mut tree), [0.0, 10.0]);
+    // One that has another place in that very frame, too.
+    tree.set_size(SizeF::new(200.0, 100.0));
+    tree.describe(moving_tiles(&[3]));
+    assert_eq!(next_tops(&mut tree), [0.0]);
+    assert!(!tree.wants_animation_frame());
+    // An edge dragged.
+    tree.describe(moving_tiles(&[1, 3]));
+    tree.paint();
+    tree.finish_animations();
+    assert_eq!(next_tops(&mut tree), [0.0, 10.0]);
+}
+
+#[test]
+fn a_view_removed_on_its_way_is_waited_for_no_more() {
+    let (mut tree, tiles) = with_tiles(&[1, 2, 3]);
+    tree.describe(moving_tiles(&[2, 3]));
+    tree.paint();
+    tree.remove(tiles[2]);
+    assert!(tree.wants_animation_frame(), "the other");
+    tree.remove(tiles[1]);
+    assert!(!tree.wants_animation_frame() && !tree.is_moving());
+}
+
+/// Scrolled to its end, a list that gets shorter scrolls back: what is after
+/// what was removed stays where it is seen, and what is before it comes down.
+#[test]
+fn a_list_too_short_to_be_scrolled_that_far_moves_what_is_before() {
+    let mut tree = tree();
+    tree.set_animation_mode(AnimationMode::Full);
+    // Three of the tiles fit.
+    let list = |keys: &[u64]| {
+        let tiles = keys.iter().map(|&key| tile(50.0).key(key));
+        El::container().style(row()).child(
+            El::new::<ScrollView>(())
+                .name("list")
+                .style(Style {
+                    flex_direction: FlexDirection::Column,
+                    ..sized_row(50.0, 30.0)
+                })
+                .children(tiles.map(|tile| tile.animate_moves(MOVE))),
+        )
+    };
+    tree.describe(list(&[1, 2, 3, 4, 5, 6]));
+    tree.paint();
+    let id = tree.find::<ScrollView>("list").unwrap();
+    let scroll = |tree: &mut ViewTree<TestApp>, y| {
+        tree.update(id, |list, ctx| list.scroll_to(PointF::new(0.0, y), ctx));
+    };
+    scroll(&mut tree, 30.0);
+    // Where each is seen.
+    let seen = |tree: &mut ViewTree<TestApp>| -> Vec<f32> {
+        let frame = tree.paint().unwrap();
+        let list = frame.layers.last().unwrap();
+        let tops = tops(list).into_iter();
+        tops.map(|top| top + list.origin.y).collect()
+    };
+    assert_eq!(seen(&mut tree), [-30.0, -20.0, -10.0, 0.0, 10.0, 20.0]);
+    tree.describe(list(&[1, 2, 3, 4, 6]));
+    assert_eq!(seen(&mut tree), [-30.0, -20.0, -10.0, 0.0, 20.0]);
+    assert_eq!(offset(&tree, id), 20.0);
+    tree.animation_frame(0.0, 40.0);
+    let down = on_the_way(-10.0, 0.0, MOVE, &[40.0]);
+    let now = seen(&mut tree);
+    assert!((now[2] - down).abs() < 0.001, "{now:?}, {down}");
+    assert_eq!(now[4], 20.0);
+    // Scrolled meanwhile, they all go with it.
+    scroll(&mut tree, 15.0);
+    let scrolled = seen(&mut tree);
+    let by_5 = std::iter::zip(now, scrolled).all(|(a, b)| (b - a - 5.0).abs() < 0.001);
+    assert!(by_5);
+    until_still(&mut tree);
+    assert_eq!(seen(&mut tree), [-15.0, -5.0, 5.0, 15.0, 25.0]);
+}
+
+#[test]
+fn a_view_hears_it_was_added_to_what_was_there_before_it() {
+    let mut tree = tree();
+    let group = |keys: &[u64]| {
+        let tiles = keys.iter().map(|&key| tile(10.0).key(key));
+        El::container().key("group").style(row()).children(tiles)
+    };
+    let added = |tree: &ViewTree<TestApp>| -> Vec<u32> {
+        let group = tree.children(ids(tree)[0]);
+        group.iter().map(|&id| get_tile(tree, id).added).collect()
+    };
+    described(&mut tree, vec![group(&[1, 2])]);
+    assert_eq!(added(&tree), [0, 0], "they came with it");
+    described(&mut tree, vec![group(&[1, 3, 2])]);
+    assert_eq!(added(&tree), [0, 1, 0]);
+    described(&mut tree, vec![group(&[2, 1, 3])]);
+    assert_eq!(added(&tree), [0, 0, 1], "only once");
 }

@@ -207,6 +207,12 @@ impl Animated {
         *self = Self::new(value);
     }
 
+    /// What it is measured from moved by `by` the other way: it is as much
+    /// further on, and goes on as fast.
+    pub(crate) fn shift(&mut self, by: f32) {
+        self.value += by;
+    }
+
     /// On its way to `target` from now on, as [`Self::set_target`], or there
     /// at once where `mode` has no such motion.
     pub(crate) fn go_to(&mut self, target: f32, motion: Motion, mode: AnimationMode) {
