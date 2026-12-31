@@ -19,7 +19,7 @@ mod webgl2;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use canvas::bitmap::{
     ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData, PremultiplyAlpha,
@@ -590,6 +590,44 @@ impl Page {
         self.told();
         assert_eq!(self.eval(source), value, "{source}");
         assert_eq!(self.told(), told, "{source}");
+    }
+
+    /// What is deleted as `source` runs and by a GC after it, of all that there is: the page
+    /// can't reach it, and OpenGL doesn't use it. A GC may run at any time, in the midst of
+    /// `source` as well.
+    ///
+    /// The page lets go of a hundred of what `make` makes after `source`: the GC that finds
+    /// them has found the others.
+    #[track_caller]
+    fn deleted_after(&mut self, source: &str, make: &str) -> Vec<String> {
+        self.told();
+        assert_eq!(self.eval(&format!("{source}; 0")), "0", "{source}");
+        let mut told = self.told();
+        self.eval(&format!(
+            "var many = []; for (let i = 0; i < 100; i++) many.push({make}); 0"
+        ));
+        let (made, others): (Vec<_>, Vec<_>) =
+            (self.told().into_iter()).partition(|told| told.starts_with("Create"));
+        assert_eq!(made.len(), 100, "{make}: {made:?}");
+        told.extend(others);
+        self.eval("many = undefined; 0");
+        let many: Vec<_> = made
+            .iter()
+            .map(|made| made.replacen("Create", "Delete", 1))
+            .collect();
+        let of_many = |told: &[String]| told.iter().filter(|told| many.contains(told)).count();
+        // A GC may free what it found on a thread of its own, after it.
+        let end = Instant::now() + Duration::from_secs(30);
+        while of_many(&told) < 50 && Instant::now() < end {
+            self.eval("gc(); gl.isContextLost()");
+            told.extend(self.told());
+        }
+        assert!(of_many(&told) >= 50, "{told:?}");
+        // The rest of what that GC found.
+        self.eval("gc(); gl.isContextLost()");
+        told.extend(self.told());
+        told.retain(|told| told.starts_with("Delete") && !many.contains(told));
+        told
     }
 }
 
@@ -1404,7 +1442,7 @@ fn a_program_that_doesnt_link() {
 fn what_is_bound_is_kept() {
     let mut page = Page::with_context();
     // Bound to one target, to the other, read by an attribute, and drawn with.
-    page.eval(
+    let deleted = page.deleted_after(
         "(() => {
              const bind = target => gl.bindBuffer(target, gl.createBuffer());
              bind(gl.ARRAY_BUFFER);
@@ -1435,32 +1473,10 @@ fn what_is_bound_is_kept() {
              globalThis.kept = framebuffer();
              framebuffer();
              gl.bindRenderbuffer(gl.RENDERBUFFER, gl.createRenderbuffer());
-             for (let i = 0; i < 100; i++) gl.createBuffer();
-         })(); 0",
+         })()",
+        "gl.createBuffer()",
     );
-    page.told();
-    let mut deleted = Vec::new();
-    // A GC may free what it found on a thread of its own, after it.
-    let end = Instant::now() + std::time::Duration::from_secs(30);
-    while deleted.len() < 50 && Instant::now() < end {
-        page.eval("gc(); gl.isContextLost()");
-        deleted.extend(page.told());
-    }
-    assert!(deleted.len() >= 50, "{deleted:?}");
-    let kept = 1..=15;
-    for number in kept {
-        for one in [
-            "BufferId",
-            "ProgramId",
-            "ShaderId",
-            "TextureId",
-            "FramebufferId",
-            "RenderbufferId",
-        ] {
-            let one = format!("{one}({number}) }}");
-            assert!(!deleted.iter().any(|told| told.ends_with(&one)), "{one}");
-        }
-    }
+    assert!(deleted.is_empty(), "{deleted:?}");
     // Deleted by the page, a buffer is bound no more.
     page.does(
         "var b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.deleteBuffer(b);

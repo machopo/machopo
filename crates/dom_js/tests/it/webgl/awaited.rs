@@ -1,7 +1,5 @@
 //! Of `WebGLQuery` and `WebGLSync`.
 
-use std::time::Duration;
-
 use protocol::webgl::{QueryId, SyncId};
 
 use super::*;
@@ -200,22 +198,10 @@ fn what_a_fence_tells() {
 #[test]
 fn queries_that_count_are_kept() {
     let mut page = Page::with_context_2();
-    page.eval(
+    let deleted = page.deleted_after(
         "gl.beginQuery(gl.ANY_SAMPLES_PASSED, gl.createQuery());
-         gl.beginQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, gl.createQuery());
-         for (let i = 0; i < 100; i++) gl.createQuery(); 0",
+         gl.beginQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, gl.createQuery())",
+        "gl.createQuery()",
     );
-    page.told();
-    let mut deleted = Vec::new();
-    // A GC may free what it found on a thread of its own, after it.
-    let end = Instant::now() + Duration::from_secs(30);
-    while deleted.len() < 50 && Instant::now() < end {
-        page.eval("gc(); gl.isContextLost()");
-        deleted.extend(page.told());
-    }
-    assert!(deleted.len() >= 50, "{deleted:?}");
-    for number in 1..=2 {
-        let one = format!("DeleteQuery {{ query: QueryId({number}) }}");
-        assert!(!deleted.contains(&one), "{one}");
-    }
+    assert!(deleted.is_empty(), "{deleted:?}");
 }

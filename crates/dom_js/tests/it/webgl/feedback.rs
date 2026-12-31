@@ -1,7 +1,5 @@
 //! Of `WebGLTransformFeedback`. (Its programs write two varyings, to a buffer each.)
 
-use std::time::Duration;
-
 use super::*;
 
 /// A page with a program that writes, and two buffers.
@@ -168,29 +166,15 @@ fn the_buffers_that_are_written_to() {
 #[test]
 fn transform_feedbacks_keep_what_they_have() {
     let mut page = Page::with_context_2();
-    page.eval(
+    let deleted = page.deleted_after(
         "(() => {
              const to = gl.TRANSFORM_FEEDBACK_BUFFER;
              gl.bindBufferBase(to, 0, gl.createBuffer());
              gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, gl.createTransformFeedback());
              gl.bindBufferBase(to, 1, gl.createBuffer());
              gl.bindBuffer(to, null);
-             for (let i = 0; i < 100; i++) gl.createTransformFeedback();
-         })(); 0",
+         })()",
+        "gl.createTransformFeedback()",
     );
-    page.told();
-    let mut deleted = Vec::new();
-    // A GC may free what it found on a thread of its own, after it.
-    let end = Instant::now() + Duration::from_secs(30);
-    while deleted.len() < 50 && Instant::now() < end {
-        page.eval("gc(); gl.isContextLost()");
-        deleted.extend(page.told());
-    }
-    assert!(deleted.len() >= 50, "{deleted:?}");
-    for number in 1..=3 {
-        for one in ["TransformFeedbackId", "BufferId"] {
-            let one = format!("{one}({number}) }}");
-            assert!(!deleted.iter().any(|told| told.ends_with(&one)), "{one}");
-        }
-    }
+    assert!(deleted.is_empty(), "{deleted:?}");
 }

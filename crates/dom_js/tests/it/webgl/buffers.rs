@@ -306,22 +306,13 @@ fn the_buffers_that_uniforms_are_read_from() {
         &[],
     );
     // Whoever is bound there alone is kept, and what is deleted is there no more.
-    page.eval(
+    let deleted = page.deleted_after(
         "gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, gl.createBuffer());
          gl.bindBufferBase(gl.UNIFORM_BUFFER, 1, other);
-         gl.bindBuffer(gl.UNIFORM_BUFFER, null);
-         for (let i = 0; i < 100; i++) gl.createBuffer(); 0",
+         gl.bindBuffer(gl.UNIFORM_BUFFER, null)",
+        "gl.createBuffer()",
     );
-    page.told();
-    let mut deleted = Vec::new();
-    let end = Instant::now() + std::time::Duration::from_secs(30);
-    while deleted.len() < 50 && Instant::now() < end {
-        page.eval("gc(); gl.isContextLost()");
-        deleted.extend(page.told());
-    }
-    assert!(deleted.len() >= 50, "{deleted:?}");
-    let kept = "DeleteBuffer { buffer: BufferId(3) }";
-    assert!(!deleted.iter().any(|told| told == kept));
+    assert!(deleted.is_empty(), "{deleted:?}");
     page.does(
         "gl.isBuffer(gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, 0))",
         "true",

@@ -1,8 +1,6 @@
 //! What a page has beyond WebGL: `getExtension`'s objects and their functions, the vertex
 //! arrays, and the members of a context that are of no use without one.
 
-use std::time::{Duration, Instant};
-
 use dom_api::MemberKind;
 use dom_api::interfaces::INTERFACES;
 use protocol::webgl::{Extension, WebGlVersion};
@@ -452,7 +450,7 @@ fn a_vertex_array_has_its_buffers() {
 #[test]
 fn a_vertex_array_keeps_its_buffers() {
     let mut page = page("OES_vertex_array_object");
-    page.eval(
+    let deleted = page.deleted_after(
         "(() => {
              const fill = () => {
                  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
@@ -467,24 +465,10 @@ fn a_vertex_array_keeps_its_buffers() {
              x.bindVertexArrayOES(x.createVertexArrayOES());
              fill();
              gl.bindBuffer(gl.ARRAY_BUFFER, null);
-             for (let i = 0; i < 100; i++) x.createVertexArrayOES();
-         })(); 0",
+         })()",
+        "x.createVertexArrayOES()",
     );
-    page.told();
-    let mut deleted = Vec::new();
-    // A GC may free what it found on a thread of its own, after it.
-    let end = Instant::now() + Duration::from_secs(30);
-    while deleted.len() < 50 && Instant::now() < end {
-        page.eval("gc(); gl.isContextLost()");
-        deleted.extend(page.told());
-    }
-    assert!(deleted.len() >= 50, "{deleted:?}");
-    for number in 1..=8 {
-        for one in ["BufferId", "VertexArrayId"] {
-            let one = format!("{one}({number}) }}");
-            assert!(!deleted.iter().any(|told| told.ends_with(&one)), "{one}");
-        }
-    }
+    assert!(deleted.is_empty(), "{deleted:?}");
 }
 
 #[test]

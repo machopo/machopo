@@ -1,8 +1,6 @@
 //! Of WebGL 2's framebuffers: one that is drawn to and one that is read, what each has, and
 //! where what is read goes.
 
-use std::time::Duration;
-
 use super::*;
 
 /// A page whose `gl` has `f` bound, and which has a flat texture, one with layers and a
@@ -423,7 +421,7 @@ fn an_image_of_the_canvas_is_of_the_canvas() {
 #[test]
 fn framebuffers_keep_what_they_have() {
     let mut page = Page::with_context_2();
-    page.eval(
+    let deleted = page.deleted_after(
         "(() => {
              const fill = target => {
                  gl.bindFramebuffer(gl[target], gl.createFramebuffer());
@@ -437,22 +435,8 @@ fn framebuffers_keep_what_they_have() {
              fill('DRAW_FRAMEBUFFER'); fill('READ_FRAMEBUFFER');
              gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
              gl.bindRenderbuffer(gl.RENDERBUFFER, null);
-             for (let i = 0; i < 100; i++) gl.createFramebuffer();
-         })(); 0",
+         })()",
+        "gl.createFramebuffer()",
     );
-    page.told();
-    let mut deleted = Vec::new();
-    // A GC may free what it found on a thread of its own, after it.
-    let end = Instant::now() + Duration::from_secs(30);
-    while deleted.len() < 50 && Instant::now() < end {
-        page.eval("gc(); gl.isContextLost()");
-        deleted.extend(page.told());
-    }
-    assert!(deleted.len() >= 50, "{deleted:?}");
-    for number in 1..=6 {
-        for one in ["FramebufferId", "TextureId", "RenderbufferId"] {
-            let one = format!("{one}({number}) }}");
-            assert!(!deleted.iter().any(|told| told.ends_with(&one)), "{one}");
-        }
-    }
+    assert!(deleted.is_empty(), "{deleted:?}");
 }

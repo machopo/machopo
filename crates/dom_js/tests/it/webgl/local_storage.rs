@@ -1,7 +1,5 @@
 //! Of `WEBGL_shader_pixel_local_storage`: planes of a framebuffer, each of a texture.
 
-use std::time::Duration;
-
 use protocol::webgl::TextureId;
 
 use super::*;
@@ -171,23 +169,15 @@ fn what_is_told_of_a_plane() {
 #[test]
 fn a_framebuffer_keeps_its_planes_textures() {
     let mut page = page();
-    page.eval(
+    let deleted = page.deleted_after(
         "(() => {
              const set = plane => x.framebufferTexturePixelLocalStorageWEBGL(plane, gl.createTexture(), 0, 0, 0);
              set(0); set(1); set(1);
              gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-         })(); 0",
+         })()",
+        "gl.createTexture()",
     );
-    page.told();
-    let gone = "DeleteTexture { texture: TextureId(4) }";
-    let mut deleted = Vec::new();
-    // A GC may free what it found on a thread of its own, after it.
-    let end = Instant::now() + Duration::from_secs(30);
-    while !deleted.iter().any(|told| told == gone) && Instant::now() < end {
-        page.eval("gc(); gl.isContextLost()");
-        deleted.extend(page.told());
-    }
-    assert_eq!(deleted, [gone]);
+    assert_eq!(deleted, ["DeleteTexture { texture: TextureId(4) }"]);
 }
 
 #[test]
