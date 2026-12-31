@@ -60,16 +60,17 @@ class Drawing(unittest.TestCase):
     def test_what_is_where(self):
         drawn = icon.draw(64)
         self.assertEqual(at(drawn, 64, 0, 0)[3], 0, "the corner is clear")
-        self.assertEqual(at(drawn, 64, 32, 4), (*icon.BACKGROUND, 255), "the rounded-square backdrop")
-        self.assertEqual(at(drawn, 64, 26, 17), (*icon.WAVE_FOAM_COLOR, 255), "the wave's white foam crest")
-        self.assertEqual(at(drawn, 64, 27, 11), (*icon.WAVE_OUTLINE_COLOR, 255), "the wave's dark-blue outline")
-        self.assertEqual(at(drawn, 64, 32, 24), (*icon.WAVE_GRADIENT_STOPS[0][1], 255), "the bright cyan upper body")
-        self.assertEqual(at(drawn, 64, 47, 49), (*icon.WAVE_GRADIENT_STOPS[-1][1], 255), "the deep-blue lower base")
-        # Mid-body sits between the lightest and darkest radial-gradient stops.
-        mid = at(drawn, 64, 30, 41)
-        self.assertEqual(mid[3], 255)
-        self.assertLess(icon.WAVE_GRADIENT_STOPS[-1][1][1], mid[1])
-        self.assertLess(mid[1], icon.WAVE_GRADIENT_STOPS[0][1][1])
+        self.assertEqual(at(drawn, 64, 32, 3), (*icon.BACKGROUND, 255), "the vermilion rounded-square backdrop")
+        self.assertEqual(at(drawn, 64, 32, 17), (*icon.STAR_COLOR, 255), "the guiding star's center")
+        self.assertEqual(at(drawn, 64, 32, 31), (*icon.BACKGROUND, 255), "the sky between star and upper wave")
+        self.assertEqual(at(drawn, 64, 32, 38), (*icon.UPPER_WAVE_COLOR, 255), "the upper white wave")
+        self.assertEqual(at(drawn, 64, 32, 44), (*icon.BACKGROUND, 255), "the gap between upper and lower waves")
+        self.assertEqual(at(drawn, 64, 32, 49), (*icon.LOWER_WAVE_COLOR, 255), "the lower soft-cream wave")
+
+    def test_unrounded_square_fills_corners(self):
+        drawn = icon.draw(32, rounded=False)
+        self.assertEqual(at(drawn, 32, 0, 0), (*icon.BACKGROUND, 255))
+        self.assertEqual(at(drawn, 32, 31, 31), (*icon.BACKGROUND, 255))
 
     def test_rounded_square_alpha_is_symmetric(self):
         drawn = icon.draw(32)
@@ -85,12 +86,9 @@ class Drawing(unittest.TestCase):
         self.assertEqual(at(drawn, 128, 64, 11)[3], 0)
         self.assertEqual(at(drawn, 128, 64, 14)[3], 255)
 
-    def test_smooth_cubic_reflects_previous_control_point(self):
-        smooth = icon._parse_path("M0,0 C10,20 30,40 50,50 S90,20 100,0")
-        explicit = icon._parse_path("M0,0 C10,20 30,40 50,50 C70,60 90,20 100,0")
-        self.assertEqual(smooth, explicit)
-
-    def test_unsupported_svg_command_raises(self):
+    def test_line_command_and_unsupported_svg_command(self):
+        pts = icon._parse_path("M0,0 L10,20 30,40 Z")
+        self.assertEqual(pts, [(0.0, 0.0), (10.0, 20.0), (30.0, 40.0)])
         with self.assertRaises(ValueError):
             icon._parse_path("M0,0 A10,10 0 0 0 10,10")
 
@@ -110,10 +108,9 @@ class Files(unittest.TestCase):
         committed, written = self.both("machopo.svg")
         self.assertEqual(committed, written)
         text = committed.decode("utf-8")
-        self.assertIn("radialGradient", text)
-        self.assertIn(icon.WAVE_BODY_PATH, text)
-        self.assertIn(icon.WAVE_OUTLINE_PATH, text)
-        self.assertIn(icon.WAVE_FOAM_PATH, text)
+        self.assertIn(icon.STAR_PATH, text)
+        self.assertIn(icon.UPPER_WAVE_PATH, text)
+        self.assertIn(icon.LOWER_WAVE_PATH, text)
 
     def test_png(self):
         for png in self.both("machopo.png"):
@@ -127,12 +124,18 @@ class Files(unittest.TestCase):
             for size, image in images.items():
                 self.check_bitmap(size, image)
 
+    def test_ico_custom_sizes(self):
+        images = ico_images(icon.ico([16, 32]))
+        self.assertEqual(sorted(images), [16, 32])
+        for size, image in images.items():
+            self.check_bitmap(size, image)
+
     def check_bitmap(self, size: int, image: bytes) -> None:
         header, width, height, _, depth = struct.unpack("<IiiHH", image[:16])
         self.assertEqual((header, width, height, depth), (40, size, size * 2, 32))
         self.assertEqual(len(image), 40 + size * size * 4 + (size + 31) // 32 * 4 * size)
         drawn = icon.draw(size)
-        # From the bottom up, blue first: the wave is neither vertically
+        # From the bottom up, blue first: the waves are neither vertically
         # symmetric nor invariant under red/blue channel swaps.
         for y in range(size):
             for x in range(size):

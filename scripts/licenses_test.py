@@ -120,7 +120,7 @@ class V8(unittest.TestCase):
 
 
 class BundledAssets(unittest.TestCase):
-    def test_write_includes_icon_license(self):
+    def test_write_bundles_own_and_font_licenses(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             fake_meta = mock.Mock(stdout='{"packages": [{"id": "s", "name": "shell", "source": null}], '
@@ -132,7 +132,8 @@ class BundledAssets(unittest.TestCase):
             out = folder / "out"
             with mock.patch.object(licenses.subprocess, "run", side_effect=[fake_meta, fake_sysroot]):
                 licenses.write("x86_64-unknown-linux-gnu", out)
-            self.assertIn("SIL OPEN FONT LICENSE", (out / "Noto-Emoji-icon.txt").read_text(encoding="utf-8"))
+            self.assertIn("SIL OPEN FONT LICENSE", (out / "Lato-font.txt").read_text(encoding="utf-8"))
+            self.assertFalse((out / "Noto-Emoji-icon.txt").exists())
 
 
 if __name__ == "__main__":
