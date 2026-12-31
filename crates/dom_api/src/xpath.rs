@@ -8,7 +8,7 @@
 //! operation.
 
 use dom::{
-    BoundXPath, NodeKind, NodeRef, NodeRoot, XPathEvaluator, XPathExpression, XPathLocalName,
+    BoundXPath, Cx, NodeKind, NodeRef, NodeRoot, XPathEvaluator, XPathExpression, XPathLocalName,
     XPathName, XPathNamespace, XPathResult, XPathValue, names,
 };
 use elise::{Gc, Persistent};
@@ -206,7 +206,7 @@ pub(crate) fn evaluate_expression<'gc>(
 }
 
 /// Whether `context` is one of XPath's nodes (Blink's `IsValidContextNode`).
-fn check_context<'gc>(cx: &ApiCx<'_, 'gc>, context: NodeRef<'gc>) -> Result<(), ApiError> {
+fn check_context<'gc>(cx: &Cx<'_, 'gc>, context: NodeRef<'gc>) -> Result<(), ApiError> {
     match cx.kind(context) {
         NodeKind::Attr
         | NodeKind::Comment
@@ -240,18 +240,7 @@ fn evaluate<'gc>(
         // A type there isn't is no error: the value stays what it is.
         _ => Wanted::Natural,
     };
-    let place = Place::of_context(cx, context);
-    let evaluated = Evaluator::new(cx, &bound.expression, &bound.names, place).evaluate(wanted);
-    if cfg!(debug_assertions) {
-        check_evaluated(cx, bound, place, wanted, &evaluated);
-    }
-    let value = evaluated.map_err(|_| {
-        exception(
-            ExceptionName::Syntax,
-            "Type conversion failed while evaluating the expression.".to_owned(),
-        )
-    })?;
-    let (natural_type, value) = match value {
+    let (natural_type, value) = match evaluate_to(cx, bound, context, wanted)? {
         Value::Number(number) => (NUMBER_TYPE, XPathValue::Number(number)),
         Value::String(string) => (STRING_TYPE, XPathValue::String(string)),
         Value::Boolean(boolean) => (BOOLEAN_TYPE, XPathValue::Boolean(boolean)),
@@ -266,19 +255,72 @@ fn evaluate<'gc>(
         }
     };
     if (UNORDERED_NODE_ITERATOR_TYPE..=FIRST_ORDERED_NODE_TYPE).contains(&result_type) {
-        return Err(ApiError::Type(
-            "The result is not a node set, and therefore cannot be converted to the desired type."
-                .to_owned(),
-        ));
+        return Err(not_nodes());
     }
     Ok(cx.create_xpath_result(natural_type, value, None))
+}
+
+fn not_nodes() -> ApiError {
+    ApiError::Type(
+        "The result is not a node set, and therefore cannot be converted to the desired type."
+            .to_owned(),
+    )
+}
+
+/// What `bound` evaluates to, before it is a result.
+fn evaluate_to<'gc>(
+    cx: &Cx<'_, 'gc>,
+    bound: &BoundXPath,
+    context: NodeRef<'gc>,
+    wanted: Wanted,
+) -> Result<Value<'gc>, ApiError> {
+    let place = Place::of_context(cx, context);
+    let evaluated = Evaluator::new(cx, &bound.expression, &bound.names, place).evaluate(wanted);
+    if cfg!(debug_assertions) {
+        check_evaluated(cx, bound, place, wanted, &evaluated);
+    }
+    evaluated.map_err(|_| {
+        exception(
+            ExceptionName::Syntax,
+            "Type conversion failed while evaluating the expression.".to_owned(),
+        )
+    })
+}
+
+/// A node an expression finds (`xpath_find_all`).
+#[derive(Clone, Copy)]
+pub struct XPathFound<'gc> {
+    /// An attribute's element.
+    pub node: NodeRef<'gc>,
+    pub is_attribute: bool,
+}
+
+/// The nodes `source` finds from `context`, in document order: those of an
+/// ordered snapshot that `document.evaluate()` makes with no resolver, for
+/// what asks from outside of script (WebDriver, DevTools' search). It makes
+/// no `Attr`.
+pub fn xpath_find_all<'gc>(
+    cx: &Cx<'_, 'gc>,
+    context: NodeRef<'gc>,
+    source: &str,
+) -> Result<Vec<XPathFound<'gc>>, ApiError> {
+    check_context(cx, context)?;
+    let bound = parse_first(source)?.ok_or_else(|| unresolvable(source))?;
+    let Value::Nodes(places) = evaluate_to(cx, &bound, context, Wanted::InOrder)? else {
+        return Err(not_nodes());
+    };
+    let found = places.into_iter().map(|place| XPathFound {
+        node: place.node,
+        is_attribute: place.attribute.is_some(),
+    });
+    Ok(found.collect())
 }
 
 /// Debug builds' check that what makes evaluating fast changes nothing: the
 /// expression as written, evaluated without any of it, gives the same,
 /// where that doesn't walk too far.
 fn check_evaluated<'gc>(
-    cx: &ApiCx<'_, 'gc>,
+    cx: &Cx<'_, 'gc>,
     bound: &BoundXPath,
     context: Place<'gc>,
     wanted: Wanted,

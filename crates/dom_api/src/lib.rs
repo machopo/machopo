@@ -368,7 +368,7 @@ pub use xhr::{
     SyncXhrAnswer, SyncXhrOutcome, XhrResponseHead, xhr_did_complete, xhr_did_receive_chunk,
     xhr_did_receive_head,
 };
-pub use xpath::xpath_nodes_walked_for_testing;
+pub use xpath::{XPathFound, xpath_find_all, xpath_nodes_walked_for_testing};
 
 /// A member's call: the DOM's operation (`dom::Cx`, which it derefs
 /// to), and what the engine gives the API: its frame's layout, if it has

@@ -113,7 +113,7 @@ let found = query.evaluate(element);
 - **`xpath` 的單元測試**：每一條文法、運算子的優先順序、剛好 1,000 層和多一層；亂的字串和隨機組出來的運算式都不 panic（固定的 seed）。
 - **化簡對不對**：debug build 每次計算（文件不太大時）用不化簡、不提早停的做法再算一次，比對結果，和其他快取的交叉檢查一樣。
 - **提早停有沒有用**：數走過的節點，不量時間。
-- **WebDriver**：wdspec 裡 `xpath` 那 10 個預期失敗的改成通過。**DevTools**：`shell` 的 `devtools_dom` 測試。
+- **WebDriver**：wdspec 裡用 `xpath` 的 14 個預期失敗的改成通過。**DevTools**：`shell` 的 `devtools_dom` 測試。
 - **手動**：Google 地圖的兩種連結；一個用 htmx 的網站。htmx 的那一條運算式另外寫進自動測試。
 - 畫面上沒有新的東西，不加情境，`about:demo` 也不加。
 

@@ -77,9 +77,9 @@ fn ended(walk: Walk) -> Result<(), Failure> {
 #[derive(Clone, Copy)]
 pub(super) struct Place<'gc> {
     /// The element, for an attribute that has one.
-    node: NodeRef<'gc>,
+    pub(super) node: NodeRef<'gc>,
     /// Its place among the element's attributes.
-    attribute: Option<usize>,
+    pub(super) attribute: Option<usize>,
 }
 
 impl<'gc> Place<'gc> {

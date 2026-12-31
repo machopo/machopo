@@ -224,17 +224,20 @@ pub enum Locator {
     Css,
     /// `tag name`: as `getElementsByTagName`.
     TagName,
+    /// `xpath`: as `document.evaluate()`.
+    XPath,
 }
 
 impl Locator {
     /// The strategy WebDriver names `using`: `None` for one it has that machopo
-    /// doesn't (`link text`, `partial link text`, `xpath`), an error for
-    /// one it doesn't have.
+    /// doesn't (`link text`, `partial link text`), an error for one it
+    /// doesn't have.
     pub fn from_name(using: &str) -> Result<Option<Locator>, WebDriverError> {
         match using {
             "css selector" => Ok(Some(Locator::Css)),
             "tag name" => Ok(Some(Locator::TagName)),
-            "link text" | "partial link text" | "xpath" => Ok(None),
+            "xpath" => Ok(Some(Locator::XPath)),
+            "link text" | "partial link text" => Ok(None),
             other => Err(WebDriverError::new(
                 ErrorKind::InvalidArgument,
                 format!("no location strategy {other:?}"),

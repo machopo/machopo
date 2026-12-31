@@ -40,11 +40,12 @@ pub enum WebDriverValue {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WebDriverScriptError(pub String);
 
-/// A location strategy: `css selector`, `tag name`.
+/// A location strategy: `css selector`, `tag name`, `xpath`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElementLocator {
     Css,
     TagName,
+    XPath,
 }
 
 /// What the renderer asks of a document for WebDriver, its elements by
@@ -54,7 +55,8 @@ pub enum WebDriverQuery<'a> {
     /// Whether the element is still one of the document's.
     Element(NodeId),
     /// Find Element(s): what `querySelectorAll` (or `getElementsByTagName`)
-    /// finds among the document's descendants, or `from`'s.
+    /// finds among the document's descendants, or `from`'s; or what
+    /// `evaluate()` finds from there, which may be anywhere.
     Find {
         using: ElementLocator,
         value: &'a str,
@@ -157,6 +159,33 @@ fn element<'gc>(
     Ok(node)
 }
 
+/// The elements the XPath expression `value` finds from `root`. Any other
+/// node among them is an error, as is what `evaluate()` throws ("invalid
+/// selector").
+fn elements_by_xpath<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    root: NodeRef<'gc>,
+    value: &str,
+) -> Result<Vec<NodeRef<'gc>>, WebDriverQueryError> {
+    crate::xpath::xpath_find_all(cx, root, value)
+        .map_err(|error| WebDriverQueryError::InvalidSelector(error.message()))?
+        .into_iter()
+        .map(|found| {
+            if !found.is_attribute && cx.kind(found.node) == NodeKind::Element {
+                return Ok(found.node);
+            }
+            let what = if found.is_attribute {
+                "an attribute".to_owned()
+            } else {
+                cx.node_name(found.node).to_string()
+            };
+            Err(WebDriverQueryError::InvalidSelector(format!(
+                "The XPath expression '{value}' finds {what}. It should find elements."
+            )))
+        })
+        .collect()
+}
+
 /// Answers `query` of `document`, laying it out as a member would.
 pub fn answer<'gc>(
     cx: &ApiCx<'_, 'gc>,
@@ -174,6 +203,7 @@ pub fn answer<'gc>(
                 ElementLocator::Css => crate::query::select_all(cx, root, value)
                     .map_err(|error| WebDriverQueryError::InvalidSelector(error.message()))?,
                 ElementLocator::TagName => crate::collection::elements_by_tag_name(cx, root, value),
+                ElementLocator::XPath => elements_by_xpath(cx, root, value)?,
             };
             Ok(WebDriverAnswer::Elements(
                 found.into_iter().map(|node| cx.node_id(node)).collect(),

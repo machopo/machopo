@@ -181,6 +181,7 @@ impl ActiveRoot<'_> {
                 let using = match using {
                     Locator::Css => ElementLocator::Css,
                     Locator::TagName => ElementLocator::TagName,
+                    Locator::XPath => ElementLocator::XPath,
                 };
                 let WebDriverAnswer::Elements(found) = self.query(
                     cx.frame,

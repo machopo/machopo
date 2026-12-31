@@ -782,12 +782,14 @@ fn event_listeners_are_listed() {
 }
 
 /// The Elements panel's search: a selector's matches, text, a tag's name
-/// (`<p>` the whole name), an attribute's name or value; the results
-/// pushed as asked for, the range checked, discarded.
+/// (`<p>` the whole name), an attribute's name or value, an XPath
+/// expression; the results pushed as asked for, the range checked,
+/// discarded.
 #[test]
 fn the_document_is_searched() {
     let html = "<!DOCTYPE html><body><p class=note>Hello there</p><pre data-kind=code>hello</pre>\
-                <section title=codebase><!-- a hello comment --></section></body>";
+                <section title=codebase><!-- a hello comment --></section>\
+                <b>bold</b><i>//b | //i</i></body>";
     let (_machopo, mut page, _target, _server) = dom_page(&[("/", Route::ok("text/html", html))]);
     result(page.call(None, "DOM.getDocument", json!({})));
     let search = |page: &mut Client, query: &str| {
@@ -806,6 +808,31 @@ fn the_document_is_searched() {
     assert_eq!(search(&mut page, "\"code\"").1, 1);
     assert_eq!(search(&mut page, "code").1, 2);
     assert_eq!(search(&mut page, "data-kind").1, 1);
+    // As XPath: the elements of the attributes it finds; nothing, where it
+    // isn't nodes or no expression.
+    assert_eq!(search(&mut page, "//section/@title").1, 1);
+    assert_eq!(search(&mut page, "//p | //p/@class | //pre").1, 2);
+    assert_eq!(search(&mut page, "count(//p)").1, 0);
+    assert_eq!(search(&mut page, "//p[").1, 0);
+    // After what has it as text, each once.
+    let (id, count) = search(&mut page, "//b | //i");
+    assert_eq!(count, 3);
+    let ids = result(page.call(
+        None,
+        "DOM.getSearchResults",
+        json!({ "searchId": id, "fromIndex": 0, "toIndex": 3 }),
+    ))["nodeIds"]
+        .clone();
+    let names: Vec<Value> = ids
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| {
+            result(page.call(None, "DOM.describeNode", json!({ "nodeId": id })))["node"]["nodeName"]
+                .clone()
+        })
+        .collect();
+    assert_eq!(names, ["#text", "B", "I"]);
     let (id, count) = search(&mut page, "hello");
     let count = count.as_u64().unwrap();
     let ids = result(page.call(

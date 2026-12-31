@@ -622,13 +622,21 @@ fn elements_are_found_after_an_implicit_wait() {
     assert_eq!(session.get(&format!("/element/{a}/property/id")), "a");
     let rect = session.get(&format!("/element/{a}/rect"));
     assert!(rect["width"].as_f64().unwrap() > 0.0, "{rect}");
-    // Strategies machopo doesn't find with.
-    let xpath = session.call(
-        "POST",
-        "/element",
-        Some(json!({ "using": "xpath", "value": "//p" })),
+    let by = |using: &str, value: &str| {
+        session.call(
+            "POST",
+            "/elements",
+            Some(json!({ "using": using, "value": value })),
+        )
+    };
+    let xpath = ok(by("xpath", "//p[@id='late']"));
+    assert_eq!(xpath[0]["element-6066-11e4-a52e-4f735466cecf"], late);
+    assert_eq!(error(by("xpath", "//p[")), (400, "invalid selector".into()));
+    // A strategy machopo doesn't find with.
+    assert_eq!(
+        error(by("link text", "one")),
+        (500, "unsupported operation".into())
     );
-    assert_eq!(error(xpath), (500, "unsupported operation".into()));
     session.delete();
 }
 

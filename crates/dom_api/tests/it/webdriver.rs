@@ -164,6 +164,91 @@ fn find_looks_among_the_descendants() {
 }
 
 #[test]
+fn elements_are_found_by_xpath() {
+    // `<div><p title="t">text</p></div><p></p>`.
+    let (mut dom, nodes, _) = page(false, &["div", "p"]);
+    let document = &nodes[0];
+    let ids: Vec<NodeId> = nodes.iter().map(|node| id(&dom, node)).collect();
+    let (html, body, div, last) = (ids[1], ids[2], ids[3], ids[4]);
+    let inner = dom.mutate(|cx| {
+        let of = cx.document_of(nodes[3].get(cx.gc));
+        let inner = cx.create_element(of, QualName::html("p"));
+        cx.append_child(nodes[3].get(cx.gc), inner).unwrap();
+        cx.set_attribute(inner, "title", "t");
+        let text = cx.create_text(of, "text");
+        cx.append_child(inner, text).unwrap();
+        cx.node_id(inner)
+    });
+    let mut find = |value: &str, from| {
+        ask(
+            &mut dom,
+            document,
+            &WebDriverQuery::Find {
+                using: ElementLocator::XPath,
+                value,
+                from,
+            },
+        )
+    };
+    assert_eq!(elements(find("//p", None)), [inner, last]);
+    assert_eq!(elements(find("//P[@title]", None)), [inner]);
+    assert_eq!(elements(find("//none", None)), []);
+    // In document order, whichever way they are met.
+    assert_eq!(
+        elements(find("//p[@title]/ancestor::*", None)),
+        [html, body, div]
+    );
+    // An element is where a path starts, not what holds what it finds.
+    assert_eq!(elements(find(".//p", Some(div))), [inner]);
+    assert_eq!(elements(find("//p", Some(div))), [inner, last]);
+    assert_eq!(elements(find(".", Some(div))), [div]);
+    assert_eq!(elements(find("..", Some(div))), [body]);
+    // What isn't an element, isn't nodes, or isn't an expression at all.
+    for (value, from, message) in [
+        (
+            "//@title",
+            None,
+            "The XPath expression '//@title' finds an attribute. It should find elements.",
+        ),
+        (
+            "//p | //text()",
+            None,
+            "The XPath expression '//p | //text()' finds #text. It should find elements.",
+        ),
+        (
+            "..",
+            Some(html),
+            "The XPath expression '..' finds #document. It should find elements.",
+        ),
+        (
+            "count(//p)",
+            None,
+            "The result is not a node set, and therefore cannot be converted to the desired type.",
+        ),
+        (
+            "//p[",
+            None,
+            "The string '//p[' is not a valid XPath expression.",
+        ),
+        (
+            "//x:p",
+            None,
+            "The string '//x:p' contains unresolvable namespaces.",
+        ),
+    ] {
+        assert_eq!(
+            find(value, from),
+            Err(WebDriverQueryError::InvalidSelector(message.to_owned())),
+            "{value}"
+        );
+    }
+    assert_eq!(
+        find("//p", Some(ids[0])),
+        Err(WebDriverQueryError::NoSuchElement)
+    );
+}
+
+#[test]
 fn an_elements_rect_name_and_attributes() {
     let (mut dom, nodes, log) = page(false, &["div"]);
     let (document, div) = (&nodes[0], id(&dom, &nodes[3]));

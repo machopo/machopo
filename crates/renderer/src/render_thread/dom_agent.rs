@@ -1513,7 +1513,8 @@ impl<'gc> Tree<'_, '_, 'gc> {
     /// whose name matches it (`<div` its start, `div>` its end, `<div>`
     /// the whole name, as Blink's), and elements with an attribute whose
     /// name has it or whose value has it (`"value"` the whole value); all
-    /// ignoring case. machopo has no XPath: Blink's third pass isn't.
+    /// ignoring case; then the nodes the query as an XPath expression finds
+    /// in each document, for an attribute its element.
     fn search(&self, query: &str, user_agent: bool) -> Vec<NodeId> {
         let cx = self.cx;
         let documents: Vec<NodeRef<'gc>> = self
@@ -1626,6 +1627,12 @@ impl<'gc> Tree<'_, '_, 'gc> {
             });
             for node in matched {
                 add(node, &mut found);
+            }
+        }
+        for &document in &documents {
+            // Most queries are no expression, or one of no nodes.
+            for matched in dom_api::xpath_find_all(cx, document, query).unwrap_or_default() {
+                add(matched.node, &mut found);
             }
         }
         found

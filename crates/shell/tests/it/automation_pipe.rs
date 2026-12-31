@@ -2717,7 +2717,7 @@ fn script_arguments_are_deserialized() {
     assert!(browser.end().success());
 }
 
-/// Find Elements by CSS selector and tag name, from the document or an
+/// Find Elements by CSS selector, tag name and XPath, from the document or an
 /// element; reading an element's rect, tag name, attributes and
 /// properties.
 #[test]
@@ -2749,8 +2749,15 @@ fn elements_are_found_and_read() {
         find("css selector", "p[", None),
         Err("invalid selector".into())
     );
+    assert_eq!(count(find("xpath", "//p", None)), 3);
+    assert_eq!(count(find("xpath", ".//p", Some(&boxed))), 2);
+    assert_eq!(find("xpath", "//p[", None), Err("invalid selector".into()));
     assert_eq!(
-        find("xpath", "//p", None),
+        find("xpath", "//p/@class", None),
+        Err("invalid selector".into())
+    );
+    assert_eq!(
+        find("link text", "next", None),
         Err("unsupported operation".into())
     );
     assert_eq!(find("by magic", "p", None), Err("invalid argument".into()));
