@@ -1,22 +1,24 @@
 # RFC 0288：只有名字的 HTML 元素：`<details>`、`<fieldset>`、`<progress>`、`<meter>` 和圖片的替代文字
 
 - 開始日期：2026-12-31
-- 狀態：🚧 已排程：2026-12-31
+- 狀態：✅ 已完成：2026-12-31
 - 細節：`details.md`
 
 [RFC 0278](../0278-html-css-dom-roadmap/README.md) 路線圖的 H1。
 
 ## 摘要
 
-這幾個元素 machopo 認得名字，但沒有它們該有的樣子和行為：`<details>` 收不起來，`<fieldset>` 沒有框，`<progress>` 和 `<meter>` 是空的，圖片載入失敗時什麼都不顯示。這份把它們補齊，`hidden=until-found` 一起做，因為它和收合的 `<details>` 用同一套藏內容的辦法。除了 `<fieldset>` 要一種新的排版，其他都用已經有的「瀏覽器自己放在元素裡的 shadow tree」。
+這幾個元素 machopo 原本只認得名字，沒有它們該有的樣子和行為：`<details>` 收不起來，`<fieldset>` 沒有框，`<progress>` 和 `<meter>` 是空的，圖片載入失敗時什麼都不顯示。這份把它們補齊，`hidden=until-found` 一起做，因為它和收合的 `<details>` 用同一套藏內容的辦法。除了 `<fieldset>` 要一種新的排版，其他都用已經有的「瀏覽器自己放在元素裡的 shadow tree」。
 
 ## 動機
 
-- **`<details>`**：用在 6.5% 的網頁（常見問答、選單、說明）。現在內容一直攤開，點標題沒有反應，鍵盤也走不到標題。
+做之前的樣子：
+
+- **`<details>`**：用在 6.5% 的網頁（常見問答、選單、說明）。內容一直攤開，點標題沒有反應，鍵盤也走不到標題。
 - **`<fieldset>`**：表單的分組沒有框，`<legend>` 是框裡的一行字，不在邊框上。
-- **`<progress>`、`<meter>`**：1.8% 和 0.2%。現在沒有大小、什麼都不畫，看不到進度。
-- **載入失敗的圖片**：不佔位置，`alt` 的字也不顯示，使用者不知道那裡少了東西。圖片做的連結這時候看不到，也點不到。
-- **`hidden=until-found`**：現在和一般的 `hidden` 一樣，指到裡面的連結（`#id`）跳不過去。
+- **`<progress>`、`<meter>`**：1.8% 和 0.2%。沒有大小、什麼都不畫，看不到進度。
+- **載入失敗的圖片**：不佔位置，`alt` 的字也不顯示，使用者不知道那裡少了東西。圖片做的連結看不到，也點不到。
+- **`hidden=until-found`**：和一般的 `hidden` 一樣，指到裡面的連結（`#id`）跳不過去。
 
 目標：
 
@@ -33,7 +35,7 @@
 - **macOS 自己的控制項外觀**：machopo 在三個平台都畫 Chrome 在 Windows 和 Linux 上的樣子，`<progress>` 和 `<meter>` 照舊。
 - **分欄的 `<fieldset>`**（`column-count` 等）：等 machopo 有分欄。
 
-要解決的 `docs/limitations.md` 裡的限制：
+解決的 `docs/limitations.md` 裡的限制：
 
 - property 白名單那一條：「`<fieldset>` 沒有 UA 的邊框」。
 - 載入中和載入失敗的圖片那一條的「載入失敗」，和生成內容那一條的「`<img>` 的 `content` 的圖失敗時沒有破圖的圖示」。
@@ -62,7 +64,7 @@
 <progress></progress>                           <!-- 不知道進度：一段色塊來回跑 -->
 <meter min="0" max="10" low="3" high="7" optimum="9" value="2"></meter>   <!-- 紅色 -->
 
-<img src="gone.png" alt="店面的照片">            <!-- 破圖的圖示加上這段字，像一般的文字一樣換行 -->
+<img src="gone.png" alt="店面的照片">            <!-- 破圖的圖示加上這段字 -->
 <div hidden="until-found" id="faq-3">……</div>   <!-- 點 <a href="#faq-3"> 會打開它、捲過去 -->
 ```
 
@@ -132,12 +134,12 @@ Chrome 連排版也跳過，等 script 問起才做；machopo 現在每次都會
 | `alt=""`，或沒有 `src` 又沒有 `alt`，沒有指定大小 | 什麼都沒有 |
 
 - 載入中不變：不佔位置（有指定大小的照指定的）。
-- `<input type=image>` 不做：machopo 還沒有載入它的圖（`docs/limitations.md`），也就沒有失敗。草稿原本寫它用同一套，做到這裡才發現；等它會載入時接上同一棵樹。
+- `<input type=image>` 不做：machopo 還沒有載入它的圖（`docs/limitations.md`），也就沒有失敗。等它會載入時接上同一棵樹。
 - 圖示自己畫（幾個 path），不拿 Chrome 的圖檔。
 
 ### 測試
 
-- **WPT**：這幾個元素的目錄加進清單，沒過的逐個寫原因（做之前的結果在 `details.md`）。
+- **WPT**：這幾個元素的目錄都在清單裡，沒過的逐個寫了原因（做之前的結果在 `details.md`）。
 - **單元測試**：slot 的分配、`toggle` 的合併、`name` 的互斥在插入、改名、移除時；`<meter>` 的區間；ancestor revealing 中途被 script 改掉文件。
 - **`layout`**：`<fieldset>` 的 legend 比邊框高和矮、各種對齊、flex 和 grid、固定高度、從沒有 legend 變成有。增量排版照舊和從頭排的比對。
 - **快取**：`open`、`value`、圖片的狀態改變時重畫；收合的內容改變時不多畫。

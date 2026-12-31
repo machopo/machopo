@@ -132,6 +132,6 @@ machopo 的樹少一層：一個 `<div>` 裡面是圖示和字，因為裝字的
 | `html/rendering/widgets`（整個） | 66／86 | 416／695 |
 | `html/rendering/replaced-elements/images` | 7／9 | 27／27 |
 
-- `the-progress-element` 全過，只表示屬性對：沒有測試比對 `<progress>` 的樣子。失敗圖片的 `alt` 也只有零星幾個測試。這兩樣要靠自己的 reftest。
+- `the-progress-element` 全過，只表示屬性對：沒有測試比對 `<progress>` 的樣子。失敗圖片的 `alt` 也只有零星幾個測試。這兩樣靠自己的測試（`progress.md` 的「驗收」）。
 - `widgets` 沒過的大多不是這份的：`field-sizing`（C9）、`switch`、日期的欄位。
 - 做完還是不會過的：text fragment 的 3 個、`command` 的 1 個、`display: ruby` 的 3 個，和直排、分欄的。
