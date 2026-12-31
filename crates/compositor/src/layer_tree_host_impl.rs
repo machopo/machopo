@@ -5793,8 +5793,10 @@ impl Drawing<'_> {
 /// across its shorter side (`MinimumContentsScale`) and 10000
 /// (`kMaxIdealContentsScale`), its size at it within an `i32`
 /// (`MaximumContentsScale`). A layer only moved is at the device's scale,
-/// exactly. The scroll and sticky offsets only move, so it is the same
-/// wherever they are.
+/// exactly, and so is one whose scale is another in the next frame
+/// ([`crate::TransformNode::will_change_transform`]), which is drawn from the
+/// same tiles until it stops (cc's `ShouldAdjustRasterScale`). The scroll and
+/// sticky offsets only move, so it is the same wherever they are.
 fn ideal_contents_scale(
     trees: &PropertyTrees,
     properties: &LayerProperties,
@@ -5803,7 +5805,7 @@ fn ideal_contents_scale(
 ) -> Vector2dF {
     let to_document = trees.to_document(properties.transform, &ScrollOffsets::default());
     let device = Vector2dF::new(device_scale_factor, device_scale_factor);
-    if to_document.as_translation().is_some() {
+    if to_document.as_translation().is_some() || trees.will_change_transform(properties.transform) {
         return device;
     }
     let Some(scales) = Transform::scale(
@@ -9778,6 +9780,68 @@ mod tests {
             scale(gfx::Transform::scale(0.0, 1.0), size, 2.0),
             v(2.0, 2.0)
         );
+    }
+
+    /// One whose scale is another in the next frame, or that is in one,
+    /// keeps the tiles it has at the device's scale, drawn at each.
+    #[test]
+    fn a_layer_whose_scale_will_change_keeps_its_tiles() {
+        let (mut host, frames) = host();
+        host.set_viewport_rect_and_scale(Size::new(200, 200), 2.0, LocalSurfaceId::default());
+        let list = solid(50.0, 50.0, Color::rgb(0, 255, 0));
+        // The first two and the last by the node around the layer's.
+        for (scale, around, own) in [
+            (0.5, true, false),
+            (0.8, true, false),
+            (1.1, false, true),
+            (1.1, false, false),
+            (1.0, false, false),
+        ] {
+            let mut trees = PropertyTrees::default();
+            for (parent, will_change_transform) in [(0, around), (1, own)] {
+                trees.transform.push(TransformNode {
+                    parent: Some(TransformNodeId(parent)),
+                    matrix: if parent == 0 {
+                        gfx::Transform::scale(scale, scale)
+                    } else {
+                        gfx::Transform::IDENTITY
+                    },
+                    will_change_transform,
+                    ..TransformNode::default()
+                });
+            }
+            host.set_layers(
+                vec![PictureLayer {
+                    id: LayerId(1),
+                    bounds: SizeF::new(50.0, 50.0),
+                    display_list: Arc::clone(&list),
+                    contents_opaque: true,
+                    background_color: Color::WHITE,
+                    invalidation: Some(Arc::from([])),
+                    properties: LayerProperties {
+                        transform: TransformNodeId(2),
+                        ..Default::default()
+                    },
+                }],
+                trees,
+            );
+            host.composite();
+            let at = if around || own || scale == 1.0 {
+                2.0
+            } else {
+                2.2
+            };
+            let raster = picture(&host, 0).tiling.contents_scale;
+            assert!(
+                (raster.x - at).abs() < 1e-5 && raster.x == raster.y,
+                "{raster:?}"
+            );
+        }
+        let frames = resources(&frames.lock().unwrap());
+        assert_eq!(rastered(&frames[0], &frames[1]), 0);
+        assert_eq!(rastered(&frames[1], &frames[2]), 0);
+        // It is as it stays: rastered as large as it is.
+        assert_eq!(rastered(&frames[2], &frames[3]), frames[3].len());
     }
 
     /// A layer scaled to nothing isn't drawn, nor are its tiles made.

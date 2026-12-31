@@ -7,8 +7,8 @@ use taffy::{AlignItems, AvailableSpace, FlexDirection, Size, Style};
 
 use crate::{
     Animated, AnimationMode, AnimationStep, AnyViewId, App, Cursor, EventCtx, Handled, Key,
-    KeyEvent, MeasureCtx, Modifiers, Motion, NamedKey, PaintCtx, PointerButton, PointerEvent,
-    ScrollView, TextContexts, View, ViewId, ViewTree,
+    KeyEvent, LayerAway, LayerEffect, LayerTransition, MeasureCtx, Modifiers, Motion, NamedKey,
+    PaintCtx, PointerButton, PointerEvent, ScrollView, TextContexts, View, ViewId, ViewTree,
 };
 
 struct TestApp;
@@ -2244,4 +2244,451 @@ fn a_new_size_or_the_app_ends_what_is_on_its_way() {
         assert!(!tree.wants_animation_frame());
         assert!(tree.paint().is_some());
     }
+}
+
+// --- Layers that come in and go out ------------------------------------------
+
+const GROW: Motion = Motion::scales(320.0).with_bounce(0.2);
+
+/// From 60 to the left, and back there.
+const SLIDES: LayerTransition = {
+    let away = LayerAway {
+        x: Some((-60.0, MOVE)),
+        scale: None,
+        opacity: None,
+    };
+    LayerTransition {
+        enter: away,
+        exit: away,
+        scale_origin: PointF::new(0.0, 0.0),
+    }
+};
+
+/// Out of the middle of its top edge as it shows, and only fades out.
+const GROWS: LayerTransition = LayerTransition {
+    enter: LayerAway {
+        x: None,
+        scale: Some((0.0, GROW)),
+        opacity: Some((0.0, FADE)),
+    },
+    exit: LayerAway {
+        x: None,
+        scale: None,
+        opacity: Some((0.0, FADE)),
+    },
+    scale_origin: PointF::new(30.0, 0.0),
+};
+
+/// A view that paints to a layer, which comes in and goes out as it says.
+struct Popover {
+    how: LayerTransition,
+    layered: bool,
+    paints: u32,
+    heard: Vec<PointF>,
+}
+
+impl View<TestApp> for Popover {
+    fn paint(&mut self, ctx: &mut PaintCtx<'_, TestApp>, list: &mut DisplayItemList) {
+        self.paints += 1;
+        list.push_op(PaintOp::DrawRect {
+            rect: RectF::from_size(ctx.size()),
+            flags: PaintFlags::fill(Color::rgb(0, 0, 255)),
+        });
+    }
+
+    fn paints_to_layer(&self) -> bool {
+        self.layered
+    }
+
+    fn layer_transition(&self, _: SizeF) -> Option<LayerTransition> {
+        Some(self.how)
+    }
+
+    fn on_pointer(&mut self, _: &mut EventCtx<'_, TestApp>, event: &PointerEvent) -> Handled {
+        self.heard.push(event.position());
+        Handled::Yes
+    }
+}
+
+fn popover(tree: &mut ViewTree<TestApp>, how: LayerTransition) -> ViewId<Popover> {
+    let id = tree.insert(Popover {
+        how,
+        layered: true,
+        paints: 0,
+        heard: Vec::new(),
+    });
+    tree.set_style(id, sized_row(60.0, 50.0));
+    id
+}
+
+/// A tree that animates everything and has drawn a frame, and in it now a
+/// popover at (40, 0), 60 x 50, that hasn't been drawn.
+fn with_a_popover(how: LayerTransition) -> (ViewTree<TestApp>, ViewId<Popover>) {
+    let mut tree = tree();
+    tree.set_animation_mode(AnimationMode::Full);
+    tree.set_style(tree.root(), row());
+    let left = tree.insert(Swatch::new("left", 40.0, 20.0));
+    tree.append_child(tree.root(), left);
+    tree.paint();
+    let id = popover(&mut tree, how);
+    tree.append_child(tree.root(), id);
+    (tree, id)
+}
+
+/// The only layer but the tree's own, as the next frame has it.
+fn next_layer(tree: &mut ViewTree<TestApp>) -> crate::FrameLayer {
+    let mut frame = tree.paint().expect("a frame");
+    assert_eq!(frame.layers.len(), 2);
+    frame.layers.pop().unwrap()
+}
+
+/// Where a value sent from `from` to `to` by `motion` is after `steps`, ms
+/// each.
+fn on_the_way(from: f32, to: f32, motion: Motion, steps: &[f64]) -> f32 {
+    let mut value = Animated::new(from);
+    value.set_target(to, motion);
+    for &ms in steps {
+        value.advance(AnimationStep::new(ms, AnimationMode::Full));
+    }
+    value.value()
+}
+
+/// Frames until nothing is on its way.
+fn until_still(tree: &mut ViewTree<TestApp>) {
+    let mut ms = 100_000.0;
+    while tree.wants_animation_frame() {
+        assert!(ms < 101_000.0, "it comes to rest");
+        tree.animation_frame(ms, 10.0);
+        ms += 10.0;
+    }
+}
+
+#[test]
+fn a_layer_comes_in_from_where_its_view_says_and_is_painted_once() {
+    let (mut tree, id) = with_a_popover(GROWS);
+    let first = next_layer(&mut tree);
+    let effect = LayerEffect {
+        view: id.any(),
+        x: 0.0,
+        scale: 0.0,
+        // Its place, and the point in it.
+        scale_origin: PointF::new(70.0, 0.0),
+        opacity: 0.0,
+    };
+    assert_eq!(first.effect, Some(effect));
+    assert_eq!(
+        (first.origin, first.leaving),
+        (PointF::new(40.0, 0.0), false)
+    );
+    assert_eq!(first.invalidation, None);
+    assert!(tree.wants_animation_frame() && tree.is_layer_in_transition());
+
+    tree.animation_frame(500.0, 10.0);
+    tree.animation_frame(530.0, 10.0);
+    let next = next_layer(&mut tree);
+    assert_eq!(
+        next.effect,
+        Some(LayerEffect {
+            scale: on_the_way(0.0, 1.0, GROW, &[10.0, 30.0]),
+            opacity: on_the_way(0.0, 1.0, FADE, &[10.0, 30.0]),
+            ..effect
+        })
+    );
+    // Only drawn otherwise: nothing in it is painted again.
+    assert_eq!(next.origin, first.origin);
+    assert_eq!(next.invalidation.as_deref(), Some(&[][..]));
+    assert_eq!(next.display_list, first.display_list);
+
+    until_still(&mut tree);
+    let last = next_layer(&mut tree);
+    assert_eq!((last.effect, last.leaving), (None, false));
+    assert_eq!(last.invalidation.as_deref(), Some(&[][..]));
+    assert!(!tree.wants_animation_frame() && !tree.is_layer_in_transition());
+    assert!(tree.paint().is_none());
+    assert_eq!(tree.get(id).unwrap().paints, 1);
+    assert_fresh(&mut tree);
+}
+
+#[test]
+fn a_view_laid_out_elsewhere_on_its_way_in_grows_out_of_there() {
+    let (mut tree, id) = with_a_popover(GROWS);
+    tree.paint();
+    tree.animation_frame(0.0, 40.0);
+    let before = next_layer(&mut tree).effect.unwrap();
+    // It takes the place of what was left of it.
+    let [left, _] = tree.children(tree.root())[..] else {
+        panic!("two views")
+    };
+    tree.remove(left);
+    let moved = next_layer(&mut tree);
+    assert_eq!((moved.owner, moved.origin.x), (Some(id.any()), 0.0));
+    assert_eq!(
+        moved.effect,
+        Some(LayerEffect {
+            scale_origin: PointF::new(30.0, 0.0),
+            ..before
+        })
+    );
+}
+
+#[test]
+fn what_a_view_drew_last_goes_out_once_it_is_gone_and_what_scrolls_in_it_too() {
+    let (mut tree, id) = with_a_popover(GROWS);
+    let list = tree.insert(ScrollView::default());
+    tree.set_style(list, sized_row(30.0, 20.0));
+    tree.append_child(id, list);
+    let row = tree.insert(Swatch::new("row", 30.0, 80.0).passive());
+    tree.append_child(list, row);
+    let coming = tree.paint().unwrap();
+    // Both by the one effect.
+    assert_eq!(coming.layers.len(), 3);
+    assert!(coming.layers[1].effect.is_some());
+    assert_eq!(coming.layers[1].effect, coming.layers[2].effect);
+    until_still(&mut tree);
+    let shown = tree.paint().unwrap();
+
+    // Another comes in as it goes: over it.
+    tree.remove(id);
+    let other = popover(&mut tree, SLIDES);
+    tree.append_child(tree.root(), other);
+    let frame = tree.paint().unwrap();
+    assert_eq!(
+        frame.layers.iter().map(|l| l.owner).collect::<Vec<_>>(),
+        [None, Some(id.any()), Some(list.any()), Some(other.any())]
+    );
+    assert_eq!(
+        frame.layers.iter().map(|l| l.leaving).collect::<Vec<_>>(),
+        [false, true, true, false]
+    );
+    tree.animation_frame(0.0, 40.0);
+    let frame = tree.paint().unwrap();
+    let opacity = on_the_way(1.0, 0.0, FADE, &[40.0]);
+    for (leaving, shown) in frame.layers[1..3].iter().zip(&shown.layers[1..3]) {
+        let effect = leaving.effect.unwrap();
+        // As large as it was: it only fades.
+        assert_eq!(
+            (effect.view, effect.scale, effect.opacity),
+            (id.any(), 1.0, opacity)
+        );
+        assert_eq!((leaving.origin, leaving.size), (shown.origin, shown.size));
+        assert_eq!(leaving.clip, shown.clip);
+        assert_eq!(leaving.display_list, shown.display_list);
+        assert_eq!(leaving.invalidation.as_deref(), Some(&[][..]));
+    }
+    until_still(&mut tree);
+    let frame = tree.paint().unwrap();
+    assert_eq!(
+        frame.layers.iter().map(|l| l.owner).collect::<Vec<_>>(),
+        [None, Some(other.any())]
+    );
+}
+
+#[test]
+fn what_goes_out_isn_t_hit_and_what_comes_in_is_where_it_is_drawn() {
+    let (mut tree, id) = with_a_popover(SLIDES);
+    let behind = tree.insert(Swatch::new("behind", 100.0, 100.0));
+    tree.set_style(
+        behind,
+        Style {
+            position: taffy::Position::Absolute,
+            inset: taffy::Rect {
+                left: length(0.0),
+                top: length(50.0),
+                right: auto(),
+                bottom: auto(),
+            },
+            ..Style::default()
+        },
+    );
+    tree.append_child(tree.root(), behind);
+    tree.paint();
+    let hit = |tree: &ViewTree<TestApp>, x: f32| tree.hit_test(PointF::new(x, 30.0));
+    // Out at the left, but for nothing: (-20, 0) to (40, 50).
+    assert_eq!(hit(&tree, 45.0), None);
+    assert_eq!(hit(&tree, 39.0), Some((id.any(), PointF::new(59.0, 30.0))));
+    tree.animation_frame(0.0, 50.0);
+    let x = on_the_way(-60.0, 0.0, MOVE, &[50.0]);
+    assert!((-40.0..-10.0).contains(&x), "{x}");
+    let (view, at) = hit(&tree, 45.0).unwrap();
+    assert_eq!(view, id.any());
+    assert!((at.x - (5.0 - x)).abs() < 1e-3, "{at:?}");
+    assert_eq!(hit(&tree, 99.0), None);
+    // The view hears of the point where it is on it, too.
+    tree.pointer(down(45.0, 30.0));
+    let heard = tree.get(id).unwrap().heard.clone();
+    assert!((heard[0].x - (5.0 - x)).abs() < 1e-3, "{heard:?}");
+    tree.pointer(up(45.0, 30.0));
+
+    tree.set_style(
+        id,
+        Style {
+            display: taffy::Display::None,
+            ..sized_row(60.0, 50.0)
+        },
+    );
+    assert!(next_layer(&mut tree).leaving);
+    assert_eq!(hit(&tree, 45.0), None);
+}
+
+/// About the point it is scaled about, and not at all with no size.
+#[test]
+fn a_layer_that_grows_is_hit_as_large_as_it_is_drawn() {
+    let (mut tree, id) = with_a_popover(GROWS);
+    tree.paint();
+    // At the very point it grows out of.
+    assert_eq!(tree.hit_test(PointF::new(70.0, 0.0)), None);
+    tree.animation_frame(0.0, 80.0);
+    let scale = on_the_way(0.0, 1.0, GROW, &[80.0]);
+    assert!((0.3..0.7).contains(&scale), "{scale}");
+    let (view, at) = tree.hit_test(PointF::new(76.0, 12.0)).unwrap();
+    assert_eq!(view, id.any());
+    assert!((at.x - (30.0 + 6.0 / scale)).abs() < 1e-3, "{at:?}");
+    assert!((at.y - 12.0 / scale).abs() < 1e-3, "{at:?}");
+    // In it when it is as large as it gets.
+    assert_eq!(tree.hit_test(PointF::new(98.0, 12.0)), None);
+    assert_eq!(tree.hit_test(PointF::new(70.0, 45.0)), None);
+}
+
+#[test]
+fn a_view_shown_again_before_it_had_gone_turns_back_from_there() {
+    let (mut tree, id) = with_a_popover(SLIDES);
+    let hidden = Style {
+        display: taffy::Display::None,
+        ..sized_row(60.0, 50.0)
+    };
+    tree.paint();
+    until_still(&mut tree);
+    tree.paint();
+    tree.set_style(id, hidden);
+    tree.paint();
+    tree.animation_frame(0.0, 60.0);
+    let mut value = Animated::new(0.0);
+    value.set_target(-60.0, MOVE);
+    value.advance(AnimationStep::new(60.0, AnimationMode::Full));
+    assert_eq!(next_layer(&mut tree).effect.unwrap().x, value.value());
+
+    tree.set_style(id, sized_row(60.0, 50.0));
+    let back = next_layer(&mut tree);
+    assert_eq!(back.effect.unwrap().x, value.value());
+    // Painted again since: all of it is new.
+    assert_eq!((back.leaving, back.invalidation), (false, None));
+    tree.animation_frame(20.0, 60.0);
+    // As fast as it went, it goes on a little before it turns.
+    value.set_target(0.0, MOVE);
+    value.advance(AnimationStep::new(20.0, AnimationMode::Full));
+    assert_eq!(next_layer(&mut tree).effect.unwrap().x, value.value());
+    until_still(&mut tree);
+    assert_eq!(next_layer(&mut tree).effect, None);
+}
+
+/// Closed as it still grows, it goes on growing as it fades; faded, it is
+/// gone, whatever else of it would go on.
+#[test]
+fn a_layer_goes_out_from_how_far_it_had_come() {
+    let (mut tree, id) = with_a_popover(GROWS);
+    tree.paint();
+    tree.animation_frame(0.0, 40.0);
+    tree.remove(id);
+    let leaving = next_layer(&mut tree).effect.unwrap();
+    let scale = on_the_way(0.0, 1.0, GROW, &[40.0]);
+    assert_eq!(leaving.scale, scale);
+    assert_eq!(leaving.opacity, on_the_way(0.0, 1.0, FADE, &[40.0]));
+    tree.animation_frame(20.0, 40.0);
+    assert!(next_layer(&mut tree).effect.unwrap().scale > scale);
+    let mut ms = 20.0;
+    let left = loop {
+        ms += 10.0;
+        tree.animation_frame(ms, 10.0);
+        match tree.paint() {
+            Some(frame) if frame.layers.len() == 1 => break ms,
+            Some(_) => {}
+            None => panic!("on its way, or gone"),
+        }
+    };
+    // The scale alone would take about 500.
+    assert!((100.0..350.0).contains(&left), "{left}");
+    assert!(!tree.wants_animation_frame());
+}
+
+#[test]
+fn a_layer_s_way_is_only_what_the_mode_has() {
+    for (mode, scale, opacity) in [
+        (AnimationMode::Off, 1.0, 1.0),
+        (AnimationMode::Reduced, 1.0, 0.0),
+        (AnimationMode::Full, 0.0, 0.0),
+    ] {
+        let (mut tree, id) = with_a_popover(GROWS);
+        tree.set_animation_mode(mode);
+        let effect = next_layer(&mut tree).effect;
+        let drawn = effect.map_or((1.0, 1.0), |effect| (effect.scale, effect.opacity));
+        assert_eq!(drawn, (scale, opacity), "{mode:?}");
+        until_still(&mut tree);
+        tree.remove(id);
+        // Without, it is gone at once.
+        let layers = tree.paint().unwrap().layers.len();
+        assert_eq!(layers, if mode == AnimationMode::Off { 1 } else { 2 });
+    }
+    // One that only moves is there, and gone, at once.
+    let (mut tree, id) = with_a_popover(SLIDES);
+    tree.set_animation_mode(AnimationMode::Reduced);
+    assert_eq!(next_layer(&mut tree).effect, None);
+    tree.remove(id);
+    assert_eq!(tree.paint().unwrap().layers.len(), 1);
+    assert!(!tree.wants_animation_frame());
+}
+
+#[test]
+fn with_a_new_size_layers_are_there_or_gone_at_once() {
+    let resize = |tree: &mut ViewTree<TestApp>| tree.set_size(SizeF::new(300.0, 100.0));
+    // On its way in.
+    let (mut tree, id) = with_a_popover(GROWS);
+    tree.paint();
+    tree.animation_frame(0.0, 40.0);
+    resize(&mut tree);
+    assert_eq!(next_layer(&mut tree).effect, None);
+    // On its way out.
+    tree.remove(id);
+    assert_eq!(tree.paint().unwrap().layers.len(), 2);
+    tree.finish_animations();
+    assert_eq!(tree.paint().unwrap().layers.len(), 1);
+    // In, and out, in the very frame.
+    let id = popover(&mut tree, GROWS);
+    tree.append_child(tree.root(), id);
+    tree.set_size(SizeF::new(200.0, 100.0));
+    assert_eq!(next_layer(&mut tree).effect, None);
+    tree.remove(id);
+    resize(&mut tree);
+    assert_eq!(tree.paint().unwrap().layers.len(), 1);
+    assert!(!tree.wants_animation_frame());
+}
+
+/// A view drawn in the layer around it that gets one of its own, or the
+/// other way, is shown already.
+#[test]
+fn a_view_that_only_changes_layers_doesn_t_come_in_or_go_out() {
+    let (mut tree, id) = with_a_popover(SLIDES);
+    let layered = |tree: &mut ViewTree<TestApp>, on: bool| {
+        tree.update(id, |view, ctx| {
+            view.layered = on;
+            ctx.request_paint();
+        });
+        tree.paint().unwrap().layers
+    };
+    assert_eq!(layered(&mut tree, false).len(), 1);
+    let own = layered(&mut tree, true);
+    assert_eq!((own.len(), own[1].effect), (2, None));
+    assert_eq!(layered(&mut tree, false).len(), 1);
+    assert!(!tree.wants_animation_frame());
+    // Even on its way in.
+    tree.remove(id);
+    tree.paint();
+    let id = popover(&mut tree, SLIDES);
+    tree.append_child(tree.root(), id);
+    assert!(next_layer(&mut tree).effect.is_some());
+    tree.update(id, |view, ctx| {
+        view.layered = false;
+        ctx.request_paint();
+    });
+    assert_eq!(tree.paint().unwrap().layers.len(), 1);
+    assert!(!tree.wants_animation_frame());
 }

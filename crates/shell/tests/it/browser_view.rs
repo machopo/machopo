@@ -4,7 +4,7 @@
 //! come from a local test server.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -2554,6 +2554,242 @@ fn a_close_button_in_the_sidebar_fades_out_frame_by_frame() {
     // Shown with the page at its new size; no other frame of the UI comes.
     window.until_pixel(cross.0 + 40, cross.1, SIDEBAR);
     window.view.mouse_input(MouseButton::Left, false);
+    window.close();
+}
+
+/// A page that turns blue where it is clicked, wherever that is.
+const TURNS_BLUE: &str = "<style>html{height:100%;background:#008000}</style>\
+    <script>onclick=()=>document.documentElement.style.background='#0000ff'</script>";
+
+/// How many pixels of `copy`, from the left of its row `y`, are `color`.
+fn run_of(copy: &CopyOutputResult, y: u32, color: [u8; 4]) -> usize {
+    let row = (y * copy.size.width * 4) as usize;
+    copy.pixels[row..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(copy.size.width as usize)
+        .take_while(|pixel| **pixel == color)
+        .count()
+}
+
+/// The box of `copy`'s pixels under `top` that aren't `color`: left, top,
+/// right, bottom.
+fn box_of_others(copy: &CopyOutputResult, top: u32, color: [u8; 4]) -> Option<[u32; 4]> {
+    let (width, mut found) = (copy.size.width, None);
+    for (at, pixel) in (0_u32..).zip(copy.pixels.as_chunks::<4>().0) {
+        let (x, y) = (at % width, at / width);
+        if y >= top && *pixel != color {
+            let [l, t, r, b] = found.unwrap_or([x, y, x, y]);
+            found = Some([l.min(x), t.min(y), r.max(x), b.max(y)]);
+        }
+    }
+    found
+}
+
+impl Window {
+    /// The next frame the UI asked for, drawn and read back; `None` if it
+    /// asked for none.
+    fn next_ui_frame(&mut self) -> Option<CopyOutputResult> {
+        let args = self.next_ui_begin_frame()?;
+        assert_eq!(self.view.on_ui_begin_frame(args), None);
+        Some(self.drawn())
+    }
+
+    /// Viz draws every frame sent so far, and what it shows then.
+    fn drawn(&mut self) -> CopyOutputResult {
+        self.draw();
+        self.read_back()
+    }
+}
+
+#[test]
+fn the_sidebar_slides_over_the_page_and_back() {
+    let server = server(&[("/", TURNS_BLUE)]);
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    window.load(&server.url("/"));
+    window.toggle_sidebar();
+    window.view.pointer_moved(PointF::new(500.0, 300.0));
+    toggle_collapsed(&mut window);
+    window.until_pixel(100, 300, GREEN);
+    window.view.set_animation_mode(ui::AnimationMode::Full);
+    // How far it is over the page, where nothing of it is but its background.
+    let over = |copy: &CopyOutputResult| run_of(copy, 500, SIDEBAR);
+    // The page's card is 8 from the window's edge.
+    let none = over(&window.drawn());
+    assert_eq!(none, 8);
+
+    // From past the left edge. The pointer waits at the first row's close
+    // button, where it isn't yet.
+    window.view.pointer_moved(PointF::new(2.0, 300.0));
+    assert_eq!(over(&window.drawn()), none);
+    let cross = (8 + 244 - 18, 126 + 18);
+    window
+        .view
+        .pointer_moved(PointF::new(cross.0 as f32, cross.1 as f32));
+    let updates = window.view.ui_updates_for_testing();
+    let (mut seen, mut ends) = (Vec::new(), HashSet::new());
+    while let Some(copy) = window.next_ui_frame() {
+        let to = over(&copy);
+        seen.push(to);
+        let row = (500 * copy.size.width as usize + to) * 4;
+        ends.insert(copy.pixels[row..row + 8].to_vec());
+    }
+    // By whole px: the line where it ends, and the page, are as sharp all the
+    // way.
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert!(seen.is_sorted(), "{seen:?}");
+    assert!((20..=32).contains(&seen.len()), "{seen:?}");
+    assert!((40..220).contains(&seen[6]), "{seen:?}");
+    // Its last px is the line where it ends.
+    assert_eq!(seen.last(), Some(&259));
+    assert_eq!(window.view.ui_updates_for_testing(), updates);
+    // It came under the pointer: the button shows.
+    let [dark, ..] = window.pixel(cross.0, cross.1);
+    assert!(dark < 128, "{dark}");
+
+    // Off it, it goes back; at the edge again, it comes from where it is.
+    window.view.pointer_moved(PointF::new(500.0, 300.0));
+    let mut back = vec![over(&window.drawn())];
+    for _ in 0..6 {
+        back.push(over(&window.next_ui_frame().expect("on its way")));
+    }
+    assert_eq!(back[0], 259);
+    assert!(back.is_sorted_by(|a, b| a >= b), "{back:?}");
+    let halfway = back[6];
+    assert!((40..220).contains(&halfway), "{back:?}");
+    window.view.pointer_moved(PointF::new(2.0, 300.0));
+    assert_eq!(over(&window.drawn()), halfway);
+    while window.next_ui_frame().is_some() {}
+    assert_eq!(over(&window.drawn()), 259);
+
+    // What is on its way out isn't there to press: the page is.
+    window.view.pointer_moved(PointF::new(500.0, 300.0));
+    window.next_ui_frame().expect("on its way");
+    assert_eq!(window.pixel(100, 500), SIDEBAR);
+    window.click(100.0, 500.0);
+    window.until_pixel(500, 300, BLUE);
+    while window.next_ui_frame().is_some() {}
+    assert_eq!(over(&window.drawn()), none);
+    assert!(window.next_ui_begin_frame().is_none());
+    window.close();
+}
+
+#[test]
+fn a_bubble_grows_out_of_its_icon_and_fades_out() {
+    let page = "<style>html{height:100%;background:#008000}</style>\
+        <script>open('/p1');\
+        onclick=()=>document.documentElement.style.background='#0000ff'</script>";
+    let server = server(&[("/", page), ("/p1", GREEN_PAGE)]);
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    let tab = window.view.web_contents().tab();
+    window
+        .view
+        .update_contents(tab, |c, _| c.set_block_popups_override(Some(true)));
+    window.load(&server.url("/"));
+    window.until_pixel(600, 200, GREEN);
+    window.view.set_animation_mode(ui::AnimationMode::Full);
+    let icon = window.view.popup_indicator_rect().expect("an icon");
+    let on_icon = PointF::new(icon.x + icon.width / 2.0, icon.y + icon.height / 2.0);
+
+    // Under the toolbar, where it shows over the page.
+    let top = TOP as u32;
+    let size = |copy: &CopyOutputResult| {
+        box_of_others(copy, top, GREEN).map_or((0, 0), |[l, _, r, b]| (r - l + 1, b - top + 1))
+    };
+    window.click(on_icon.x, on_icon.y);
+    assert!(window.view.is_popup_bubble_open());
+    assert_eq!(size(&window.drawn()), (0, 0));
+    let mut seen = Vec::new();
+    while let Some(copy) = window.next_ui_frame() {
+        if let Some([left, _, right, _]) = box_of_others(&copy, top, GREEN) {
+            // Always about the icon, as far as the window has room for it.
+            let icon = on_icon.x as u32;
+            assert!((left..=right).contains(&icon), "{left} to {right}");
+        }
+        seen.push(size(&copy));
+    }
+    let last = *seen.last().unwrap();
+    let card = window.view.popup_bubble_rect().unwrap();
+    // The card and its shadow.
+    assert!(last.0 as f32 >= card.width, "{last:?} for {card:?}");
+    assert!((15..=40).contains(&seen.len()), "{seen:?}");
+    // A little larger than it is, then back.
+    let most = seen.iter().map(|size| size.1).max().unwrap();
+    let passed = seen.iter().position(|size| size.1 == most).unwrap();
+    assert!((1..=8).contains(&(most - last.1)), "{seen:?}");
+    assert!(seen[..=passed].is_sorted_by(|a, b| a.1 <= b.1), "{seen:?}");
+    assert!((9..=18).contains(&passed), "{seen:?}");
+
+    // Pressed off it, it goes: it fades where it is, and what is pressed
+    // there then is the page.
+    let inside = (card.x as u32 + 40, card.bottom() as u32 - 10);
+    assert_eq!(window.pixel(inside.0, inside.1), [255, 255, 255, 255]);
+    window.key(NamedKey::Escape);
+    assert!(!window.view.is_popup_bubble_open());
+    assert_eq!(window.view.popup_bubble_rect(), None);
+    let mut fading = vec![window.pixel(inside.0, inside.1)[0]];
+    for _ in 0..4 {
+        let copy = window.next_ui_frame().expect("on its way");
+        // As large as it was, but for the shadow's faint edge.
+        let now = size(&copy);
+        assert!(now.0 as f32 >= card.width && now <= last, "{now:?}");
+        fading.push(window.pixel(inside.0, inside.1)[0]);
+    }
+    assert!(fading.is_sorted_by(|a, b| a > b), "{fading:?}");
+    // The GPU lost meanwhile, it is drawn again, as faint, and goes on.
+    window.view.did_lose_context();
+    assert_eq!(Some(&window.pixel(inside.0, inside.1)[0]), fading.last());
+    window.next_ui_frame().expect("on its way");
+    assert!(Some(&window.pixel(inside.0, inside.1)[0]) < fading.last());
+    window.click(inside.0 as f32, inside.1 as f32);
+    window.until_pixel(600, 300, BLUE);
+    while window.next_ui_frame().is_some() {}
+    assert_eq!(window.pixel(inside.0, inside.1), BLUE);
+    assert!(window.next_ui_begin_frame().is_none());
+    window.close();
+}
+
+#[test]
+fn the_fullscreen_hint_fades_in_and_out() {
+    let page = "<style>html,:fullscreen{height:100%;background:#008000}</style>\
+        <script>onclick=()=>document.documentElement.requestFullscreen()</script>";
+    let server = server(&[("/", page)]);
+    let mut window = Window::open(Size::new(800, 600), 1.0);
+    window.view.set_show_fullscreen_bubble(true);
+    window.load(&server.url("/"));
+    window.view.set_animation_mode(ui::AnimationMode::Full);
+    window.click(400.0, 300.0);
+    let start = Instant::now();
+    while !window.view.is_tab_fullscreen() {
+        assert!(start.elapsed() < TIMEOUT, "the page is shown fullscreen");
+        window.send_begin_frames();
+        while let Ok(msg) = window.viz.try_recv() {
+            window.viz_message(msg);
+        }
+        if let Ok((tab, event)) = window.host.recv_timeout(Duration::from_millis(5)) {
+            window.view.on_contents_event(tab, event);
+        }
+    }
+    let pill = window.view.fullscreen_bubble_rect().expect("the hint");
+    let inside = (pill.x as u32 + 8, (pill.y + pill.height / 2.0) as u32);
+    // The page under it all first.
+    window.until_pixel(400, 5, GREEN);
+    while window.next_ui_frame().is_some() {}
+    let shown = window.pixel(inside.0, inside.1);
+    assert!(shown[1] < 100, "{shown:?}");
+
+    let deadline = window.view.next_deadline().expect("it goes");
+    assert!(window.view.tick_fullscreen_bubble(deadline));
+    assert_eq!(window.view.fullscreen_bubble_rect(), None);
+    let mut seen = vec![window.pixel(inside.0, inside.1)[1]];
+    assert_eq!(seen[0], shown[1]);
+    while window.next_ui_frame().is_some() {
+        seen.push(window.pixel(inside.0, inside.1)[1]);
+    }
+    assert!(seen.is_sorted(), "{seen:?}");
+    assert!((10..=20).contains(&seen.len()), "{seen:?}");
+    assert_eq!(seen.last(), Some(&GREEN[1]));
     window.close();
 }
 

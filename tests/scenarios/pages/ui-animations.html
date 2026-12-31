@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Under the UI</title>
+<style>
+  /* A cursor none of the window's own UI has: it tells what is under the
+     pointer now. */
+  html {
+    height: 100%;
+    cursor: crosshair;
+    background: #eef6ff;
+    font-family: sans-serif;
+  }
+</style>
+<p id="clicks">0 clicks</p>
+<script>
+  window.open("popup-target.html?from=bubble");
+  let clicks = 0;
+  addEventListener("click", () => {
+    clicks += 1;
+    document.getElementById("clicks").textContent = `${clicks} clicks`;
+  });
+</script>

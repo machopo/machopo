@@ -15,11 +15,16 @@ machopo 自己的 UI 框架：瀏覽器的分頁列、工具列、網址列是�
 - **宣告式的一層**：app 從它的狀態描述 UI，是一棵 `Element` 的樹（每個節點是一種 view 的 Props、它的 `Style`，可以帶 key 和名字），交給 `ViewTree::describe`。比對前一次的描述：同一種 view、同一個 key（沒有 key 的照兄弟之間的位置）的留著，Props 不相等才呼叫它的 `set_props`，換了位置的搬過去；其他的建新的，或拿掉。名字在描述裡唯一，`find::<T>(名字)` 拿到帶型別的 id，給命令式的操作（讓網址列取得焦點）和測試用；`find_all::<T>()` 照畫的順序拿到某一種 view 的全部（瀏覽器用它收集網頁的位置）。用描述管理的子 view 不要再用 `append_child` 手動加。
 - **訊息**：view 處理事件時 `ctx.submit(message)`，使用的一方在分派完之後 `take_messages()`，照順序處理。元件內部的狀態（編輯中的文字、hover 的樣子）留在 view 自己。
 - **動畫**（`animation.rs`）：view 把要動的數字留成 `Animated`，用 `ctx.animate(&mut 值, 目標, 動作)` 送去目標；之後每一格收到 `on_animation_frame`，在裡面 `ctx.advance(&mut 值, step)`，有變就 `request_paint`。
-  - 走法是不會彈的彈簧（臨界阻尼），一種動作只有一個時間長度：過了那麼久還剩 1.4%。中途換目標時從當下的位置和速度接著走，不會跳。每一格照經過的時間直接算出位置，所以 60 和 120 Hz 走的路一樣，掉了幾格也不會走偏。
-  - 動作分 `Motion::moves`（位置和大小，CSS px）和 `Motion::fades`（透明度，0 到 1）；有哪些動作、各多久由 app 定。
+  - 走法是彈簧，一種動作有一個時間長度：不會彈的（臨界阻尼，平常用這種）過了那麼久還剩 1.4%；`Motion::with_bounce` 的會衝過頭一點再回來（0.2 是 1.5%）。中途換目標時從當下的位置和速度接著走，不會跳。每一格照經過的時間直接算出位置，所以 60 和 120 Hz 走的路一樣，掉了幾格也不會走偏。
+  - 動作分 `Motion::moves`（位置和大小，CSS px）、`Motion::scales`（畫的時候放大多少，1 是排版的大小）和 `Motion::fades`（透明度，0 到 1）；有哪些動作、各多久由 app 定。
   - 時間由使用的一方給：`wants_animation_frame` 是 `true` 時，在螢幕的下一格呼叫 `animation_frame(時間, 一格多長)` 再 `paint`；沒有東西在動時就不用再要。測試自己給時間，不等真的時間。
   - `set_animation_mode`：`Off`（預設，一格到位）、`Reduced`（只留淡入淡出，給請系統減少動態效果的使用者）、`Full`。
   - 樹的大小變了，或使用的一方呼叫 `finish_animations`（拖邊的時候）時，正在動的直接到結尾。
+- **進場和退場**（`transition.rs`）：`paints_to_layer` 的 view 用 `layer_transition` 說它的 layer 從哪裡進來、往哪裡離開（`LayerTransition`：往右的位移、縮放、透明度）。view 照樣馬上在或不在，樹只是把 layer 畫在別的地方：
+  - 每一格只有 `FrameLayer::effect` 變，裡面的東西不重畫，變了的範圍是空的。使用的一方照它移動、縮放、淡化；同一個 `effect.view` 的 layer（它的和裡面會捲動的）要先合起來再一起淡。
+  - 拿掉或隱藏的 view，樹留著它最後畫的樣子（`FrameLayer::leaving`）直到走完，排在樹的 layer 之後、其他的之前。這時 view 可能已經不在樹裡，`is_within` 查不到，疊在哪要先記著。它點不到，也沒有焦點。
+  - 走到一半又出現的 view 從當下的位置和速度接回來。
+  - hit test 和事件的座標照現在畫的位置算；`absolute_bounds` 是排版的位置。東西可能自己移到不動的指標底下（`is_layer_in_transition`），使用的一方要再送一次指標的位置，hover 才會跟上。
 - **主題**：app 用 `tokens!` 宣告 token 的 enum，`TokenTable` 是每份主題的值（用 `match` 建，少一個 token 編不過）。
 - **通用元件**（`controls.rs`）：
   - `Paragraph`：寬度多少就換成幾行的文字，`\n` 也換行。在字和字之間斷，一個字就比一行長時在字裡面斷。每一段照開頭的字決定從左邊還是右邊開始。
@@ -76,10 +81,10 @@ if let Some(frame) = tree.paint() { /* frame.layers[0].display_list、invalidati
 ## 還沒有的
 
 - 排版：block 的容器、自己寫排法的容器（排版時 view 要能叫子 view 排）。
-- 動畫只有 view 自己畫的東西：排版的位置、layer 的位置和透明度、拿掉的 view 退場都還不能動。
+- 動畫只有 view 自己畫的東西，和自己有 layer 的 view 進場、退場：排版的位置變了是一格跳過去。有 `layer_transition` 的 view 裡面不能再有一個。
 - 畫在 `ScrollView` 或 `paints_to_layer` 的 view 之後、和它重疊的 view（後面的兄弟）在樹的 layer 裡，被它的 layer 蓋住。捲軸、平滑捲動、捲動的動畫。
 - 無障礙、拖放。文字框的游標不會閃爍，沒有雙擊選詞、三擊全選、右鍵選單和復原。
 
 ## 測試
 
-`cargo test -p ui`：描述（第一次建立、Props 相等不碰、新的 Props、有 key 的搬動、沒有 key 的照位置、換型別、拿掉、名字）、id 和世代、flex 的排版和要求重排、hit test、事件往上找、收住指標（連同那個 view 被拿掉時）、hover 的順序、焦點和按鍵、`Tab` 走訪（順序、繞回去、隱藏的、巢狀的、沒有地方停、帶修飾鍵的）、游標、只重畫變了的 view 和各種變了的範圍、debug build 的錄製檢查、token 表；文字斷行；通用元件（每種顏色、換主題、點擊、滑過和有焦點的樣子、按鍵照平台、文字框的編輯、剪貼簿、輸入法和捲動、多行文字）；捲動（滾輪捲到底交給外層、子 view 自己的 layer 和裁切、捲動不重畫、layer 裡的變了的範圍、hit test 和位置跟著位移、捲完的 hover、收住指標時的滾輪、內容變小時夾住、捲到看得到、巢狀的裁切和位移）；動畫（彈簧的位置、停在目標、中途換目標、60 和 120 Hz 一樣、時間倒退和隔很久、三種模式、每格只動一次、停了就不再要、view 在動時被拿掉、大小變了直接到結尾）。瀏覽器的 view 的測試在 `shell` 的 `chrome.rs`、`omnibox.rs`、`tab_strip.rs` 和整合測試的 `browser_view`。
+`cargo test -p ui`：描述（第一次建立、Props 相等不碰、新的 Props、有 key 的搬動、沒有 key 的照位置、換型別、拿掉、名字）、id 和世代、flex 的排版和要求重排、hit test、事件往上找、收住指標（連同那個 view 被拿掉時）、hover 的順序、焦點和按鍵、`Tab` 走訪（順序、繞回去、隱藏的、巢狀的、沒有地方停、帶修飾鍵的）、游標、只重畫變了的 view 和各種變了的範圍、debug build 的錄製檢查、token 表；文字斷行；通用元件（每種顏色、換主題、點擊、滑過和有焦點的樣子、按鍵照平台、文字框的編輯、剪貼簿、輸入法和捲動、多行文字）；捲動（滾輪捲到底交給外層、子 view 自己的 layer 和裁切、捲動不重畫、layer 裡的變了的範圍、hit test 和位置跟著位移、捲完的 hover、收住指標時的滾輪、內容變小時夾住、捲到看得到、巢狀的裁切和位移）；動畫（彈簧的位置、停在目標、中途換目標、60 和 120 Hz 一樣、時間倒退和隔很久、三種模式、每格只動一次、停了就不再要、view 在動時被拿掉、大小變了直接到結尾、會彈的）；進場和退場（只有畫法變、留著最後的樣子到走完、點不到、點到的是畫在那裡的、走到一半接回來、三種模式、大小變了直接到結尾、只換 layer 的不算）。瀏覽器的 view 的測試在 `shell` 的 `chrome.rs`、`omnibox.rs`、`tab_strip.rs` 和整合測試的 `browser_view`。

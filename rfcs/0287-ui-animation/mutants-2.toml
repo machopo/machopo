@@ -1,0 +1,243 @@
+# The second stage: springs that bounce, the raster scale, and layers that come
+# in and go out.
+test = ["cargo", "test", "-q", "-p", "ui"]
+timeout = 120
+
+[[mutant]]
+name = "bounce: swings as fast as without damping"
+file = "crates/ui/src/animation.rs"
+from = '''let swing = omega * (1.0 - zeta * zeta).sqrt();'''
+to = '''let swing = omega;'''
+
+[[mutant]]
+name = "bounce: the speed it has is forgotten"
+file = "crates/ui/src/animation.rs"
+from = '''let x = (x0 * cos + (v0 + held * x0) / swing * sin) * decay;'''
+to = '''let x = (x0 * cos + (held * x0) / swing * sin) * decay;'''
+
+[[mutant]]
+name = "bounce: its speed isn't how fast it goes"
+file = "crates/ui/src/animation.rs"
+from = '''(v0 * cos - (omega * omega * x0 + held * v0) / swing * sin) * decay;'''
+to = '''(v0 * cos - (omega * omega * x0) / swing * sin) * decay;'''
+
+[[mutant]]
+name = "bounce: none"
+file = "crates/ui/src/animation.rs"
+from = '''        Self { bounce, ..self }'''
+to = '''        let _ = bounce;
+        self'''
+
+[[mutant]]
+name = "scale: animated where nothing moves"
+file = "crates/ui/src/animation.rs"
+from = '''            AnimationMode::Reduced => motion.kind == MotionKind::Fades,'''
+to = '''            AnimationMode::Reduced => motion.kind != MotionKind::Moves,'''
+
+[[mutant]]
+name = "scale: ends as early as a move"
+file = "crates/ui/src/animation.rs"
+from = '''MotionKind::Scales => 0.1 / 400.0,'''
+to = '''MotionKind::Scales => 0.1,'''
+
+[[mutant]]
+name = "tree: a transition asks for no frame"
+file = "crates/ui/src/tree.rs"
+from = '''!self.animating.is_empty() || self.is_layer_in_transition()'''
+to = '''!self.animating.is_empty()'''
+
+[[mutant]]
+name = "tree: a transition isn't stepped"
+file = "crates/ui/src/tree.rs"
+from = '''            transition.step(step);'''
+to = '''            let _ = (&transition, step);'''
+
+[[mutant]]
+name = "tree: comes in though the size is new"
+file = "crates/ui/src/tree.rs"
+from = '''        let mode = if full {
+            AnimationMode::Off'''
+to = '''        let mode = if false {
+            AnimationMode::Off'''
+
+[[mutant]]
+name = "tree: one only given a layer comes in"
+file = "crates/ui/src/tree.rs"
+from = '''                if !was_shown {'''
+to = '''                if !was_shown || true {'''
+
+[[mutant]]
+name = "tree: one drawn in another layer goes out"
+file = "crates/ui/src/tree.rs"
+from = '''            if self.node(view).is_some_and(|node| node.painted.is_some()) {'''
+to = '''            if false {'''
+
+[[mutant]]
+name = "tree: what goes out stays"
+file = "crates/ui/src/tree.rs"
+from = '''            !transition.has_left()'''
+to = '''            !transition.has_left() || true'''
+
+[[mutant]]
+name = "tree: what goes out is over what comes in"
+file = "crates/ui/src/tree.rs"
+from = '''        drawn.splice(
+            1..1,'''
+to = '''        let end = drawn.len();
+        drawn.splice(
+            end..end,'''
+
+[[mutant]]
+name = "tree: what goes out is rastered again"
+file = "crates/ui/src/tree.rs"
+from = '''.map(|layer| (layer, Some(Arc::from([])))),'''
+to = '''.map(|layer| (layer, None)),'''
+
+[[mutant]]
+name = "tree: one shown again keeps its tiles"
+file = "crates/ui/src/tree.rs"
+from = '''                    back.push(id);'''
+to = '''                    let _ = &back;'''
+
+[[mutant]]
+name = "tree: what scrolls in a layer stays behind"
+file = "crates/ui/src/tree.rs"
+from = '''                            clip: Some(clip),
+                            transition: around.transition,'''
+to = '''                            clip: Some(clip),
+                            transition: None,'''
+
+[[mutant]]
+name = "tree: hit where it is laid out"
+file = "crates/ui/src/tree.rs"
+from = '''                transition.to_layout(point, PointF::new(node.bounds.x, node.bounds.y))?'''
+to = '''                let _ = transition;
+                point'''
+
+[[mutant]]
+name = "tree: hears of a point where it is laid out"
+file = "crates/ui/src/tree.rs"
+from = '''            if self.is_within(id, transition.view) {'''
+to = '''            if false && self.is_within(id, transition.view) {'''
+
+[[mutant]]
+name = "transition: what it draws with is where it was first"
+file = "crates/ui/src/transition.rs"
+from = '''        self.origin = origin;'''
+to = '''        let _ = origin;'''
+
+[[mutant]]
+name = "transition: comes in from where it is shown"
+file = "crates/ui/src/transition.rs"
+from = '''                value.snap_to(away);'''
+to = '''                let _ = away;'''
+
+[[mutant]]
+name = "transition: shown again, it still goes out"
+file = "crates/ui/src/transition.rs"
+from = '''        self.leaving = None;
+        let LayerTransition'''
+to = '''        let LayerTransition'''
+
+[[mutant]]
+name = "transition: goes out as it came in"
+file = "crates/ui/src/transition.rs"
+from = '''        for (value, _, away) in self.values(self.how.exit) {
+            if let Some((away, motion)) = away {'''
+to = '''        for (value, _, away) in self.values(self.how.enter) {
+            if let Some((away, motion)) = away {'''
+
+[[mutant]]
+name = "transition: hasn't gone while anything of it goes on"
+file = "crates/ui/src/transition.rs"
+from = '''.all(|(value, _, away)| away.is_none() || !value.is_running())'''
+to = '''.all(|(value, _, _)| !value.is_running())'''
+
+[[mutant]]
+name = "transition: scaled about the view's corner"
+file = "crates/ui/src/transition.rs"
+from = '''                self.origin.x + self.how.scale_origin.x,'''
+to = '''                self.origin.x,'''
+
+[[mutant]]
+name = "transition: hit as if moved the other way"
+file = "crates/ui/src/transition.rs"
+from = '''(point.x - x - about.x) / scale + about.x,'''
+to = '''(point.x + x - about.x) / scale + about.x,'''
+
+[[mutant]]
+name = "transition: hit as large as laid out"
+file = "crates/ui/src/transition.rs"
+from = '''(point.y - about.y) / scale + about.y,'''
+to = '''point.y,'''
+
+[[mutant]]
+name = "compositor: rastered at each scale on the way"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''|| trees.will_change_transform(properties.transform)'''
+to = '''|| false'''
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "scale"]
+
+[[mutant]]
+name = "compositor: only the layer's own node says so"
+file = "crates/compositor/src/property_trees.rs"
+from = '''            at = node.parent.and_then(|id| self.transform.get(id.0));
+        }
+        false'''
+to = '''            at = None;
+        }
+        false'''
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "scale"]
+
+[[mutant]]
+name = "window: the pointer's place isn't heard of as something comes under it"
+file = "crates/shell/src/browser_view.rs"
+from = '''            if moves {
+                self.hover_ui_under_pointer();'''
+to = '''            if moves && false {
+                self.hover_ui_under_pointer();'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "the_sidebar_slides"]
+
+[[mutant]]
+name = "window: the floating sidebar is hit where it is laid out"
+file = "crates/shell/src/chrome.rs"
+from = '''        let (view, _) = self.tree.hit_test(point)?;
+        Some(self.stack_of(view))'''
+to = '''        if let Some(panel) = self.floating_panel()
+            && self.tree.absolute_bounds(panel)?.contains(point)
+        {
+            return Some(UiStack::Sidebar);
+        }
+        let (view, _) = self.tree.hit_test(point)?;
+        Some(self.stack_of(view))'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "the_sidebar_slides"]
+
+[[mutant]]
+name = "window: what goes out is under the page"
+file = "crates/shell/src/browser_view.rs"
+from = '''                        if !layer.leaving {
+                            *stack'''
+to = '''                        {
+                            *stack'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "the_sidebar_slides", "a_bubble_grows"]
+
+[[mutant]]
+name = "window: the layers aren't faded"
+file = "crates/shell/src/browser_view.rs"
+from = '''        opacity: now.opacity,'''
+to = '''        opacity: 1.0,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_bubble_grows", "the_fullscreen_hint"]
+
+[[mutant]]
+name = "window: the bubble grows out of its corner"
+file = "crates/shell/src/bubble.rs"
+from = '''        place.grows_from.x - top_left.x,'''
+to = '''        0.0 * (place.grows_from.x - top_left.x),'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_bubble_grows"]
+
+[[mutant]]
+name = "window: the bubble doesn't bounce"
+file = "crates/shell/src/theme.rs"
+from = '''const BUBBLE_BOUNCE: f32 = 0.2;'''
+to = '''const BUBBLE_BOUNCE: f32 = 0.0;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "a_bubble_grows"]

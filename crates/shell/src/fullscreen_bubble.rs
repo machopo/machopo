@@ -15,11 +15,12 @@ use ui::taffy::{
     AlignItems, AvailableSpace, Display, FlexDirection, JustifyContent, Position, Rect, Size, Style,
 };
 use ui::{
-    Component, CreateCtx, Element, EventCtx, MeasureCtx, PaintCtx, TextContexts, TextLine, View,
+    Component, CreateCtx, Element, EventCtx, LayerAway, LayerTransition, MeasureCtx, PaintCtx,
+    TextContexts, TextLine, View,
 };
 
 use crate::chrome::BrowserUi;
-use crate::theme::ColorToken;
+use crate::theme::{ColorToken, motion};
 
 /// How long the fullscreen exit hint remains visible before auto-hiding.
 pub const DURATION: Duration = Duration::from_secs(3);
@@ -123,7 +124,8 @@ impl MeasuredParts {
 }
 
 /// Non-interactive pill showing `Press [Esc] to exit full screen` in its own
-/// layer (`paints_to_layer() == true`, `hit_test() == false`).
+/// layer (`paints_to_layer() == true`, `hit_test() == false`), which fades in
+/// and out.
 pub struct FullscreenBubble {
     props: FullscreenBubbleProps,
 }
@@ -173,6 +175,18 @@ impl View<BrowserUi> for FullscreenBubble {
 
     fn paints_to_layer(&self) -> bool {
         true
+    }
+
+    fn layer_transition(&self, _: SizeF) -> Option<LayerTransition> {
+        let away = LayerAway {
+            opacity: Some((0.0, motion::FADE)),
+            ..LayerAway::default()
+        };
+        Some(LayerTransition {
+            enter: away,
+            exit: away,
+            scale_origin: PointF::default(),
+        })
     }
 
     fn hit_test(&self, _: PointF) -> bool {

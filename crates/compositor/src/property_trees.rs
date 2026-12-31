@@ -147,6 +147,11 @@ pub struct TransformNode {
     /// Fixed to the main frame's viewport (`paint::TransformNode::fixed`):
     /// stays pinned to the viewport when the root viewport scrolls.
     pub fixed: bool,
+    /// Its matrix is another in the next frames (cc's field of the name,
+    /// `will-change: transform`'s): the layers it scales keep the tiles they
+    /// have at the device's scale, drawn larger or smaller, instead of new
+    /// ones each frame.
+    pub will_change_transform: bool,
 }
 
 impl Default for TransformNode {
@@ -160,6 +165,7 @@ impl Default for TransformNode {
             scroll: None,
             sticky: None,
             fixed: false,
+            will_change_transform: false,
         }
     }
 }
@@ -410,6 +416,19 @@ impl PropertyTrees {
                 None => return false,
             }
         }
+    }
+
+    /// Whether the matrix of `node`, or of one around it, is to change (cc's
+    /// `node_or_ancestors_will_change_transform`).
+    pub(crate) fn will_change_transform(&self, node: TransformNodeId) -> bool {
+        let mut at = self.transform.get(node.0);
+        while let Some(node) = at {
+            if node.will_change_transform {
+                return true;
+            }
+            at = node.parent.and_then(|id| self.transform.get(id.0));
+        }
+        false
     }
 
     /// Whether what moves `space` moves `node` with it: it is that node, or

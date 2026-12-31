@@ -39,6 +39,7 @@ pub mod text;
 pub mod text_editor;
 mod text_input;
 mod theme;
+mod transition;
 mod tree;
 mod view;
 
@@ -60,6 +61,7 @@ pub use text::{LabelStyle, TextContexts, TextLine};
 pub use text_editor::SingleLineEditor;
 pub use text_input::{TextInput, TextInputColors};
 pub use theme::{Token, TokenTable};
+pub use transition::{LayerAway, LayerEffect, LayerTransition};
 pub use tree::{Frame, FrameLayer, ViewTree};
 pub use view::{App, Container, CreateCtx, EventCtx, MeasureCtx, PaintCtx, View};
 

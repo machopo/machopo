@@ -28,6 +28,7 @@ use crate::event::{
 };
 use crate::id::{AnyViewId, ViewId};
 use crate::text::TextContexts;
+use crate::transition::{DrawnLayer, LayerEffect, Transition};
 use crate::view::{
     App, Container, CreateCtx, EventCtx, MeasureCtx, PaintCtx, Requests, Shared, View,
 };
@@ -134,16 +135,27 @@ pub struct FrameLayer {
     /// only these need rastering again. `None`: all of it (the first
     /// frame, or a new size).
     pub invalidation: Option<Arc<[RectF]>>,
+    /// How it is moved, scaled and faded now, `origin` and `clip` with it, if
+    /// it is on its way in or out ([`View::layer_transition`]).
+    pub effect: Option<LayerEffect>,
+    /// Its view isn't shown anymore, and may not be in the tree: this is what
+    /// it drew last, on its way out.
+    pub leaving: bool,
 }
 
 /// A layer's place, as the last frame drew it: a new one, or one that
 /// moved, is a change even if no view painted again.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct LayerPlace {
+pub(crate) struct LayerPlace {
     owner: Option<AnyViewId>,
     size: SizeF,
     origin: PointF,
     clip: Option<RectF>,
+    /// The view whose [`View::layer_transition`] it comes in and goes out
+    /// with: its owner, or one around that.
+    transition: Option<AnyViewId>,
+    effect: Option<LayerEffect>,
+    leaving: bool,
 }
 
 /// A layer being painted.
@@ -172,7 +184,10 @@ pub struct ViewTree<A: App> {
     /// their layers' coordinates.
     damage: Vec<(Option<AnyViewId>, RectF)>,
     /// The layers the last frame drew.
-    layers: Vec<LayerPlace>,
+    layers: Vec<DrawnLayer>,
+    /// The views shown that have a [`View::layer_transition`], and those
+    /// whose layers are on their way out.
+    transitions: Vec<Transition>,
     /// The views under the pointer, from the root down.
     hovered: Vec<AnyViewId>,
     /// The view that handled the press of a button still down, which gets
@@ -215,6 +230,7 @@ impl<A: App> ViewTree<A> {
             needs_full_paint: true,
             damage: Vec::new(),
             layers: Vec::new(),
+            transitions: Vec::new(),
             hovered: Vec::new(),
             captured: None,
             focused: None,
@@ -504,7 +520,8 @@ impl<A: App> ViewTree<A> {
         if !self.animating.is_empty() {
             let mut animating = std::mem::take(&mut self.animating);
             animating.retain(|&id| self.contains(id));
-            self.set_animating(animating);
+            self.animating = animating;
+            self.rest_clock_if_still();
         }
     }
 
@@ -529,7 +546,8 @@ impl<A: App> ViewTree<A> {
     }
 
     /// `id`'s bounds as last laid out, in the tree's coordinates: moved by
-    /// the scroll offsets of the views around it.
+    /// the scroll offsets of the views around it, but not by how a layer
+    /// comes in ([`View::layer_transition`]).
     pub fn absolute_bounds(&self, id: impl Into<AnyViewId>) -> Option<RectF> {
         let id = id.into();
         let bounds = self.node(id)?.bounds;
@@ -672,11 +690,17 @@ impl<A: App> ViewTree<A> {
         self.shared.animation_mode
     }
 
-    /// Whether a view has something on its way: whoever drives the tree
-    /// calls [`ViewTree::animation_frame`] at the display's next frame, then
-    /// paints. While nothing has, no frame is needed.
+    /// Whether a view has something on its way, or a layer is: whoever
+    /// drives the tree calls [`ViewTree::animation_frame`] at the display's
+    /// next frame, then paints. While nothing is, no frame is needed.
     pub fn wants_animation_frame(&self) -> bool {
-        !self.animating.is_empty()
+        !self.animating.is_empty() || self.is_layer_in_transition()
+    }
+
+    /// Whether a layer is on its way in or out ([`View::layer_transition`]):
+    /// what is under a point may change with the next frame.
+    pub fn is_layer_in_transition(&self) -> bool {
+        self.transitions.iter().any(Transition::is_running)
     }
 
     /// A frame for `time_ms`, on any clock that goes on from one to the
@@ -703,17 +727,18 @@ impl<A: App> ViewTree<A> {
             // Those not there yet ask for the next.
             self.call(id, |view, ctx| view.on_animation_frame(ctx, step));
         }
-        let still_animating = std::mem::take(&mut self.animating);
-        self.set_animating(still_animating);
+        for transition in &mut self.transitions {
+            transition.step(step);
+        }
+        self.rest_clock_if_still();
     }
 
-    fn set_animating(&mut self, animating: Vec<AnyViewId>) {
-        if animating.is_empty() {
-            // The next to start does so at its own first frame, however long
-            // after this one.
+    /// Nothing is on its way: the next to start does so at its own first
+    /// frame, however long after the last one.
+    fn rest_clock_if_still(&mut self) {
+        if !self.wants_animation_frame() {
             self.last_frame_ms = None;
         }
-        self.animating = animating;
     }
 
     // --- Description --------------------------------------------------------
@@ -947,10 +972,22 @@ impl<A: App> ViewTree<A> {
                 size: self.size,
                 origin: PointF::new(0.0, 0.0),
                 clip: None,
+                transition: None,
+                effect: None,
+                leaving: false,
             },
             list: DisplayItemList::new(),
             damage: Vec::new(),
         }];
+        // Nothing comes in or goes out over some frames with a new size: it
+        // would be where it isn't laid out anymore.
+        let mode = if full {
+            AnimationMode::Off
+        } else {
+            self.shared.animation_mode
+        };
+        // The views whose layers were on their way out, and are shown again.
+        let mut back = Vec::new();
         // A view, where its parent is in their layer, and that layer.
         let mut stack = vec![(self.root, PointF::new(0.0, 0.0), 0)];
         while let Some((id, parent_origin, layer)) = stack.pop() {
@@ -973,12 +1010,22 @@ impl<A: App> ViewTree<A> {
                 debug_assert!(self.scroll_offset(id).is_none(), "a layer, or a scroller");
                 let around = layers[layer].place;
                 let index = layers.len();
+                let size = node.bounds.size();
+                let at = PointF::new(around.origin.x + origin.x, around.origin.y + origin.y);
+                let transition = self.transition_of_shown(id, size, at, mode, &mut back);
+                debug_assert!(
+                    transition.is_none() || around.transition.is_none(),
+                    "a transition in another"
+                );
                 layers.push(LayerBuild {
                     place: LayerPlace {
                         owner: Some(id),
-                        size: node.bounds.size(),
-                        origin: PointF::new(around.origin.x + origin.x, around.origin.y + origin.y),
+                        size,
+                        origin: at,
                         clip: around.clip,
+                        transition: transition.or(around.transition),
+                        effect: None,
+                        leaving: false,
                     },
                     list: DisplayItemList::new(),
                     damage: Vec::new(),
@@ -1037,6 +1084,9 @@ impl<A: App> ViewTree<A> {
                             ),
                             origin: PointF::new(at.x - offset.x, at.y - offset.y),
                             clip: Some(clip),
+                            transition: around.transition,
+                            effect: None,
+                            leaving: false,
                         },
                         list: DisplayItemList::new(),
                         damage: Vec::new(),
@@ -1072,8 +1122,10 @@ impl<A: App> ViewTree<A> {
                     .map(|child| (child, child_origin, child_layer)),
             );
         }
-        let places: Vec<LayerPlace> = layers.iter().map(|layer| layer.place).collect();
-        if places != self.layers {
+        let leaving = self.update_transitions(&mut layers, mode);
+        let places = layers.iter().map(|layer| layer.place);
+        let places = places.chain(leaving.iter().map(|(place, _)| *place));
+        if !places.eq(self.layers.iter().map(|(place, _)| *place)) {
             changed = true;
         }
         if !changed {
@@ -1089,33 +1141,135 @@ impl<A: App> ViewTree<A> {
                 }
             }
         }
-        let before = std::mem::replace(&mut self.layers, places);
-        let frame = Frame {
-            layers: layers
-                .into_iter()
-                .map(|mut layer| {
-                    layer.list.finalize();
-                    layer.damage.dedup();
-                    // Drawn whole: the tree's after a new size, or a layer
-                    // new or of a new size.
-                    let whole = match layer.place.owner {
-                        None => full,
-                        Some(_) => !before.iter().any(|old| {
-                            old.owner == layer.place.owner && old.size == layer.place.size
-                        }),
-                    };
-                    FrameLayer {
-                        owner: layer.place.owner,
-                        size: layer.place.size,
-                        origin: layer.place.origin,
-                        clip: layer.place.clip,
-                        display_list: Arc::new(layer.list),
-                        invalidation: (!whole).then(|| layer.damage.into()),
+        let before = std::mem::take(&mut self.layers);
+        let mut drawn: Vec<(DrawnLayer, Option<Arc<[RectF]>>)> = layers
+            .into_iter()
+            .map(|mut layer| {
+                layer.list.finalize();
+                layer.damage.dedup();
+                let place = layer.place;
+                // Drawn whole: the tree's after a new size, or a layer new,
+                // of a new size, or that was on its way out, and not kept up
+                // to date.
+                let whole = match place.owner {
+                    None => full,
+                    Some(_) => {
+                        place.transition.is_some_and(|view| back.contains(&view))
+                            || !before
+                                .iter()
+                                .any(|(old, _)| old.owner == place.owner && old.size == place.size)
                     }
+                };
+                let invalidation = (!whole).then(|| layer.damage.into());
+                ((place, Arc::new(layer.list)), invalidation)
+            })
+            .collect();
+        // Those on their way out are as they were, under what is shown now.
+        drawn.splice(
+            1..1,
+            leaving
+                .into_iter()
+                .map(|layer| (layer, Some(Arc::from([])))),
+        );
+        let frame = Frame {
+            layers: drawn
+                .iter()
+                .map(|((place, list), invalidation)| FrameLayer {
+                    owner: place.owner,
+                    size: place.size,
+                    origin: place.origin,
+                    clip: place.clip,
+                    display_list: Arc::clone(list),
+                    invalidation: invalidation.clone(),
+                    effect: place.effect,
+                    leaving: place.leaving,
                 })
                 .collect(),
         };
+        self.layers = drawn.into_iter().map(|(layer, _)| layer).collect();
         Some(frame)
+    }
+
+    /// The transition of `id`, if it has one: a view `size` large whose layer
+    /// is at `origin` in the tree, and shown. One that wasn't comes in from
+    /// now on; one whose layer was on its way out does from there, and is put
+    /// in `back`.
+    fn transition_of_shown(
+        &mut self,
+        id: AnyViewId,
+        size: SizeF,
+        origin: PointF,
+        mode: AnimationMode,
+        back: &mut Vec<AnyViewId>,
+    ) -> Option<AnyViewId> {
+        let how = self.views[id.slot()].as_deref()?.layer_transition(size)?;
+        // Drawn in another layer until now: it is there already.
+        let was_shown = self.node(id)?.painted.is_some();
+        match self.transitions.iter_mut().find(|t| t.view == id) {
+            Some(transition) => {
+                transition.stay(how, origin);
+                if transition.leaving.is_some() {
+                    transition.come_back(mode);
+                    back.push(id);
+                }
+            }
+            None => {
+                let mut transition = Transition::new(id, how, origin);
+                if !was_shown {
+                    transition.enter(mode);
+                }
+                self.transitions.push(transition);
+            }
+        }
+        Some(id)
+    }
+
+    /// Sends out what was drawn of the views with a transition that aren't
+    /// shown anymore, and forgets those whose layers have gone. Says in
+    /// `layers`, the shown ones', how each is drawn now, and returns those on
+    /// their way out.
+    fn update_transitions(
+        &mut self,
+        layers: &mut [LayerBuild],
+        mode: AnimationMode,
+    ) -> Vec<DrawnLayer> {
+        let mut transitions = std::mem::take(&mut self.transitions);
+        transitions.retain_mut(|transition| {
+            let view = transition.view;
+            if layers.iter().any(|l| l.place.transition == Some(view)) {
+                return true;
+            }
+            if self.node(view).is_some_and(|node| node.painted.is_some()) {
+                // Shown, in another layer now.
+                return false;
+            }
+            if transition.leaving.is_none() {
+                let last = self.layers.iter();
+                let last = last.filter(|(place, _)| place.transition == Some(view));
+                transition.leave(last.cloned().collect(), mode);
+            }
+            !transition.has_left()
+        });
+        let mut leaving = Vec::new();
+        for transition in &transitions {
+            let effect = transition.effect();
+            for layer in layers.iter_mut() {
+                if layer.place.transition == Some(transition.view) {
+                    layer.place.effect = effect;
+                }
+            }
+            for (place, list) in transition.leaving.iter().flatten() {
+                let place = LayerPlace {
+                    effect,
+                    leaving: true,
+                    ..*place
+                };
+                leaving.push((place, Arc::clone(list)));
+            }
+        }
+        self.transitions = transitions;
+        self.rest_clock_if_still();
+        leaving
     }
 
     /// Records what `id` draws, to be put at `origin` in `layer`.
@@ -1218,6 +1372,13 @@ impl<A: App> ViewTree<A> {
         if node.style.display == Display::None {
             return None;
         }
+        // Its layer may be on its way in: what is hit is where it is drawn.
+        let point = match self.transitions.iter().find(|t| t.view == id) {
+            Some(transition) => {
+                transition.to_layout(point, PointF::new(node.bounds.x, node.bounds.y))?
+            }
+            None => point,
+        };
         let local = PointF::new(point.x - node.bounds.x, point.y - node.bounds.y);
         let in_bounds = RectF::from_size(node.bounds.size()).contains(local);
         let scroll = self.scroll_offset(id);
@@ -1253,8 +1414,14 @@ impl<A: App> ViewTree<A> {
         view.hit_test(local).then_some((id, local))
     }
 
-    /// `point`, in the tree's coordinates, in `id`'s.
-    fn to_local(&self, id: AnyViewId, point: PointF) -> Option<PointF> {
+    /// `point`, in the tree's coordinates, in `id`'s, where its layer is
+    /// drawn now.
+    fn to_local(&self, id: AnyViewId, mut point: PointF) -> Option<PointF> {
+        for transition in &self.transitions {
+            if self.is_within(id, transition.view) {
+                point = transition.to_layout(point, self.absolute_origin(transition.view)?)?;
+            }
+        }
         let origin = self.absolute_origin(id)?;
         Some(PointF::new(point.x - origin.x, point.y - origin.y))
     }

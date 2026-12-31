@@ -20,7 +20,7 @@ Chromium 的說法是 2026-12-30 從它的 `main`（`8a168e80`）讀的原始碼
 | 側邊欄的列 | 已經用 `TabId` 當 key | 不用改 |
 | 要離開的側邊欄 | `Display::None`，這次 `paint` 就不見 | 和拿掉的 view 走同一條退場的路 |
 
-layer 只移動時，raster 的比例是裝置的（`ideal_contents_scale`），所以 tile 沿用；縮放時比例跟著變，每格重新 raster。氣泡要縮放的話，得先能固定 raster 的比例。
+layer 只移動時，raster 的比例是裝置的（`ideal_contents_scale`），所以 tile 沿用；縮放時比例跟著變，每格重新 raster。氣泡的縮放因此要先能固定 raster 的比例（`README.md` 的「自己有 layer 的東西進場和退場」）。
 
 ## 彈簧
 
@@ -46,7 +46,18 @@ v(t) = (v₀ − ω·(v₀ + ω·x₀)·t) · e^(−ω·t)
 
 `ω = 2π / d` 是 Apple 的 [Animate with springs](https://developer.apple.com/videos/play/wwdc2023/10158/) 給的剛性（質量 1，`(2π / d)²`），所以同一個 `d` 和 SwiftUI 不彈的彈簧是同一條線。它的阻尼係數的公式有人在 [Apple 的論壇](https://developer.apple.com/forums/thread/739811)說寫錯了；這裡不用它，臨界阻尼的係數是 `2ω`，由上面的式子定。
 
-SwiftUI 的彈簧另外有「彈多少」。量到的 Safari 只有氣泡會彈；要不要加這個參數看「待決定」第 1 項。
+### 會彈的
+
+SwiftUI 的彈簧另外有「彈多少」。量到的 Safari 只有氣泡會彈，所以只有它用。彈 `b` 時阻尼是 `ζ = 1 − b`（`b = 0` 就是上面的臨界阻尼），`ω` 一樣，另外 `ω′ = ω·√(1 − ζ²)`：
+
+```
+x(t) = (x₀·cos ω′t + (v₀ + ζω·x₀)/ω′ · sin ω′t) · e^(−ζω·t)
+v(t) = (v₀·cos ω′t − (ω²·x₀ + ζω·v₀)/ω′ · sin ω′t) · e^(−ζω·t)
+```
+
+- 從靜止開始時，第一次到目標是在 `(π − acos ζ) / ω′`，最多衝過頭 `e^(−πζ/√(1 − ζ²))`。氣泡（320 ms、`ζ = 0.8`）是 212 ms 和 1.5%；錄影量到 1.6%。
+- 縮放停下來的界線是 1/4000：最大 800 CSS px 的東西，邊緣差不到 0.1 CSS px。
+- 透明度用同一種彈簧，和大小一起走；畫的時候夾在 1 以內。
 
 machopo 的捲動（`crates/compositor/src/scroll_curve.rs`）是另一種做法：固定時間的曲線，換目標時算出起點的斜率接上速度。它是照 `cc::ScrollOffsetAnimationCurve` 給捲動用的，時間由距離決定，而且 `ui` 不依賴 `compositor`，所以不共用。
 
@@ -72,6 +83,11 @@ UI thread 上會擋住動畫的主要是它自己畫和合成的時間，所以�
 | 側邊的分頁列浮出、收回 | 250、200 ms，透明度 100 ms | `EASE_IN_OUT_EMPHASIZED` | `common_animation_values.h` 的 `kShortExpand*` |
 | 側邊的分頁列展開、收合 | 400、350 ms；只排一次的平台 300、250 ms | `EASE_IN_OUT_EMPHASIZED`；`ACCEL_80_DECEL_20` | `common_animation_values.cc` |
 | 側面板（書籤、閱讀清單）開關 | 350 ms | `ACCEL_45_DECEL_88`；只排一次的平台 `ACCEL_80_DECEL_20` | `side_panel_animations.cc` |
+
+2026-12-31 為了第 2 段另外讀的：
+
+- 氣泡（`bubble_dialog_delegate_view.cc`）自己沒有進場和退場的動畫。
+- `cc::PictureLayerImpl::ShouldAdjustRasterScale`：transform 在動時不換 raster 的比例，除非畫面上的比 raster 的大太多；標了 `will-change: transform` 的，動畫停下來也不換。machopo 的介面自己知道最後的大小，所以從頭就用裝置的比例。
 
 網頁的大小在側邊的東西展開時怎麼變（`common_animation_values.h` 的 `PanelAnimationType`）：
 

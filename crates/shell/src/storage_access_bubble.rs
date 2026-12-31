@@ -890,6 +890,7 @@ mod tests {
             place: CardPlace {
                 origin: PointF::new(470.0, 70.0),
                 max_height: 300.0,
+                grows_from: PointF::new(700.0, 64.0),
             },
         };
         chrome.update(UiState {

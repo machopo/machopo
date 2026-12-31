@@ -297,6 +297,14 @@ pub mod motion {
 
     /// What shows or hides where it is.
     pub const FADE: Motion = Motion::fades(200.0);
+    /// The sidebar, over the page and away.
+    pub const SIDEBAR: Motion = Motion::moves(350.0);
+    /// A bubble out of its icon.
+    pub const BUBBLE: Motion = Motion::scales(320.0).with_bounce(BUBBLE_BOUNCE);
+    /// How much of it shows, which goes with its size.
+    pub const BUBBLE_FADE: Motion = Motion::fades(320.0).with_bounce(BUBBLE_BOUNCE);
+
+    const BUBBLE_BOUNCE: f32 = 0.2;
 }
 
 impl ui::ControlTheme for BrowserTheme {

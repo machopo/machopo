@@ -29,6 +29,9 @@ const MAX_ELAPSED_MS: f64 = 10_000.0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Motion {
     duration_ms: f32,
+    /// How much of what holds a spring back at its target is missing: 0, it
+    /// comes to rest there; 1, it would never.
+    bounce: f32,
     kind: MotionKind,
 }
 
@@ -36,6 +39,8 @@ pub struct Motion {
 enum MotionKind {
     /// Where something is, or how big, CSS px.
     Moves,
+    /// How big it is of what it is at last, 1.
+    Scales,
     /// How much of it shows, from 0 to 1.
     Fades,
 }
@@ -47,6 +52,12 @@ impl Motion {
         Self::new(duration_ms, MotionKind::Moves)
     }
 
+    /// Makes something larger or smaller as it is drawn: the value is how
+    /// large, 1 as laid out.
+    pub const fn scales(duration_ms: f32) -> Self {
+        Self::new(duration_ms, MotionKind::Scales)
+    }
+
     /// Shows or hides something where it is: the value is an opacity.
     pub const fn fades(duration_ms: f32) -> Self {
         Self::new(duration_ms, MotionKind::Fades)
@@ -56,7 +67,19 @@ impl Motion {
     /// the way is left, not nothing.
     const fn new(duration_ms: f32, kind: MotionKind) -> Self {
         assert!(duration_ms > 0.0, "a motion takes some time");
-        Self { duration_ms, kind }
+        Self {
+            duration_ms,
+            bounce: 0.0,
+            kind,
+        }
+    }
+
+    /// Goes past its target a little and comes back to it, as SwiftUI's
+    /// springs with a `bounce` do: by 1.5 % of the way at 0.2.
+    #[must_use]
+    pub const fn with_bounce(self, bounce: f32) -> Self {
+        assert!(bounce >= 0.0 && bounce < 1.0, "a spring that comes to rest");
+        Self { bounce, ..self }
     }
 
     /// How close to its target a value can't be told from it: less than half
@@ -64,6 +87,8 @@ impl Motion {
     fn close(self) -> f32 {
         match self.kind {
             MotionKind::Moves => 0.1,
+            // That much of a CSS px at the edge of what is 800 large.
+            MotionKind::Scales => 0.1 / 400.0,
             MotionKind::Fades => 1.0 / 255.0,
         }
     }
@@ -80,6 +105,29 @@ pub enum AnimationMode {
     Reduced,
     /// Everything.
     Full,
+}
+
+impl Motion {
+    /// Where a spring that would swing at `omega` a millisecond is `t` ms on,
+    /// from `x0` off its target at `v0`, and how fast it goes there.
+    fn spring(self, x0: f32, v0: f32, omega: f32, t: f32) -> (f32, f32) {
+        if self.bounce == 0.0 {
+            // x(t) = (x₀ + (v₀ + ω x₀) t) e^(−ω t)
+            let c = v0 + omega * x0;
+            let decay = (-omega * t).exp();
+            return ((x0 + c * t) * decay, (v0 - omega * c * t) * decay);
+        }
+        // It swings about its target at ω′ = ω √(1 − ζ²), held back by ζ ω:
+        // x(t) = (x₀ cos ω′t + (v₀ + ζ ω x₀) / ω′ sin ω′t) e^(−ζ ω t)
+        let zeta = 1.0 - self.bounce;
+        let held = zeta * omega;
+        let swing = omega * (1.0 - zeta * zeta).sqrt();
+        let (sin, cos) = (swing * t).sin_cos();
+        let decay = (-held * t).exp();
+        let x = (x0 * cos + (v0 + held * x0) / swing * sin) * decay;
+        let velocity = (v0 * cos - (omega * omega * x0 + held * v0) / swing * sin) * decay;
+        (x, velocity)
+    }
 }
 
 impl AnimationMode {
@@ -113,9 +161,9 @@ impl AnimationStep {
     }
 }
 
-/// A value that goes to its target as a critically damped spring does: as
-/// soon as it can without going past it. What moves in two directions has
-/// two.
+/// A value that goes to its target as a spring does: a critically damped
+/// one, as soon as it can without going past it, unless its motion has it
+/// bounce. What moves in two directions has two.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Animated {
     value: f32,
@@ -137,8 +185,9 @@ impl Animated {
         }
     }
 
-    /// What it is now: what is drawn. One sent back while it is fast may go
-    /// a little past its target: clamp it where that would show.
+    /// What it is now: what is drawn. One that bounces, or is sent back while
+    /// it is fast, goes a little past its target: clamp it where that would
+    /// show.
     pub fn value(&self) -> f32 {
         self.value
     }
@@ -156,6 +205,16 @@ impl Animated {
     /// At `value` at once.
     pub fn snap_to(&mut self, value: f32) {
         *self = Self::new(value);
+    }
+
+    /// On its way to `target` from now on, as [`Self::set_target`], or there
+    /// at once where `mode` has no such motion.
+    pub(crate) fn go_to(&mut self, target: f32, motion: Motion, mode: AnimationMode) {
+        if mode.allows(motion) {
+            self.set_target(target, motion);
+        } else {
+            self.snap_to(target);
+        }
     }
 
     /// On its way to `target` from now on, from where it is and as fast as
@@ -181,14 +240,13 @@ impl Animated {
             self.snap_to(self.target);
             return self.value != before;
         }
-        let t = step.elapsed_ms;
-        // x(t) = (x₀ + (v₀ + ω x₀) t) e^(−ω t), x from the target.
         let omega = TAU / motion.duration_ms;
-        let x0 = self.value - self.target;
-        let c = self.velocity + omega * x0;
-        let decay = (-omega * t).exp();
-        let x = (x0 + c * t) * decay;
-        let velocity = (self.velocity - omega * c * t) * decay;
+        let (x, velocity) = motion.spring(
+            self.value - self.target,
+            self.velocity,
+            omega,
+            step.elapsed_ms,
+        );
         // The second: how far its speed alone could still take it.
         if x.abs() < motion.close() && (velocity / omega).abs() < motion.close() {
             self.snap_to(self.target);
@@ -206,6 +264,8 @@ mod tests {
 
     const MOVE: Motion = Motion::moves(200.0);
     const FADE: Motion = Motion::fades(200.0);
+
+    const POP: Motion = Motion::scales(320.0).with_bounce(0.2);
 
     fn step(elapsed_ms: f64) -> AnimationStep {
         AnimationStep::new(elapsed_ms, AnimationMode::Full)
@@ -298,6 +358,57 @@ mod tests {
     }
 
     #[test]
+    fn one_that_bounces_goes_a_little_past_its_target_once_and_comes_to_rest() {
+        let mut value = Animated::new(0.0);
+        value.set_target(1.0, POP);
+        let (mut most, mut frames) = (0.0_f32, 0);
+        let mut passed_at = None;
+        while value.is_running() {
+            let before = value;
+            value.advance(step(4.0));
+            // Its speed is how fast its value changes.
+            let slope = (value.value() - before.value()) / 4.0;
+            let speed = f32::midpoint(before.velocity, value.velocity);
+            assert_close(slope, speed, 2e-4);
+            most = most.max(value.value());
+            frames += 1;
+            if value.value() > 1.0 {
+                passed_at.get_or_insert(frames * 4);
+            }
+            assert!(value.value() > 0.0 && frames < 300);
+        }
+        // e^(−π ζ / √(1 − ζ²)) of the way, at ζ = 0.8.
+        assert_close(most, 1.0152, 2e-4);
+        // At (π − acos ζ) / ω′.
+        assert_eq!(passed_at, Some(216));
+        assert_eq!(value, Animated::new(1.0));
+        assert!((350..=600).contains(&(frames * 4)), "{frames}");
+    }
+
+    #[test]
+    fn one_that_bounces_takes_the_same_way_at_60_and_120_hz_and_turns_back_smoothly() {
+        let mut at_60 = Animated::new(0.0);
+        at_60.set_target(1.0, POP);
+        let mut at_120 = at_60;
+        for _ in 0..12 {
+            at_60.advance(step(1000.0 / 60.0));
+            at_120.advance(step(1000.0 / 120.0));
+            at_120.advance(step(1000.0 / 120.0));
+            assert_close(at_60.value(), at_120.value(), 1e-4);
+        }
+        // Another motion on the way takes over its place and its speed.
+        let mut value = Animated::new(0.0);
+        value.set_target(1.0, POP);
+        value.advance(step(80.0));
+        let (before, mut on) = (value, value);
+        value.set_target(0.0, FADE);
+        value.advance(step(0.5));
+        on.advance(step(0.5));
+        assert!(value.value() > before.value());
+        assert_close(value.value(), on.value(), 1e-3);
+    }
+
+    #[test]
     fn a_value_sent_where_it_is_stays_there() {
         let mut value = Animated::new(1.0);
         value.set_target(1.0, FADE);
@@ -338,6 +449,8 @@ mod tests {
 
     #[test]
     fn a_mode_that_doesn_t_allow_it_ends_it_at_the_next_frame() {
+        assert!(!AnimationMode::Reduced.allows(POP));
+        assert!(AnimationMode::Full.allows(POP));
         for (mode, moves, fades) in [
             (AnimationMode::Off, false, false),
             (AnimationMode::Reduced, false, true),

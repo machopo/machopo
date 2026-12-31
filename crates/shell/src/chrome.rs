@@ -619,6 +619,20 @@ impl View<BrowserUi> for WebViewSlot {
     }
 }
 
+/// Which of the UI's layers are over others of it, from the lowest: all but
+/// the first are over the web views too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiStack {
+    /// What scrolls in the window's own layer.
+    Window,
+    /// The page's dialog.
+    Dialog,
+    /// The sidebar floated over the page.
+    Sidebar,
+    /// The bubbles, and the fullscreen exit hint.
+    Bubble,
+}
+
 /// A layout of the browser's own: the UI for a state, instead of the one
 /// its `layout` names (tests that show two web views lay them out so).
 pub type CustomLayout = Box<dyn Fn(&UiState, &BrowserTheme) -> Element<BrowserUi>>;
@@ -818,6 +832,49 @@ impl Chrome {
             .style(panel)
             .is_some_and(|style| style.display != Display::None);
         (floating && shown).then_some(panel)
+    }
+
+    /// The bubble that is open, whichever it is.
+    fn bubble_view(&self) -> Option<ViewId<BubbleView>> {
+        self.popup_bubble_view()
+            .or_else(|| self.storage_access_bubble_view())
+            .or_else(|| self.external_protocol_bubble_view())
+    }
+
+    /// Where the layer of `view`, one of the tree's, is among the others.
+    pub fn stack_of(&self, view: AnyViewId) -> UiStack {
+        let is_in =
+            |root: Option<AnyViewId>| root.is_some_and(|root| self.tree.is_within(view, root));
+        if is_in(self.bubble_view().map(ViewId::any))
+            || is_in(self.fullscreen_bubble_view().map(ViewId::any))
+        {
+            UiStack::Bubble
+        } else if is_in(self.floating_panel().map(ViewId::any)) {
+            UiStack::Sidebar
+        } else if is_in(self.dialog_view().map(ViewId::any)) {
+            UiStack::Dialog
+        } else {
+            UiStack::Window
+        }
+    }
+
+    /// Whether the open bubble's card is at `point`, CSS px of the window, as
+    /// it is drawn now.
+    pub fn is_over_bubble(&self, point: PointF) -> bool {
+        self.stack_at(point) == Some(UiStack::Bubble)
+    }
+
+    /// Whether the open bubble's card or the floating sidebar is.
+    pub fn is_over_page(&self, point: PointF) -> bool {
+        matches!(
+            self.stack_at(point),
+            Some(UiStack::Bubble | UiStack::Sidebar)
+        )
+    }
+
+    fn stack_at(&self, point: PointF) -> Option<UiStack> {
+        let (view, _) = self.tree.hit_test(point)?;
+        Some(self.stack_of(view))
     }
 
     /// The trailing popup blocker icon inside the address field, while shown.

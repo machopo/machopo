@@ -9,8 +9,8 @@ use gfx::{Color, Path, PointF, RRectF, RectF, SizeF};
 use protocol::TabId;
 use ui::taffy::{AvailableSpace, Size};
 use ui::{
-    Animated, AnimationStep, Component, CreateCtx, Cursor, EventCtx, Handled, MeasureCtx, PaintCtx,
-    PointerButton, PointerEvent, TextContexts, View,
+    Animated, AnimationStep, Component, CreateCtx, Cursor, EventCtx, Handled, LayerAway,
+    LayerTransition, MeasureCtx, PaintCtx, PointerButton, PointerEvent, TextContexts, View,
 };
 
 use crate::browser_view::Command;
@@ -36,7 +36,7 @@ pub struct SidebarPanelProps {
 /// The sidebar's background. It takes a press on itself, so that the
 /// pointer stays with the sidebar until the button comes up. Collapsed, it
 /// is a layer of its own, which the browser view puts over the page, with
-/// a line where it ends.
+/// a line where it ends, and slides in and out.
 pub struct SidebarPanel {
     floating: bool,
 }
@@ -90,6 +90,19 @@ impl View<BrowserUi> for SidebarPanel {
 
     fn paints_to_layer(&self) -> bool {
         self.floating
+    }
+
+    /// From the window's left edge, and back past it.
+    fn layer_transition(&self, size: SizeF) -> Option<LayerTransition> {
+        let away = LayerAway {
+            x: Some((-size.width, motion::SIDEBAR)),
+            ..LayerAway::default()
+        };
+        self.floating.then_some(LayerTransition {
+            enter: away,
+            exit: away,
+            scale_origin: PointF::default(),
+        })
     }
 
     fn on_pointer(&mut self, _: &mut EventCtx<'_, BrowserUi>, event: &PointerEvent) -> Handled {

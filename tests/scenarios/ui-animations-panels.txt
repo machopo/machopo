@@ -1,0 +1,60 @@
+# The sidebar that floats over the page and a bubble, animated as a person has
+# them: what is pressed is what is drawn there by then, and nothing of what is
+# on its way out. The page has a cursor of its own, so the pointer's tells when
+# something of the window's has come under it.
+window size=800x600 ui-animations=on block-popups=on
+navigate-site a.test pages/ui-animations.html
+wait-loaded
+wait-title "Under the UI"
+# Until the page has said what its cursor is, the pointer over it looks as it
+# does over the window's own.
+hover-at 480 180
+wait-cursor crosshair
+# The bubble grows out of the popup blocker's icon at (778, 54). The pointer
+# waits near its far corner, which is there only once it is as large as it
+# gets.
+click-at 778 54
+hover-at 480 180
+wait-cursor default
+screenshot ui-animations-bubble
+# Closed, it only fades: a click where it is is the page's.
+key Escape
+click-at 550 165
+wait-text #clicks "1 clicks"
+# Open again, its row at (550, 199) is there to press.
+click-at 778 54
+hover-at 480 180
+wait-cursor default
+click-at 550 199
+wait-title "Popup Target"
+wait-text #out "?from=bubble"
+key primary+w
+wait-title "Under the UI"
+# A second tab of the same page, which tells the two by their clicks. With the
+# sidebar collapsed, it slides in from the left edge. The pointer waits where
+# its right edge comes to, the last it covers.
+key primary+t
+navigate-site a.test pages/ui-animations.html
+wait-loaded
+wait-text #clicks "0 clicks"
+key primary+shift+,
+hover-at 500 300
+wait-cursor crosshair
+key primary+shift+l
+hover-at 2 300
+hover-at 257 300
+wait-cursor default
+screenshot ui-animations-sidebar
+# The first row's tab, at (100, 144).
+click-at 100 144
+wait-text #clicks "1 clicks"
+# Off it, it slides out: a click where it still is is the page's.
+hover-at 500 300
+click-at 100 400
+wait-text #clicks "2 clicks"
+# Back before it has gone, it is there again: the second row, at (100, 182).
+hover-at 2 300
+hover-at 257 300
+wait-cursor default
+click-at 100 182
+wait-text #clicks "0 clicks"

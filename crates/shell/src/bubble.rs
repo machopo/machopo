@@ -16,12 +16,13 @@ use ui::taffy::{
 };
 use ui::{
     CloseButton, CloseButtonProps, Component, CreateCtx, Cursor, Element, EventCtx, Handled,
-    MeasureCtx, PaintCtx, PointerButton, PointerEvent, Title, TitleProps, View,
+    LayerAway, LayerTransition, MeasureCtx, PaintCtx, PointerButton, PointerEvent, Title,
+    TitleProps, View,
 };
 
 use crate::card::{SHADOW_MARGIN, card_rect, paint_card};
 use crate::chrome::{BrowserUi, UiMessage};
-use crate::theme::{BrowserTheme, ColorToken, SizeToken};
+use crate::theme::{BrowserTheme, ColorToken, SizeToken, motion};
 
 /// Visible card width, CSS px.
 pub const CARD_WIDTH: f32 = 320.0;
@@ -142,6 +143,8 @@ pub struct CardPlace {
     pub origin: PointF,
     /// As high as it may be: down to a little above the window's bottom.
     pub max_height: f32,
+    /// Where it grows out of: the middle of its icon's lower edge.
+    pub grows_from: PointF,
 }
 
 impl CardPlace {
@@ -157,6 +160,7 @@ impl CardPlace {
         Self {
             origin: PointF::new(x, y),
             max_height: CARD_MAX_HEIGHT.min(room),
+            grows_from: PointF::new(anchor.x + anchor.width / 2.0, anchor.bottom()),
         }
     }
 }
@@ -225,7 +229,15 @@ pub fn describe(
     place: CardPlace,
     content: Element<BrowserUi>,
 ) -> Element<BrowserUi> {
-    Element::new::<BubbleView>(())
+    let top_left = PointF::new(
+        place.origin.x - SHADOW_MARGIN,
+        place.origin.y - SHADOW_MARGIN,
+    );
+    let grows_from = PointF::new(
+        place.grows_from.x - top_left.x,
+        place.grows_from.y - top_left.y,
+    );
+    Element::new::<BubbleView>(BubbleViewProps { grows_from })
         // Another bubble's views are others: how far one is scrolled is
         // nothing to the one opened in its place.
         .key(name)
@@ -234,8 +246,8 @@ pub fn describe(
             position: Position::Absolute,
             flex_direction: FlexDirection::Column,
             inset: Rect {
-                left: length(place.origin.x - SHADOW_MARGIN),
-                top: length(place.origin.y - SHADOW_MARGIN),
+                left: length(top_left.x),
+                top: length(top_left.y),
                 right: auto(),
                 bottom: auto(),
             },
@@ -270,22 +282,34 @@ pub fn fixed_row_style(height: f32) -> Style {
     }
 }
 
+/// Props for [`BubbleView`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BubbleViewProps {
+    /// [`CardPlace::grows_from`], in the view's coordinates.
+    pub grows_from: PointF,
+}
+
 /// A bubble's root: paints the outer drop shadow, rounded card surface, and
-/// border in its own layer (`paints_to_layer() == true`).
+/// border in its own layer (`paints_to_layer() == true`), which grows out of
+/// the bubble's icon and fades out where it is (Safari's).
 pub struct BubbleView {
+    props: BubbleViewProps,
     size: SizeF,
 }
 
 impl Component<BrowserUi> for BubbleView {
-    type Props = ();
+    type Props = BubbleViewProps;
 
-    fn create(_: &(), _: &mut CreateCtx<'_, BrowserUi>) -> Self {
+    fn create(props: &BubbleViewProps, _: &mut CreateCtx<'_, BrowserUi>) -> Self {
         Self {
+            props: *props,
             size: SizeF::default(),
         }
     }
 
-    fn set_props(&mut self, _: &(), _: &mut EventCtx<'_, BrowserUi>) {}
+    fn set_props(&mut self, props: &BubbleViewProps, _: &mut EventCtx<'_, BrowserUi>) {
+        self.props = *props;
+    }
 }
 
 impl View<BrowserUi> for BubbleView {
@@ -295,6 +319,21 @@ impl View<BrowserUi> for BubbleView {
 
     fn paints_to_layer(&self) -> bool {
         true
+    }
+
+    fn layer_transition(&self, _: SizeF) -> Option<LayerTransition> {
+        Some(LayerTransition {
+            enter: LayerAway {
+                scale: Some((0.0, motion::BUBBLE)),
+                opacity: Some((0.0, motion::BUBBLE_FADE)),
+                ..LayerAway::default()
+            },
+            exit: LayerAway {
+                opacity: Some((0.0, motion::FADE)),
+                ..LayerAway::default()
+            },
+            scale_origin: self.props.grows_from,
+        })
     }
 
     fn hit_test(&self, point: PointF) -> bool {

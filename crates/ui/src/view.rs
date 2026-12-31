@@ -10,6 +10,7 @@ use taffy::{AvailableSpace, Size};
 use crate::animation::{Animated, AnimationMode, AnimationStep, Motion};
 use crate::event::{Clipboard, Cursor, Handled, ImeEvent, KeyEvent, PointerEvent};
 use crate::text::TextContexts;
+use crate::transition::LayerTransition;
 
 /// The types a tree's views share: what they send whoever drives the tree,
 /// and the theme they paint with. One type for both, so views and contexts
@@ -117,6 +118,17 @@ pub trait View<A: App>: Any {
     /// the one that changed it. Not for a view that scrolls.
     fn paints_to_layer(&self) -> bool {
         false
+    }
+
+    /// How the layer of a view `size` large, one that
+    /// [`View::paints_to_layer`], comes in and goes out, instead of being
+    /// there or not from one frame to the next. Read at every paint. What
+    /// goes out is what the view drew last: the view is gone, or hidden
+    /// ([`taffy::Display::None`]), already. Not for a view in another that
+    /// has one.
+    fn layer_transition(&self, size: SizeF) -> Option<LayerTransition> {
+        let _ = size;
+        None
     }
 
     /// `Some`: the view scrolls its children (a [`crate::ScrollView`]).
@@ -322,12 +334,8 @@ impl<A: App> EventCtx<'_, A> {
     /// doesn't animate such a motion ([`AnimationMode`]), so ask to be
     /// painted again as for any other change.
     pub fn animate(&mut self, value: &mut Animated, target: f32, motion: Motion) {
-        if self.shared.animation_mode.allows(motion) {
-            value.set_target(target, motion);
-            self.requests.animation_frame |= value.is_running();
-        } else {
-            value.snap_to(target);
-        }
+        value.go_to(target, motion, self.shared.animation_mode);
+        self.requests.animation_frame |= value.is_running();
     }
 
     /// Moves `value` on by a frame, and asks for the next if it isn't there

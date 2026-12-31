@@ -26,10 +26,11 @@ use browser::{
 };
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
 use compositor::{
-    ClipNode, ClipNodeId, Layer, LayerId, LayerProperties, LayerTreeHost, LayerTreeSettings,
-    PictureLayer, PropertyTrees, SingleThreadProxy, SurfaceLayer, TransformNodeId,
+    ClipNode, ClipNodeId, EffectNode, EffectNodeId, Layer, LayerId, LayerProperties, LayerTreeHost,
+    LayerTreeSettings, PictureLayer, PropertyTrees, RenderSurfaceReason, SingleThreadProxy,
+    SurfaceLayer, TransformNode, TransformNodeId,
 };
-use gfx::{Color, PointF, Rect, RectF, Size, SizeF};
+use gfx::{Color, PointF, Rect, RectF, Size, SizeF, Transform};
 use protocol::control_channel::SendError;
 use protocol::input::{InputEvent, Modifiers, MouseButton, ScrollDelta};
 use protocol::message_name::Named;
@@ -46,7 +47,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 
 use crate::browser_view_layout::tab_strip_height;
 use crate::bubble::CardPlace;
-use crate::chrome::{Chrome, CustomLayout, UiLayout, UiMessage, UiState};
+use crate::chrome::{Chrome, CustomLayout, UiLayout, UiMessage, UiStack, UiState};
 use crate::dialog::{DialogId, DialogState};
 use crate::external_protocol_bubble::ExternalProtocolBubbleState;
 use crate::external_protocol_dialog;
@@ -337,9 +338,11 @@ pub struct BrowserView {
     /// that scrolls its children): given the compositor again while only
     /// other layers change, so that they keep their tiles.
     chrome_layers: Vec<ui::FrameLayer>,
-    /// The compositor's layer for each view that scrolls, while it is
-    /// there: a layer keeps its tiles from one frame to the next.
-    chrome_layer_ids: HashMap<ui::AnyViewId, LayerId>,
+    /// The compositor's layer for each view that has one, while it is
+    /// there: a layer keeps its tiles from one frame to the next. And which
+    /// layers it is over, for one whose view has gone while it is on its way
+    /// out.
+    chrome_layer_ids: HashMap<ui::AnyViewId, (LayerId, UiStack)>,
     /// Their ids: after the browser's own layers' (the UI's 1, the web
     /// views' from 2, the dropdown's 50, sad tabs' from 100).
     next_chrome_layer_id: SequenceNumber<u32>,
@@ -781,15 +784,6 @@ impl BrowserView {
     fn bubble_place(&self, bubble: Bubble) -> Option<CardPlace> {
         let (open, place) = self.bubble?;
         (open == bubble).then_some(place)
-    }
-
-    /// The card of the bubble that is open, in window CSS px.
-    fn bubble_rect(&self) -> Option<RectF> {
-        match self.bubble?.0 {
-            Bubble::Popup => self.popup_bubble_rect(),
-            Bubble::StorageAccess => self.storage_access_bubble_rect(),
-            Bubble::ExternalProtocol => self.external_protocol_bubble_rect(),
-        }
     }
 
     /// `bubble`'s icon in the address field, while it shows, in window CSS px.
@@ -2034,9 +2028,13 @@ impl BrowserView {
 
         let animates = self.chrome.tree.wants_animation_frame();
         if animates {
+            let moves = self.chrome.tree.is_layer_in_transition();
             self.chrome
                 .tree
                 .animation_frame(args.frame_time, args.interval_ms);
+            if moves {
+                self.hover_ui_under_pointer();
+            }
         }
 
         let submitted = if needs_update {
@@ -2055,6 +2053,23 @@ impl BrowserView {
         }
         self.update_ui_needs_begin_frame();
         output_resized
+    }
+
+    /// The pointer is still, and something of the UI may have come under it
+    /// (aura's `WindowEventDispatcher::SynthesizeMouseMoveEvent`).
+    fn hover_ui_under_pointer(&mut self) {
+        if !self.pointer_in_window || self.captured.is_some() {
+            return;
+        }
+        if let Some((Target::Chrome, position)) = self.hit_test(self.pointer) {
+            self.leave_hovered_web_view(None);
+            let modifiers = self.ui_modifiers();
+            self.chrome.tree.pointer(ui::PointerEvent::Move {
+                position,
+                modifiers,
+            });
+            self.handle_ui_messages();
+        }
     }
 
     fn wants_ui_begin_frame(&self) -> bool {
@@ -2205,18 +2220,9 @@ impl BrowserView {
     /// the web views from the top one down, then the UI (aura's
     /// `WindowTargeter`).
     fn hit_test(&self, point: PointF) -> Option<(Target, PointF)> {
-        // Open chrome bubbles sit above both web views and the floating sidebar.
-        if self
-            .bubble_rect()
-            .is_some_and(|bubble| bubble.contains(point))
-        {
-            return Some((Target::Chrome, self.in_target(Target::Chrome, point)?));
-        }
-        // The sidebar floated over the page is over it.
-        if self
-            .floating_sidebar()
-            .is_some_and(|sidebar| sidebar.contains(point))
-        {
+        // Open chrome bubbles sit above both web views and the floating
+        // sidebar, which is over the page too: each where it is drawn now.
+        if self.chrome.is_over_page(point) {
             return Some((Target::Chrome, self.in_target(Target::Chrome, point)?));
         }
         // The page's dialog is over the page, under both.
@@ -2470,12 +2476,13 @@ impl BrowserView {
                 return;
             }
         }
-        let is_on = |rect: Option<RectF>| rect.is_some_and(|rect| rect.contains(self.pointer));
         if pressed
             && let Some((bubble, _)) = self.bubble
-            && !is_on(self.bubble_rect())
+            && !self.chrome.is_over_bubble(self.pointer)
         {
-            let on_indicator = is_on(self.indicator_rect(bubble));
+            let on_indicator = self
+                .indicator_rect(bubble)
+                .is_some_and(|icon| icon.contains(self.pointer));
             self.dismiss_bubble();
             self.sync_ui();
             if on_indicator {
@@ -3907,13 +3914,6 @@ impl BrowserView {
         self.update();
     }
 
-    /// The floating sidebar's bounds, CSS px of the window, while it
-    /// floats.
-    fn floating_sidebar(&self) -> Option<RectF> {
-        let panel = self.chrome.floating_panel()?;
-        self.chrome.tree.absolute_bounds(panel)
-    }
-
     /// What the pointer should look like where it is: over a page, what
     /// its active local root last asked for (`CursorManager` inside
     /// `WebContents`); over the address field, the I-beam.
@@ -4055,12 +4055,9 @@ impl BrowserView {
             let mut dialog_layers: Vec<Layer> = Vec::new();
             let mut floating_layers: Vec<Layer> = Vec::new();
             let mut bubble_layers: Vec<Layer> = Vec::new();
-            let dialog = self.chrome.dialog_view();
-            let floating = self.chrome.floating_panel();
-            let bubble = self.chrome.popup_bubble_view();
-            let sa_bubble = self.chrome.storage_access_bubble_view();
-            let ep_bubble = self.chrome.external_protocol_bubble_view();
-            let fullscreen_bubble = self.chrome.fullscreen_bubble_view();
+            // The nodes of what is on its way in or out.
+            let mut effects: HashMap<ui::AnyViewId, (TransformNodeId, EffectNodeId)> =
+                HashMap::new();
             for layer in &self.chrome_layers {
                 // Each list is read again only when it is a new one: the
                 // same one keeps its tiles.
@@ -4084,47 +4081,45 @@ impl BrowserView {
                     // view; or a view painted to a layer of its own.
                     Some(owner) => {
                         let next = &mut self.next_chrome_layer_id;
-                        let id = *self
+                        let (id, stack) = self
                             .chrome_layer_ids
                             .entry(owner)
-                            .or_insert_with(|| LayerId(next.get_next()));
+                            .or_insert_with(|| (LayerId(next.get_next()), UiStack::Window));
+                        if !layer.leaving {
+                            *stack = self.chrome.stack_of(owner);
+                        }
+                        let (transform, effect) = match layer.effect {
+                            Some(now) => *effects
+                                .entry(now.view)
+                                .or_insert_with(|| push_ui_effect(&mut trees, now)),
+                            None => (TransformNodeId(0), EffectNodeId(0)),
+                        };
                         let clip = ClipNodeId(trees.clip.len());
                         trees.clip.push(ClipNode {
                             parent: Some(ClipNodeId(0)),
-                            transform: TransformNodeId(0),
+                            transform,
                             rect: layer.clip,
                             radii: Default::default(),
                             paths: None,
                         });
-                        let is_bubble = bubble
-                            .is_some_and(|b| self.chrome.tree.is_within(owner, b))
-                            || sa_bubble.is_some_and(|b| self.chrome.tree.is_within(owner, b))
-                            || ep_bubble.is_some_and(|b| self.chrome.tree.is_within(owner, b))
-                            || fullscreen_bubble
-                                .is_some_and(|b| self.chrome.tree.is_within(owner, b));
-                        let is_floating =
-                            floating.is_some_and(|panel| self.chrome.tree.is_within(owner, panel));
-                        let is_dialog =
-                            dialog.is_some_and(|dialog| self.chrome.tree.is_within(owner, dialog));
-                        let target = if is_bubble {
-                            &mut bubble_layers
-                        } else if is_floating {
-                            &mut floating_layers
-                        } else if is_dialog {
-                            &mut dialog_layers
-                        } else {
-                            &mut layers
+                        let target = match stack {
+                            UiStack::Bubble => &mut bubble_layers,
+                            UiStack::Sidebar => &mut floating_layers,
+                            UiStack::Dialog => &mut dialog_layers,
+                            UiStack::Window => &mut layers,
                         };
                         target.push(Layer::Picture(PictureLayer {
-                            id,
+                            id: *id,
                             bounds: layer.size,
                             display_list,
                             contents_opaque: false,
                             background_color: Color::TRANSPARENT,
                             invalidation,
                             properties: LayerProperties {
-                                origin: layer.origin,
+                                transform,
                                 clip,
+                                effect,
+                                origin: layer.origin,
                                 ..Default::default()
                             },
                         }));
@@ -4349,6 +4344,41 @@ impl BrowserView {
 /// Maximum number of UTF-16 code units shown in a tab title (Chromium's
 /// `content::kMaxTitleChars`).
 pub(crate) const MAX_TITLE_DISPLAY_CHARS: usize = 4096;
+
+/// The nodes that draw the layers of a view on its way in or out as `now`
+/// says: moved and scaled, and faded as one. (One only moved is drawn on
+/// whole physical px, as the compositor does with all of them.)
+fn push_ui_effect(
+    trees: &mut PropertyTrees,
+    now: ui::LayerEffect,
+) -> (TransformNodeId, EffectNodeId) {
+    let about = now.scale_origin;
+    let size = f64::from(now.scale);
+    let transform = TransformNodeId(trees.transform.len());
+    trees.transform.push(TransformNode {
+        parent: Some(TransformNodeId(0)),
+        matrix: Transform::translate(f64::from(now.x) + f64::from(about.x), f64::from(about.y))
+            .then(&Transform::scale(size, size))
+            .then(&Transform::translate(
+                -f64::from(about.x),
+                -f64::from(about.y),
+            )),
+        will_change_transform: true,
+        ..TransformNode::default()
+    });
+    let effect = EffectNodeId(trees.effect.len());
+    trees.effect.push(EffectNode {
+        parent: Some(EffectNodeId(0)),
+        transform: TransformNodeId(0),
+        clip: ClipNodeId(0),
+        opacity: now.opacity,
+        filter: None,
+        backdrop_filter: None,
+        backdrop_filter_bounds: None,
+        render_surface_reason: Some(RenderSurfaceReason::Opacity),
+    });
+    (transform, effect)
+}
 
 /// What a tab is called: its page's title, or its URL while it has none:
 /// the page shown's (`GetNavigationEntryForTitle` keeps the old page's
