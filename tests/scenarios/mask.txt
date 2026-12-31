@@ -1,6 +1,7 @@
 # about:demo's CSS `mask` section: an icon that takes the text's color, a
 # fade at both edges, a border with a gradient (its inside cut out by
-# `mask-composite: exclude`) and a mask read by its luminance. Taking the
+# `mask-composite: exclude`), a mask read by its luminance, a list that fades
+# at its top and bottom while it scrolls and glass whose blur fades. Taking the
 # masks off and putting them back changes each; what one hides is still
 # clicked. How each looks is for a person to look at in the screenshots.
 navigate about:demo
@@ -14,6 +15,8 @@ expect-differs masked #mk-icon
 expect-differs masked #mk-fade
 expect-differs masked #mk-border
 expect-differs masked #mk-luma
+expect-differs masked #mk-list
+expect-differs masked #mk-glass
 screenshot not-masked
 capture not-masked
 click #mk-toggle
@@ -22,6 +25,8 @@ expect-differs not-masked #mk-icon
 expect-differs not-masked #mk-fade
 expect-differs not-masked #mk-border
 expect-differs not-masked #mk-luma
+expect-differs not-masked #mk-list
+expect-differs not-masked #mk-glass
 capture again
 click #mk-border
 wait-text #mk-note "Clicked where the mask hides."
@@ -29,3 +34,8 @@ click #mk-color
 wait-text #mk-note "The icon is rgb(179, 38, 30)."
 expect-differs again #mk-icon
 screenshot another-color
+# The compositor scrolls the list under its mask, which stays.
+capture before-scroll
+wheel #mk-list 0 60
+expect-differs before-scroll #mk-list
+screenshot scrolled

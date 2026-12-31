@@ -12071,6 +12071,7 @@ pub(crate) mod tests {
                         filters: Vec::new(),
                         backdrop_filters: Vec::new(),
                         backdrop_filter_bounds: None,
+                        backdrop_mask: None,
                         id: RenderPassId(1),
                         output_rect: area,
                         damage_rect: area,

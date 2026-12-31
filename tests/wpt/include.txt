@@ -1791,6 +1791,7 @@ css/css-ui/translucent-outline.html
 css/filter-effects/backdrop-filter-backdrop-root-backdrop-filter.html
 css/filter-effects/backdrop-filter-backdrop-root-clip-path.html
 css/filter-effects/backdrop-filter-backdrop-root-filter.html
+css/filter-effects/backdrop-filter-backdrop-root-mask.html
 css/filter-effects/backdrop-filter-backdrop-root-opacity.html
 css/filter-effects/backdrop-filter-plus-will-change-opacity.html
 css/filter-effects/filter-region-transformed-composited-child-001.html
@@ -5607,9 +5608,8 @@ css/css-masking/parsing/clip-valid.html
 # `mask` (css/css-masking/mask-image/): the tests that pass whole, and the
 # parsing and inheritance ones whose failures are what machopo hasn't
 # (`mask-border`). Not those of what it hasn't: `mask-type`, a `url()` of an
-# SVG `<mask>`, a mask of an element in an SVG, of an inline element's boxes
-# or of what scrolls (its content is another layer's), and the fragment of an
-# image's URL.
+# SVG `<mask>`, a mask of an element in an SVG or of an inline element's
+# boxes, and the fragment of an image's URL.
 css/css-backgrounds/animations/background-color-animation-with-mask.html
 css/css-backgrounds/background-image-cors-no-reload.html
 css/css-masking/crashtests/mask-repeat-round-one-tile.html
@@ -5693,6 +5693,7 @@ css/css-masking/mask-image/mask-size-percent-length.html
 css/css-masking/mask-image/mask-size-percent-percent-stretch.html
 css/css-masking/mask-image/mask-size-percent-percent.html
 css/css-masking/mask-image/mask-size-percent.html
+css/css-masking/mask-image/mask-under-border-radius.html
 css/css-masking/mask-shorthand-subproperties-reset.html
 css/css-masking/parsing/mask-composite-computed.html
 css/css-masking/parsing/mask-composite-invalid.html

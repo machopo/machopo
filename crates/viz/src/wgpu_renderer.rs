@@ -1321,37 +1321,73 @@ struct PassTarget {
     content_size: Size,
 }
 
-/// Validated backdrop-filter parameters for a non-root render pass.
+/// How a non-root render pass is drawn with the backdrop behind it, or is
+/// masked after its filters.
 #[derive(Clone, Copy)]
 struct BackdropSpec<'a> {
     pass_filters: &'a [FilterOperation],
     quad_matrices: QuadMatrices,
     fg_filters: &'a [FilterOperation],
     fg_outset: (f32, f32, f32, f32),
-    bounds: RRectF,
+    /// `None`: no backdrop is filtered.
+    bounds: Option<RRectF>,
+    mask: Option<BackdropMask>,
+}
+
+impl BackdropSpec<'_> {
+    /// Whether what is drawn of the pass needs a [`BackdropGroup`] even
+    /// without a backdrop.
+    fn needs_group(&self) -> bool {
+        self.mask.is_some() || !self.fg_filters.is_empty()
+    }
+}
+
+/// The pass that masks another ([`CompositorRenderPass::backdrop_mask`]):
+/// where it is in that one's space, and the size of its texture, which may be
+/// bigger.
+#[derive(Clone, Copy)]
+struct BackdropMask {
+    id: RenderPassId,
+    rect: RectF,
+    texture_size: Size,
 }
 
 /// Offscreen grouping used when drawing a `backdrop-filter` pass quad with
-/// `0 < opacity < 1` or with the element's own `filters`: the filtered
-/// backdrop and unfiltered child foreground compose at full opacity first,
-/// then `fg_filters` (if any) and `opacity` apply to the composite once.
+/// `0 < opacity < 1`, with the element's own `filters` or with a mask: the
+/// filtered backdrop and unfiltered child foreground compose at full opacity
+/// first, then `fg_filters` (if any), `mask` and `opacity` apply to the
+/// composite once.
 struct BackdropGroup<'a> {
     size: Size,
     fg: Option<DrawCmd>,
     fg_filters: &'a [FilterOperation],
+    mask: Option<BackdropMaskDraw>,
     blit: DrawCmd,
 }
 
-/// A backdrop snapshot, filter chain, and draw emitted right before (or
-/// grouped with) a `Material::RenderPass` quad whose target pass has active
-/// `backdrop_filters`.
+/// A mask drawn as big as what it masks: the mask's quad, into a clear
+/// texture of the group's size, and that texture's, `DstIn` all over the
+/// group, which clears it past the mask too.
+struct BackdropMaskDraw {
+    quad: DrawCmd,
+    keep: DrawCmd,
+}
+
+/// What a `Material::RenderPass` quad draws whose pass has active
+/// `backdrop_filters` or a mask: the backdrop right before the quad, or both
+/// grouped (the backdrop then `None` if none of it is there).
 struct BackdropDraw<'a> {
+    backdrop: Option<BackdropSource<'a>>,
+    group: Option<BackdropGroup<'a>>,
+}
+
+/// A backdrop's snapshot, its filter chain, and how it is drawn.
+struct BackdropSource<'a> {
     snapshot: (u32, u32, u32, u32),
     pass_filters: &'a [FilterOperation],
     scissor: (u32, u32, u32, u32),
     vertices: Vec<BackdropVertex>,
     uniform: BackdropUniform,
-    group: Option<BackdropGroup<'a>>,
 }
 
 /// One step recorded for a render pass, in back-to-front draw order.
@@ -1537,9 +1573,11 @@ fn encode_rounded_clip(
 }
 
 /// Builds the [`BackdropDraw`] step for one `Material::RenderPass` quad whose
-/// child pass has active `backdrop_filters`. When `split_poly` is `Some`,
-/// clips both the backdrop draw and any grouped foreground to that BSP-split
-/// polygon; otherwise draws the full quad.
+/// child pass has active `backdrop_filters` or a mask. When `split_poly` is
+/// `Some`, clips both the backdrop draw and any grouped foreground to that
+/// BSP-split polygon; otherwise draws the full quad. `None` if none of what
+/// it would draw is seen: then nothing of the pass is, if it
+/// [needs a group](BackdropSpec::needs_group).
 #[expect(clippy::too_many_arguments, reason = "backdrop quad geometry inputs")]
 fn build_backdrop_draw<'a>(
     spec: BackdropSpec<'a>,
@@ -1566,103 +1604,104 @@ fn build_backdrop_draw<'a>(
     if !to_target.has_invertible_2d_projection() {
         return None;
     }
-    let rect = spec.bounds.rect;
-    let aligned = to_target.as_translation().is_some()
-        && [
-            to_target.map_point_2d(PointF::new(rect.x, rect.y)),
-            to_target.map_point_2d(PointF::new(rect.right(), rect.bottom())),
-        ]
-        .iter()
-        .all(|p| p.is_some_and(|p| p.x.fract() == 0.0 && p.y.fract() == 0.0));
-    let has_radii = spec
-        .bounds
-        .radii
-        .iter()
-        .any(|r| r.width > 0.0 && r.height > 0.0);
-    let anti_alias = !aligned || has_radii;
-    let pad = if anti_alias { 1.0 } else { 0.0 };
-    let mapped = to_target.map_rect(rect);
+    // The backdrop's bounds in the target's pixels, and what is read of them.
+    let place = |bounds: RRectF| {
+        let rect = bounds.rect;
+        let aligned = to_target.as_translation().is_some()
+            && [
+                to_target.map_point_2d(PointF::new(rect.x, rect.y)),
+                to_target.map_point_2d(PointF::new(rect.right(), rect.bottom())),
+            ]
+            .iter()
+            .all(|p| p.is_some_and(|p| p.x.fract() == 0.0 && p.y.fract() == 0.0));
+        let has_radii = bounds.radii.iter().any(|r| r.width > 0.0 && r.height > 0.0);
+        let mapped = to_target.map_rect(rect);
+        // Crop the backdrop readback strictly to `backdrop_filter_bounds` (clamped
+        // to valid pass content, without clipping to the scissor) so surrounding
+        // colors outside the element never bleed inward through blur kernels while
+        // `EdgeMode::Mirror` reflects interior texels across the edges (cc/Viz's
+        // `ShouldCropToBackdropBounds` with `SkTileMode::kMirror`).
+        let snapshot = clamp_pixel_rect(
+            mapped.x,
+            mapped.y,
+            mapped.right(),
+            mapped.bottom(),
+            content_limit,
+        )?;
+        Some(BackdropPlace {
+            bounds,
+            anti_alias: !aligned || has_radii,
+            mapped,
+            snapshot,
+        })
+    };
+    let place = spec.bounds.and_then(place);
     let (fg_l, fg_t, fg_r, fg_b) = spec.fg_outset;
-    let _ = clamp_pixel_rect(
-        mapped.x - pad - fg_l,
-        mapped.y - pad - fg_t,
-        mapped.right() + pad + fg_r,
-        mapped.bottom() + pad + fg_b,
-        vis_rect,
-    )?;
-    // Crop the backdrop readback strictly to `backdrop_filter_bounds` (clamped
-    // to valid pass content, without clipping to the scissor) so surrounding
-    // colors outside the element never bleed inward through blur kernels while
-    // `EdgeMode::Mirror` reflects interior texels across the edges (cc/Viz's
-    // `ShouldCropToBackdropBounds` with `SkTileMode::kMirror`).
-    let snapshot = clamp_pixel_rect(
-        mapped.x,
-        mapped.y,
-        mapped.right(),
-        mapped.bottom(),
-        content_limit,
-    )?;
-    let backdrop_r = [rect.x, rect.y, rect.right(), rect.bottom()];
-    let backdrop_rx = spec.bounds.radii.map(|rad| rad.width);
-    let backdrop_ry = spec.bounds.radii.map(|rad| rad.height);
-    let flags = [u32::from(anti_alias), 0, 0, 0];
-    let split_ring = split_poly
-        .and_then(|poly| project_polygon(poly, rect, &to_target, anti_alias.then_some(rect)));
-    if sqs.opacity >= 1.0 && spec.fg_filters.is_empty() {
-        let bd_verts = match &split_ring {
-            Some(ring) => backdrop_vertices_from_ring(ring, snapshot, (0.0, 0.0), target_size)?,
-            None => backdrop_vertices(
-                rect,
-                &to_target,
-                anti_alias,
-                snapshot,
-                (0.0, 0.0),
-                target_size,
-            )?,
+    // The backdrop, drawn into a target of `size` from `origin`, cut to
+    // `scissor` and `rounded`.
+    let backdrop_into = |place: &BackdropPlace,
+                         origin: (f32, f32),
+                         size: Size,
+                         scissor: (u32, u32, u32, u32),
+                         rounded: Option<RRectF>| {
+        let &BackdropPlace {
+            bounds: RRectF { rect, radii },
+            anti_alias,
+            snapshot,
+            ..
+        } = place;
+        let split_ring = split_poly
+            .and_then(|poly| project_polygon(poly, rect, &to_target, anti_alias.then_some(rect)));
+        let vertices = match &split_ring {
+            Some(ring) => backdrop_vertices_from_ring(ring, snapshot, origin, size)?,
+            None => backdrop_vertices(rect, &to_target, anti_alias, snapshot, origin, size)?,
         };
-        let (clip_r, clip_rx, clip_ry) = encode_rounded_clip(sqs.rounded_clip, dx, dy);
-        return Some(BackdropDraw {
+        let (clip_r, clip_rx, clip_ry) = encode_rounded_clip(rounded, dx, dy);
+        Some(BackdropSource {
             snapshot,
             pass_filters: spec.pass_filters,
-            scissor: vis_rect,
-            vertices: bd_verts,
+            scissor,
+            vertices,
             uniform: BackdropUniform {
-                backdrop_r,
-                backdrop_rx,
-                backdrop_ry,
+                backdrop_r: [rect.x, rect.y, rect.right(), rect.bottom()],
+                backdrop_rx: radii.map(|rad| rad.width),
+                backdrop_ry: radii.map(|rad| rad.height),
                 clip_r,
                 clip_rx,
                 clip_ry,
-                flags,
+                flags: [u32::from(anti_alias), 0, 0, 0],
                 matrices: spec.quad_matrices,
             },
-            group: None,
-        });
+        })
+    };
+    if !spec.needs_group() {
+        let place = place.as_ref()?;
+        let shown = place.shown();
+        let _ = clamp_pixel_rect(shown.x, shown.y, shown.right(), shown.bottom(), vis_rect)?;
+        if sqs.opacity >= 1.0 {
+            let backdrop =
+                backdrop_into(place, (0.0, 0.0), target_size, vis_rect, sqs.rounded_clip)?;
+            return Some(BackdropDraw {
+                backdrop: Some(backdrop),
+                group: None,
+            });
+        }
     }
-    let (mut ux0, mut uy0, mut ux1, mut uy1) = (
-        mapped.x - pad,
-        mapped.y - pad,
-        mapped.right() + pad,
-        mapped.bottom() + pad,
-    );
+    let mut shown = place.as_ref().map(BackdropPlace::shown);
     let has_fg = quad_rect.width > 0.0 && quad_rect.height > 0.0;
     if has_fg {
-        let fg_mapped = to_target.map_rect(quad_rect);
-        ux0 = ux0.min(fg_mapped.x - 1.0);
-        uy0 = uy0.min(fg_mapped.y - 1.0);
-        ux1 = ux1.max(fg_mapped.right() + 1.0);
-        uy1 = uy1.max(fg_mapped.bottom() + 1.0);
+        let fg_shown = to_target.map_rect(quad_rect).inset(-1.0);
+        shown = Some(shown.map_or(fg_shown, |shown| shown.union(&fg_shown)));
     }
+    // What the group is of, with what its filters spread it to.
+    let shown = shown?;
+    let (x0, y0) = (shown.x - fg_l, shown.y - fg_t);
+    let (x1, y1) = (shown.right() + fg_r, shown.bottom() + fg_b);
+    let seen = clamp_pixel_rect(x0, y0, x1, y1, vis_rect)?;
     let (gx, gy, gw, gh) = if spec.fg_filters.is_empty() {
-        clamp_pixel_rect(ux0, uy0, ux1, uy1, vis_rect)?
+        seen
     } else {
-        clamp_pixel_rect(
-            ux0 - fg_l,
-            uy0 - fg_t,
-            ux1 + fg_r,
-            uy1 + fg_b,
-            content_limit,
-        )?
+        clamp_pixel_rect(x0, y0, x1, y1, content_limit)?
     };
     let group_size = Size::new(gw, gh);
     #[expect(
@@ -1670,17 +1709,10 @@ fn build_backdrop_draw<'a>(
         reason = "group coordinates fit in MAX_TEXTURE_SIZE"
     )]
     let (gfx, gfy, gfw, gfh) = (gx as f32, gy as f32, gw as f32, gh as f32);
-    let bd_verts = match &split_ring {
-        Some(ring) => backdrop_vertices_from_ring(ring, snapshot, (gfx, gfy), group_size)?,
-        None => backdrop_vertices(
-            rect,
-            &to_target,
-            anti_alias,
-            snapshot,
-            (gfx, gfy),
-            group_size,
-        )?,
-    };
+    let backdrop = place.as_ref().and_then(|place| {
+        let full = (0, 0, gw, gh);
+        backdrop_into(place, (gfx, gfy), group_size, full, None)
+    });
     let fg = has_fg
         .then(|| match split_poly {
             Some(poly) => {
@@ -1732,6 +1764,47 @@ fn build_backdrop_draw<'a>(
         })
         .flatten();
     let local_full = RectF::new(0.0, 0.0, gfw, gfh);
+    let mask = match spec.mask {
+        Some(mask) => Some(BackdropMaskDraw {
+            quad: push_quad(
+                vertices,
+                group_size,
+                dx - gfx,
+                dy - gfy,
+                mask.rect,
+                RectF::new(0.0, 0.0, mask.rect.width, mask.rect.height),
+                mask.texture_size,
+                &sqs.quad_to_target_transform,
+                Some(mask.rect),
+                None,
+                None,
+                Source::RenderPass(mask.id),
+                false,
+                [1.0; 4],
+                QuadUniforms::NO_MATRICES,
+                BlendMode::SrcOver,
+            )?,
+            keep: push_quad(
+                vertices,
+                group_size,
+                0.0,
+                0.0,
+                local_full,
+                local_full,
+                group_size,
+                &Transform::IDENTITY,
+                None,
+                None,
+                None,
+                Source::White,
+                true,
+                [1.0; 4],
+                QuadUniforms::NO_MATRICES,
+                BlendMode::DstIn,
+            )?,
+        }),
+        None => None,
+    };
     let dst = RectF::new(gfx, gfy, gfw, gfh);
     let blit = push_quad(
         vertices,
@@ -1752,27 +1825,104 @@ fn build_backdrop_draw<'a>(
         sqs.blend_mode,
     )?;
     Some(BackdropDraw {
-        snapshot,
-        pass_filters: spec.pass_filters,
-        scissor: vis_rect,
-        vertices: bd_verts,
-        uniform: BackdropUniform {
-            backdrop_r,
-            backdrop_rx,
-            backdrop_ry,
-            clip_r: [0.0, 0.0, -1.0, -1.0],
-            clip_rx: [0.0; 4],
-            clip_ry: [0.0; 4],
-            flags,
-            matrices: spec.quad_matrices,
-        },
+        backdrop,
         group: Some(BackdropGroup {
             size: group_size,
             fg,
             fg_filters: spec.fg_filters,
+            mask,
             blit,
         }),
     })
+}
+
+/// What `target` has where `backdrop` is, drawn so far, through its
+/// filters.
+fn filtered_backdrop(
+    context: &GpuContext,
+    pipelines: &FilterPipelines,
+    textures: &mut FilterTextures,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    backdrop: &BackdropSource<'_>,
+) -> Option<UploadedResource> {
+    let (x, y, width, height) = backdrop.snapshot;
+    let snapshot = textures.take(context, Size::new(width, height));
+    encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: target,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture: &snapshot.texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    if backdrop.pass_filters.is_empty() {
+        return Some(snapshot);
+    }
+    pipelines.apply(
+        context,
+        encoder,
+        &snapshot,
+        backdrop.pass_filters,
+        EdgeMode::Mirror,
+        textures,
+    )
+}
+
+/// Opens a pass that draws into `view` and nothing else.
+fn begin_color_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    label: &str,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+/// Where a backdrop is filtered, in the target's pixels.
+struct BackdropPlace {
+    bounds: RRectF,
+    anti_alias: bool,
+    mapped: RectF,
+    /// What is read of the target for it.
+    snapshot: (u32, u32, u32, u32),
+}
+
+impl BackdropPlace {
+    /// What it draws on, with the pixels its edges are blended into.
+    fn shown(&self) -> RectF {
+        if self.anti_alias {
+            self.mapped.inset(-1.0)
+        } else {
+            self.mapped
+        }
+    }
 }
 
 /// Appends one textured/colored convex polygon (triangulated as a fan from
@@ -2590,8 +2740,8 @@ impl WgpuRenderer {
         // multiply in.
         let mut uniforms = QuadUniforms::new(usize::try_from(self.context.uniform_stride).ok()?);
         let mut matrices_of: HashMap<RenderPassId, u32> = HashMap::new();
-        // The passes drawn so far, by id: where their textures start.
-        let mut drawn: HashMap<RenderPassId, PointF> = HashMap::new();
+        // The passes drawn so far, by id.
+        let mut drawn: HashMap<RenderPassId, PassTarget> = HashMap::new();
         // Validated backdrop filters for earlier non-root passes, by id.
         let mut backdrops: HashMap<RenderPassId, BackdropSpec<'_>> = HashMap::new();
         let max = self
@@ -2614,8 +2764,11 @@ impl WgpuRenderer {
                 )
             } else {
                 // A pass of an id drawn already (which a frame Viz takes
-                // hasn't), or of no area, isn't drawn.
-                if drawn.contains_key(&pass.id) {
+                // hasn't), or of no area, isn't drawn; nor one whose mask
+                // isn't, which masks all of it away.
+                if drawn.contains_key(&pass.id)
+                    || pass.backdrop_mask.is_some_and(|m| !drawn.contains_key(&m))
+                {
                     continue;
                 }
                 let Some((origin, area)) = pass_area(pass.output_rect, max) else {
@@ -2659,12 +2812,31 @@ impl WgpuRenderer {
             } else {
                 None
             };
+            let backdrop_mask = pass.backdrop_mask.and_then(|mask| {
+                let PassTarget {
+                    origin,
+                    size,
+                    content_size,
+                } = *drawn.get(&mask)?;
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "a pass's area fits in MAX_TEXTURE_SIZE"
+                )]
+                let (width, height) = (content_size.width as f32, content_size.height as f32);
+                Some(BackdropMask {
+                    id: mask,
+                    rect: RectF::new(origin.x, origin.y, width, height),
+                    texture_size: size,
+                })
+            });
+            let has_spec = id.is_some() && (backdrop_bounds.is_some() || backdrop_mask.is_some());
             // Its filters drawn as passes, and the color matrices after
             // them, which the quads drawing it multiply in. When the pass also
             // carries an active `backdrop-filter`, defer `pass.filters` until
             // the backdrop and foreground have been grouped together so
-            // `filter` applies to their composite (Filter Effects Level 2 §3).
-            let (filters, quad_filters) = if backdrop_bounds.is_some() {
+            // `filter` applies to their composite (Filter Effects Level 2 §3),
+            // and a mask after it.
+            let (filters, quad_filters) = if has_spec {
                 (&[][..], &[][..])
             } else {
                 pass.filters
@@ -2679,11 +2851,11 @@ impl WgpuRenderer {
                 has_backdrop,
             });
             if let Some(id) = id {
-                drawn.insert(id, target.origin);
+                drawn.insert(id, target);
                 if let Some(quad) = QuadMatrices::of(quad_filters) {
                     matrices_of.insert(id, uniforms.push(&quad));
                 }
-                if let Some(bounds) = backdrop_bounds {
+                if has_spec {
                     let (pass_filters, quad_filters) = pass
                         .backdrop_filters
                         .split_at_checked(quad_matrices_at(&pass.backdrop_filters))
@@ -2696,7 +2868,8 @@ impl WgpuRenderer {
                                 .unwrap_or(QuadMatrices::NONE),
                             fg_filters: &pass.filters,
                             fg_outset: filter_outset(&pass.filters),
-                            bounds,
+                            bounds: backdrop_bounds,
+                            mask: backdrop_mask,
                         },
                     );
                 }
@@ -2872,159 +3045,151 @@ impl WgpuRenderer {
                                 multiview_mask: None,
                             });
                         }
-                        let (sx, sy, sw, sh) = bd.snapshot;
-                        let snap_tex = self.filter_textures.take(&self.context, Size::new(sw, sh));
-                        encoder.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: target_tex,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d { x: sx, y: sy, z: 0 },
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &snap_tex.texture,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::Extent3d {
-                                width: sw,
-                                height: sh,
-                                depth_or_array_layers: 1,
-                            },
-                        );
                         let pipelines = self
                             .filter_pipelines
                             .get_or_insert_with(|| FilterPipelines::new(&self.context.device));
-                        let filtered_tex = if bd.pass_filters.is_empty() {
-                            snap_tex
+                        // What is behind it, filtered.
+                        let behind = match &bd.backdrop {
+                            Some(backdrop) => {
+                                let filtered = filtered_backdrop(
+                                    &self.context,
+                                    pipelines,
+                                    &mut self.filter_textures,
+                                    &mut encoder,
+                                    target_tex,
+                                    backdrop,
+                                );
+                                let Some(filtered) = filtered else {
+                                    continue;
+                                };
+                                Some((backdrop, filtered))
+                            }
+                            None => None,
+                        };
+                        let Some(group) = &bd.group else {
+                            if let Some((backdrop, filtered)) = &behind {
+                                let _ = pipelines.draw_backdrop(
+                                    &self.context,
+                                    &mut encoder,
+                                    view,
+                                    backdrop.scissor,
+                                    filtered,
+                                    &backdrop.vertices,
+                                    &backdrop.uniform,
+                                    wgpu::LoadOp::Load,
+                                );
+                            }
+                            continue;
+                        };
+                        let cleared = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+                        let group_tex = self.filter_textures.take(&self.context, group.size);
+                        let group_target = QuadTarget {
+                            format: RENDER_PASS_FORMAT,
+                            full: (0, 0, group.size.width, group.size.height),
+                            allow_mask: false,
+                        };
+                        if let Some((backdrop, filtered)) = &behind
+                            && pipelines
+                                .draw_backdrop(
+                                    &self.context,
+                                    &mut encoder,
+                                    &group_tex.view,
+                                    backdrop.scissor,
+                                    filtered,
+                                    &backdrop.vertices,
+                                    &backdrop.uniform,
+                                    cleared,
+                                )
+                                .is_none()
+                        {
+                            continue;
+                        }
+                        if group.fg.is_some() || behind.is_none() {
+                            let load = if behind.is_some() {
+                                wgpu::LoadOp::Load
+                            } else {
+                                cleared
+                            };
+                            let mut gpass = begin_color_pass(
+                                &mut encoder,
+                                "viz backdrop group fg",
+                                &group_tex.view,
+                                load,
+                            );
+                            if let Some(fg) = &group.fg {
+                                self.encode_quad(
+                                    &mut gpass,
+                                    fg,
+                                    None,
+                                    group_target,
+                                    &buffers,
+                                    &mut QuadsBound::default(),
+                                );
+                            }
+                        }
+                        let final_tex = if group.fg_filters.is_empty() {
+                            group_tex
                         } else {
+                            let pipelines = self
+                                .filter_pipelines
+                                .get_or_insert_with(|| FilterPipelines::new(&self.context.device));
                             let Some(out_tex) = pipelines.apply(
                                 &self.context,
                                 &mut encoder,
-                                &snap_tex,
-                                bd.pass_filters,
-                                EdgeMode::Mirror,
+                                &group_tex,
+                                group.fg_filters,
+                                EdgeMode::None,
                                 &mut self.filter_textures,
                             ) else {
                                 continue;
                             };
                             out_tex
                         };
-                        match &bd.group {
-                            None => {
-                                let _ = pipelines.draw_backdrop(
-                                    &self.context,
-                                    &mut encoder,
-                                    view,
-                                    bd.scissor,
-                                    &filtered_tex,
-                                    &bd.vertices,
-                                    &bd.uniform,
-                                    wgpu::LoadOp::Load,
-                                );
-                            }
-                            Some(group) => {
-                                let group_tex =
-                                    self.filter_textures.take(&self.context, group.size);
-                                let group_full = (0, 0, group.size.width, group.size.height);
-                                if pipelines
-                                    .draw_backdrop(
-                                        &self.context,
-                                        &mut encoder,
-                                        &group_tex.view,
-                                        group_full,
-                                        &filtered_tex,
-                                        &bd.vertices,
-                                        &bd.uniform,
-                                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                    )
-                                    .is_none()
-                                {
-                                    continue;
-                                }
-                                if let Some(fg) = &group.fg {
-                                    let mut gpass =
-                                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                            label: Some("viz backdrop group fg"),
-                                            color_attachments: &[Some(
-                                                wgpu::RenderPassColorAttachment {
-                                                    view: &group_tex.view,
-                                                    depth_slice: None,
-                                                    resolve_target: None,
-                                                    ops: wgpu::Operations {
-                                                        load: wgpu::LoadOp::Load,
-                                                        store: wgpu::StoreOp::Store,
-                                                    },
-                                                },
-                                            )],
-                                            depth_stencil_attachment: None,
-                                            timestamp_writes: None,
-                                            occlusion_query_set: None,
-                                            multiview_mask: None,
-                                        });
-                                    let group_target = QuadTarget {
-                                        format: RENDER_PASS_FORMAT,
-                                        full: group_full,
-                                        allow_mask: false,
-                                    };
-                                    self.encode_quad(
-                                        &mut gpass,
-                                        fg,
-                                        None,
-                                        group_target,
-                                        &buffers,
-                                        &mut QuadsBound::default(),
-                                    );
-                                }
-                                let final_tex = if group.fg_filters.is_empty() {
-                                    group_tex
-                                } else {
-                                    let pipelines =
-                                        self.filter_pipelines.get_or_insert_with(|| {
-                                            FilterPipelines::new(&self.context.device)
-                                        });
-                                    let Some(out_tex) = pipelines.apply(
-                                        &self.context,
-                                        &mut encoder,
-                                        &group_tex,
-                                        group.fg_filters,
-                                        EdgeMode::None,
-                                        &mut self.filter_textures,
-                                    ) else {
-                                        continue;
-                                    };
-                                    out_tex
-                                };
-                                let mut bpass =
-                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                        label: Some(label),
-                                        color_attachments: &[Some(
-                                            wgpu::RenderPassColorAttachment {
-                                                view,
-                                                depth_slice: None,
-                                                resolve_target: None,
-                                                ops: wgpu::Operations {
-                                                    load: wgpu::LoadOp::Load,
-                                                    store: wgpu::StoreOp::Store,
-                                                },
-                                            },
-                                        )],
-                                        depth_stencil_attachment: None,
-                                        timestamp_writes: None,
-                                        occlusion_query_set: None,
-                                        multiview_mask: None,
-                                    });
-                                self.encode_quad(
-                                    &mut bpass,
-                                    &group.blit,
-                                    Some(&final_tex),
-                                    target,
-                                    &buffers,
-                                    &mut QuadsBound::default(),
-                                );
-                            }
+                        if let Some(mask) = &group.mask {
+                            let mask_tex = self.filter_textures.take(&self.context, group.size);
+                            let mut mpass = begin_color_pass(
+                                &mut encoder,
+                                "viz backdrop group mask",
+                                &mask_tex.view,
+                                cleared,
+                            );
+                            self.encode_quad(
+                                &mut mpass,
+                                &mask.quad,
+                                None,
+                                group_target,
+                                &buffers,
+                                &mut QuadsBound::default(),
+                            );
+                            drop(mpass);
+                            let mut kpass = begin_color_pass(
+                                &mut encoder,
+                                "viz backdrop group masked",
+                                &final_tex.view,
+                                wgpu::LoadOp::Load,
+                            );
+                            self.encode_quad(
+                                &mut kpass,
+                                &mask.keep,
+                                Some(&mask_tex),
+                                QuadTarget {
+                                    allow_mask: true,
+                                    ..group_target
+                                },
+                                &buffers,
+                                &mut QuadsBound::default(),
+                            );
                         }
+                        let mut bpass =
+                            begin_color_pass(&mut encoder, label, view, wgpu::LoadOp::Load);
+                        self.encode_quad(
+                            &mut bpass,
+                            &group.blit,
+                            Some(&final_tex),
+                            target,
+                            &buffers,
+                            &mut QuadsBound::default(),
+                        );
                     }
                     None => break,
                 }
@@ -3179,8 +3344,8 @@ impl WgpuRenderer {
     }
 
     /// The draw steps of `pass`'s quads into `target`, their vertices appended
-    /// to `vertices`. A quad drawing a pass draws one of `drawn` (by id, where
-    /// its texture starts), else nothing.
+    /// to `vertices`. A quad drawing a pass draws one of `drawn` (by id), else
+    /// nothing.
     ///
     /// Consecutive quads sharing a non-zero `sorting_context_id` are collected
     /// as [`DrawPolygon`]s, depth-sorted and split along plane intersections
@@ -3194,7 +3359,7 @@ impl WgpuRenderer {
         &self,
         pass: &CompositorRenderPass,
         target: PassTarget,
-        drawn: &HashMap<RenderPassId, PointF>,
+        drawn: &HashMap<RenderPassId, PassTarget>,
         matrices_of: &HashMap<RenderPassId, u32>,
         backdrops: &HashMap<RenderPassId, BackdropSpec<'a>>,
         vertices: &mut Vec<Vec<Vertex>>,
@@ -3249,7 +3414,7 @@ impl WgpuRenderer {
                 // Its rect is in that pass's space, where its texture starts at
                 // the pass's origin.
                 Material::RenderPass { render_pass_id } => {
-                    let origin = drawn.get(&render_pass_id)?;
+                    let origin = drawn.get(&render_pass_id)?.origin;
                     let texture = self.render_passes.get(&render_pass_id)?;
                     let texels = quad.rect.offset(-origin.x, -origin.y);
                     if let Some(&matrices) = matrices_of.get(&render_pass_id) {
@@ -3316,8 +3481,8 @@ impl WgpuRenderer {
                 let Some(item) = resolve(quad, sqs) else {
                     continue;
                 };
-                if let Some(spec) = item.backdrop
-                    && let Some(step) = build_backdrop_draw(
+                if let Some(spec) = item.backdrop {
+                    let step = build_backdrop_draw(
                         spec,
                         item.rect,
                         item.texels,
@@ -3332,11 +3497,11 @@ impl WgpuRenderer {
                         item.scissor,
                         None,
                         vertices,
-                    )
-                {
-                    let grouped = step.group.is_some();
-                    steps.push(PassStep::Backdrop(Box::new(step)));
-                    if grouped {
+                    );
+                    let whole = spec.needs_group()
+                        || step.as_ref().is_some_and(|step| step.group.is_some());
+                    steps.extend(step.map(|step| PassStep::Backdrop(Box::new(step))));
+                    if whole {
                         continue;
                     }
                 }
@@ -3385,8 +3550,8 @@ impl WgpuRenderer {
                     // rect while its backdrop bounds remain visible.
                     let poly_rect = if item.rect.width > 0.0 && item.rect.height > 0.0 {
                         item.rect
-                    } else if let Some(spec) = item.backdrop {
-                        spec.bounds.rect
+                    } else if let Some(bounds) = item.backdrop.and_then(|spec| spec.bounds) {
+                        bounds.rect
                     } else {
                         item.rect
                     };
@@ -3415,7 +3580,7 @@ impl WgpuRenderer {
                 };
                 if let Some(spec) = item.backdrop {
                     let split_arg = poly.is_split().then_some(poly);
-                    if let Some(step) = build_backdrop_draw(
+                    let step = build_backdrop_draw(
                         spec,
                         item.rect,
                         item.texels,
@@ -3430,12 +3595,12 @@ impl WgpuRenderer {
                         item.scissor,
                         split_arg,
                         vertices,
-                    ) {
-                        let grouped = step.group.is_some();
-                        steps.push(PassStep::Backdrop(Box::new(step)));
-                        if grouped {
-                            return;
-                        }
+                    );
+                    let whole = spec.needs_group()
+                        || step.as_ref().is_some_and(|step| step.group.is_some());
+                    steps.extend(step.map(|step| PassStep::Backdrop(Box::new(step))));
+                    if whole {
+                        return;
                     }
                 }
                 if let Some(cmd) = push_polygon(
@@ -4051,6 +4216,7 @@ pub(crate) mod drawing_tests {
                 filters: Vec::new(),
                 backdrop_filters: Vec::new(),
                 backdrop_filter_bounds: None,
+                backdrop_mask: None,
                 id: RenderPassId(1),
                 output_rect: area,
                 damage_rect: area,
@@ -5669,6 +5835,7 @@ pub(crate) mod drawing_tests {
             filters: Vec::new(),
             backdrop_filters: Vec::new(),
             backdrop_filter_bounds: None,
+            backdrop_mask: None,
             id: RenderPassId(id),
             output_rect,
             damage_rect: output_rect,
@@ -7012,6 +7179,171 @@ pub(crate) mod drawing_tests {
             "got {:?}",
             [r, g, b, a]
         );
+        renderer.shutdown();
+    }
+
+    /// A frame of three passes: `mask`, `child` masked by it, and the root,
+    /// red under `child`'s quad of `rect` in `state`.
+    fn draw_masked(
+        renderer: &mut WgpuRenderer,
+        mask: CompositorRenderPass,
+        mut child: CompositorRenderPass,
+        rect: RectF,
+        state: SharedQuadState,
+    ) -> CopyOutputResult {
+        let size = renderer.output().size();
+        let full = RectF::new(0.0, 0.0, size.width as f32, size.height as f32);
+        child.backdrop_mask = Some(mask.id);
+        let quads = vec![draws(child.id.0, rect, 1), solid(RED, full)];
+        let states = vec![SharedQuadState::default(), state];
+        let root = render_pass(1, full, states, quads);
+        draw_passes(renderer, size, vec![mask, child, root])
+    }
+
+    /// A pass's mask keeps of the backdrop it filtered, with what it drew over
+    /// that, as much as it covers, once: nothing where it is clear or past
+    /// it. The quad's opacity is on what is kept.
+    #[test]
+    fn a_backdrop_mask_is_over_the_backdrop_and_what_is_over_it() {
+        let _gpu = gpu();
+        let size = Size::new(16, 16);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let blue = Color::rgb(0, 0, 255);
+        let area = RectF::new(4.0, 4.0, 8.0, 8.0);
+        let plain = || vec![SharedQuadState::default()];
+        // All of it in the first two rows, half in the next two, none in the
+        // next two, and it ends there.
+        let mask = || {
+            let quads = vec![
+                solid(Color::BLACK, RectF::new(4.0, 4.0, 8.0, 2.0)),
+                solid(Color::rgba(0, 0, 0, 128), RectF::new(4.0, 6.0, 8.0, 2.0)),
+            ];
+            render_pass(2, RectF::new(4.0, 4.0, 8.0, 6.0), plain(), quads)
+        };
+        // What is behind made cyan, blue over the left half.
+        let mut child = render_pass(
+            3,
+            area,
+            plain(),
+            vec![solid(blue, RectF::new(4.0, 4.0, 4.0, 8.0))],
+        );
+        child.backdrop_filters = vec![invert_filter()];
+        child.backdrop_filter_bounds = Some(RRectF::from_rect(area));
+        let near = |got: [u8; 4], wanted: [u8; 4]| {
+            let close = got.iter().zip(wanted).all(|(a, b)| a.abs_diff(b) <= 2);
+            assert!(close, "{got:?} is not {wanted:?}");
+        };
+        let red = [255, 0, 0, 255];
+        let state = SharedQuadState::default();
+        let copy = draw_masked(&mut renderer, mask(), child.clone(), area, state);
+        for (y, over_blue, over_cyan) in [
+            (4, [0, 0, 255, 255], [0, 255, 255, 255]),
+            (7, [127, 0, 128, 255], [127, 128, 128, 255]),
+            (8, red, red),
+            (11, red, red),
+        ] {
+            near(px(&copy, 5, y), over_blue);
+            near(px(&copy, 10, y), over_cyan);
+        }
+        assert_eq!(px(&copy, 2, 5), red);
+
+        let half = SharedQuadState {
+            opacity: 0.5,
+            ..state
+        };
+        let copy = draw_masked(&mut renderer, mask(), child.clone(), area, half);
+        near(px(&copy, 5, 4), [127, 0, 128, 255]);
+        near(px(&copy, 10, 7), [191, 64, 64, 255]);
+        near(px(&copy, 10, 11), red);
+
+        // It masks what is drawn without a backdrop too.
+        child.backdrop_filters.clear();
+        let copy = draw_masked(&mut renderer, mask(), child.clone(), area, state);
+        near(px(&copy, 5, 4), [0, 0, 255, 255]);
+        near(px(&copy, 5, 7), [127, 0, 128, 255]);
+        near(px(&copy, 5, 11), red);
+        near(px(&copy, 10, 4), red);
+
+        // One that isn't drawn masks all of it away.
+        let none = render_pass(2, RectF::default(), plain(), vec![]);
+        let copy = draw_masked(&mut renderer, none, child, area, state);
+        near(px(&copy, 5, 4), red);
+        renderer.shutdown();
+    }
+
+    /// A pass's mask is after its filters: what they spread is cut to it, and
+    /// its edge isn't blurred. It turns with the pass.
+    #[test]
+    fn a_backdrop_mask_is_after_the_filters_and_turns_with_the_pass() {
+        let _gpu = gpu();
+        let size = Size::new(32, 32);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let plain = || vec![SharedQuadState::default()];
+        let red = [255, 0, 0, 255];
+        let blue = Color::rgb(0, 0, 255);
+        let masks = |rect: RectF| render_pass(2, rect, plain(), vec![solid(Color::BLACK, rect)]);
+        // Blue as big as the page, blurred: the same in the middle.
+        let all = RectF::new(0.0, 0.0, 32.0, 32.0);
+        let mut child = render_pass(3, all, plain(), vec![solid(blue, all)]);
+        child.backdrop_filters = vec![invert_filter()];
+        child.backdrop_filter_bounds = Some(RRectF::from_rect(all));
+        child.filters = vec![FilterOperation::Blur {
+            sigma: Vector2dF::new(2.0, 2.0),
+        }];
+        let mask = masks(RectF::new(12.0, 12.0, 8.0, 8.0));
+        let state = SharedQuadState::default();
+        let copy = draw_masked(&mut renderer, mask, child, all, state);
+        assert_eq!(px(&copy, 12, 16), [0, 0, 255, 255]);
+        assert_eq!(px(&copy, 11, 16), red);
+
+        // A square turned to stand on its corner.
+        let local = RectF::new(0.0, 0.0, 16.0, 16.0);
+        let mut child = render_pass(3, local, plain(), vec![]);
+        child.backdrop_filters = vec![invert_filter()];
+        child.backdrop_filter_bounds = Some(RRectF::from_rect(local));
+        let turned = SharedQuadState {
+            quad_to_target_transform: Transform::translate(16.0, 16.0)
+                .then(&Transform::rotate(45.0))
+                .then(&Transform::translate(-8.0, -8.0)),
+            ..state
+        };
+        // Its left half: up to the left of the page's middle.
+        let mask = masks(RectF::new(0.0, 0.0, 8.0, 16.0));
+        let copy = draw_masked(&mut renderer, mask, child, local, turned);
+        assert_eq!(px(&copy, 12, 16), [0, 255, 255, 255]);
+        assert_eq!(px(&copy, 15, 9), [0, 255, 255, 255]);
+        assert_eq!(px(&copy, 20, 16), red);
+        assert_eq!(px(&copy, 17, 24), red);
+        assert_eq!(px(&copy, 5, 5), red);
+        renderer.shutdown();
+    }
+
+    /// What a pass draws past the backdrop it filters goes through its
+    /// filters and its mask, where none of that backdrop is seen too.
+    #[test]
+    fn a_pass_is_filtered_and_masked_with_its_backdrop_out_of_sight() {
+        let _gpu = gpu();
+        let size = Size::new(16, 16);
+        let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let plain = || vec![SharedQuadState::default()];
+        // The backdrop is above the page.
+        let area = RectF::new(0.0, -8.0, 16.0, 24.0);
+        let mut child = render_pass(3, area, plain(), vec![solid(Color::rgb(0, 0, 255), area)]);
+        child.backdrop_filters = vec![invert_filter()];
+        child.backdrop_filter_bounds = Some(RRectF::from_rect(RectF::new(0.0, -8.0, 16.0, 8.0)));
+        child.filters = vec![invert_filter()];
+        let rect = RectF::new(0.0, -8.0, 8.0, 24.0);
+        let mask = render_pass(2, rect, plain(), vec![solid(Color::BLACK, rect)]);
+        let state = SharedQuadState::default();
+        let copy = draw_masked(&mut renderer, mask, child.clone(), area, state);
+        assert_eq!(px(&copy, 4, 8), [255, 255, 0, 255]);
+        assert_eq!(px(&copy, 12, 8), [255, 0, 0, 255]);
+
+        // Nor is what is under neither.
+        let rect = RectF::new(0.0, -8.0, 16.0, 8.0);
+        let mask = render_pass(2, rect, plain(), vec![solid(Color::BLACK, rect)]);
+        let copy = draw_masked(&mut renderer, mask, child, area, state);
+        assert_eq!(px(&copy, 4, 8), [255, 0, 0, 255]);
         renderer.shutdown();
     }
 

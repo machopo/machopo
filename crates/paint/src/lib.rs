@@ -1790,6 +1790,15 @@ impl PrePaint {
         // goes with the rest if the mask lets nothing through.
         let hidden_by_mask = mask_is_loading
             || has_backdrop_filter && style.mask_has_failed(self.device_scale_factor);
+        // What it is masked with, it is after its filter (css-masking 1): the
+        // filter is an effect inside, but for one with a `backdrop-filter`,
+        // which Viz filters and masks in that order.
+        let masked_filter = style.has_mask() && backdrop_filter.is_none();
+        let (filter, inner_filter) = if masked_filter {
+            (None, filter)
+        } else {
+            (filter, None)
+        };
         let mut mask = None;
         if is_backdrop_root {
             let bounds = backdrop_filter
@@ -1827,6 +1836,21 @@ impl PrePaint {
                     },
                 )
             });
+            if inner_filter.is_some() {
+                local.effect = self.effect_node(
+                    key(NodeRole::Filter),
+                    local,
+                    EffectSpec {
+                        opacity: 1.0,
+                        filter: inner_filter,
+                        blend_mode: BlendMode::SrcOver,
+                        isolated: false,
+                        backdrop_filter: None,
+                        backdrop_filter_bounds: None,
+                        is_backdrop_root: true,
+                    },
+                );
+            }
         }
         // Hidden by layout (a collapsed table row or column's cell): it and
         // what is in it are clipped away, neither painted nor hit (Blink
@@ -2896,17 +2920,18 @@ impl Painter<'_> {
     /// isn't culled, and of the stacking contexts and positioned boxes in
     /// it, each judged on its own.
     fn stacking_context_items(&mut self, root: &Arc<BoxFragment>) {
+        let start = self.artifact.items.len();
         // Its own background, border and outline, and none of its contents
         // (Blink's `ChildPaintBlockedByDisplayLock`).
         if root.style.skips_contents() {
             self.background(root);
             self.text(root, true);
             self.outlines(root, true);
+            self.mask(root, start);
             return;
         }
         let children = stacking_children(root, None);
         let negative = children.partition_point(|&(level, ..)| level < 0);
-        let start = self.artifact.items.len();
         let shows = self.background(root);
         for &(_, child, _) in &children[..negative] {
             self.stacking_context(child);
@@ -6467,10 +6492,15 @@ pub(crate) fn chunks_to_display_list(
                 drawn => drawn,
             });
         }
-        // A mask of what isn't in this layer.
+        // A mask of what isn't in this layer (but for a layer that is the
+        // mask).
         let is_mask = trees.is_mask(state.effect);
         let masked = open_effects.last().map_or(in_layer, |open| open.drawn);
-        if is_mask && (effects.len() > common.saturating_add(1) || masked == Drawn::Nothing) {
+        let is_layer = effects.is_empty();
+        if is_mask
+            && !is_layer
+            && (effects.len() > common.saturating_add(1) || masked == Drawn::Nothing)
+        {
             continue;
         }
         let mut open = |effect, restores| {

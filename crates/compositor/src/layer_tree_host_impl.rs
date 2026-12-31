@@ -3937,6 +3937,7 @@ impl LayerTreeHostImpl {
             filters: Vec::new(),
             backdrop_filters: Vec::new(),
             backdrop_filter_bounds: None,
+            backdrop_mask: None,
             id: RenderPassId(1),
             output_rect: viewport,
             damage_rect,
@@ -5015,7 +5016,8 @@ impl Drawing<'_> {
     /// `out`, drawn from `target`: its layers' (`PictureLayerImpl::
     /// AppendQuads`, `SurfaceLayerImpl::AppendQuads`), and a quad for each
     /// render surface in it, whose pass goes into `passes` first. What it
-    /// draws, in `target`'s pixels.
+    /// draws, in `target`'s pixels: where its mask layer is, if it has one,
+    /// which clears only what is under its own quads.
     fn draw_group(
         &self,
         index: usize,
@@ -5039,6 +5041,7 @@ impl Drawing<'_> {
                 };
             }
         };
+        let mut mask: Option<RectF> = None;
         self.draw_container_scrollbars_at(
             index,
             group.items.len(),
@@ -5055,10 +5058,17 @@ impl Drawing<'_> {
                         continue;
                     };
                     let drawn = self.draw_layer(layer, group, target, out, resources, false);
-                    if let Some((rect, clip)) = drawn {
+                    if layer.properties().blend_mode == BlendMode::DstIn {
+                        let at = drawn.map_or(RectF::default(), |(rect, clip)| {
+                            clip.map_or(rect, |clip| rect.intersect(&clip))
+                        });
+                        mask = Some(mask.map_or(at, |mask| mask.intersect(&at)));
+                    } else if let Some((rect, clip)) = drawn {
                         add(&mut content, rect, clip);
                     }
                 }
+                // Drawn with what it masks ([`Self::draw_surface`]).
+                Item::Surface(child) if self.is_backdrop_mask(child) => {}
                 Item::Surface(child) => {
                     let drawn =
                         self.draw_surface(child, group, target, out, passes, budget, resources);
@@ -5068,7 +5078,16 @@ impl Drawing<'_> {
                 }
             }
         }
-        content
+        mask.map_or(content, |mask| content.intersect(&mask))
+    }
+
+    /// Whether group `index` is the mask of the one around it, which Viz
+    /// masks with ([`RenderSurfaceReason::BackdropMask`]).
+    fn is_backdrop_mask(&self, index: usize) -> bool {
+        self.groups
+            .get(index)
+            .and_then(|group| self.tree.property_trees.effect.get(group.effect.0))
+            .is_some_and(|e| e.render_surface_reason == Some(RenderSurfaceReason::BackdropMask))
     }
 
     /// Draws `index` and all its descendant surfaces inline into `parent`'s
@@ -5118,6 +5137,7 @@ impl Drawing<'_> {
                         add(&mut content, rect, clip);
                     }
                 }
+                Item::Surface(child) if self.is_backdrop_mask(child) => {}
                 Item::Surface(child) => {
                     let rect = self.draw_group_flattened(child, parent, target, out, resources);
                     if !rect.is_empty() {
@@ -5573,7 +5593,14 @@ impl Drawing<'_> {
         let group = self.groups.get(index)?;
         let effect = trees.effect.get(group.effect.0)?;
         let surface = Target::surface(self, effect)?;
-        let Some(next_remaining) = budget.remaining.checked_sub(1) else {
+        // What Viz masks it with once it is filtered: a pass of its own, in
+        // the same space.
+        let mask = group.items.iter().rev().find_map(|item| match *item {
+            Item::Surface(child) if self.is_backdrop_mask(child) => Some(child),
+            _ => None,
+        });
+        let own_passes = if mask.is_some() { 2 } else { 1 };
+        let Some(next_remaining) = budget.remaining.checked_sub(own_passes) else {
             budget.flattened = budget.flattened.saturating_add(1);
             let rect = self.draw_group_flattened(index, parent, target, out, resources);
             return (!rect.is_empty()).then_some((rect, None));
@@ -5651,7 +5678,13 @@ impl Drawing<'_> {
         } else {
             grow(content, filters_reach(&filters))
         };
-        let Some(output_rect) = pass_rect(content) else {
+        let mut mask_drawn = PassQuads::default();
+        // Of the mask, what is over that: none, and nothing is seen.
+        let mask = mask.map(|mask| {
+            let at = self.draw_group(mask, &surface, &mut mask_drawn, passes, budget, resources);
+            (self.pass_id(mask), pass_rect(at.intersect(&content)))
+        });
+        let (Some(output_rect), None | Some((_, Some(_)))) = (pass_rect(content), &mask) else {
             passes.truncate(passes_before);
             resources.truncate(resources_before);
             *budget = budget_before;
@@ -5731,13 +5764,27 @@ impl Drawing<'_> {
             *budget = budget_before;
             return None;
         }
-        // Its effect's own: Viz keeps its texture while frames have it.
-        let id =
-            RenderPassId(u64::try_from(group.effect.0).map_or(u64::MAX, |e| e.saturating_add(2)));
+        let backdrop_mask = mask.and_then(|(id, output_rect)| {
+            let output_rect = output_rect?;
+            passes.push(CompositorRenderPass {
+                filters: Vec::new(),
+                backdrop_filters: Vec::new(),
+                backdrop_filter_bounds: None,
+                backdrop_mask: None,
+                id,
+                output_rect,
+                damage_rect: output_rect,
+                shared_quad_state_list: mask_drawn.states,
+                quad_list: mask_drawn.quads,
+            });
+            Some(id)
+        });
+        let id = self.pass_id(index);
         passes.push(CompositorRenderPass {
             filters,
             backdrop_filters,
             backdrop_filter_bounds,
+            backdrop_mask,
             id,
             output_rect,
             damage_rect: output_rect,
@@ -5782,6 +5829,13 @@ impl Drawing<'_> {
         });
         out.activation.merge(drawn.activation);
         Some((target_rect, clip_rect))
+    }
+
+    /// The pass that group `index` is drawn into: its effect's own, as Viz
+    /// keeps its texture while frames have it.
+    fn pass_id(&self, index: usize) -> RenderPassId {
+        let effect = self.groups.get(index).map_or(0, |group| group.effect.0);
+        RenderPassId(u64::try_from(effect).map_or(u64::MAX, |e| e.saturating_add(2)))
     }
 }
 
@@ -6685,6 +6739,7 @@ mod tests {
                 filters: Vec::new(),
                 backdrop_filters: Vec::new(),
                 backdrop_filter_bounds: None,
+                backdrop_mask: None,
                 id: RenderPassId(1),
                 output_rect: area,
                 damage_rect: area,
@@ -6715,6 +6770,7 @@ mod tests {
                 filters: Vec::new(),
                 backdrop_filters: Vec::new(),
                 backdrop_filter_bounds: None,
+                backdrop_mask: None,
                 id: RenderPassId(1),
                 output_rect: area,
                 damage_rect: area,
@@ -10269,6 +10325,167 @@ mod tests {
         assert_eq!(frame.check(false), Ok(()));
     }
 
+    /// `layer` as big as `width` x `height`, all of it `color`.
+    fn sized(layer: PictureLayer, width: f32, height: f32, color: Color) -> PictureLayer {
+        PictureLayer {
+            bounds: SizeF::new(width, height),
+            display_list: solid(width, height, color),
+            ..layer
+        }
+    }
+
+    /// What is masked is seen only where the mask is, which clears nothing
+    /// past its quads: the render surface is no bigger. Of an empty mask, or
+    /// one out of sight, nothing is drawn, nor of what it is over.
+    #[test]
+    fn a_masks_render_surface_is_where_the_mask_is() {
+        use protocol::viz::BlendMode;
+        let green = Color::rgb(0, 128, 0);
+        let masked = |x: f32, width: f32, height: f32| {
+            let mut trees = PropertyTrees::default();
+            let of_mask = effect(0, 0.5, Some(crate::RenderSurfaceReason::Mask));
+            trees.effect.push(of_mask);
+            let content = layer_in(&mut trees, 1, 0.0, 1, green);
+            let content = sized(content, 180.0, 90.0, green);
+            let mask = layer_in(&mut trees, 2, x, 1, Color::BLACK);
+            let mut mask = sized(mask, width, height, Color::BLACK);
+            mask.properties.blend_mode = BlendMode::DstIn;
+            let frame = drawn(trees, vec![content, mask]);
+            assert_eq!(frame.check(false), Ok(()));
+            frame
+        };
+        let frame = masked(10.0, 50.0, 60.0);
+        let [surface, root] = &frame.render_pass_list[..] else {
+            panic!("two passes: {:?}", frame.render_pass_list);
+        };
+        assert_eq!(surface.output_rect, RectF::new(10.0, 0.0, 50.0, 60.0));
+        assert_eq!(states(surface)[0].blend_mode, BlendMode::DstIn);
+        assert!(
+            states(surface)
+                .iter()
+                .any(|s| s.blend_mode == BlendMode::SrcOver)
+        );
+        let [quad] = &root.quad_list[..] else {
+            panic!("the surface's: {root:?}");
+        };
+        assert_eq!(quad.rect, surface.output_rect);
+        assert_eq!(states(root)[0].opacity, 0.5);
+        // As big as what is masked, where the mask is bigger.
+        let frame = masked(-10.0, 400.0, 400.0);
+        assert_eq!(
+            frame.render_pass_list[0].output_rect,
+            RectF::new(0.0, 0.0, 180.0, 90.0)
+        );
+        for (x, width) in [(10.0, 0.0), (500.0, 50.0)] {
+            let frame = masked(x, width, 60.0);
+            let [root] = &frame.render_pass_list[..] else {
+                panic!("the root's alone: {:?}", frame.render_pass_list);
+            };
+            assert!(root.quad_list.is_empty(), "{root:?}");
+        }
+    }
+
+    /// An effect with a `backdrop-filter`, one in it of its mask, and a layer
+    /// of 100 x 100 at (10, 0) in it under one, `mask`, in the other.
+    fn backdrop_masked(mask: SizeF, color: Color) -> (PropertyTrees, Vec<PictureLayer>) {
+        let mut trees = PropertyTrees::default();
+        let parent = trees.effect.len();
+        trees.effect.push(crate::EffectNode {
+            backdrop_filter: Some(compositor_paint::ImageFilter::Blur { sigma: 2.0 }),
+            backdrop_filter_bounds: Some(gfx::RRectF::from_rect(RectF::new(
+                10.0, 0.0, 100.0, 100.0,
+            ))),
+            ..effect(0, 1.0, Some(crate::RenderSurfaceReason::BackdropFilter))
+        });
+        let reason = Some(crate::RenderSurfaceReason::BackdropMask);
+        trees.effect.push(effect(parent, 1.0, reason));
+        let green = Color::rgb(0, 128, 0);
+        let content = layer_in(&mut trees, 1, 10.0, parent, green);
+        let of_mask = layer_in(&mut trees, 2, 10.0, parent + 1, color);
+        let of_mask = sized(of_mask, mask.width, mask.height, color);
+        (trees, vec![content, of_mask])
+    }
+
+    /// The mask of a `backdrop-filter`'s effect is a pass before its own,
+    /// which names it: no quad draws it. Of an empty one, nothing is drawn.
+    #[test]
+    fn a_backdrop_mask_is_a_pass_no_quad_draws() {
+        use protocol::viz::BlendMode;
+        let (trees, layers) = backdrop_masked(SizeF::new(40.0, 160.0), Color::BLACK);
+        let frame = drawn(trees, layers);
+        assert_eq!(frame.check(false), Ok(()));
+        let [mask, surface, root] = &frame.render_pass_list[..] else {
+            panic!("three passes: {:?}", frame.render_pass_list);
+        };
+        assert_eq!(surface.backdrop_mask, Some(mask.id));
+        assert_eq!((mask.backdrop_mask, root.backdrop_mask), (None, None));
+        // Over what is there.
+        assert_eq!(mask.output_rect, RectF::new(10.0, 0.0, 40.0, 100.0));
+        assert_eq!(surface.output_rect, RectF::new(10.0, 0.0, 100.0, 100.0));
+        assert!(!mask.quad_list.is_empty());
+        assert!(
+            states(mask)
+                .iter()
+                .all(|s| s.blend_mode == BlendMode::SrcOver)
+        );
+        assert_eq!(surface.quad_list.iter().find_map(pass_drawn), None);
+        let of_root: Vec<_> = root.quad_list.iter().filter_map(pass_drawn).collect();
+        assert_eq!(of_root, [surface.id]);
+
+        let (trees, layers) = backdrop_masked(SizeF::new(0.0, 0.0), Color::BLACK);
+        let frame = drawn(trees, layers);
+        assert_eq!(frame.render_pass_list.len(), 1);
+        assert!(frame.render_pass_list[0].quad_list.is_empty());
+    }
+
+    /// One with a mask takes two passes: with one left, it is drawn into what
+    /// it is in, without its mask, which isn't drawn as a picture there.
+    #[test]
+    fn a_backdrop_mask_isnt_drawn_with_no_pass_for_it() {
+        use protocol::viz::MAX_RENDER_PASSES;
+        let magenta = Color::rgb(255, 0, 255);
+        for (left, passes) in [(2, MAX_RENDER_PASSES), (1, MAX_RENDER_PASSES - 1)] {
+            let (mut trees, mut layers) = backdrop_masked(SizeF::new(40.0, 40.0), magenta);
+            for layer in &mut layers {
+                // Of one color, which its quads say.
+                let color = if layer.id == LayerId(2) {
+                    magenta
+                } else {
+                    Color::WHITE
+                };
+                let mut list = DisplayItemList::new();
+                list.push_op(PaintOp::DrawRect {
+                    rect: RectF::from_size(layer.bounds),
+                    flags: PaintFlags::fill(color),
+                });
+                list.finalize();
+                layer.display_list = Arc::new(list);
+            }
+            // Painted after it, and so drawn before.
+            for id in 0..MAX_RENDER_PASSES - 1 - left {
+                let at = trees.effect.len();
+                trees.effect.push(crate::EffectNode {
+                    backdrop_filter: Some(compositor_paint::ImageFilter::Blur { sigma: 1.0 }),
+                    backdrop_filter_bounds: Some(gfx::RRectF::from_rect(RectF::new(
+                        0.0, 0.0, 10.0, 10.0,
+                    ))),
+                    ..effect(0, 1.0, Some(crate::RenderSurfaceReason::BackdropFilter))
+                });
+                layers.push(empty_layer_in(u32::try_from(id).unwrap() + 3, at));
+            }
+            let frame = drawn(trees, layers);
+            assert_eq!(frame.check(false), Ok(()));
+            assert_eq!(frame.render_pass_list.len(), passes, "{left}");
+            let root = frame.root_pass().unwrap();
+            let has = |color: Color| {
+                let is = |q: &protocol::viz::DrawQuad| q.material == Material::SolidColor { color };
+                root.quad_list.iter().any(is)
+            };
+            assert_eq!(has(Color::WHITE), left == 1, "{left}");
+            assert!(!has(magenta), "{left}");
+        }
+    }
+
     /// An effect with `filter` around what is in it, in the document's
     /// space and clip.
     fn filtered(filter: compositor_paint::ImageFilter) -> crate::EffectNode {
@@ -11195,6 +11412,7 @@ mod tests {
             filters: Vec::new(),
             backdrop_filters: Vec::new(),
             backdrop_filter_bounds: None,
+            backdrop_mask: None,
             id: RenderPassId(id),
             output_rect: area,
             damage_rect: area,

@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<title>A mask is over the filtered backdrop too, not only the content over it: where it lets nothing through, the backdrop shows as it is (WPT's masks of a `backdrop-filter` are of `clip-path`, or of images that fail)</title>
+<link rel="match" href="mask-backdrop-filter-ref.html">
+<style>
+  html, body { margin: 0 }
+  div { position: absolute }
+  .half { left: 50px; width: 200px; height: 100px; backdrop-filter: invert(1);
+          mask-image: linear-gradient(90deg, black 50%, transparent 50%) }
+</style>
+<div style="left: 0; top: 0; width: 300px; height: 300px; background-color: rgb(255, 255, 0)"></div>
+<div class="half" style="top: 20px"></div>
+<div class="half" style="top: 150px; opacity: 0.6">
+  <div style="left: 60px; top: 20px; width: 80px; height: 40px; background-color: rgb(255, 0, 0)"></div>
+</div>

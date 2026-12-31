@@ -230,7 +230,12 @@ impl PaintArtifactCompositor {
                     effect: manager.effect(effects.get(index).map_or(&[][..], |e| &e[..])),
                     origin: gfx::PointF::new(bounds.x, bounds.y),
                     fixed: layer.fixed,
-                    blend_mode: BlendMode::SrcOver,
+                    blend_mode: match effects.get(index).and_then(|e| e.last()) {
+                        // Viz masks with it instead.
+                        Some(paint::CompositedEffect::BackdropMask(_)) => BlendMode::SrcOver,
+                        _ if layer.mask.is_some() => BlendMode::DstIn,
+                        _ => BlendMode::SrcOver,
+                    },
                 };
                 if let Some(paint::ForeignLayer {
                     element, content, ..
@@ -714,7 +719,9 @@ impl<'a> PropertyTreeManager<'a> {
                         },
                     }
                 }
-                paint::CompositedEffect::BackdropRoot(id) => {
+                paint::CompositedEffect::BackdropRoot(id)
+                | paint::CompositedEffect::Masked(id)
+                | paint::CompositedEffect::BackdropMask(id) => {
                     let node = &paint.effect[id.0];
                     EffectNode {
                         parent: Some(parent),
@@ -724,7 +731,13 @@ impl<'a> PropertyTreeManager<'a> {
                         filter: None,
                         backdrop_filter: None,
                         backdrop_filter_bounds: None,
-                        render_surface_reason: Some(RenderSurfaceReason::BackdropRoot),
+                        render_surface_reason: Some(match effect {
+                            paint::CompositedEffect::Masked(_) => RenderSurfaceReason::Mask,
+                            paint::CompositedEffect::BackdropMask(_) => {
+                                RenderSurfaceReason::BackdropMask
+                            }
+                            _ => RenderSurfaceReason::BackdropRoot,
+                        }),
                     }
                 }
                 // In the clip's space; the clip itself drawn in it.
@@ -780,7 +793,8 @@ impl<'a> PropertyTreeManager<'a> {
             let id = EffectNodeId(self.out.effect.len());
             self.out.effect.push(node);
             if let paint::CompositedEffect::Effect(paint_id)
-            | paint::CompositedEffect::BackdropRoot(paint_id) = effect
+            | paint::CompositedEffect::BackdropRoot(paint_id)
+            | paint::CompositedEffect::Masked(paint_id) = effect
             {
                 self.effect_map.entry(paint_id).or_insert(id);
             }
@@ -1396,6 +1410,77 @@ mod tests {
         let mask = half.last().unwrap();
         assert_eq!(mask.properties.origin, gfx::PointF::new(10.0, 20.0));
         assert_eq!(mask.bounds, SizeF::new(101.0, 50.0));
+    }
+
+    /// The mask of what is in layers is a layer, last in the effect it masks,
+    /// over what the box is, blended `DstIn`; painted again the same, the same
+    /// layer, nothing to raster again. The scroller's scrollbars are in that
+    /// effect.
+    #[test]
+    fn a_mask_layer_is_last_in_its_effect() {
+        let page = "<style>html, body { margin: 0 }</style>
+             <div style='width: 100px; height: 50px; overflow: auto; background-color: yellow;
+                         margin: 20px 10px; opacity: 0.5;
+                         mask-image: linear-gradient(red, transparent)'>
+               <div style='height: 300px; background-color: green'></div>
+             </div>
+             <div style='position: relative'>After</div>";
+        let mut compositor = PaintArtifactCompositor::default();
+        let (layers, trees) = compose(&mut compositor, page);
+        let masks: Vec<usize> = (0..layers.len())
+            .filter(|&at| layers[at].properties.blend_mode == BlendMode::DstIn)
+            .collect();
+        let [at] = masks[..] else {
+            panic!("a mask: {masks:?}");
+        };
+        let mask = &layers[at];
+        let in_effect: Vec<usize> = (0..layers.len())
+            .filter(|&at| layers[at].properties.effect == mask.properties.effect)
+            .collect();
+        assert_eq!(in_effect, [at - 2, at - 1, at]);
+        assert_eq!(at, layers.len() - 2);
+        let effect = &trees.effect[mask.properties.effect.0];
+        assert_eq!(
+            effect.render_surface_reason,
+            Some(RenderSurfaceReason::Mask)
+        );
+        assert_eq!(effect.opacity, 0.5);
+        assert_eq!(trees.scroll[0].effect, mask.properties.effect);
+        assert_eq!(mask.bounds, SizeF::new(100.0, 50.0));
+        assert_eq!(mask.properties.origin, gfx::PointF::new(10.0, 20.0));
+        let (id, list) = (mask.id, mask.display_list.clone());
+
+        let (again, _) = compose(&mut compositor, page);
+        assert_eq!(again[at].id, id);
+        assert!(Arc::ptr_eq(&again[at].display_list, &list));
+        assert_eq!(again[at].invalidation.as_deref(), Some(&[][..]));
+    }
+
+    /// With a `backdrop-filter`, it is drawn as it is, in an effect in that
+    /// one's, which Viz masks with.
+    #[test]
+    fn a_mask_of_a_backdrop_filter_is_in_an_effect_of_its_own() {
+        let (layers, trees) = compose(
+            &mut PaintArtifactCompositor::default(),
+            "<div style='width: 100px; height: 50px; backdrop-filter: blur(4px);
+                         mask-image: linear-gradient(red, transparent)'>Text</div>",
+        );
+        let mask = layers.last().unwrap();
+        assert_eq!(mask.properties.blend_mode, BlendMode::SrcOver);
+        let effect = &trees.effect[mask.properties.effect.0];
+        assert_eq!(
+            effect.render_surface_reason,
+            Some(RenderSurfaceReason::BackdropMask)
+        );
+        let of_box = effect.parent.unwrap();
+        assert!(trees.effect[of_box.0].backdrop_filter.is_some());
+        let before = &layers[layers.len() - 2];
+        assert_eq!(before.properties.effect, of_box);
+        assert!(
+            layers
+                .iter()
+                .all(|l| l.properties.blend_mode == BlendMode::SrcOver)
+        );
     }
 
     fn canvas_page(style: &str) -> String {

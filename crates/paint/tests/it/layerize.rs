@@ -112,6 +112,7 @@ fn scrollers_with_nothing_to_scroll_or_scaled_to_nothing_stay_painted() {
                 effect: EffectNodeId(0),
                 bounds: RectF::new(0.0, 0.0, document.width, document.height),
                 foreign: None,
+                mask: None,
             }],
             "{style}"
         );
@@ -426,6 +427,7 @@ fn the_documents_layer_comes_first_even_with_nothing_in_it() {
             effect: EffectNodeId(0),
             bounds: RectF::new(0.0, 0.0, VIEWPORT.width, VIEWPORT.height),
             foreign: None,
+            mask: None,
         }]
     );
 }
@@ -2797,6 +2799,32 @@ fn a_canvas_of_webgls_is_a_layer_of_its_own() {
     let chunk = &p.artifact.chunks[canvas.chunks.start];
     let items = &p.artifact.items[chunk.items.clone()];
     assert!(matches!(items, [item] if item.kind == paint::DisplayItemKind::WebGl));
+}
+
+/// The mask of one can't be painted in its layer: it is another, over it, in
+/// its box's effect.
+#[test]
+fn a_masked_video_is_two_layers() {
+    for html in [
+        "<video id=v style='width: 90px; height: 60px; mask-image: linear-gradient(red, blue)'>\
+           </video>",
+        "<canvas id=c width=20 height=10 \
+           style='width: 90px; height: 60px; mask-image: linear-gradient(red, blue)'></canvas>",
+    ] {
+        let p = paint_video(html);
+        let layers = layers_of(&p);
+        let [page, picture, mask] = &layers[..] else {
+            panic!("{layers:?}");
+        };
+        assert!(page.foreign.is_none() && page.chunks.is_empty());
+        assert!(picture.foreign.is_some() && mask.foreign.is_none());
+        let masked = mask.masks(&p.pre.trees).expect("a mask");
+        assert_eq!(picture.effect, masked);
+        assert_eq!(mask.bounds, RectF::new(0.0, 0.0, 90.0, 60.0));
+        let of_both = [paint::CompositedEffect::Masked(masked)];
+        let effects = paint::composited_effects(&p.pre.trees, &layers);
+        assert_eq!(effects[1..], [of_both, of_both]);
+    }
 }
 
 /// Nothing is left out for one that isn't seen.

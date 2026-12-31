@@ -655,6 +655,9 @@ pub(crate) enum NodeRole {
     Effect,
     /// What masks it (Blink's `Mask`).
     Mask,
+    /// The filter of one that has a mask, inside its effect (Blink's
+    /// `Filter`).
+    Filter,
     /// Hidden by layout.
     Hidden,
     /// `clip` and `clip-path` (Blink's `CssClip`, `ClipPathClip`): a

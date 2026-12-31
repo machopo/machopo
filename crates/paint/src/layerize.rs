@@ -89,6 +89,11 @@ pub struct PendingLayer {
     /// A layer whose content paint has only the place of: its one chunk is the
     /// item that says so.
     pub foreign: Option<ForeignLayer>,
+    /// The space of the mask this is, handed to the compositor with the
+    /// element's effect as what it masks is in layers of their own: its one
+    /// chunk is the mask's. It is in that space, whatever the others are in,
+    /// for its edges to be the mask's.
+    pub mask: Option<TransformNodeId>,
 }
 
 /// What a layer of content that isn't painted is of (Blink's foreign layer): the
@@ -395,6 +400,7 @@ pub fn layerize_with(
         effect: EffectNodeId(0),
         bounds: RectF::default(),
         foreign: None,
+        mask: None,
     }];
     for (index, chunk) in artifact.chunks.iter().enumerate() {
         let scroller = scroller_of[chunk.state.transform.0];
@@ -445,6 +451,7 @@ pub fn layerize_with(
                 effect: EffectNodeId(0),
                 bounds: RectF::default(),
                 foreign,
+                mask: None,
             }),
         }
     }
@@ -458,6 +465,13 @@ pub fn layerize_with(
         if layer.foreign.is_some() {
             layer.bounds =
                 artifact.items[artifact.chunks[layer.chunks.start].items.start].visual_rect;
+            continue;
+        }
+        // A mask's: where it is. All past that is masked away.
+        if let Some(space) = layer.mask {
+            let around = layer.clip(trees);
+            let painted = painted_rect(artifact, trees, layer.chunks.clone(), space, around);
+            layer.bounds = enclosing_snap(painted, dsf);
             continue;
         }
         // A fixed background's: what it paints of the viewport.
@@ -520,10 +534,10 @@ pub fn layerize_with(
 /// effects `Layerizer::DecompositeEffect` doesn't paint into a layer): one
 /// whose chunks are in two layers or more, which only the compositor can
 /// draw as a group, or in a remote frame's (a surface, with no effect painted
-/// in); and one with a filter whose output clip isn't around its layer's
-/// clip (a scroller's layer, of a filter on the scroller): painted in, it
-/// would be cut by the clips the compositor puts on the layer, where it
-/// spreads past them (Blink doesn't decomposite an effect its layer's
+/// in), and its mask with it; and one with a filter whose output clip isn't
+/// around its layer's clip (a scroller's layer, of a filter on the scroller):
+/// painted in, it would be cut by the clips the compositor puts on the layer,
+/// where it spreads past them (Blink doesn't decomposite an effect its layer's
 /// state can't be upcast to, `PropertyTreeState::CanUpcastWith`). Those
 /// around one handed are handed too, so what is handed runs from the root:
 /// they have its chunks, and their own in another layer (painted outside
@@ -554,6 +568,20 @@ fn handed_effects(
     let mut first: Vec<Option<usize>> = vec![None; trees.effect.len()];
     let mut handed = vec![false; trees.effect.len()];
     let mut backdrop_roots = vec![false; trees.effect.len()];
+    // Each mask painted, and the effect it masks.
+    let masks: Vec<(EffectNodeId, EffectNodeId)> = artifact
+        .chunks
+        .iter()
+        .filter(|chunk| trees.is_mask(chunk.state.effect))
+        .filter_map(|chunk| {
+            let mask = chunk.state.effect;
+            Some((mask, trees.effect[mask.0].parent?))
+        })
+        .collect();
+    let mut masked = vec![false; trees.effect.len()];
+    for (_, effect) in &masks {
+        masked[effect.0] = true;
+    }
     for (index, layer) in layers.iter().enumerate() {
         let layer_clips = trees.clip_chain(layer.clip(trees));
         for chunk in &artifact.chunks[layer.chunks.clone()] {
@@ -561,7 +589,7 @@ fn handed_effects(
             let mut effect = chunk.state.effect;
             while let Some(parent) = trees.effect[effect.0].parent {
                 let node = &trees.effect[effect.0];
-                if node.opacity < 1.0 || node.filter.is_some() {
+                if node.opacity < 1.0 || node.filter.is_some() || masked[effect.0] {
                     match first[effect.0] {
                         None => first[effect.0] = Some(index),
                         Some(at) if at != index => handed[effect.0] = true,
@@ -604,6 +632,9 @@ fn handed_effects(
     }
     if let Some(root) = handed.first_mut() {
         *root = false;
+    }
+    for (mask, effect) in masks {
+        handed[mask.0] = handed[effect.0];
     }
     handed
 }
@@ -648,6 +679,10 @@ fn split_at_effects(
                 ..layer.clone()
             });
         }
+        let space_of_mask = |effect: EffectNodeId, chunk: usize| {
+            let transform = artifact.chunks[chunk].state.transform;
+            trees.is_mask(effect).then_some(transform)
+        };
         for index in layer.chunks.clone() {
             let effect = innermost_handed(trees, handed, artifact.chunks[index].state.effect);
             match current {
@@ -655,6 +690,7 @@ fn split_at_effects(
                     out.push(PendingLayer {
                         chunks: start..index,
                         effect: at,
+                        mask: space_of_mask(at, start),
                         ..layer.clone()
                     });
                     start = index;
@@ -667,6 +703,7 @@ fn split_at_effects(
         out.push(PendingLayer {
             chunks: start..layer.chunks.end,
             effect: current.unwrap_or(EffectNodeId(0)),
+            mask: current.and_then(|effect| space_of_mask(effect, start)),
             ..layer
         });
     }
@@ -683,6 +720,12 @@ pub enum CompositedEffect {
     /// A Backdrop Root promoted to an unconditional render surface because a
     /// descendant draws an active `backdrop-filter` (Filter Effects Level 2 §4.1).
     BackdropRoot(EffectNodeId),
+    /// One with a mask, which is the last layer in it.
+    Masked(EffectNodeId),
+    /// The mask of one with a `backdrop-filter`, a render surface of its own:
+    /// Viz masks with it what it blurred of the backdrop too (Blink's
+    /// `backdrop_mask_element_id`).
+    BackdropMask(EffectNodeId),
     /// A render surface in the clip's space, the clip drawn in it, where it
     /// keeps the axes (`kClipAxisAlignment`); rounded, its quads' rounded
     /// clip.
@@ -746,13 +789,60 @@ pub fn composited_effects(
         }
     }
     let mut backdrop_roots = vec![false; trees.effect.len()];
+    let mut masked = vec![false; trees.effect.len()];
     for layer in layers {
         mark_backdrop_roots(trees, layer.effect, &mut backdrop_roots);
+        if let Some(effect) = layer.masks(trees) {
+            masked[effect.0] = true;
+        }
     }
-    layers
-        .iter()
-        .map(|layer| layer_effects(trees, &grouped, &backdrop_roots, layer))
-        .collect()
+    let entry = |effect: EffectNodeId| {
+        let node = &trees.effect[effect.0];
+        if node.filter.is_some() || node.backdrop_filter.is_some() {
+            CompositedEffect::Effect(effect)
+        } else if backdrop_roots[effect.0] {
+            CompositedEffect::BackdropRoot(effect)
+        } else if masked[effect.0] {
+            CompositedEffect::Masked(effect)
+        } else {
+            CompositedEffect::Effect(effect)
+        }
+    };
+    let mut all: Vec<Vec<CompositedEffect>> = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let mut effects = layer_effects(trees, &grouped, &entry, layer);
+        // What is around the render surface of an effect handed is around all
+        // in it, whichever layer it was synthesized for: as the first has it,
+        // for them to be in the same one.
+        let before = all.last().map_or(&[][..], |before| &before[..]);
+        let shared = effects.iter().enumerate().rev().find_map(|(at, effect)| {
+            let handed = matches!(
+                effect,
+                CompositedEffect::Effect(_)
+                    | CompositedEffect::BackdropRoot(_)
+                    | CompositedEffect::Masked(_)
+            );
+            if !handed || !is_render_surface(trees, *effect) {
+                return None;
+            }
+            let there = before.iter().position(|e| e == effect)?;
+            Some((at, before.get(..=there)?))
+        });
+        if let Some((at, around)) = shared {
+            effects.splice(..=at, around.iter().copied());
+        }
+        // A mask's end with the effect it masks, or with its own in that:
+        // whatever is around it is around that too.
+        if let Some(masked) = layer.masks(trees) {
+            let at = effects.iter().position(|e| *e == entry(masked));
+            effects.truncate(at.map_or(0, |at| at.saturating_add(1)));
+            if trees.effect[masked.0].backdrop_filter.is_some() {
+                effects.push(CompositedEffect::BackdropMask(layer.effect));
+            }
+        }
+        all.push(effects);
+    }
+    all
 }
 
 /// What a layer's clips and effects are, from the outside in.
@@ -769,24 +859,37 @@ enum Space {
     Node(TransformNodeId),
 }
 
+/// Whether `effect` is sure to be a render surface: a synthesized effect's, a
+/// filter's, a backdrop-filter's, a mask's, or a promoted Backdrop Root's (an
+/// opacity's alone the compositor may drop).
+fn is_render_surface(trees: &PropertyTrees, effect: CompositedEffect) -> bool {
+    match effect {
+        CompositedEffect::Effect(e) => {
+            let node = &trees.effect[e.0];
+            node.filter.is_some() || node.backdrop_filter.is_some()
+        }
+        CompositedEffect::BackdropRoot(_)
+        | CompositedEffect::Masked(_)
+        | CompositedEffect::BackdropMask(_)
+        | CompositedEffect::AxisAlignment(_)
+        | CompositedEffect::RoundedCorner(_)
+        | CompositedEffect::ClipPath(_)
+        | CompositedEffect::Flatten3d(_, _) => true,
+    }
+}
+
 /// The effects of `layer` ([`composited_effects`]), each handed effect's
-/// clip as the compositor groups it in `grouped`.
+/// clip as the compositor groups it in `grouped`, and what it is there
+/// `effect_entry`.
 fn layer_effects(
     trees: &PropertyTrees,
     grouped: &[ClipNodeId],
-    backdrop_roots: &[bool],
+    effect_entry: &dyn Fn(EffectNodeId) -> CompositedEffect,
     layer: &PendingLayer,
 ) -> Vec<CompositedEffect> {
-    let effect_entry = |effect: EffectNodeId| {
-        let node = &trees.effect[effect.0];
-        if backdrop_roots[effect.0] && node.filter.is_none() && node.backdrop_filter.is_none() {
-            CompositedEffect::BackdropRoot(effect)
-        } else {
-            CompositedEffect::Effect(effect)
-        }
-    };
+    let definite = |effect: CompositedEffect| is_render_surface(trees, effect);
     let clips = trees.clip_chain(layer.clip(trees));
-    let effects = trees.effect_chain(layer.effect);
+    let effects = trees.effect_chain(layer.masks(trees).unwrap_or(layer.effect));
     let rounded: Vec<ClipNodeId> = clips
         .iter()
         .copied()
@@ -876,27 +979,14 @@ fn layer_effects(
         items.push(Around::Effect(CompositedEffect::Flatten3d(flat_t, flat_c)));
     }
     let space_of = |effect: CompositedEffect| match effect {
-        CompositedEffect::Effect(e) | CompositedEffect::BackdropRoot(e) => {
-            trees.effect[e.0].transform
-        }
+        CompositedEffect::Effect(e)
+        | CompositedEffect::BackdropRoot(e)
+        | CompositedEffect::Masked(e)
+        | CompositedEffect::BackdropMask(e) => trees.effect[e.0].transform,
         CompositedEffect::AxisAlignment(c)
         | CompositedEffect::RoundedCorner(c)
         | CompositedEffect::ClipPath(c) => trees.clip[c.0].transform,
         CompositedEffect::Flatten3d(t, _) => t,
-    };
-    // A render surface sure to be one: a synthesized effect's, a filter's, a
-    // backdrop-filter's, or a promoted Backdrop Root's (an opacity's alone the
-    // compositor may drop).
-    let definite = |effect: CompositedEffect| match effect {
-        CompositedEffect::Effect(e) => {
-            let node = &trees.effect[e.0];
-            node.filter.is_some() || node.backdrop_filter.is_some()
-        }
-        CompositedEffect::BackdropRoot(_)
-        | CompositedEffect::AxisAlignment(_)
-        | CompositedEffect::RoundedCorner(_)
-        | CompositedEffect::ClipPath(_)
-        | CompositedEffect::Flatten3d(_, _) => true,
     };
     // Until no clip needs an effect of its own space: one synthesized
     // changes what is drawn into it and what bears it, outside and inside.
@@ -1008,7 +1098,9 @@ fn keeps_axes(trees: &PropertyTrees, node: TransformNodeId, space: Space) -> boo
 /// What `chunks` (of a layer in `space`) paint, there: each item's visual
 /// rect through its chunk's transform, cut by its clips inside `around`
 /// (the layer's, which the compositor applies where the layer is), a pixel
-/// more where anti-aliasing reaches past it (where it isn't only moved).
+/// more where anti-aliasing reaches past it (where it isn't only moved). A
+/// mask, with what it masks, adds nothing; alone, a layer of its own, it is
+/// where it is, as no clip cuts it.
 pub(crate) fn painted_rect(
     artifact: &PaintArtifact,
     trees: &PropertyTrees,
@@ -1035,8 +1127,10 @@ pub(crate) fn painted_rect(
             .unwrap_or_else(|| from_root.then(&to_root[node.0])),
     };
     let mut painted: Option<RectF> = None;
+    let alone = chunks.len() == 1;
     for chunk in &artifact.chunks[chunks] {
-        if backface_culled[chunk.state.transform.0] {
+        let is_mask = trees.is_mask(chunk.state.effect);
+        if backface_culled[chunk.state.transform.0] || (is_mask && !alone) {
             continue;
         }
         let matrix = &into(chunk.state.transform);
@@ -1048,7 +1142,7 @@ pub(crate) fn painted_rect(
         let clip = trees
             .clip_chain(chunk.state.clip)
             .iter()
-            .filter(|clip| !outside.contains(clip))
+            .filter(|clip| !is_mask && !outside.contains(clip))
             .filter_map(|clip| {
                 let node = &trees.clip[clip.0];
                 Some(into(node.transform).map_rect(node.rect?))
@@ -1095,12 +1189,20 @@ fn snap_out(rect: RectF, grid: f32) -> RectF {
 }
 
 impl PendingLayer {
-    /// The space the layer's content is in: a foreign layer's own, its
-    /// sticky box's translation, its container's scroll translation, or the
-    /// root's.
+    /// The effect that the mask this is masks, if it is one.
+    pub fn masks(&self, trees: &PropertyTrees) -> Option<EffectNodeId> {
+        self.mask.and(trees.effect[self.effect.0].parent)
+    }
+
+    /// The space the layer's content is in: a foreign layer's or a mask's
+    /// own, its sticky box's translation, its container's scroll
+    /// translation, or the root's.
     pub fn transform(&self, trees: &PropertyTrees) -> TransformNodeId {
         if let Some(foreign) = self.foreign {
             return foreign.state.transform;
+        }
+        if let Some(space) = self.mask {
+            return space;
         }
         if let Some(perspective) = self.perspective {
             return perspective;

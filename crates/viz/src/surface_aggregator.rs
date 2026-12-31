@@ -19,8 +19,8 @@ use base::SequenceNumber;
 use gfx::{Color, RRectF, RectF, Size, Transform};
 use protocol::viz::{
     BlendMode, ChildProcessId, CompositorFrame, CompositorRenderPass, DrawQuad, EmbedToken,
-    FilterOperation, FrameSinkId, LocalSurfaceId, Material, RenderPassId, ResourceId,
-    SharedQuadState, SurfaceId, SurfaceRange, TransferableResource, VideoStreamId,
+    FrameSinkId, LocalSurfaceId, Material, RenderPassId, ResourceId, SharedQuadState, SurfaceId,
+    SurfaceRange, TransferableResource, VideoStreamId,
 };
 use protocol::webgl::WebGlContextId;
 
@@ -766,21 +766,14 @@ struct PassOut {
 }
 
 impl PassOut {
-    /// The pass of `id`, drawing `output_rect`, its texture through
-    /// `filters` before a quad draws it, and its backdrop through
-    /// `backdrop_filters` within `backdrop_filter_bounds`.
-    fn finish(
-        self,
-        id: RenderPassId,
-        output_rect: RectF,
-        filters: Vec<FilterOperation>,
-        backdrop_filters: Vec<FilterOperation>,
-        backdrop_filter_bounds: Option<RRectF>,
-    ) -> CompositorRenderPass {
+    /// The pass of `id`, drawing `output_rect`, nothing done to its texture
+    /// before a quad draws it.
+    fn finish(self, id: RenderPassId, output_rect: RectF) -> CompositorRenderPass {
         CompositorRenderPass {
-            filters,
-            backdrop_filters,
-            backdrop_filter_bounds,
+            filters: Vec::new(),
+            backdrop_filters: Vec::new(),
+            backdrop_filter_bounds: None,
+            backdrop_mask: None,
             id,
             output_rect,
             damage_rect: output_rect,
@@ -910,8 +903,7 @@ impl SurfaceAggregator {
             &mut out,
         );
         let id = self.pass_id(PassKey::Own(root_sid, root_pass.id), &mut out);
-        out.passes
-            .push(into.finish(id, root_pass.output_rect, Vec::new(), Vec::new(), None));
+        out.passes.push(into.finish(id, root_pass.output_rect));
         // Ids nothing uses any more are forgotten, as a renderer drops
         // their uploads and their textures.
         self.resource_ids = out.used_ids;
@@ -977,6 +969,14 @@ impl SurfaceAggregator {
                 passes.insert(pass.id, id);
                 continue;
             }
+            // Of a mask past the cap, which masks all of it away.
+            let backdrop_mask = match pass.backdrop_mask {
+                Some(mask) => match passes.get(&mask) {
+                    Some(&mask) => Some(mask),
+                    None => continue,
+                },
+                None => None,
+            };
             if !out.charge(sink, area(pass.output_rect)) {
                 tracing::debug!(?sink, id = ?pass.id, "a render pass past its client's cap");
                 continue;
@@ -994,13 +994,13 @@ impl SurfaceAggregator {
                 out,
             );
             let id = self.pass_id(PassKey::Own(surface_id, pass.id), out);
-            out.passes.push(pass_out.finish(
-                id,
-                pass.output_rect,
-                pass.filters.clone(),
-                pass.backdrop_filters.clone(),
-                pass.backdrop_filter_bounds,
-            ));
+            out.passes.push(CompositorRenderPass {
+                filters: pass.filters.clone(),
+                backdrop_filters: pass.backdrop_filters.clone(),
+                backdrop_filter_bounds: pass.backdrop_filter_bounds,
+                backdrop_mask,
+                ..pass_out.finish(id, pass.output_rect)
+            });
             passes.insert(pass.id, id);
         }
         self.copy_pass(
@@ -1357,8 +1357,7 @@ impl SurfaceAggregator {
             gutter_color,
         );
         let id = self.pass_id(key, out);
-        out.passes
-            .push(pass_out.finish(id, output_rect, Vec::new(), Vec::new(), None));
+        out.passes.push(pass_out.finish(id, output_rect));
         Some((id, output_rect))
     }
 
@@ -1505,7 +1504,7 @@ fn intersect(a: Option<RectF>, b: Option<RectF>) -> Option<RectF> {
 mod tests {
     use std::sync::Arc;
 
-    use protocol::viz::{CompositorFrameMetadata, ResourceFormat, SurfaceId};
+    use protocol::viz::{CompositorFrameMetadata, FilterOperation, ResourceFormat, SurfaceId};
 
     use super::*;
     use crate::video_streams::Picture;
@@ -1592,6 +1591,7 @@ mod tests {
                 filters: Vec::new(),
                 backdrop_filters: Vec::new(),
                 backdrop_filter_bounds: None,
+                backdrop_mask: None,
                 id: RenderPassId(1),
                 output_rect: RectF::new(0.0, 0.0, 8.0, 8.0),
                 damage_rect: RectF::new(0.0, 0.0, 8.0, 8.0),
@@ -2164,6 +2164,7 @@ mod tests {
             filters: Vec::new(),
             backdrop_filters: Vec::new(),
             backdrop_filter_bounds: None,
+            backdrop_mask: None,
             id: RenderPassId(id),
             output_rect,
             damage_rect: output_rect,
@@ -2915,6 +2916,7 @@ mod tests {
                 filters: Vec::new(),
                 backdrop_filters: Vec::new(),
                 backdrop_filter_bounds: None,
+                backdrop_mask: None,
                 id: RenderPassId(1),
                 output_rect: rect,
                 damage_rect: rect,
@@ -4074,6 +4076,46 @@ mod tests {
             pass_drawn(aggregated.render_pass_list[2].quad_list[0].material),
             aggregated.render_pass_list[1].id
         );
+    }
+
+    /// A pass is masked by the aggregated pass of its mask, whose id is its
+    /// client's. One whose mask is past the client's cap isn't there: it would
+    /// be drawn unmasked.
+    #[test]
+    fn a_pass_goes_on_with_its_mask() {
+        let mut manager = manager_with_tab();
+        let full = RectF::new(0.0, 0.0, 8.0, 8.0);
+        submit(
+            &mut manager,
+            BROWSER,
+            frame(vec![surface(TAB, full)], vec![], Color::WHITE),
+        );
+        let masked_by = |area: RectF| {
+            let mut masked = render_pass(6, full, vec![]);
+            masked.backdrop_mask = Some(RenderPassId(5));
+            let mut tab = frame(vec![draws(6, full)], vec![], GREEN);
+            tab.render_pass_list.insert(0, render_pass(5, area, vec![]));
+            tab.render_pass_list.insert(1, masked);
+            tab
+        };
+        submit(&mut manager, TAB, masked_by(full));
+        let mut aggregator = SurfaceAggregator::default();
+        let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let [mask, masked, root] = &aggregated.render_pass_list[..] else {
+            panic!("{:?}", aggregated.render_pass_list);
+        };
+        assert_eq!(masked.backdrop_mask, Some(mask.id));
+        assert_eq!(mask.backdrop_mask, None);
+        assert_eq!(pass_drawn(root.quad_list[0].material), masked.id);
+
+        let past = RectF::new(0.0, 0.0, 8.0, 8.0 * PASS_AREA_PER_ROOT + 1.0);
+        submit(&mut manager, TAB, masked_by(past));
+        let aggregated = aggregator.aggregate(&manager, BROWSER).unwrap();
+        let [root] = &aggregated.render_pass_list[..] else {
+            panic!("{:?}", aggregated.render_pass_list);
+        };
+        let draws_a_pass = |quad: &DrawQuad| matches!(quad.material, Material::RenderPass { .. });
+        assert!(!root.quad_list.iter().any(draws_a_pass));
     }
 
     /// Non-zero `sorting_context_id`s from separate surfaces are remapped to

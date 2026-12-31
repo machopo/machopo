@@ -6,7 +6,10 @@ use std::sync::Arc;
 use compositor_paint::{BlendMode, DisplayItemList, ImageFilter, PaintFlags, PaintOp};
 use gfx::{Color, RectF, SizeF};
 use layout::BoxFragment;
-use paint::{DisplayItem, DisplayItemKind, EffectNode, PaintArtifact, PaintedLayer, PrePaint};
+use paint::{
+    CompositedEffect, DisplayItem, DisplayItemKind, EffectNode, EffectNodeId, PaintArtifact,
+    PaintedLayer, PendingLayer, PrePaint, PropertyTrees,
+};
 
 /// A box of 100x50 in a square of 20px a character.
 const STYLE: &str = "<style>html, body { margin: 0 } body { font: 20px/1 Ahem }\
@@ -70,12 +73,24 @@ impl Painted {
         chain
     }
 
+    fn layers(&self) -> Vec<PendingLayer> {
+        let document = layout::document_size(&self.view);
+        paint::layerize(&self.artifact, &self.pre.trees, document)
+    }
+
     /// The document's layer's display list.
     fn list(&self) -> DisplayItemList {
-        let document = layout::document_size(&self.view);
-        let trees = &self.pre.trees;
-        let layers = paint::layerize(&self.artifact, trees, document);
-        layers[0].display_list(&self.artifact, trees)
+        self.layers()[0].display_list(&self.artifact, &self.pre.trees)
+    }
+
+    /// The only mask's effect, and the one it masks.
+    fn mask_effects(&self) -> (EffectNodeId, EffectNodeId) {
+        let effects = &self.pre.trees.effect;
+        let mask = effects
+            .iter()
+            .position(|node| node.blend_mode == BlendMode::DstIn)
+            .expect("a mask's effect");
+        (EffectNodeId(mask), effects[mask].parent.unwrap())
     }
 }
 
@@ -500,6 +515,35 @@ fn what_a_mask_hides_while_it_loads_and_once_it_failed() {
     );
 }
 
+/// A box that skips its contents is masked as any: its own background is
+/// painted all the same.
+#[test]
+fn a_box_that_skips_its_contents_is_masked() {
+    let painted = Painted::new("<div class='m g' style='content-visibility: hidden'>X</div>");
+    let kinds: Vec<_> = painted.artifact.items.iter().map(|i| i.kind).collect();
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        [
+            DisplayItemKind::BoxDecorationBackground,
+            DisplayItemKind::Mask
+        ]
+    );
+    assert_eq!(filled(&painted.mask().op), r(0.0, 0.0, 100.0, 50.0));
+}
+
+/// A fieldset's mask is where its background is: from the middle of its
+/// border on, where its legend is.
+#[test]
+fn a_fieldsets_mask_begins_at_its_border() {
+    let painted = Painted::new(
+        "<style>fieldset { margin: 0; border: 4px solid; padding: 0; width: 100px; height: 60px }\
+           legend { padding: 0; width: 60px; height: 20px }</style>\
+         <fieldset class='g'><legend></legend></fieldset>",
+    );
+    let at = filled(&painted.mask().op);
+    assert_eq!((at.x, at.y, at.width), (0.0, 8.0, 108.0));
+}
+
 /// Nothing painted in it, a box has no mask to paint; nor has one with none.
 #[test]
 fn a_mask_of_nothing_is_not_painted() {
@@ -584,4 +628,310 @@ fn a_clip_that_changes_draws_no_mask_again() {
     let drawn = drawn.into_iter().reduce(|a, b| a.union(&b)).unwrap();
     assert_eq!(drawn.union(&r(0.0, 0.0, 5.0, 5.0)), drawn);
     assert!(drawn.right() < 10.0 && drawn.bottom() < 10.0, "{drawn:?}");
+}
+
+/// The transform of `layer`'s space, all the way out.
+fn at(trees: &PropertyTrees, layer: &PendingLayer) -> (f32, f32) {
+    let to_root = &trees.to_root()[layer.transform(trees).0];
+    let at = to_root.as_translation().expect("only moved");
+    (at.x + layer.bounds.x, at.y + layer.bounds.y)
+}
+
+/// Where what is masked is in layers of its own, so is the mask, after them:
+/// in the box's space, as big as it is, drawn with no group of its own. The
+/// compositor draws them all in the box's effect.
+#[test]
+fn a_mask_over_layers_is_a_layer() {
+    let painted = Painted::new(
+        "<p>X</p><div class='m g' style='overflow: scroll; transform: translate(7px, 3px)'>\
+           <div style='height: 500px; background: blue'></div></div>\
+         <p style='position: relative'>X</p>",
+    );
+    let trees = &painted.pre.trees;
+    let layers = painted.layers();
+    let (mask, of_box) = painted.mask_effects();
+    let [page, background, scrolled, masking, after] = &layers[..] else {
+        panic!("{layers:#?}")
+    };
+    let of_layers: Vec<EffectNodeId> = layers.iter().map(|layer| layer.effect).collect();
+    let root = EffectNodeId(0);
+    assert_eq!(of_layers, [root, of_box, of_box, mask, root]);
+    assert!(scrolled.scroller.is_some());
+    for (layer, masked) in [
+        (page, None),
+        (background, None),
+        (scrolled, None),
+        (masking, Some(of_box)),
+        (after, None),
+    ] {
+        assert_eq!(layer.masks(trees), masked);
+        assert_eq!(layer.mask.is_some(), masked.is_some());
+    }
+    assert_eq!(masking.scroller, None);
+    // The box is after the paragraph's 20px and margins of as much.
+    assert_eq!(at(trees, masking), (7.0, 63.0));
+    assert_eq!(
+        (masking.bounds.width, masking.bounds.height),
+        (100.0, 50.0),
+        "{:?}",
+        masking.bounds
+    );
+    let list = masking.display_list(&painted.artifact, trees);
+    let drawn: Vec<&PaintOp> = list
+        .ops()
+        .iter()
+        .filter(|op| {
+            !matches!(
+                op,
+                PaintOp::Save
+                    | PaintOp::Restore
+                    | PaintOp::SetMatrix { .. }
+                    | PaintOp::Translate { .. }
+            )
+        })
+        .collect();
+    let [mask] = drawn[..] else {
+        panic!("{:#?}", list.ops())
+    };
+    assert_eq!((filled(mask).width, filled(mask).height), (100.0, 50.0));
+    let effects = paint::composited_effects(trees, &layers);
+    let masked = vec![CompositedEffect::Masked(of_box)];
+    assert_eq!(
+        effects,
+        [vec![], masked.clone(), masked.clone(), masked, vec![]]
+    );
+}
+
+/// In a scroller that is a layer, the mask moves and is cut with what it
+/// masks.
+#[test]
+fn a_mask_in_a_scroller_is_its_scrollers() {
+    let painted = Painted::new(
+        "<div class=m style='overflow: scroll'><div style='height: 90px'>X</div>\
+           <div class='m g' style='overflow: scroll'>\
+             <div style='height: 500px; background: blue'></div></div></div>",
+    );
+    let trees = &painted.pre.trees;
+    let layers = painted.layers();
+    let masking = layers.iter().find(|layer| layer.mask.is_some()).unwrap();
+    let outer = masking.scroller.expect("in the outer one");
+    let node = trees.scroll(outer);
+    assert_eq!(masking.transform(trees), node.scroll_translation);
+    assert_eq!(masking.clip(trees), node.overflow_clip);
+    assert_eq!(at(trees, masking), (0.0, 90.0));
+}
+
+/// A mask that hides all it is over is a layer of no size, not none: what it
+/// masks would be seen.
+#[test]
+fn a_mask_of_no_image_is_an_empty_layer() {
+    let painted = Painted::new(
+        "<div class=m style='overflow: scroll; mask-image: linear-gradient(red, blue); \
+           mask-size: 0 0'><div style='height: 500px; background: blue'></div></div>",
+    );
+    let layers = painted.layers();
+    let masking = layers.iter().find(|layer| layer.mask.is_some()).unwrap();
+    assert!(masking.bounds.is_empty(), "{:?}", masking.bounds);
+    let effects = paint::composited_effects(&painted.pre.trees, &layers);
+    let of_box = CompositedEffect::Masked(painted.mask_effects().1);
+    assert_eq!(effects.last(), Some(&vec![of_box]));
+}
+
+/// The box is filtered, then masked: its filter is an effect inside the one
+/// that is masked. So it is in a layer, and with layers.
+#[test]
+fn a_box_is_masked_after_its_filter() {
+    let painted = Painted::new("<div class='m g' style='filter: blur(2px); opacity: 0.5'></div>");
+    let items = &painted.artifact.items;
+    let mask = items
+        .iter()
+        .position(|item| item.kind == DisplayItemKind::Mask);
+    let mask = mask.unwrap();
+    let [of_filter, of_box] = painted.effects(mask - 1)[..] else {
+        panic!("{:?}", painted.effects(mask - 1))
+    };
+    assert!(of_filter.filter.is_some());
+    assert_eq!((of_filter.opacity, of_filter.isolated), (1.0, false));
+    assert!(of_box.filter.is_none());
+    assert_eq!((of_box.opacity, of_box.isolated), (0.5, true));
+    let [_, around_mask] = painted.effects(mask)[..] else {
+        panic!("{:?}", painted.effects(mask))
+    };
+    assert_eq!(around_mask, of_box);
+    let list = painted.list();
+    let groups: Vec<&PaintOp> = list
+        .ops()
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                PaintOp::SaveLayerAlpha { .. } | PaintOp::SaveLayer { .. }
+            )
+        })
+        .collect();
+    let [
+        PaintOp::SaveLayerAlpha { alpha: 0.5, .. },
+        PaintOp::SaveLayer { flags: filter, .. },
+        PaintOp::SaveLayer { flags: mask, .. },
+    ] = groups[..]
+    else {
+        panic!("{groups:#?}")
+    };
+    assert_eq!(
+        (filter.blend_mode, mask.blend_mode),
+        (BlendMode::SrcOver, BlendMode::DstIn)
+    );
+    assert!(filter.image_filter.is_some());
+
+    let painted = Painted::new(
+        "<div class='m g' style='filter: blur(2px); overflow: scroll'>\
+           <div style='height: 500px; background: blue'></div></div>",
+    );
+    let trees = &painted.pre.trees;
+    let (_, of_box) = painted.mask_effects();
+    let filter = trees.effect.iter().position(|node| node.filter.is_some());
+    let filter = CompositedEffect::Effect(EffectNodeId(filter.unwrap()));
+    let of_box = CompositedEffect::Masked(of_box);
+    let effects = paint::composited_effects(trees, &painted.layers());
+    assert_eq!(
+        effects,
+        [
+            vec![],
+            vec![of_box, filter],
+            vec![of_box, filter],
+            vec![of_box]
+        ]
+    );
+}
+
+/// With a `backdrop-filter` Viz masks, after the filters it has all of: the
+/// mask is a render surface in the box's, whatever is in layers.
+#[test]
+fn a_mask_of_a_backdrop_filter_is_a_surface_in_it() {
+    let painted = Painted::new(
+        "<div class='m g' style='backdrop-filter: blur(2px); filter: blur(1px)'>X</div>",
+    );
+    let trees = &painted.pre.trees;
+    let (mask, of_box) = painted.mask_effects();
+    let node = &trees.effect[of_box.0];
+    assert!(node.filter.is_some() && node.backdrop_filter.is_some());
+    let layers = painted.layers();
+    let masking = layers.last().unwrap();
+    assert_eq!(masking.masks(trees), Some(of_box));
+    assert_eq!(masking.bounds, r(0.0, 0.0, 100.0, 50.0));
+    let effects = paint::composited_effects(trees, &layers);
+    let (of_box, mask) = (
+        CompositedEffect::Effect(of_box),
+        CompositedEffect::BackdropMask(mask),
+    );
+    assert_eq!(effects.last(), Some(&vec![of_box, mask]));
+    assert_eq!(effects[effects.len() - 2], [of_box]);
+}
+
+/// All that a mask is over is in one render surface, the mask's, whatever some
+/// of it needs around that: the clip around the box is on another for a layer
+/// with a rounded one in the box. All are in what the first is.
+#[test]
+fn what_a_mask_is_over_is_in_one_effect() {
+    // It paints nothing before what scrolls.
+    let scroller = "<div class=m style='background: none; overflow: scroll; border-radius: 9px'>\
+         <div style='height: 500px; background: blue'></div></div>";
+    let flat = "<div class=m style='position: relative'></div>";
+    for (inside, around) in [
+        (format!("<div class=m></div>{scroller}"), 0),
+        (format!("{scroller}{flat}"), 1),
+    ] {
+        let painted = Painted::new(&format!(
+            "<div style='width: 200px; height: 200px; overflow: scroll; border-radius: 20px'>\
+               <div class=g style='height: 400px'>{inside}</div></div>"
+        ));
+        let layers = painted.layers();
+        let of_box: Vec<_> = layers
+            .iter()
+            .filter(|l| l.effect != EffectNodeId(0))
+            .collect();
+        let scrollers: Vec<_> = of_box.iter().map(|layer| layer.scroller).collect();
+        assert!(scrollers.iter().all(Option::is_some), "{inside}");
+        let masked = CompositedEffect::Masked(painted.mask_effects().1);
+        let effects = paint::composited_effects(&painted.pre.trees, &layers);
+        let in_box: Vec<_> = effects.iter().filter(|e| e.contains(&masked)).collect();
+        assert_eq!(in_box.len(), of_box.len(), "{inside}: {effects:#?}");
+        assert_eq!(in_box.len(), 3, "{inside}: {effects:#?}");
+        for effects in in_box {
+            assert_eq!(effects.last(), Some(&masked), "{inside}");
+            assert_eq!(effects.len(), around + 1, "{inside}");
+        }
+    }
+}
+
+/// A mask in the layer it masks adds nothing to it, however big the box is:
+/// all it does is clear.
+#[test]
+fn a_mask_makes_no_layer_bigger() {
+    let painted = Painted::new(
+        "<div style='width: 50px; height: 50px; overflow: scroll'><div style='height: 90px'>X</div>\
+         </div><div class=g style='position: relative; top: -50px; height: 700px'>\
+           <div style='width: 9px; height: 9px; background: blue'></div></div>",
+    );
+    let layers = painted.layers();
+    let last = layers.last().unwrap();
+    assert!(layers.len() > 1 && last.mask.is_none(), "{layers:#?}");
+    let has_mask = last.chunks.clone().any(|at| {
+        painted
+            .pre
+            .trees
+            .is_mask(painted.artifact.chunks[at].state.effect)
+    });
+    assert!(has_mask, "{last:#?}");
+    assert!(last.bounds.height < 500.0, "{last:#?}");
+}
+
+/// A layer that is a mask is as big as its box, whatever cuts the box: what is
+/// in the box can be placed by one around what cuts it, and shows past that.
+#[test]
+fn a_mask_layer_is_as_big_as_its_box() {
+    let painted = Painted::new(
+        "<div style='width: 30px; height: 30px; overflow: hidden'>\
+           <div class=g style='width: 100px; height: 80px'>\
+             <div style='position: absolute; width: 60px; height: 60px; overflow: scroll'>\
+               <div style='height: 500px; background: blue'></div></div></div></div>",
+    );
+    let layers = painted.layers();
+    let of_mask: Vec<_> = layers.iter().filter(|layer| layer.mask.is_some()).collect();
+    let [mask] = of_mask[..] else {
+        panic!("{layers:#?}")
+    };
+    assert_eq!(mask.bounds, RectF::new(0.0, 0.0, 100.0, 80.0));
+}
+
+/// A box that has what the scrollers around it don't cut isn't grouped in
+/// their clips, which its mask's layer is under, being in the inner one: it is
+/// in the box's render surface all the same, not in one for the outer's
+/// corners in that, where it would mask nothing.
+#[test]
+fn a_mask_is_right_in_what_it_masks() {
+    let painted = Painted::new(
+        "<div style='width: 200px; height: 200px; overflow: scroll; border-radius: 20px'>\
+           <div style='height: 400px; overflow: scroll; border-radius: 9px'>\
+             <div class=g style='height: 900px; background: blue'>\
+               <div style='position: absolute; width: 60px; height: 60px; background: red'></div>\
+             </div></div><div style='height: 300px'></div></div>",
+    );
+    let trees = &painted.pre.trees;
+    let layers = painted.layers();
+    let effects = paint::composited_effects(trees, &layers);
+    let of_mask: Vec<_> = (0..layers.len())
+        .filter(|&at| layers[at].mask.is_some())
+        .collect();
+    let [at] = of_mask[..] else {
+        panic!("{layers:#?}")
+    };
+    assert!(layers[at].scroller.is_some());
+    let masked = CompositedEffect::Masked(layers[at].masks(trees).unwrap());
+    assert_eq!(effects[at], [masked]);
+    // What is in the scrollers is in one for the corners, in that.
+    assert!(
+        effects.iter().any(|e| e.len() > 1 && e[0] == masked),
+        "{effects:#?}"
+    );
 }

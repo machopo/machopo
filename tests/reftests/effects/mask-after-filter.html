@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<title>A box is masked after its filter (css-masking-1, the order of `filter`, `clip-path`, `mask` and `opacity`): a shadow that the filter drops where the mask lets nothing through doesn't show, in one layer and across layers</title>
+<link rel="match" href="mask-after-filter-ref.html">
+<style>
+  html, body { margin: 0 }
+  .box { position: absolute; left: 50px; width: 200px; height: 100px; filter: drop-shadow(100px 0 red);
+         mask-image: linear-gradient(90deg, black 50%, transparent 50%) }
+  .box div { width: 60px; height: 60px; background-color: green }
+  .scroller { overflow: hidden scroll; scrollbar-width: none }
+</style>
+<div class="box" style="top: 20px"><div></div></div>
+<div class="box" style="top: 150px">
+  <div class="scroller"><div style="height: 300px"></div></div>
+</div>

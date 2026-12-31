@@ -76,6 +76,12 @@ pub enum RenderSurfaceReason {
     /// `clip`, whose bounds the render surface's quad is cut to, its paths
     /// a mask layer's, drawn last in it.
     ClipPath,
+    /// A mask, a layer drawn last in it (cc's `kMask`).
+    Mask,
+    /// The mask of the effect around it, which has a `backdrop-filter`: Viz
+    /// masks with it what that draws with what is behind it, once both are
+    /// filtered (cc's `EffectNode::backdrop_mask_element_id`).
+    BackdropMask,
     /// Flattens a nested 3D rendering context onto its enclosing flat leaf's
     /// 3D plane inside an outer 3D rendering context.
     Flatten3d,

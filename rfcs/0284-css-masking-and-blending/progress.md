@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. 遮罩，在同一層 | ✅ | 2026-12-31 |
-| 2. 遮罩，跨 layer | | |
+| 2. 遮罩，跨 layer | ✅ | 2026-12-31 |
 | 3. 混色，在同一層 | | |
 | 4. 混色，跨 layer | | |
 
@@ -26,7 +26,13 @@
 | | 只在被遮的東西那裡套用，不是整個 layer；遮罩變了，被遮的地方重畫 | 同上的 `a_mask_is_played_where`、`a_mask_that_changes` |
 | | 遮住的地方照樣點得到；`IntersectionObserver` 的 `isVisible` 是假的 | 情境 `mask`，`cargo test -p paint --test it intersection` |
 | | GPU 畫的和 CPU 畫的一樣 | `cargo test -p raster playback` |
-| 在視窗裡 | 換顏色的圖示、兩邊淡出、漸層的框、照亮度的遮罩；拿掉再加回來 | `test.py scenarios mask`（看截圖） |
+| 跨 layer | 捲動容器、影片、WebGL 的 canvas 的遮罩是自己的 layer，在元素的空間；它遮的都在同一個 render surface | `cargo test -p paint --test it mask`（`mask::` 和 `a_masked_video_is_two_layers`） |
+| | 先 filter 後遮罩，同一層和跨 layer 都是 | 同上的 `a_box_is_masked_after_its_filter`，`test.py reftest effects/mask-after-filter.html` |
+| | render surface 只到遮罩那麼大；空的遮罩什麼都不畫 | `cargo test -p compositor --lib mask` |
+| | 捲動時遮罩不動 | `test.py reftest effects/mask-scroller.html`，情境 `mask` |
+| | `backdrop-filter` 模糊過的底也遮；在 filter 之後、跟著元素轉 | `cargo test -p viz --lib backdrop_mask`，`test.py reftest effects/mask-backdrop-filter.html` |
+| | 遮罩的 pass 不在前面的 frame 是壞訊息 | `cargo test -p protocol --lib a_passs_mask` |
+| 在視窗裡 | 換顏色的圖示、兩邊淡出、漸層的框、照亮度的遮罩、捲動的清單、漸漸不模糊的玻璃；拿掉再加回來 | `test.py scenarios mask`（看截圖） |
 
 ## 做過的檢查
 
@@ -71,3 +77,47 @@ Linux 和 Windows 沒有跑過。
 - `cargo test --workspace` 12,284 個通過、1 個失敗、13 個略過。失敗的是 `ui` 的 `a_language_adds_a_font_of_its_own_if_any`，不是這份造成的：RFC 0286 沒有在 macOS 上跑過，而 macOS 的 `system-ui` 會得到同一個字型兩次，介面的清單去掉了重複，測試拿來比的沒有。沒有動。
 - clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 全過；情境 `mask` 過，`test.py reftest` 170 個都和預期一樣。
 - WPT 的 `css-masking`、`compositing`、`filter-effects`、`css-backgrounds`、`css-images`（1,330 份）：失敗的只有上面那兩份 `filter-effects`；`css-images` 有八份 `object-*-png-*` 比預期好，`main` 上就是這樣。
+
+### 第 2 段（2026-12-31，macOS，Apple M4）
+
+Linux 和 Windows 沒有跑過。
+
+| 跑了什麼 | 結果 |
+| --- | --- |
+| `cargo test --workspace` | 12,304 個通過、1 個失敗、13 個略過。失敗的是上面寫的 `ui` 那一個，`main` 上也是 |
+| clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` | 全過 |
+| `test.py scenarios mask` | 過，截圖看過：清單上下淡出、捲動之後遮罩留在原地、捲軸也跟著淡出，玻璃的模糊往下漸漸消失 |
+| `test.py scenarios --window`，全部 | 145 個裡 144 個過，`mask` 在裡面，截圖和沒有視窗時一樣；automation pipe 的視窗測試也過。沒過的是 `ui-animations-panels`，和遮罩無關（見下面） |
+| 真視窗，人看（`ci` profile，臨時的一頁） | 捲動的清單、條紋一直動的玻璃（`backdrop-filter`）、影片、WebGL 四樣的遮罩都正常 |
+| `test.py reftest`；`effects/` 再用 GPU 畫頁面（`--gpu-raster`）跑一次 | 173 個都和預期一樣（新的三個在裡面）；`effects/` 的 27 個也是 |
+| WPT 的 `css-masking`、`filter-effects`、`compositing`（清單裡的 498 份） | 失敗的只有第 1 段記的兩份 `filter-effects`，`main` 上也不過 |
+| `test.py browser fuzz`，五個各 5 分鐘 | 沒有找到問題 |
+| `test.py boundary` 和 `--explore 20` | 84 個情境都照預期，20 個新的種子都過 |
+
+**WPT**：`mask-image/` 從 79 份變成 80 份整份過（多了 `mask-under-border-radius.html`），`filter-effects/backdrop-filter-backdrop-root-mask.html` 也過了，兩份都加進清單。`mask-image/` 剩下的都是第 1 段寫的原因（SVG、inline 元素、圖的網址的 `#ref`）。WPT 沒有測捲動中的遮罩、遮罩遮模糊過的底、先 filter 後遮罩，所以寫了三份 reftest（`effects/mask-*.html`）。
+
+**順便修好的**：
+
+- 同一層的遮罩原本套在 `filter` 之前（第 1 段的錯）：`drop-shadow()` 的影子會跑到遮罩外面。
+- 同時有 `backdrop-filter` 和 `filter` 的元素，框在畫面外、內容還在畫面裡時，內容沒有套 `filter`。
+
+**查過、沒有動的**：
+
+- `filter-effects/backdrop-filter-plus-mask.html` 和 `-large.html` 不過，但測的是 `clip-path`，不是 `mask`，第 1 段的執行檔也不過。前者是自己的路徑 `clip-path` 擋住了底；後者是盒子太大，pass 超過 Viz 的面積上限，沒有 `clip-path` 時也不畫。都記在 `docs/limitations.md`。
+- 用 GPU 畫頁面跑 `filter-effects`（238 份）時，每次會有一兩份差 1 階而失敗，每次不同份（`filter-grayscale-*`、`backdrop-filter-paint-order` 這些）；`background-image-blur-repaint.html` 每次都差 1 階。第 1 段的執行檔也這樣，兩個版本各跑四次對照過。
+- `ui-animations-panels` 有時不過，是情境自己的問題：氣泡裡「Continue blocking pop-ups from http://a.test:<port>」剛好和氣泡一樣寬，port 的數字寬一點就折成兩行，下面那一列低 18px。情境按的是固定的 (550, 217)，只有折行時按得到。port 是 56726 時不折行、失敗；568xx 的八次都折行、都過。另外一個 commit 改成按 (550, 208)，兩種排法都在那一列裡；用名字比較短和比較長的網址各跑過，沒有視窗和真視窗都有。
+
+**mutation test**（`mutants-2.toml`，42 條，在另外複製的兩份上跑）：第一次有五條沒抓到。
+
+- 三條缺測試，補了：遮罩不會讓它所在的 layer 變大（`a_mask_makes_no_layer_bigger`）；遮罩的 layer 不被外面的裁切切小（`a_mask_layer_is_as_big_as_its_box`）；元素裡有跑出捲動容器的東西時，遮罩還是直接在它遮的那個 render surface 裡（`a_mask_is_right_in_what_it_masks`）。
+- 一條是多餘的程式：遮罩是空的時提早離開，但後面取交集本來就是空的。刪掉了，換成一條會改到行為的。
+- 一條是等價的，拿掉了：把遮罩當成和它的 texture 一樣大。多出來的部分一定是透明的，看起來一樣。
+
+改完都抓到。
+
+**接到 `7dd4c5086`（`main` 多了 34 個 commit，有 `<fieldset>`、`content-visibility` 和進度條的動畫）上重跑**（2026-12-31，同一台）：
+
+- 文字的衝突有四個檔案，都是兩邊各加各的。另外有一個 git 看不出來的：`content-visibility: hidden` 的元素提早離開，沒有畫遮罩，自己的背景因此不會被遮。補上了，加了測試（`a_box_that_skips_its_contents_is_masked`）和一條 mutant（抓到）。`<fieldset>` 的遮罩和背景用同一個框，從 legend 那邊的邊框開始，和 Blink 的 `FieldsetPainter::PaintMask` 一樣，加了測試（`a_fieldsets_mask_begins_at_its_border`）。
+- `cargo test --workspace`：12,452 個通過、2 個失敗、13 個略過。一個是 `ui` 那一個。另一個是 `a_signal_ends_machopo_as_closing_it_does`，是跑法的問題：那次用 shell 的 `&` 放到背景，shell 讓背景的程式忽略 SIGINT，machopo 照設計繼續忽略。`trap '' INT` 之後跑一定失敗，前景跑都過。
+- 情境 203 次、reftest 175 個（`effects/` 的 27 個也用 `--gpu-raster`）都和預期一樣。WPT 的 `css-masking`、`filter-effects`、`compositing`、`css-contain/content-visibility`（737 份）只有上面那兩份 `filter-effects` 不過。clippy、`cargo fmt --check`、`sanity.py` 的八項、`protocol_overview.py --check` 都過。
+- 真視窗的情境、fuzz 和 `boundary` 沒有重跑：衝突不在 `viz`、`protocol` 和 `browser`。

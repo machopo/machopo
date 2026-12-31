@@ -722,6 +722,12 @@ pub struct CompositorRenderPass {
     /// with its rounded corners (`CompositorRenderPass::backdrop_filter_bounds`).
     /// `None`, empty, or non-finite bounds leave the backdrop unfiltered.
     pub backdrop_filter_bounds: Option<RRectF>,
+    /// An earlier pass, in this one's space, that masks what a quad drawing
+    /// this one draws, the filtered backdrop with what the pass drew, after
+    /// [`Self::filters`]: kept is only what the mask's alpha covers, nothing
+    /// past its output rect (`RenderPassDrawQuad::mask_resource_id`, of a
+    /// layer that is a backdrop filter's mask). The root's is ignored.
+    pub backdrop_mask: Option<RenderPassId>,
 }
 
 /// The wire length of a list of at most `max_len` elements of at most
@@ -741,7 +747,8 @@ const RENDER_PASS_MAX_WIRE_LEN_BUT_QUADS: usize = {
     len = checked_add(len, varint_max_len(MAX_QUADS.saturating_add(1)));
     len = checked_add(len, varint_max_len(MAX_QUADS));
     len = checked_add(len, checked_mul(2, filters));
-    checked_add(len, <Option<RRectF>>::MAX_WIRE_LEN)
+    len = checked_add(len, <Option<RRectF>>::MAX_WIRE_LEN);
+    checked_add(len, <Option<RenderPassId>>::MAX_WIRE_LEN)
 };
 
 /// A frame's quads and shared quad states, those of all its passes.
@@ -1268,6 +1275,12 @@ impl CompositorFrame {
         let mut drawn = std::collections::HashSet::with_capacity(self.render_pass_list.len());
         let mut videos = 0_usize;
         for pass in &self.render_pass_list {
+            if pass
+                .backdrop_mask
+                .is_some_and(|mask| !drawn.contains(&mask))
+            {
+                return Err(InvalidFrameSinkMsg::RenderPassNotDrawnBefore);
+            }
             for quad in &pass.quad_list {
                 if quad.shared_quad_state >= pass.shared_quad_state_list.len() {
                     return Err(InvalidFrameSinkMsg::SharedQuadStateOutOfRange);
@@ -2580,6 +2593,7 @@ mod tests {
             filters: Vec::new(),
             backdrop_filters: Vec::new(),
             backdrop_filter_bounds: None,
+            backdrop_mask: None,
             id: RenderPassId(id),
             output_rect: area,
             damage_rect: area,
@@ -2879,6 +2893,7 @@ mod tests {
             filters: vec![filter; MAX_FILTERS],
             backdrop_filters: vec![filter; MAX_FILTERS],
             backdrop_filter_bounds: Some(rrect),
+            backdrop_mask: Some(RenderPassId(u64::MAX)),
         };
         let root = pass(MAX_QUADS, MAX_QUADS + 1);
         assert_eq!(wire_len(&root), CompositorRenderPass::MAX_WIRE_LEN);
@@ -3049,6 +3064,24 @@ mod tests {
         let mut frame = page();
         frame.render_pass_list.insert(0, pass_of(1, 1, Vec::new()));
         refused(&frame, InvalidFrameSinkMsg::DuplicateRenderPass);
+    }
+
+    /// What masks a pass is drawn before it too: it isn't itself, nor one
+    /// after it, nor one the frame hasn't.
+    #[test]
+    fn a_passs_mask_is_drawn_before_it() {
+        let with = |mask: u64| {
+            let mut frame = page();
+            frame.render_pass_list.insert(0, pass_of(2, 1, Vec::new()));
+            frame.render_pass_list.insert(1, pass_of(3, 1, Vec::new()));
+            frame.render_pass_list[1].backdrop_mask = Some(RenderPassId(mask));
+            frame
+        };
+        assert_eq!(with(2).check(false), Ok(()));
+        // Itself, the root, none.
+        for mask in [3, 1, 4] {
+            refused(&with(mask), InvalidFrameSinkMsg::RenderPassNotDrawnBefore);
+        }
     }
 
     /// A quad's state and resource are its frame's: one of none it has
