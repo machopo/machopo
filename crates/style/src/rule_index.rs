@@ -481,8 +481,9 @@ pub(crate) struct RuleIndex {
     /// The rules of a UA shadow tree's parts (`::placeholder`,
     /// `::-internal-inner-editor`: a shadow pseudo id's pseudo-element),
     /// matched against an element of a UA shadow tree as its host's
-    /// pseudo-element.
-    pub(crate) parts: Vec<HotEntry>,
+    /// pseudo-element: by the id, as a part has few and there are many
+    /// (Blink's `RuleSet::ua_shadow_pseudo_element_rules_`).
+    pub(crate) parts: FxHashMap<Box<str>, Vec<HotEntry>>,
     /// Whether ANY selector in this index has a subject-level attribute test
     /// (allowing `collect_rule_blocks` to skip hashing non-UA attributes when
     /// author stylesheets contain no attribute selectors).
@@ -883,7 +884,7 @@ impl RuleIndex {
             selection: Vec::new(),
             host: Vec::new(),
             slotted: Vec::new(),
-            parts: Vec::new(),
+            parts: FxHashMap::default(),
             has_attr_selectors: false,
             has_fallback_selectors: false,
             features: Features::default(),
@@ -1062,7 +1063,7 @@ impl RuleIndex {
             match bucket {
                 Bucket::Host => index.host.push(entry),
                 Bucket::Slotted => index.slotted.push(entry),
-                Bucket::ShadowPart => index.parts.push(entry),
+                Bucket::ShadowPart(id) => index.parts.entry(id).or_default().push(entry),
                 _ if target == 3 => index.marker.push(entry),
                 _ if target == 4 => index.backdrop.push(entry),
                 _ if target == 5 => index.selection.push(entry),
@@ -1244,7 +1245,7 @@ enum Bucket {
     Host,
     Slotted,
     /// A UA shadow tree's element's (`::placeholder`): the DOM has none.
-    ShadowPart,
+    ShadowPart(Box<str>),
     Id(usize),
     Class(NameId),
     Tag(NameId, NameId),
@@ -1491,7 +1492,7 @@ fn analyze(
     let mut has_link_pseudo = false;
     let mut has_fullscreen_pseudo = false;
     let (mut id_count, mut class_count, mut tag_count) = (0u32, 0u32, 0u32);
-    let (mut host, mut slotted, mut part) = (false, false, false);
+    let (mut host, mut slotted, mut part) = (false, false, None);
     let mut pseudo_has_extra = false;
     let mut subject_has_extra = is_scoped;
     let mut requires_html_ns = false;
@@ -1511,7 +1512,7 @@ fn analyze(
             pseudo_components = pseudo_components.saturating_add(1);
             match component {
                 Component::PseudoElement(pseudo) => {
-                    part |= pseudo.shadow_pseudo_id().is_some();
+                    part = part.or_else(|| pseudo.shadow_pseudo_id());
                 }
                 _ => pseudo_has_extra = true,
             }
@@ -1615,7 +1616,7 @@ fn analyze(
                 subject_has_extra = true;
             }
             Component::PseudoElement(pseudo) => {
-                part |= pseudo.shadow_pseudo_id().is_some();
+                part = part.or_else(|| pseudo.shadow_pseudo_id());
                 subject_has_extra = true;
             }
             Component::NonTSPseudoClass(pc) => {
@@ -1677,8 +1678,8 @@ fn analyze(
         Bucket::Slotted
     } else if only_host {
         Bucket::Host
-    } else if part {
-        Bucket::ShadowPart
+    } else if let Some(id) = part {
+        Bucket::ShadowPart(id.into())
     } else if let Some(id_ident) = id.or(is_id) {
         key_from_is = id.is_none();
         Bucket::Id(intern(&id_ident.0))
@@ -1719,9 +1720,9 @@ fn analyze(
         || (scope_can_match_host && subject_can_match_scope(selector)))
         && !only_host
         && !slotted
-        && !part;
+        && part.is_none();
 
-    let is_part_bucket = matches!(bucket, Bucket::ShadowPart);
+    let is_part_bucket = matches!(bucket, Bucket::ShadowPart(_));
     let mut target = selector_target(selector, is_part_bucket);
     // An unreachable top-level `:visited` selector with no combinators to its
     // left and no preceding side-effecting component can never match or record
@@ -1758,7 +1759,10 @@ fn analyze(
         };
     }
 
-    let is_tree_bucket = !matches!(bucket, Bucket::Host | Bucket::Slotted | Bucket::ShadowPart);
+    let is_tree_bucket = !matches!(
+        bucket,
+        Bucket::Host | Bucket::Slotted | Bucket::ShadowPart(_)
+    );
     let strip_stateless_pseudo = has_pseudo && matches!(target, 1..=4);
     if !is_tree_bucket {
         // Compile bytecode for `:host`, `::slotted()`, and UA shadow parts too.
@@ -2166,7 +2170,11 @@ mod tests {
             "input::placeholder { color: red } :host(.a) { color: red } ::slotted(.b) { color: red }",
             false,
         );
-        for hot in [idx.parts[0], idx.host[0], idx.slotted[0]] {
+        for hot in [
+            idx.parts[css::selector::PLACEHOLDER_PSEUDO_ID][0],
+            idx.host[0],
+            idx.slotted[0],
+        ] {
             let cold = idx.cold(hot);
             assert_eq!(hot.subject_bloom, 0);
             assert_eq!(cold.covered(), Covered::None);

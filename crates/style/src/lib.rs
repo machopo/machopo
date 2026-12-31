@@ -8918,7 +8918,14 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             }
             Which::Host => offer_bucket(&index.host, BucketProbe::Other),
             Which::Slotted => offer_bucket(&index.slotted, BucketProbe::Other),
-            Which::Part => offer_bucket(&index.parts, BucketProbe::Other),
+            Which::Part => {
+                let rules = cx
+                    .shadow_pseudo_id(element)
+                    .and_then(|id| index.parts.get(&*id.to_str()));
+                if let Some(rules) = rules {
+                    offer_bucket(rules, BucketProbe::Other);
+                }
+            }
         }
 
         if !matched_multi.is_empty() {
