@@ -1477,6 +1477,10 @@ impl VisualOverflow {
                 let Some(client) = item.client else {
                     continue;
                 };
+                // A mask shows nothing of its own.
+                if item.kind == DisplayItemKind::Mask {
+                    continue;
+                }
                 let mut rect = bounds_in_document(pre, to_root, state.transform, item.visual_rect);
                 if let Some(clip) = clip {
                     rect = rect.intersect(&clip);

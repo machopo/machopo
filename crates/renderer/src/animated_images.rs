@@ -315,73 +315,81 @@ impl AnimatedImageController {
         }
         self.viewport_order.clear();
 
+        // An item's, one after the other's.
+        let mut images: Vec<&gfx::ImageData> = Vec::new();
         for chunk in &artifact.chunks {
             let Some(items) = artifact.items.get(chunk.items.clone()) else {
                 continue;
             };
             for item in items {
-                let image = match &item.op {
+                match &item.op {
+                    // A mask's layers, each with an image of its own.
+                    op if item.kind == paint::DisplayItemKind::Mask => {
+                        images_in(op, &mut images);
+                    }
                     // A background clipped to the text, its layer's image in
                     // the record. Any other record is an SVG image's, whose
                     // own document plays what is in it.
                     PaintOp::DrawRecord { record, .. }
                         if item.kind == paint::DisplayItemKind::BoxDecorationBackground =>
                     {
-                        record.ops().iter().find_map(op_image)
+                        images.extend(record.ops().iter().find_map(op_image));
                     }
-                    op if item.kind == paint::DisplayItemKind::BorderImage => border_image(op),
-                    op => op_image(op),
-                };
-                let Some(image) = image else {
-                    continue;
-                };
-                if image.decoded.is_some() || self.known_still.contains(&image.id) {
-                    continue;
+                    op if item.kind == paint::DisplayItemKind::BorderImage => {
+                        images.extend(border_image(op));
+                    }
+                    op => images.extend(op_image(op)),
                 }
-                if !self.tracks.contains_key(&image.id) {
-                    match raster::image_animation_info(image.as_bytes()) {
-                        Some(info) => {
-                            if self.tracks.len() >= MAX_TRACKED_ANIMATIONS {
-                                self.tracks
-                                    .retain(|_, t| !t.clients.is_empty() || t.has_anonymous_client);
+                for image in images.drain(..) {
+                    if image.decoded.is_some() || self.known_still.contains(&image.id) {
+                        continue;
+                    }
+                    if !self.tracks.contains_key(&image.id) {
+                        match raster::image_animation_info(image.as_bytes()) {
+                            Some(info) => {
+                                if self.tracks.len() >= MAX_TRACKED_ANIMATIONS {
+                                    self.tracks.retain(|_, t| {
+                                        !t.clients.is_empty() || t.has_anonymous_client
+                                    });
+                                }
+                                if self.tracks.len() < MAX_TRACKED_ANIMATIONS {
+                                    self.tracks.insert(image.id, AnimationTrack::new(info));
+                                } else {
+                                    continue;
+                                }
                             }
-                            if self.tracks.len() < MAX_TRACKED_ANIMATIONS {
-                                self.tracks.insert(image.id, AnimationTrack::new(info));
-                            } else {
+                            None => {
+                                if self.known_still.len() >= MAX_KNOWN_STILL_IDS {
+                                    self.known_still.clear();
+                                }
+                                self.known_still.insert(image.id);
                                 continue;
                             }
                         }
-                        None => {
-                            if self.known_still.len() >= MAX_KNOWN_STILL_IDS {
-                                self.known_still.clear();
+                    }
+                    let Some(track) = self.tracks.get_mut(&image.id) else {
+                        continue;
+                    };
+                    match item.client {
+                        Some(node) => {
+                            if !track.clients.contains(&node) {
+                                track.clients.push(node);
                             }
-                            self.known_still.insert(image.id);
-                            continue;
                         }
+                        None => track.has_anonymous_client = true,
                     }
-                }
-                let Some(track) = self.tracks.get_mut(&image.id) else {
-                    continue;
-                };
-                match item.client {
-                    Some(node) => {
-                        if !track.clients.contains(&node) {
-                            track.clients.push(node);
-                        }
+                    if !track.in_viewport
+                        && item_intersects_viewport(
+                            item.visual_rect,
+                            &chunk.state,
+                            pre,
+                            viewport_scroll,
+                            viewport,
+                        )
+                    {
+                        track.in_viewport = true;
+                        self.viewport_order.push(image.id);
                     }
-                    None => track.has_anonymous_client = true,
-                }
-                if !track.in_viewport
-                    && item_intersects_viewport(
-                        item.visual_rect,
-                        &chunk.state,
-                        pre,
-                        viewport_scroll,
-                        viewport,
-                    )
-                {
-                    track.in_viewport = true;
-                    self.viewport_order.push(image.id);
                 }
             }
         }
@@ -464,6 +472,19 @@ fn border_image(op: &PaintOp) -> Option<&gfx::ImageData> {
         return record.ops().iter().find_map(op_image);
     }
     op_image(op)
+}
+
+/// The raster images `op`, a mask, draws: one to a layer of it, in a record
+/// of its own if it is clipped to the text.
+fn images_in<'a>(op: &'a PaintOp, images: &mut Vec<&'a gfx::ImageData>) {
+    match op {
+        PaintOp::DrawRecord { record, .. } => {
+            for op in record.ops() {
+                images_in(op, images);
+            }
+        }
+        op => images.extend(op_image(op)),
+    }
 }
 
 /// Extracts the raster `ImageData` referenced by a display item op, if any.

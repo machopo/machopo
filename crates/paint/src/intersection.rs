@@ -513,7 +513,8 @@ impl<'a> Mapper<'a> {
 
     /// Whether what is painted in `state` may show otherwise than as it
     /// is (Blink's `LayoutObject::HasDistortingVisualEffects`): under an
-    /// opacity below 1 or a filter, its own or around it, in any frame; or
+    /// opacity below 1, a filter or a mask, its own or around it, in any
+    /// frame; or
     /// mapped to the main frame by more than a translation and a scale up
     /// Whether what is in `state` is distorted by effects, 3D/perspective
     /// transforms, non-uniform/downward scale, or hidden back face
@@ -526,7 +527,7 @@ impl<'a> Mapper<'a> {
         let mut effect = Some(state.effect);
         while let Some(id) = effect {
             let node = &trees.effect[id.0];
-            if node.opacity != 1.0 || node.filter.is_some() {
+            if node.opacity != 1.0 || node.filter.is_some() || node.isolated {
                 return true;
             }
             effect = node.parent;

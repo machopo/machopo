@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use compositor_paint::ImageFilter;
+use compositor_paint::{BlendMode, ImageFilter};
 use computed_style::{BackgroundBox, PseudoId};
 use gfx::{NodeId, Path, PointF, RRectF, RectF, SizeF, Transform};
 use rustc_hash::FxHashMap;
@@ -153,6 +153,14 @@ pub struct EffectNode {
     pub opacity: f32,
     /// `filter`, applied before the opacity.
     pub filter: Option<ImageFilter>,
+    /// How it is put on what is under it. A mask's is `DstIn`: its node is
+    /// in the masked element's, whose other content it is painted after,
+    /// and keeps that where the mask is (Blink's `Mask` effect node).
+    pub blend_mode: BlendMode,
+    /// Whether what is in it is a group of its own even at full opacity
+    /// with no filter: a blend mode in it is with what the group has, not
+    /// with what is under that.
+    pub isolated: bool,
     /// `backdrop-filter` (filter-effects 2), applied to the parent render
     /// surface pixels behind `backdrop_filter_bounds`.
     pub backdrop_filter: Option<ImageFilter>,
@@ -275,6 +283,8 @@ impl PropertyTrees {
                 parent: None,
                 opacity: 1.0,
                 filter: None,
+                blend_mode: BlendMode::SrcOver,
+                isolated: false,
                 backdrop_filter: None,
                 backdrop_filter_bounds: None,
                 is_backdrop_root: true,
@@ -390,6 +400,8 @@ impl PropertyTrees {
             parent: Some(parent),
             opacity,
             filter: None,
+            blend_mode: BlendMode::SrcOver,
+            isolated: false,
             backdrop_filter: None,
             backdrop_filter_bounds: None,
             is_backdrop_root: opacity < 1.0,
@@ -581,6 +593,13 @@ impl PropertyTrees {
         chain.reverse();
         chain
     }
+
+    /// Whether `effect` is a mask's: what is painted in it is cut by no
+    /// clip. What it masks is in its own clips, and a clip's edge would fade
+    /// it a second time.
+    pub fn is_mask(&self, effect: EffectNodeId) -> bool {
+        self.effect[effect.0].blend_mode == BlendMode::DstIn
+    }
 }
 
 /// Whose a property node is, and which of its nodes: pre-paint gives a
@@ -634,6 +653,8 @@ pub(crate) enum NodeRole {
     BackfaceSelf,
     Perspective,
     Effect,
+    /// What masks it (Blink's `Mask`).
+    Mask,
     /// Hidden by layout.
     Hidden,
     /// `clip` and `clip-path` (Blink's `CssClip`, `ClipPathClip`): a
@@ -1075,6 +1096,8 @@ impl EffectNode {
         parent: Some(EffectNodeId(0)),
         opacity: 1.0,
         filter: None,
+        blend_mode: BlendMode::SrcOver,
+        isolated: false,
         backdrop_filter: None,
         backdrop_filter_bounds: None,
         is_backdrop_root: false,

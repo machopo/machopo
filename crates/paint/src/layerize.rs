@@ -346,7 +346,7 @@ fn outer_clip_for_perspective(
 
 /// `rect` snapped outward to whole device pixels (`floor` min, `ceil` max),
 /// keeping empty rects empty.
-fn enclosing_snap(rect: RectF, dsf: f32) -> RectF {
+pub(crate) fn enclosing_snap(rect: RectF, dsf: f32) -> RectF {
     if rect.is_empty() {
         return RectF::default();
     }
@@ -1009,7 +1009,7 @@ fn keeps_axes(trees: &PropertyTrees, node: TransformNodeId, space: Space) -> boo
 /// rect through its chunk's transform, cut by its clips inside `around`
 /// (the layer's, which the compositor applies where the layer is), a pixel
 /// more where anti-aliasing reaches past it (where it isn't only moved).
-fn painted_rect(
+pub(crate) fn painted_rect(
     artifact: &PaintArtifact,
     trees: &PropertyTrees,
     chunks: Range<usize>,

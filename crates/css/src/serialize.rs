@@ -86,6 +86,10 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::BackgroundAttachments(v) => attachments_to_css(v, dest),
         Value::BackgroundBoxes(v) => boxes_to_css(v, dest),
         Value::BackgroundClips(v) => clips_to_css(v, dest),
+        Value::CoordBoxes(v) => crate::mask::boxes_to_css(v, dest),
+        Value::MaskClips(v) => crate::mask::clips_to_css(v, dest),
+        Value::MaskComposites(v) => crate::mask::composites_to_css(v, dest),
+        Value::MaskModes(v) => crate::mask::modes_to_css(v, dest),
         Value::TextDecorationLine(v) => text_decoration_line_to_css(*v, dest),
         Value::TextDecorationStyle(v) => {
             keyword(dest, crate::text_decor::text_decoration_style_name(*v))
@@ -332,9 +336,10 @@ pub(crate) fn shorthand_to_css(shorthand: Shorthand, values: &[(&Value, bool)]) 
         Shorthand::Outline => border_side_to_css(values),
         Shorthand::WebkitTextStroke => border_side_to_css(values),
         Shorthand::Background => background_to_css(values)?,
-        Shorthand::BackgroundPosition => {
+        Shorthand::Mask => crate::mask::mask_to_css(values, false)?,
+        Shorthand::BackgroundPosition | Shorthand::MaskPosition => {
             let (Value::PositionsX(x), Value::PositionsY(y)) = (values[0].0, values[1].0) else {
-                unreachable!("background-position's longhands")
+                unreachable!("{shorthand:?}'s longhands")
             };
             if x.len() != y.len() {
                 return None;
@@ -473,7 +478,10 @@ pub(crate) fn shorthand_to_css(shorthand: Shorthand, values: &[(&Value, bool)]) 
 }
 
 /// One layer's position, x then y.
-fn position_to_css(x: &SpecifiedPositionComponent, y: &SpecifiedPositionComponent) -> String {
+pub(crate) fn position_to_css(
+    x: &SpecifiedPositionComponent,
+    y: &SpecifiedPositionComponent,
+) -> String {
     let mut text = String::new();
     x.to_css(0, &mut text);
     text.push(' ');

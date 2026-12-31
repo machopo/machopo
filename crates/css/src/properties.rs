@@ -279,6 +279,15 @@ pub enum LonghandId {
     BorderImageWidth,
     BorderImageOutset,
     BorderImageRepeat,
+    MaskImage,
+    WebkitMaskPositionX,
+    WebkitMaskPositionY,
+    MaskSize,
+    MaskRepeat,
+    MaskOrigin,
+    MaskClip,
+    MaskComposite,
+    MaskMode,
     TransitionProperty,
     TransitionDuration,
     TransitionTimingFunction,
@@ -562,7 +571,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 276] = [
+    pub const ALL: [Self; 285] = [
         Display,
         BoxSizing,
         Position,
@@ -787,6 +796,15 @@ impl LonghandId {
         BorderImageWidth,
         BorderImageOutset,
         BorderImageRepeat,
+        MaskImage,
+        WebkitMaskPositionX,
+        WebkitMaskPositionY,
+        MaskSize,
+        MaskRepeat,
+        MaskOrigin,
+        MaskClip,
+        MaskComposite,
+        MaskMode,
         TransitionProperty,
         TransitionDuration,
         TransitionTimingFunction,
@@ -1091,6 +1109,15 @@ impl LonghandId {
             "border-image-width" => BorderImageWidth,
             "border-image-outset" => BorderImageOutset,
             "border-image-repeat" => BorderImageRepeat,
+            "mask-image" | "-webkit-mask-image" => MaskImage,
+            "-webkit-mask-position-x" => WebkitMaskPositionX,
+            "-webkit-mask-position-y" => WebkitMaskPositionY,
+            "mask-size" | "-webkit-mask-size" => MaskSize,
+            "mask-repeat" | "-webkit-mask-repeat" => MaskRepeat,
+            "mask-origin" | "-webkit-mask-origin" => MaskOrigin,
+            "mask-clip" | "-webkit-mask-clip" => MaskClip,
+            "mask-composite" | "-webkit-mask-composite" => MaskComposite,
+            "mask-mode" => MaskMode,
             "transition-property" => TransitionProperty,
             "transition-duration" => TransitionDuration,
             "transition-timing-function" => TransitionTimingFunction,
@@ -1374,6 +1401,15 @@ impl LonghandId {
             BorderImageWidth => "border-image-width",
             BorderImageOutset => "border-image-outset",
             BorderImageRepeat => "border-image-repeat",
+            MaskImage => "mask-image",
+            WebkitMaskPositionX => "-webkit-mask-position-x",
+            WebkitMaskPositionY => "-webkit-mask-position-y",
+            MaskSize => "mask-size",
+            MaskRepeat => "mask-repeat",
+            MaskOrigin => "mask-origin",
+            MaskClip => "mask-clip",
+            MaskComposite => "mask-composite",
+            MaskMode => "mask-mode",
             TransitionProperty => "transition-property",
             TransitionDuration => "transition-duration",
             TransitionTimingFunction => "transition-timing-function",
@@ -2031,22 +2067,34 @@ impl LonghandId {
                 let y = input.try_parse(|i| LengthPercentage::parse(i, false)).ok();
                 Value::CornerRadius(Box::new((x, y)))
             }
-            BackgroundImage => Value::BackgroundImages(parse_list(input, parse_image)?),
-            BackgroundPositionX => Value::PositionsX(parse_list(input, |i| {
-                SpecifiedPositionComponent::parse_axis(i, 0)
-            })?),
-            BackgroundPositionY => Value::PositionsY(parse_list(input, |i| {
-                SpecifiedPositionComponent::parse_axis(i, 1)
-            })?),
-            BackgroundSize => {
+            BackgroundImage | MaskImage => Value::BackgroundImages(parse_list(input, parse_image)?),
+            BackgroundPositionX | WebkitMaskPositionX => {
+                Value::PositionsX(parse_list(input, |i| {
+                    SpecifiedPositionComponent::parse_axis(i, 0)
+                })?)
+            }
+            BackgroundPositionY | WebkitMaskPositionY => {
+                Value::PositionsY(parse_list(input, |i| {
+                    SpecifiedPositionComponent::parse_axis(i, 1)
+                })?)
+            }
+            BackgroundSize | MaskSize => {
                 Value::BackgroundSizes(parse_list(input, SpecifiedBackgroundSize::parse)?)
             }
-            BackgroundRepeat => Value::BackgroundRepeats(parse_list(input, parse_repeat)?),
+            BackgroundRepeat | MaskRepeat => {
+                Value::BackgroundRepeats(parse_list(input, parse_repeat)?)
+            }
             BackgroundAttachment => {
                 Value::BackgroundAttachments(parse_list(input, parse_attachment)?)
             }
             BackgroundClip => Value::BackgroundClips(parse_list(input, parse_clip)?),
             BackgroundOrigin => Value::BackgroundBoxes(parse_list(input, parse_box)?),
+            MaskOrigin => Value::CoordBoxes(parse_list(input, crate::mask::parse_coord_box)?),
+            MaskClip => Value::MaskClips(parse_list(input, crate::mask::parse_clip)?),
+            MaskComposite => {
+                Value::MaskComposites(parse_list(input, crate::mask::parse_composite)?)
+            }
+            MaskMode => Value::MaskModes(parse_list(input, crate::mask::parse_mode)?),
             TextDecorationLine => Value::TextDecorationLine(parse_text_decoration_line(input)?),
             TextDecorationStyle => Value::TextDecorationStyle(parse_keyword(
                 input,
@@ -3551,6 +3599,10 @@ pub enum Value {
     BackgroundAttachments(Arc<[computed_style::BackgroundAttachment]>),
     BackgroundBoxes(Arc<[computed_style::BackgroundBox]>),
     BackgroundClips(Arc<[computed_style::BackgroundClip]>),
+    CoordBoxes(Arc<[computed_style::CoordBox]>),
+    MaskClips(Arc<[computed_style::MaskClip]>),
+    MaskComposites(Arc<[computed_style::CompositingOperator]>),
+    MaskModes(Arc<[computed_style::MaskMode]>),
     TextDecorationLine(TextDecorationLine),
     TextDecorationStyle(computed_style::TextDecorationStyle),
     TextDecorationThickness(crate::text_decor::SpecifiedThickness),
@@ -3812,6 +3864,10 @@ impl Value {
             | Self::BackgroundAttachments(_)
             | Self::BackgroundBoxes(_)
             | Self::BackgroundClips(_)
+            | Self::CoordBoxes(_)
+            | Self::MaskClips(_)
+            | Self::MaskComposites(_)
+            | Self::MaskModes(_)
             | Self::TextDecorationLine(_)
             | Self::TextDecorationStyle(_)
             | Self::TextUnderlinePosition(_)
@@ -4093,6 +4149,12 @@ pub enum Shorthand {
     Background,
     /// `background-position`: `<bg-position>#`, into its x and y.
     BackgroundPosition,
+    /// `mask`: layers of `<mask-reference> || <position> [ / <bg-size> ]?
+    /// || <repeat-style> || <geometry-box> || [ <geometry-box> | no-clip ]
+    /// || <compositing-operator> || <masking-mode>`.
+    Mask,
+    /// `mask-position`: `<position>#`, as `background-position`.
+    MaskPosition,
     /// `[ <font-style> || <font-weight> ]? <font-size> [ / <line-height> ]?
     /// <font-family>`.
     Font,
@@ -4219,6 +4281,8 @@ impl Shorthand {
             "outline" => Self::Outline,
             "background" => Self::Background,
             "background-position" => Self::BackgroundPosition,
+            "mask" | "-webkit-mask" => Self::Mask,
+            "mask-position" | "-webkit-mask-position" => Self::MaskPosition,
             "font" => Self::Font,
             "font-variant" => Self::FontVariant,
             "font-synthesis" => Self::FontSynthesis,
@@ -4269,6 +4333,8 @@ impl Shorthand {
             Self::Outline => "outline",
             Self::Background => "background",
             Self::BackgroundPosition => "background-position",
+            Self::Mask => "mask",
+            Self::MaskPosition => "mask-position",
             Self::Font => "font",
             Self::FontVariant => "font-variant",
             Self::FontSynthesis => "font-synthesis",
@@ -4304,7 +4370,7 @@ impl Shorthand {
     }
 
     /// Every shorthand, each once.
-    pub(crate) const ALL: [Self; 61] = [
+    pub(crate) const ALL: [Self; 63] = [
         Self::All,
         Self::Sides(0),
         Self::Sides(1),
@@ -4323,6 +4389,8 @@ impl Shorthand {
         Self::Outline,
         Self::Background,
         Self::BackgroundPosition,
+        Self::Mask,
+        Self::MaskPosition,
         Self::Font,
         Self::FontVariant,
         Self::FontSynthesis,
@@ -4429,6 +4497,15 @@ impl Shorthand {
             Self::BackgroundPosition => {
                 f(BackgroundPositionX);
                 f(BackgroundPositionY);
+            }
+            Self::Mask => {
+                for &id in &crate::mask::MASK {
+                    f(id);
+                }
+            }
+            Self::MaskPosition => {
+                f(WebkitMaskPositionX);
+                f(WebkitMaskPositionY);
             }
             Self::Font => {
                 for &id in &FONT {
@@ -4670,19 +4747,9 @@ impl Shorthand {
             Self::Outline => parse_outline(input).map(|v| v.to_vec()),
             Self::TextDecoration => parse_text_decoration(input).map(|v| v.to_vec()),
             Self::WebkitTextStroke => parse_text_stroke(input).map(|v| v.to_vec()),
-            Self::BackgroundPosition => {
-                let positions = parse_list(input, SpecifiedPosition::parse)?;
-                Ok(vec![
-                    (
-                        Value::PositionsX(positions.iter().map(|p| p.x.clone()).collect()),
-                        false,
-                    ),
-                    (
-                        Value::PositionsY(positions.iter().map(|p| p.y.clone()).collect()),
-                        false,
-                    ),
-                ])
-            }
+            Self::Mask => crate::mask::parse_mask(input, false),
+            Self::BackgroundPosition => parse_positions(input, SpecifiedPosition::parse),
+            Self::MaskPosition => parse_positions(input, SpecifiedPosition::parse_position),
             Self::All => Err(input.new_custom_error(())),
             _ => Ok(self
                 .parse_values(input)?
@@ -4707,6 +4774,8 @@ impl Shorthand {
             | Self::Background
             | Self::Animation
             | Self::BackgroundPosition
+            | Self::Mask
+            | Self::MaskPosition
             | Self::All => {
                 unreachable!("parsed by Shorthand::parse")
             }
@@ -4967,18 +5036,43 @@ pub fn parse_declaration(
     input: &mut Parser<'_, '_>,
 ) -> Result<(Option<Shorthand>, Vec<(Declaration, bool)>), DeclarationError> {
     if let Some(shorthand) = Shorthand::from_name(name) {
-        return parse_longhands(Some(shorthand), None, input)
+        let prefixed = crate::mask::is_prefixed(name);
+        return parse_longhands(Some(shorthand), None, prefixed, input)
             .map(|declarations| (Some(shorthand), declarations));
     }
     let Some(id) = LonghandId::from_name(name) else {
         return Err(DeclarationError::UnsupportedProperty);
     };
-    parse_longhands(None, Some(id), input).map(|declarations| (None, declarations))
+    let prefixed = crate::mask::is_prefixed(name);
+    parse_longhands(None, Some(id), prefixed, input).map(|declarations| (None, declarations))
 }
 
+/// A list of positions, each as `position` takes it, as its two longhands'.
+fn parse_positions<'i>(
+    input: &mut Parser<'i, '_>,
+    position: fn(&mut Parser<'i, '_>) -> ParseResult<'i, SpecifiedPosition>,
+) -> ParseResult<'i, Vec<(Value, bool)>> {
+    let positions = parse_list(input, position)?;
+    Ok(vec![
+        (
+            Value::PositionsX(positions.iter().map(|p| p.x.clone()).collect()),
+            false,
+        ),
+        (
+            Value::PositionsY(positions.iter().map(|p| p.y.clone()).collect()),
+            false,
+        ),
+    ])
+}
+
+/// The longhands of `shorthand`, or `longhand` alone, from one's value.
+/// `prefixed`: from the value of an alias that takes other values
+/// ([`crate::mask::is_prefixed`]). One with `var()` doesn't keep that: what
+/// is put in its place is parsed as the property's own value.
 pub(crate) fn parse_longhands(
     shorthand: Option<Shorthand>,
     longhand: Option<LonghandId>,
+    prefixed: bool,
     input: &mut Parser<'_, '_>,
 ) -> Result<Vec<(Declaration, bool)>, DeclarationError> {
     let wide = input.try_parse(|i| {
@@ -5034,11 +5128,19 @@ pub(crate) fn parse_longhands(
     }
 
     let values = match shorthand {
+        Some(Shorthand::Mask) => crate::mask::parse_mask(input, prefixed),
+        Some(Shorthand::MaskPosition) if prefixed => {
+            parse_positions(input, SpecifiedPosition::parse)
+        }
         Some(shorthand) => shorthand.parse(input),
-        None => longhand
-            .expect("either shorthand or longhand is set")
-            .parse_value(input)
-            .map(|v| vec![(v, false)]),
+        None => {
+            let id = longhand.expect("either shorthand or longhand is set");
+            match prefixed {
+                true => crate::mask::parse_prefixed(id, input),
+                false => id.parse_value(input),
+            }
+            .map(|v| vec![(v, false)])
+        }
     };
     let values = values
         .and_then(|values| {
@@ -5651,6 +5753,18 @@ macro_rules! set_rare {
     };
 }
 
+/// Sets a `mask-*` longhand's list unless it is `$value` already: most
+/// elements a reset or `mask: none` is set on have no mask, and go on
+/// sharing the initial lists.
+macro_rules! set_mask {
+    ($style:expr, $field:ident, $value:expr) => {{
+        let value = $value;
+        if $style.rare.masks.$field != value {
+            $style.masks_mut().$field = value;
+        }
+    }};
+}
+
 /// Sets a `BoxData` field unless it already holds `$value`.
 macro_rules! set_box {
     ($style:expr, $field:ident, $value:expr) => {
@@ -5891,6 +6005,24 @@ pub fn apply(
         (BackgroundOrigin, Value::BackgroundBoxes(v)) => {
             style.backgrounds_mut().background_origin = v
         }
+        (MaskImage, Value::BackgroundImages(v)) => {
+            let images = v.iter().map(|image| crate::mask::compute_image(image, cx));
+            set_mask!(style, image, images.collect())
+        }
+        (WebkitMaskPositionX, Value::PositionsX(v)) => {
+            set_mask!(style, position_x, v.iter().map(|c| c.compute(cx)).collect())
+        }
+        (WebkitMaskPositionY, Value::PositionsY(v)) => {
+            set_mask!(style, position_y, v.iter().map(|c| c.compute(cx)).collect())
+        }
+        (MaskSize, Value::BackgroundSizes(v)) => {
+            set_mask!(style, size, v.iter().map(|size| size.compute(cx)).collect())
+        }
+        (MaskRepeat, Value::BackgroundRepeats(v)) => set_mask!(style, repeat, v),
+        (MaskOrigin, Value::CoordBoxes(v)) => set_mask!(style, origin, v),
+        (MaskClip, Value::MaskClips(v)) => set_mask!(style, clip, v),
+        (MaskComposite, Value::MaskComposites(v)) => set_mask!(style, composite, v),
+        (MaskMode, Value::MaskModes(v)) => set_mask!(style, mode, v),
         // `color: currentcolor` (or `color-mix()` containing it) resolves
         // against the inherited color.
         (Color, Value::Color(v)) => style.color = v.compute(cx).resolve_computed(&parent.color),
@@ -6594,6 +6726,15 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         BackgroundOrigin => {
             to.backgrounds_mut().background_origin = from.backgrounds.background_origin.clone()
         }
+        MaskImage => set_mask!(to, image, from.rare.masks.image.clone()),
+        WebkitMaskPositionX => set_mask!(to, position_x, from.rare.masks.position_x.clone()),
+        WebkitMaskPositionY => set_mask!(to, position_y, from.rare.masks.position_y.clone()),
+        MaskSize => set_mask!(to, size, from.rare.masks.size.clone()),
+        MaskRepeat => set_mask!(to, repeat, from.rare.masks.repeat.clone()),
+        MaskOrigin => set_mask!(to, origin, from.rare.masks.origin.clone()),
+        MaskClip => set_mask!(to, clip, from.rare.masks.clip.clone()),
+        MaskComposite => set_mask!(to, composite, from.rare.masks.composite.clone()),
+        MaskMode => set_mask!(to, mode, from.rare.masks.mode.clone()),
         TextDecorationLine => to.text_decoration_line = from.text_decoration_line,
         TextDecorationStyle => {
             to.rare_mut().text_decoration_style = from.rare.text_decoration_style
@@ -7017,6 +7158,8 @@ mod tests {
             "outline",
             "background",
             "background-position",
+            "mask",
+            "mask-position",
             "font",
             "font-variant",
             "font-synthesis",

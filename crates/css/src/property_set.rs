@@ -981,15 +981,24 @@ impl CssPropertyValueSet {
     /// `background`'s resolved value from its longhands' resolved values
     /// (see `shorthand_value` in `computed.rs`).
     pub(crate) fn background_computed_text(&self) -> Option<String> {
-        let values: Vec<(&Value, bool)> = Shorthand::Background
+        background_computed_to_css(&self.longhand_values(Shorthand::Background)?)
+    }
+
+    /// `mask`'s, likewise.
+    pub(crate) fn mask_computed_text(&self) -> Option<String> {
+        crate::mask::mask_to_css(&self.longhand_values(Shorthand::Mask)?, true)
+    }
+
+    /// The values of `shorthand`'s longhands, if it has them all.
+    fn longhand_values(&self, shorthand: Shorthand) -> Option<Vec<(&Value, bool)>> {
+        shorthand
             .longhands()
             .into_iter()
             .map(|id| match &self.find_longhand(id)?.declaration {
                 PropertyDeclaration::Longhand(declaration) => Some((&declaration.value, false)),
                 PropertyDeclaration::Custom(_) => None,
             })
-            .collect::<Option<_>>()?;
-        background_computed_to_css(&values)
+            .collect()
     }
 
     /// Single-pass serialization for `Shorthand::All`: requires every longhand

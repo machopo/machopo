@@ -9,8 +9,8 @@
 
 use base::numerics::clamp_round;
 use compositor_paint::{
-    ColorInterpolation, Dash, GradientShader, GradientShaderKind, GradientStop, LineCap, LineJoin,
-    PaintFlags, PaintOp, PaintStyle, TileMode,
+    BlendMode, ColorInterpolation, Dash, GradientShader, GradientShaderKind, GradientStop, LineCap,
+    LineJoin, PaintFlags, PaintOp, PaintStyle, TileMode,
 };
 use computed_style::{
     ComputedStyle, PointerEvents, StrokeLinecap, StrokeLinejoin, SvgPaint, SvgPaintFallback,
@@ -27,7 +27,8 @@ use std::sync::Arc;
 use crate::hit_test::cell_bounds;
 use crate::property_trees::{NodeKey, NodeOwner, NodeRole};
 use crate::{
-    DisplayItemKind, Drawing, ItemScope, Painter, PrePaint, PropertyTreeState, ScrollNodeId,
+    DisplayItemKind, Drawing, EffectSpec, ItemScope, Painter, PrePaint, PropertyTreeState,
+    ScrollNodeId,
 };
 
 impl PrePaint {
@@ -123,9 +124,11 @@ impl PrePaint {
             state.effect = self.effect_node(
                 key(NodeRole::SvgEffect),
                 state,
-                crate::EffectSpec {
+                EffectSpec {
                     opacity: node.style.opacity,
                     filter,
+                    blend_mode: BlendMode::SrcOver,
+                    isolated: false,
                     backdrop_filter: None,
                     backdrop_filter_bounds: None,
                     is_backdrop_root: true,

@@ -2677,6 +2677,33 @@ fn one_of_everything() -> Vec<PaintOp> {
         });
         ops.push(PaintOp::Restore);
     }
+    // By its luminance, put on what is under it: a mask's layers.
+    let mut to_alpha = [0.0; 20];
+    to_alpha[15..18].copy_from_slice(&[0.2126, 0.7152, 0.0722]);
+    let luminance = [
+        BlendMode::SrcOver,
+        BlendMode::SrcOut,
+        BlendMode::SrcIn,
+        BlendMode::Xor,
+        BlendMode::DstIn,
+    ];
+    for (index, blend_mode) in luminance.into_iter().enumerate() {
+        let rect = RectF::new(60.0 + 6.0 * index as f32, 40.0, 6.0, 8.0);
+        ops.push(PaintOp::SaveLayer {
+            bounds: Some(rect),
+            flags: LayerFlags {
+                blend_mode,
+                image_filter: Some(ImageFilter::ColorMatrix(to_alpha)),
+                ..LayerFlags::default()
+            },
+        });
+        ops.push(filled(rect, Color::BLACK, BlendMode::SrcOver));
+        ops.push(PaintOp::DrawRect {
+            rect,
+            flags: green.clone(),
+        });
+        ops.push(PaintOp::Restore);
+    }
     for (index, shader) in shaders.into_iter().enumerate() {
         let x = 9.0 * index as f32;
         let flags = PaintFlags {

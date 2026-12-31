@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use computed_style::{ImageUrl, StyleImage};
-use dom::{Cx, NodeRef};
+use dom::{Cx, NodeRef, ScriptCors};
 use gfx::NodeId;
 use style::{ImageUse, StyledImage};
 
@@ -20,11 +20,24 @@ pub(crate) struct StyleImages {
     /// and for one that failed would fetch it again. Blink keeps a failed
     /// image on the declaration's value, so a new declaration of the URL
     /// fetches again; here the next document does.
-    images: HashMap<Arc<str>, Arc<StyleImage>>,
+    images: HashMap<ImageKey, Arc<StyleImage>>,
     /// Those that are loading, looked for in the DOM's list of available
     /// images once one came (`Self::changed`).
-    awaited: HashMap<Arc<str>, Awaited>,
+    awaited: HashMap<ImageKey, Awaited>,
     came: bool,
+}
+
+/// An image's URL, and the CORS mode it is fetched with: a mask's may not be
+/// the image that the same URL is as a background, or be there at all.
+type ImageKey = (Arc<str>, Option<ScriptCors>);
+
+/// What came of the images since the last look ([`StyleImages::settle`]).
+#[derive(Default)]
+pub(crate) struct Settled {
+    /// The elements that paint one, to be painted again.
+    pub(crate) painted: Vec<NodeId>,
+    /// Whether one is a mask: pre-paint hid what it masks.
+    pub(crate) masks: bool,
 }
 
 /// An image that is loading.
@@ -52,17 +65,18 @@ impl StyleImages {
             shown_as,
         } in images
         {
+            let cors = (shown_as == ImageUse::Mask).then_some(ScriptCors::Anonymous);
             let image = match url.image() {
                 Some(image) => image.clone(),
                 None => {
-                    let image = self.find(cx, document, element, &url);
+                    let image = self.find(cx, document, element, &url, cors);
                     url.set_image(&image);
                     image
                 }
             };
             if image.is_loading() && shown_as != ImageUse::Inherited {
                 self.awaited
-                    .entry(url.url.clone())
+                    .entry((url.url.clone(), cors))
                     .or_insert_with(|| Awaited {
                         image,
                         shown: HashSet::new(),
@@ -81,8 +95,10 @@ impl StyleImages {
         document: NodeId,
         element: NodeId,
         url: &ImageUrl,
+        cors: Option<ScriptCors>,
     ) -> Arc<StyleImage> {
-        if let Some(image) = self.images.get(&url.url) {
+        let key = (url.url.clone(), cors);
+        if let Some(image) = self.images.get(&key) {
             return image.clone();
         }
         let asker = dom::BackgroundAsker {
@@ -94,6 +110,7 @@ impl StyleImages {
             },
             referrer_policy: url.referrer_policy,
             told: url.origin_clean,
+            cors,
         };
         let image = Arc::new(StyleImage::default());
         match cx.background_image_for(&url.url, document, asker) {
@@ -101,28 +118,32 @@ impl StyleImages {
             Ok(found) => image.settle(found),
             Err(dom::RefusedByPolicy) => image.settle(None),
         }
-        self.images.insert(url.url.clone(), image.clone());
+        self.images.insert(key, image.clone());
         image
     }
 
     /// Settles those that came or failed since the last call, if any did
     /// ([`Self::changed`]), and has the boxes made again that they are the
-    /// size of: the elements that paint one, to be painted again (one that
-    /// failed too: they draw their border then, not the border image).
-    pub(crate) fn settle<'gc>(&mut self, cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> Vec<NodeId> {
-        let mut painted = Vec::new();
+    /// size of. The elements that paint one are to be painted again for one
+    /// that failed too: they draw their border then, not the border image.
+    pub(crate) fn settle<'gc>(&mut self, cx: &Cx<'_, 'gc>, document: NodeRef<'gc>) -> Settled {
+        let mut settled = Settled::default();
         if !std::mem::take(&mut self.came) {
-            return painted;
+            return settled;
         }
-        self.awaited.retain(|url, awaited| {
-            let found = cx.cached_image_for(document, url, None);
-            if found.is_none() && cx.image_loading_for(document, url, None) {
+        self.awaited.retain(|(url, cors), awaited| {
+            let found = cx.cached_image_for(document, url, *cors);
+            if found.is_none() && cx.image_loading_for(document, url, *cors) {
                 return true;
             }
             awaited.image.settle(found);
             for (id, shown_as) in awaited.shown.drain() {
                 match shown_as {
-                    ImageUse::Painted => painted.push(id),
+                    ImageUse::Painted => settled.painted.push(id),
+                    ImageUse::Mask => {
+                        settled.painted.push(id);
+                        settled.masks = true;
+                    }
                     ImageUse::Generated => {
                         if let Some(element) = cx.node_by_id(id) {
                             cx.set_pseudo_styles_changed(element);
@@ -138,7 +159,7 @@ impl StyleImages {
             }
             false
         });
-        painted
+        settled
     }
 
     /// The URLs of those that are loading, and how many show each.
@@ -146,7 +167,7 @@ impl StyleImages {
     pub(crate) fn awaited(&self) -> std::collections::BTreeMap<&str, usize> {
         self.awaited
             .iter()
-            .map(|(url, awaited)| (&**url, awaited.shown.len()))
+            .map(|((url, _), awaited)| (&**url, awaited.shown.len()))
             .collect()
     }
 }

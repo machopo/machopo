@@ -1137,6 +1137,7 @@ fn a_transform_origin_makes_fragments_only() {
         "filter: blur(1px)",
         "backdrop-filter: blur(1px)",
         "isolation: isolate",
+        "mask: linear-gradient(red, blue)",
     ] {
         let mut page = Page::new(THREE);
         set_style(&mut page, "two", style);

@@ -37,6 +37,7 @@
 mod animation;
 mod calc;
 mod color_space;
+mod mask;
 mod path_data;
 mod style_image;
 mod variables;
@@ -59,6 +60,7 @@ pub use crate::color_space::{
     RelativeRounding, StyleColor, fill_mix_weights, hsl_to_srgb, hwb_to_srgb, interpolate_hue,
     missing_bit, normalize_hue, srgb_u8,
 };
+pub use crate::mask::{CompositingOperator, CoordBox, MaskClip, MaskLayer, MaskMode, Masks};
 pub use crate::style_image::{ImageUrl, ImageUrlData, StyleImage};
 pub use crate::variables::{
     ComputedCustomValue, CustomTransformOp, StyleVariables, TransformFunctionKind,
@@ -4096,6 +4098,8 @@ pub struct RareNonInherited {
     pub scroll_behavior: ScrollBehavior,
     pub overflow_anchor: OverflowAnchor,
     pub border_image: BorderImage,
+    /// The `mask-*` longhands, the initial ones shared.
+    pub masks: Arc<Masks>,
     /// As written, whatever the style (css-ui 4: unlike a border's).
     pub outline_width: f32,
     pub outline_style: OutlineStyle,
@@ -4783,6 +4787,7 @@ impl ComputedStyle {
                 scroll_behavior: ScrollBehavior::Auto,
                 overflow_anchor: OverflowAnchor::Auto,
                 border_image: BorderImage::initial(),
+                masks: Arc::new(Masks::initial()),
                 outline_width: 3.0,
                 outline_style: OutlineStyle::Line(BorderStyle::None),
                 outline_color: StyleColor::CurrentColor,
@@ -5074,6 +5079,7 @@ impl ComputedStyle {
                         scroll_behavior: ScrollBehavior::Auto,
                         overflow_anchor: OverflowAnchor::Auto,
                         border_image: BorderImage::initial(),
+                        masks: Arc::clone(&r.masks),
                         outline_width: 3.0,
                         outline_style: OutlineStyle::Line(BorderStyle::None),
                         outline_color: StyleColor::CurrentColor,
@@ -5252,8 +5258,8 @@ impl ComputedStyle {
     }
 
     /// Whether this element's box is a stacking context (no positioning
-    /// yet): `opacity < 1`, a transform, a `clip-path` (css-masking 1), a
-    /// `filter`, `backdrop-filter`, or `isolation: isolate` (filter-effects 1
+    /// yet): `opacity < 1`, a transform, a `clip-path` or a mask (css-masking
+    /// 1), a `filter`, `backdrop-filter`, or `isolation: isolate` (filter-effects 1
     /// and 2, compositing 1),
     /// a `z-index` that applies, or layout or paint containment (css-contain
     /// 2; on a box it applies to: not a non-atomic inline one, nor a table
@@ -5265,6 +5271,7 @@ impl ComputedStyle {
             || self.has_perspective()
             || (self.has_preserve_3d() && self.display != Display::Inline)
             || self.rare.clip_path != ClipPath::None
+            || self.has_mask()
             || !self.rare.filter.is_empty()
             || !self.rare.backdrop_filter.is_empty()
             || self.rare.isolation == Isolation::Isolate
@@ -5631,8 +5638,8 @@ impl ComputedStyle {
     /// value of `transform-style` to `flat` (Blink's
     /// `ComputedStyle::HasGroupingProperty`).
     ///
-    /// Single convergence point: future `mix-blend-mode` and `mask` support
-    /// plugs in here.
+    /// Single convergence point: future `mix-blend-mode` support plugs in
+    /// here.
     pub fn forces_flat_transform_style(&self) -> bool {
         self.overflow_x != Overflow::Visible
             || self.overflow_y != Overflow::Visible
@@ -5640,6 +5647,7 @@ impl ComputedStyle {
             || !self.rare.filter.is_empty()
             || !self.rare.backdrop_filter.is_empty()
             || self.rare.clip_path != ClipPath::None
+            || self.has_mask()
             || (self.rare.clip.is_some() && self.is_out_of_flow())
             || self.rare.isolation == Isolation::Isolate
             || self.contains_paint()
@@ -6587,7 +6595,7 @@ mod tests {
         // Every CSS Transforms 2 §6.2 grouping property flattens used value
         // while keeping computed `preserve-3d`, stacking context, and fixed CB.
         type GroupingCase = (&'static str, fn(&mut ComputedStyle));
-        let grouping_cases: [GroupingCase; 9] = [
+        let grouping_cases: [GroupingCase; 10] = [
             ("overflow-x: hidden", |s| s.overflow_x = Overflow::Hidden),
             ("overflow-y: clip", |s| s.overflow_y = Overflow::Clip),
             ("opacity: 0.5", |s| s.opacity = 0.5),
@@ -6599,6 +6607,9 @@ mod tests {
             }),
             ("clip-path", |s| {
                 s.rare_mut().clip_path = ClipPath::Box(GeometryBox::BorderBox);
+            }),
+            ("mask", |s| {
+                s.masks_mut().image = Arc::new([BackgroundImage::Url("a.png".into())]);
             }),
             ("clip on abspos", |s| {
                 s.position = Position::Absolute;

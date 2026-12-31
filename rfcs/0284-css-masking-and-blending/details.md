@@ -32,7 +32,7 @@ Chromium 的說法都是 2026-12-30 從它的 `main`（`74e0e48f`）讀的原始
 
 | | A. 看內容在不在同一層 | B. 一律交給 compositor | C. 一律畫進 tile |
 | --- | --- | --- | --- |
-| 頁面有 200 個圖示 | layer 不變；碰到的 tile 各多兩塊圖示大小的暫存圖 | 多約 600 個 layer、200 個 render pass（一個 frame 最多 1024 個） | 同 A |
+| 頁面有 200 個圖示 | layer 不變；碰到的 tile 各多幾個 GPU 的命令（下一節） | 多約 600 個 layer、200 個 render pass（一個 frame 最多 1024 個） | 同 A |
 | 捲動區塊的淡出 | 捲動照舊在 compositor，遮罩不動、不重畫 | 同 A | 捲動容器不能是 layer，每捲一次 main thread 重畫 |
 | 影片、WebGL 的 canvas、別的 process 的 iframe | 對 | 對 | 做不到：它們不在 tile 裡 |
 | 混色要混到的底在別的 layer | 對 | 對 | 要把前面的全部併成一個 layer |
@@ -43,6 +43,27 @@ Chromium 的說法都是 2026-12-30 從它的 `main`（`74e0e48f`）讀的原始
 200 個圖示的數字是照每個遮罩多三個 layer、一個 pass 推的，沒有量。
 
 `clip-path` 是第四種：raster 用 `ClipPath` 直接裁，不用暫存的圖；只有 clip 的軸和外面不同、或跨 layer 時才用 mask layer。遮罩有半透明的地方，不能當成 clip。
+
+## 用 GPU 畫 tile 時的遮罩
+
+2026-12-31，macOS（Apple M4），release build：一個暫時的測試（沒有留在 repo）用 `raster` 的 `TileRecorder` 和 fork 的 `Player` 畫一個 2048×512 的 tile，和 CPU 畫的比。圖示是 16×16 CSS px、四條橫線，scale 是 2；時間是 12 次裡最短的。「GPU」包括執行命令、送出和等它畫完。
+
+| 內容 | 命令 | 資料 | renderer 記錄 | GPU | 一批 8 個 tile，GPU | CPU 畫 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 400 個圖示，沒有遮罩 | 2 | 38 KB | 0.11 ms | 0.66 ms | 1.2 ms | 0.38 ms |
+| 1 個遮罩 | 7 | 2 KB | 0.00 ms | 1.32 ms | 3.6 ms | 0.14 ms |
+| 200 個遮罩 | 7 | 309 KB | 0.30 ms | 1.17 ms | 4.3 ms | 0.77 ms |
+| 400 個遮罩 | 13 | 618 KB | 0.59 ms | 1.80 ms | 7.5 ms（7 個） | 1.40 ms |
+| 整個 tile 一個漸層的遮罩 | 7 | 57 KB | 0.13 ms | 1.12 ms | 4.3 ms | 1.65 ms |
+| 50 個，兩層遮罩、上面那層用亮度 | 13 | 261 KB | 0.21 ms | 1.49 ms | 7.2 ms | 0.61 ms |
+| 200 個，同上 | 73 | 1.0 MB | 0.89 ms | 5.62 ms | 25.9 ms（5 個） | 2.05 ms |
+| 400 個，同上 | 133 | 2.1 MB | 1.81 ms | 10.1 ms | 28.6 ms（3 個） | 3.93 ms |
+
+- 顏色最多差 1（有亮度或漸層的），其他的一樣。沒有一個 tile 退回 CPU。
+- 命令的上限是一批 16,384 個，資料超過 4 MB 就換下一批，都離得很遠。
+- 內容和遮罩併成一張圖（先畫遮罩，再用 `SrcATop` 疊上顏色）只快一點點：400 個時 1.54 ms。不值得多一條只適用於單色的路。
+- **會清掉東西的模式**（`Clear`、`Src`、`SrcIn`、`DstIn`、`SrcOut`、`DstATop`）直接拿來畫一筆時，那個 tile 退回 CPU（`draws_destructively`）；包成 `SaveLayer` 就可以。
+- 27 種模式各對著 tile 的白底畫一次，直接畫和包成一層都是：兩邊都沒有混到白底，畫出來就是自己的顏色。
 
 ## 混色要交給 compositor 的條件
 
@@ -103,7 +124,8 @@ Chromium 的 `UpdateEffect`：有任何一張遮罩的圖還在下載，那個�
 - **`IntersectionObserver` v2**：`Mapper::distorted` 加上混色和遮罩。
 - **cull rect**：遮罩和混色都不移動像素，不用改。
 - **ink**：遮罩只會讓元素畫得更少，不用改；`mask-clip: no-clip` 也不會畫到盒子原本畫得到的範圍外面。
-- **每個 tile 是不是單一顏色的判斷**（`color_if_solid_in_rect`）：遇到新的 effect 要說不是，補測試。
+- **每個 tile 是不是單一顏色的判斷**（`color_if_solid_in_rect`）：不用改，遇到 `SaveLayer` 本來就說不是。
+- **display list 找 tile 要畫的 op**（`cover_state_ops`）：會清掉東西的 `SaveLayer` 現在當成哪裡都畫得到；知道範圍的要照範圍（README 的「Effect node」）。
 - **沿用上次畫的 stacking context**：遮罩是元素自己的 item，照 item 的規則；自成一組的旗標變了時，effect node 變了，pre-paint 的比對會發現。
 
 ## 參考資料

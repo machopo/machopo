@@ -78,7 +78,7 @@ impl UnparsedValue {
         let mut input = ParserInput::new(&css);
         let mut parser = Parser::new(&mut input);
         let longhand = self.shorthand.is_none().then_some(id);
-        let declarations = parse_longhands(self.shorthand, longhand, &mut parser).ok()?;
+        let declarations = parse_longhands(self.shorthand, longhand, false, &mut parser).ok()?;
         let mut declarations: Vec<Declaration> = declarations.into_iter().map(|(d, _)| d).collect();
         if let Some(base) = &self.url_context {
             let mut shared = Some(Arc::clone(base));

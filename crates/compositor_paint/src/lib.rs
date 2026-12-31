@@ -648,10 +648,12 @@ impl DisplayItemList {
 
     /// Appends an op. `visual_rect` is the op's conservative bounds (used for
     /// invalidation, to size the layer and to find the ops a tile needs);
-    /// `None` for state ops. A drawing op without one may draw anywhere.
+    /// `None` for state ops. A drawing op without one may draw anywhere, and
+    /// so may a group with a blend mode, which may clear what is around it:
+    /// the one state op to have a rect, where there is something to clear.
     pub fn push(&mut self, op: PaintOp, visual_rect: Option<RectF>) {
         assert!(!self.finalized, "DisplayItemList is finalized");
-        if let Some(r) = visual_rect {
+        if let Some(r) = visual_rect.filter(|_| !is_state_op(&op)) {
             self.push_bounds(r);
         }
         self.visual_rects.push(match visual_rect {
@@ -725,7 +727,7 @@ impl DisplayItemList {
     /// get the union of everything between them; a transform or a clip,
     /// of everything after it until its scope's end. Every op in a group
     /// whose filter or blend mode may draw past its content may draw
-    /// anywhere.
+    /// anywhere, unless it was said where (`Self::push`).
     fn cover_state_ops(&mut self) {
         // Forward: the groups that may draw past their content.
         let mut groups: Vec<bool> = Vec::new();
@@ -736,7 +738,7 @@ impl DisplayItemList {
                 PaintOp::Save | PaintOp::SaveLayer { .. } | PaintOp::SaveLayerAlpha { .. }
             );
             if opens {
-                let reaching = reaches_past_its_content(op);
+                let reaching = reaches_past_its_content(op, !rect.is_empty());
                 #[expect(
                     clippy::arithmetic_side_effects,
                     reason = "one per group in `groups`, which a Vec's length bounds"
@@ -979,11 +981,12 @@ fn is_state_op(op: &PaintOp) -> bool {
 
 /// Whether `op` starts a group whose filter (a blur's, a shadow's) or blend
 /// mode (one that clears what is under transparent pixels) may draw past
-/// what is drawn in it.
-fn reaches_past_its_content(op: &PaintOp) -> bool {
+/// what is drawn in it. `told`: the blend mode does only as far as the op's
+/// visual rect says.
+fn reaches_past_its_content(op: &PaintOp, told: bool) -> bool {
     match op {
         PaintOp::SaveLayer { flags, .. } => {
-            flags.image_filter.is_some() || flags.blend_mode != BlendMode::SrcOver
+            flags.image_filter.is_some() || flags.blend_mode != BlendMode::SrcOver && !told
         }
         _ => false,
     }
@@ -1213,7 +1216,7 @@ mod tests {
             blend_mode: BlendMode::Src,
             ..LayerFlags::default()
         });
-        for reaching in [shadow, blended] {
+        for reaching in [shadow.clone(), blended] {
             assert_eq!(
                 tested(vec![
                     (rect_op(r), Some(r)),
@@ -1227,6 +1230,35 @@ mod tests {
                 [1, 2, 3, 4, 5]
             );
         }
+        // One told where it does, there and wherever something in it is
+        // drawn, not further; its rect isn't the list's to have.
+        let mask = group(LayerFlags {
+            blend_mode: BlendMode::DstIn,
+            ..LayerFlags::default()
+        });
+        let under = RectF::new(0.0, 0.0, 20.0, 20.0);
+        let mut list = DisplayItemList::new();
+        list.push(mask.clone(), Some(under));
+        list.push(PaintOp::Save, None);
+        list.push(rect_op(r), Some(r));
+        list.push(PaintOp::Restore, None);
+        list.push(PaintOp::Restore, None);
+        assert_eq!(list.bounds(), r);
+        list.finalize();
+        assert_eq!(list.visual_rects(), [under, r, r, r, under]);
+        let past = RectF::new(15.0, 15.0, 1.0, 1.0);
+        assert_eq!(list.ops_in(past), [0, 4]);
+        assert_eq!(list.ops_in(far), [0usize; 0]);
+        // In a group that may draw anywhere, it may too.
+        assert_eq!(
+            tested(vec![
+                (shadow.clone(), None),
+                (mask, Some(under)),
+                (PaintOp::Restore, None),
+                (PaintOp::Restore, None),
+            ]),
+            [0, 1, 2, 3]
+        );
         // Not one whose alpha only fades what it holds.
         let faded = group(LayerFlags {
             alpha: 0.5,

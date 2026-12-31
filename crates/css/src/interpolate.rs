@@ -119,6 +119,9 @@ impl LonghandId {
             | BackgroundPositionX
             | BackgroundPositionY
             | BackgroundSize
+            | WebkitMaskPositionX
+            | WebkitMaskPositionY
+            | MaskSize
             | Opacity
             | Transform
             | Translate
@@ -447,6 +450,15 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | OverflowAnchor
         | BorderImageSource
         | BorderImageSlice
+        | MaskImage
+        | WebkitMaskPositionX
+        | WebkitMaskPositionY
+        | MaskSize
+        | MaskRepeat
+        | MaskOrigin
+        | MaskClip
+        | MaskComposite
+        | MaskMode
         | BorderImageWidth
         | BorderImageOutset
         | BorderImageRepeat => StyleGroupMask::RARE,
@@ -876,6 +888,10 @@ discrete!(
     Arc<[computed_style::BackgroundAttachment]>,
     Arc<[computed_style::BackgroundBox]>,
     Arc<[computed_style::BackgroundClip]>,
+    Arc<[computed_style::CoordBox]>,
+    Arc<[computed_style::MaskClip]>,
+    Arc<[computed_style::CompositingOperator]>,
+    Arc<[computed_style::MaskMode]>,
     computed_style::TextDecorationLine,
     computed_style::TextDecorationStyle,
     computed_style::TextUnderlinePosition,
@@ -2505,15 +2521,21 @@ fn clamp(id: LonghandId, style: &mut ComputedStyle) {
         R => lp(&mut style.svg_non_inherited_mut().r),
         Rx => lp_or_auto(&mut style.svg_non_inherited_mut().rx),
         Ry => lp_or_auto(&mut style.svg_non_inherited_mut().ry),
-        BackgroundSize => {
-            let mut sizes = style.backgrounds.background_size.to_vec();
+        id @ (BackgroundSize | MaskSize) => {
+            let mut sizes = match id {
+                MaskSize => style.rare.masks.size.to_vec(),
+                _ => style.backgrounds.background_size.to_vec(),
+            };
             for size in &mut sizes {
                 if let computed_style::BackgroundSize::Explicit(w, h) = size {
                     lp_or_auto(w);
                     lp_or_auto(h);
                 }
             }
-            style.backgrounds_mut().background_size = sizes.into();
+            match id {
+                MaskSize => style.masks_mut().size = sizes.into(),
+                _ => style.backgrounds_mut().background_size = sizes.into(),
+            }
         }
         _ => {}
     }
@@ -2694,6 +2716,15 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         BackgroundAttachment => field!(backgrounds.background_attachment),
         BackgroundClip => field!(backgrounds.background_clip),
         BackgroundOrigin => field!(backgrounds.background_origin),
+        MaskImage => field!(@ [rare.masks.image] [masks_mut().image]),
+        WebkitMaskPositionX => field!(@ [rare.masks.position_x] [masks_mut().position_x]),
+        WebkitMaskPositionY => field!(@ [rare.masks.position_y] [masks_mut().position_y]),
+        MaskSize => field!(@ [rare.masks.size] [masks_mut().size]),
+        MaskRepeat => field!(@ [rare.masks.repeat] [masks_mut().repeat]),
+        MaskOrigin => field!(@ [rare.masks.origin] [masks_mut().origin]),
+        MaskClip => field!(@ [rare.masks.clip] [masks_mut().clip]),
+        MaskComposite => field!(@ [rare.masks.composite] [masks_mut().composite]),
+        MaskMode => field!(@ [rare.masks.mode] [masks_mut().mode]),
         TextDecorationLine => field!(text_decoration_line),
         TextDecorationStyle => field!(rare.text_decoration_style),
         TextDecorationColor => field!(rare.text_decoration_color),

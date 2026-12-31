@@ -332,7 +332,8 @@ pub fn shorthand_longhands(property: &str) -> Option<Vec<&'static str>> {
 /// `None` if they can't be written as it, which is what a shorthand of
 /// Chrome's that also sets longhands machopo hasn't (`text-decoration`) always
 /// comes to. `background` is written as Chrome's
-/// resolved value is, every value of every layer; `border` from its
+/// resolved value is, every value of every layer, and `mask` with a layer
+/// for each image; `border` from its
 /// sides, `border-image` as Chrome writes it.
 pub fn shorthand_value(property: &str, values: &[(&str, String)]) -> Option<String> {
     if Shorthand::from_name(property) == Some(Shorthand::All) {
@@ -351,6 +352,7 @@ pub fn shorthand_value(property: &str, values: &[(&str, String)]) -> Option<Stri
     }
     match Shorthand::from_name(property) {
         Some(Shorthand::Background) => return block.background_computed_text(),
+        Some(Shorthand::Mask) => return block.mask_computed_text(),
         // Chrome's `text-wrap` also has `text-wrap-style`, left out of the
         // value while it is `auto`: the mode alone is what it writes.
         Some(Shorthand::TextWrap) => return values.first().map(|(_, value)| value.clone()),
@@ -714,6 +716,15 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         BackgroundAttachment => attachments_to_css(&style.backgrounds.background_attachment, dest),
         BackgroundClip => clips_to_css(&style.backgrounds.background_clip, dest),
         BackgroundOrigin => boxes_to_css(&style.backgrounds.background_origin, dest),
+        MaskImage => crate::mask::images_to_css(style, dest),
+        WebkitMaskPositionX => position_components_to_css(&style.rare.masks.position_x, dest),
+        WebkitMaskPositionY => position_components_to_css(&style.rare.masks.position_y, dest),
+        MaskSize => sizes_to_css(&style.rare.masks.size, dest),
+        MaskRepeat => repeats_to_css(&style.rare.masks.repeat, dest),
+        MaskOrigin => crate::mask::boxes_to_css(&style.rare.masks.origin, dest),
+        MaskClip => crate::mask::clips_to_css(&style.rare.masks.clip, dest),
+        MaskComposite => crate::mask::composites_to_css(&style.rare.masks.composite, dest),
+        MaskMode => crate::mask::modes_to_css(&style.rare.masks.mode, dest),
         TextDecorationLine => text_decoration_line_to_css(style.text_decoration_line, dest),
         TextDecorationStyle => dest.push_str(crate::text_decor::text_decoration_style_name(
             style.rare.text_decoration_style,

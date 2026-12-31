@@ -44,6 +44,7 @@ mod hit_test;
 mod ink_check;
 mod intersection;
 mod layerize;
+mod mask;
 mod paint_controller;
 mod property_trees;
 mod raster_invalidator;
@@ -56,7 +57,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use base::numerics::saturated_cast;
-use compositor_paint::{Dash, DisplayItemList, FilterQuality, LineCap, PaintFlags, PaintOp};
+use compositor_paint::{
+    BlendMode, Dash, DisplayItemList, FilterQuality, LineCap, PaintFlags, PaintOp,
+};
 use computed_style::{
     AppliedTextDecoration, BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundImage,
     BorderStyle, BoxShadow, CaptionSide, ComputedStyle, CounterSymbol, Direction, EmptyCells,
@@ -203,6 +206,10 @@ pub enum DisplayItemKind {
     SadFrame,
     /// An outline or focus ring.
     Outline,
+    /// What an element is masked with, after all that is in it (Blink's
+    /// `kMask`): with nothing to draw, it hides that. A record, unless it is
+    /// one image.
+    Mask,
     /// An SVG shape's fill or stroke.
     SvgShape,
     /// SVG text's glyphs, filled or stroked.
@@ -407,6 +414,8 @@ pub struct FragmentProperties {
     /// The innermost scroll container the box is in, or the box itself if
     /// it is one; `None` if only the viewport scrolls it.
     pub scroll: Option<ScrollNodeId>,
+    /// The effect its mask is painted in, if it has one.
+    pub mask: Option<EffectNodeId>,
 }
 
 /// Pre-paint's output: the trees, and each fragment's properties.
@@ -492,6 +501,9 @@ struct Below {
     /// `LocalFrameView::InvalidateBackgroundAttachmentFixedDescendantsOnScroll`
     /// and its like on a resize).
     fixed_backgrounds: bool,
+    /// A mask with an image that is loading: walked again each time, for
+    /// what it masks to be shown once that came or failed.
+    loading_masks: bool,
 }
 
 impl Below {
@@ -499,6 +511,7 @@ impl Below {
         Self {
             frames: self.frames || other.frames,
             fixed_backgrounds: self.fixed_backgrounds || other.fixed_backgrounds,
+            loading_masks: self.loading_masks || other.loading_masks,
         }
     }
 }
@@ -507,6 +520,8 @@ impl Below {
 pub(crate) struct EffectSpec {
     pub(crate) opacity: f32,
     pub(crate) filter: Option<compositor_paint::ImageFilter>,
+    pub(crate) blend_mode: BlendMode,
+    pub(crate) isolated: bool,
     pub(crate) backdrop_filter: Option<compositor_paint::ImageFilter>,
     pub(crate) backdrop_filter_bounds: Option<RRectF>,
     pub(crate) is_backdrop_root: bool,
@@ -979,6 +994,8 @@ impl PrePaint {
             parent: Some(parent),
             opacity: spec.opacity,
             filter: spec.filter,
+            blend_mode: spec.blend_mode,
+            isolated: spec.isolated,
             backdrop_filter: spec.backdrop_filter,
             backdrop_filter_bounds: spec.backdrop_filter_bounds,
             is_backdrop_root: spec.is_backdrop_root,
@@ -1210,14 +1227,21 @@ impl PrePaint {
 /// What a property tree state comes to, ids aside: its transform to the
 /// root space, its clips (each rect, its corners and its space's transform
 /// to the root), outermost first, and its effects, outermost first: each
-/// its opacity, its filter, the filter's space's transform to the root
-/// and how many clips its output clip is in.
+/// its opacity, its filter, its blend mode and whether it is isolated, the
+/// filter's space's transform to the root and how many clips its output
+/// clip is in.
 #[cfg(debug_assertions)]
 type Resolved = (
     Transform,
     bool,
     Vec<(Option<RRectF>, Transform)>,
-    Vec<(f32, Option<compositor_paint::ImageFilter>, Transform, usize)>,
+    Vec<(
+        f32,
+        Option<compositor_paint::ImageFilter>,
+        (BlendMode, bool),
+        Transform,
+        usize,
+    )>,
 );
 
 #[cfg(debug_assertions)]
@@ -1247,6 +1271,7 @@ impl PrePaint {
                     (
                         node.opacity,
                         node.filter.clone(),
+                        (node.blend_mode, node.isolated),
                         to_root[node.transform.0],
                         self.trees.clip_chain(node.output_clip).len(),
                     )
@@ -1337,6 +1362,17 @@ impl PrePaint {
             assert_eq!(
                 self.resolve(to_root, culled, properties.contents),
                 other.resolve(other_to_root, other_culled, theirs.contents)
+            );
+            let masked = |properties: &FragmentProperties| {
+                let effect = properties.mask?;
+                Some(PropertyTreeState {
+                    effect,
+                    ..properties.local
+                })
+            };
+            assert_eq!(
+                masked(properties).map(|state| self.resolve(to_root, culled, state)),
+                masked(&theirs).map(|state| other.resolve(other_to_root, other_culled, state))
             );
             let backgrounds = |pre: &PrePaint, to_root: &[Transform], culled: &[bool]| {
                 let fixed = pre.fixed_backgrounds(record.fragment.as_ref()?)?;
@@ -1502,6 +1538,7 @@ impl PrePaint {
             && let Some(record) = self.records.get(&address)
             && record.inputs == inputs
             && !record.below.frames
+            && !record.below.loading_masks
             && (!record.below.fixed_backgrounds || record.viewport == context.viewport)
         {
             return record.below;
@@ -1744,7 +1781,16 @@ impl PrePaint {
             || filter.is_some()
             || has_backdrop_filter
             || fragment.clip_path.is_some()
+            || style.has_mask()
             || style.will_change(WillChangeEffects::BACKDROP_ROOT);
+        // Not a part of it shows before all the images of its mask are there
+        // or won't be (Blink's `MaskWaitForAllImages`).
+        let mask_is_loading = style.mask_is_loading(self.device_scale_factor);
+        // Its backdrop, which is no part of what the mask is painted over,
+        // goes with the rest if the mask lets nothing through.
+        let hidden_by_mask = mask_is_loading
+            || has_backdrop_filter && style.mask_has_failed(self.device_scale_factor);
+        let mut mask = None;
         if is_backdrop_root {
             let bounds = backdrop_filter
                 .is_some()
@@ -1757,13 +1803,30 @@ impl PrePaint {
                 key(NodeRole::Effect),
                 state,
                 EffectSpec {
-                    opacity: style.opacity,
+                    opacity: if hidden_by_mask { 0.0 } else { style.opacity },
                     filter,
+                    blend_mode: BlendMode::SrcOver,
+                    isolated: style.has_mask(),
                     backdrop_filter,
                     backdrop_filter_bounds: bounds,
                     is_backdrop_root: true,
                 },
             );
+            mask = style.has_mask().then(|| {
+                self.effect_node(
+                    key(NodeRole::Mask),
+                    local,
+                    EffectSpec {
+                        opacity: 1.0,
+                        filter: None,
+                        blend_mode: BlendMode::DstIn,
+                        isolated: false,
+                        backdrop_filter: None,
+                        backdrop_filter_bounds: None,
+                        is_backdrop_root: false,
+                    },
+                )
+            });
         }
         // Hidden by layout (a collapsed table row or column's cell): it and
         // what is in it are clipped away, neither painted nor hit (Blink
@@ -1970,6 +2033,7 @@ impl PrePaint {
             local,
             contents,
             scroll: scroll_node,
+            mask,
         };
         let walk_state = if split_backface_self {
             PropertyTreeState {
@@ -1995,6 +2059,7 @@ impl PrePaint {
             context,
         );
         below.fixed_backgrounds |= fixed_backgrounds.is_some();
+        below.loading_masks |= mask_is_loading;
         if fragment.pseudo.is_none()
             && let Some(frame) = fragment.node.and_then(|n| context.child_frames.get(&n))
         {
@@ -2204,6 +2269,8 @@ impl PrePaint {
             EffectSpec {
                 opacity: 1.0,
                 filter: None,
+                blend_mode: BlendMode::SrcOver,
+                isolated: false,
                 backdrop_filter: None,
                 backdrop_filter_bounds: None,
                 is_backdrop_root: true,
@@ -2839,6 +2906,7 @@ impl Painter<'_> {
         }
         let children = stacking_children(root, None);
         let negative = children.partition_point(|&(level, ..)| level < 0);
+        let start = self.artifact.items.len();
         let shows = self.background(root);
         for &(_, child, _) in &children[..negative] {
             self.stacking_context(child);
@@ -2852,6 +2920,7 @@ impl Painter<'_> {
         for &(_, child, _) in &children[negative..] {
             self.stacking_context(child);
         }
+        self.mask(root, start);
     }
 
     /// Whether `fragment`'s background phase culled it: its later phases
@@ -5129,19 +5198,7 @@ impl Painter<'_> {
                 positioning,
                 dsf,
             )
-            .and_then(|paint| {
-                if painting_area.is_rect() {
-                    let flags = PaintFlags::shader(paint.shader);
-                    return filled(RRectF::from_rect(paint.rect), flags);
-                }
-                // The whole rounded area: the shader draws nothing past a
-                // tile on an axis that doesn't repeat.
-                let shader = compositor_paint::TiledShader {
-                    decal: true,
-                    ..paint.shader
-                };
-                filled(painting_area, PaintFlags::shader(shader))
-            });
+            .and_then(|paint| image_fill(painting_area, paint));
             let mut drawn: SmallVec<[(PaintOp, RectF); 2]> =
                 color.into_iter().chain(image).collect();
             if layer.clip == BackgroundClip::Text && text.clips() {
@@ -5169,6 +5226,21 @@ enum BackgroundLayers {
     Under(usize),
     /// This many.
     Top(usize),
+}
+
+/// `area` filled with what `paint` (a layer's, painted in its rect) draws.
+fn image_fill(area: RRectF, paint: background::LayerPaint) -> Option<(PaintOp, RectF)> {
+    if area.is_rect() {
+        let flags = PaintFlags::shader(paint.shader);
+        return filled(RRectF::from_rect(paint.rect), flags);
+    }
+    // The whole rounded area: the shader draws nothing past a tile on an axis
+    // that doesn't repeat.
+    let shader = compositor_paint::TiledShader {
+        decal: true,
+        ..paint.shader
+    };
+    filled(area, PaintFlags::shader(shader))
 }
 
 /// `rrect` filled with `flags` (a color or a shader), and what that
@@ -6273,6 +6345,33 @@ impl LayerSpace {
     };
 }
 
+/// An effect whose group `chunks_to_display_list` is in.
+struct OpenEffect {
+    effect: EffectNodeId,
+    /// How many restores close it.
+    restores: usize,
+    drawn: Drawn,
+}
+
+/// Where what a group has so far is drawn, in the layer.
+#[derive(Clone, Copy, PartialEq)]
+enum Drawn {
+    Nothing,
+    In(RectF),
+    /// Past what is known: what a filter makes.
+    Anywhere,
+}
+
+impl Drawn {
+    fn add(&mut self, other: Self) {
+        *self = match (*self, other) {
+            (Self::Nothing, one) | (one, Self::Nothing) => one,
+            (Self::In(a), Self::In(b)) => Self::In(a.union(&b)),
+            _ => Self::Anywhere,
+        };
+    }
+}
+
 /// `PaintChunksToCcLayer`: `chunks` into `list` (empty: a layer's, or a
 /// record's), in `space`.
 ///
@@ -6282,6 +6381,10 @@ impl LayerSpace {
 /// layer's own state gets its clips and matrix (all relative to the layer,
 /// via `SetMatrix`) between a `Save` and a `Restore`. The clips and effects
 /// `space` already has are the compositor's, so they are left out.
+///
+/// A mask's effect clears what it doesn't draw on, all over the group it is
+/// in. That has nothing past what was drawn in it before the mask, so the
+/// mask is played only for what draws that, not for the whole layer.
 pub(crate) fn chunks_to_display_list(
     artifact: &PaintArtifact,
     trees: &PropertyTrees,
@@ -6333,8 +6436,10 @@ pub(crate) fn chunks_to_display_list(
             }
         }
     };
-    // The effects open, each with how many restores close it.
-    let mut open_effects: Vec<(EffectNodeId, usize)> = Vec::new();
+    // The effects open, each with how many restores close it, and where
+    // what it has is drawn; the layer's own last.
+    let mut open_effects: Vec<OpenEffect> = Vec::new();
+    let mut in_layer = Drawn::Nothing;
     for chunk in chunks {
         let state = chunk.state;
         let rel = to_layer_4x4(state.transform);
@@ -6347,19 +6452,57 @@ pub(crate) fn chunks_to_display_list(
         let common = open_effects
             .iter()
             .zip(effects)
-            .take_while(|((a, _), b)| a == *b)
+            .take_while(|(a, b)| a.effect == **b)
             .count();
         while open_effects.len() > common {
-            let (_, restores) = open_effects.pop().expect("more than in common");
-            for _ in 0..restores {
+            let closed = open_effects.pop().expect("more than in common");
+            for _ in 0..closed.restores {
                 list.push(PaintOp::Restore, None);
             }
+            let filtered = trees.effect[closed.effect.0].filter.is_some();
+            let around = open_effects.last_mut().map(|open| &mut open.drawn);
+            around.unwrap_or(&mut in_layer).add(match closed.drawn {
+                // A filter's may be past what it filters.
+                Drawn::In(_) if filtered => Drawn::Anywhere,
+                drawn => drawn,
+            });
         }
+        // A mask of what isn't in this layer.
+        let is_mask = trees.is_mask(state.effect);
+        let masked = open_effects.last().map_or(in_layer, |open| open.drawn);
+        if is_mask && (effects.len() > common.saturating_add(1) || masked == Drawn::Nothing) {
+            continue;
+        }
+        let mut open = |effect, restores| {
+            open_effects.push(OpenEffect {
+                effect,
+                restores,
+                drawn: Drawn::Nothing,
+            });
+        };
         for &effect in &effects[common..] {
             let node = &trees.effect[effect.0];
+            if is_mask {
+                let mask = PaintOp::SaveLayer {
+                    bounds: None,
+                    flags: compositor_paint::LayerFlags {
+                        blend_mode: node.blend_mode,
+                        ..compositor_paint::LayerFlags::default()
+                    },
+                };
+                list.push(
+                    mask,
+                    match masked {
+                        Drawn::In(rect) => Some(rect),
+                        _ => None,
+                    },
+                );
+                open(effect, 1);
+                continue;
+            }
             let Some(filter) = &node.filter else {
-                if node.opacity >= 1.0 {
-                    open_effects.push((effect, 0));
+                if node.opacity >= 1.0 && !node.isolated {
+                    open(effect, 0);
                     continue;
                 }
                 list.push(
@@ -6369,7 +6512,7 @@ pub(crate) fn chunks_to_display_list(
                     },
                     None,
                 );
-                open_effects.push((effect, 1));
+                open(effect, 1);
                 continue;
             };
             // What the filter makes cut by its output clip, the filter in
@@ -6401,7 +6544,7 @@ pub(crate) fn chunks_to_display_list(
                 },
                 None,
             );
-            open_effects.push((effect, 2));
+            open(effect, 2);
         }
 
         let clips = trees.clip_chain(state.clip);
@@ -6410,7 +6553,7 @@ pub(crate) fn chunks_to_display_list(
             trees.clip_chain(space.clip)[..],
             "a chunk is under its layer's clips"
         );
-        let clips = &clips[outside..];
+        let clips = if is_mask { &[] } else { &clips[outside..] };
         let matrix = if singular[state.transform.0] {
             Affine([0.0; 6])
         } else {
@@ -6426,14 +6569,19 @@ pub(crate) fn chunks_to_display_list(
             if item.kind == DisplayItemKind::BackdropFilter {
                 continue;
             }
-            list.push(item.op.clone(), Some(matrix.map_rect(item.visual_rect)));
+            let rect = matrix.map_rect(item.visual_rect);
+            list.push(item.op.clone(), Some(rect));
+            if !rect.is_empty() {
+                let effect = open_effects.last_mut().map(|open| &mut open.drawn);
+                effect.unwrap_or(&mut in_layer).add(Drawn::In(rect));
+            }
         }
         if transformed {
             list.push(PaintOp::Restore, None);
         }
     }
-    for (_, restores) in open_effects {
-        for _ in 0..restores {
+    for closed in open_effects.iter().rev() {
+        for _ in 0..closed.restores {
             list.push(PaintOp::Restore, None);
         }
     }

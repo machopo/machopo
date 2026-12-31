@@ -59,6 +59,7 @@ pub mod grid;
 pub mod import;
 pub mod inspector;
 pub mod interpolate;
+pub mod mask;
 pub mod masking;
 pub mod media;
 pub mod properties;

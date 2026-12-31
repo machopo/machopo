@@ -42,14 +42,16 @@ struct ItemId {
 
 /// How a chunk's items are drawn into the layer: the matrix into its
 /// space, the clips between the layer's and the chunk's (each with its
-/// matrix, its corners and its paths), and the effects around it that the
-/// layer paints, inside those the compositor draws it in (each its
-/// opacity, its filter and the filter's space's matrix).
+/// matrix, its corners and its paths; none for a mask's, which isn't cut),
+/// and the effects around it that the layer paints as groups, inside those
+/// the compositor draws it in (each its opacity, its filter, the filter's
+/// space's matrix and whether it is isolated: what is in it is masked, away
+/// from where the mask is too).
 #[derive(Debug, Clone, PartialEq)]
 struct ChunkState {
     matrix: Transform,
     clips: Vec<ChunkClip>,
-    effects: Vec<(f32, Option<ImageFilter>, Transform)>,
+    effects: Vec<(f32, Option<ImageFilter>, Transform, bool)>,
 }
 
 impl ChunkState {
@@ -59,7 +61,7 @@ impl ChunkState {
     fn filter_reach(&self) -> f32 {
         self.effects
             .iter()
-            .filter_map(|(_, filter, matrix)| {
+            .filter_map(|(_, filter, matrix, _)| {
                 let filter = filter.as_ref()?;
                 let [a, b, c, d, _, _] = matrix.to_2d_f64();
                 let stretch =
@@ -171,8 +173,10 @@ impl PaintedLayer {
                 continue;
             }
             let matrix = matrix_of(chunk.state.transform);
+            let is_mask = trees.is_mask(chunk.state.effect);
             let clips: Vec<_> = trees.clip_chain(chunk.state.clip)[outside..]
                 .iter()
+                .filter(|_| !is_mask)
                 .map(|clip| {
                     let node = &trees.clip[clip.0];
                     let rrect = node.rrect().expect("only the root clip has no rect");
@@ -186,8 +190,10 @@ impl PaintedLayer {
                 .iter()
                 .filter_map(|effect| {
                     let node = &trees.effect[effect.0];
-                    (node.opacity < 1.0 || node.filter.is_some())
-                        .then(|| (node.opacity, node.filter.clone(), matrix_of(node.transform)))
+                    (node.opacity < 1.0 || node.filter.is_some() || node.isolated).then(|| {
+                        let matrix = matrix_of(node.transform);
+                        (node.opacity, node.filter.clone(), matrix, node.isolated)
+                    })
                 })
                 .collect();
             let state = ChunkState {

@@ -1014,6 +1014,7 @@ fn rare_layout_equal(
         border_radius: _,
         clip: _,
         clip_path: _,
+        masks: _,
         text_decoration_style: _,
         text_decoration_color: _,
         text_decoration_thickness: _,

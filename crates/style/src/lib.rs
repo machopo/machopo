@@ -211,6 +211,9 @@ pub struct StyledImage {
 pub enum ImageUse {
     /// Its background, its border or those of its pseudo-elements: painted.
     Painted,
+    /// Its mask, or a pseudo-element's: painted, and nothing of what it masks
+    /// shows until it comes. Fetched with CORS (css-masking 1).
+    Mask,
     /// The `content` of its `::before`, `::after` or `::marker`, or its
     /// marker's `list-style-image`: a box of its own, as big as the image.
     Generated,
@@ -7056,6 +7059,9 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         };
         for url in style.painted_image_urls(ratio) {
             note(url, ImageUse::Painted);
+        }
+        for url in style.mask_image_urls(ratio) {
+            note(url, ImageUse::Mask);
         }
         for image in style.rare.content.images() {
             if let Some(url) = image.shown_url(ratio) {

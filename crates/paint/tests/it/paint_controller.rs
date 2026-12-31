@@ -2103,3 +2103,51 @@ fn a_containers_record_moving_paints_the_lines_right_in_it() {
     assert_eq!(painted.recorded_anew, Some(true));
     assert_only_new_lines_painted(&first, &text_painted(&painted));
 }
+
+/// A masked box's mask comes from the last paint with all it masks, and is
+/// painted again with its box; where it is moved by what is in it, too.
+#[test]
+fn a_mask_is_painted_again_with_its_box() {
+    let mut page = Page::new(
+        "<style>div { width: 100px; height: 50px; background: green; \
+         mask-image: linear-gradient(red, blue) }</style>\
+         <div id=a></div><div id=b style='mask-clip: no-clip'><p id=in>X</p></div>",
+    );
+    let (a, b) = (page.id("a"), page.id("b"));
+    let mask = |painted: &Painted, id: NodeId| {
+        let items = painted.artifact.items.iter();
+        let mut masks = items.filter(|item| item.kind == paint::DisplayItemKind::Mask);
+        masks.find(|item| item.client == Some(id)).unwrap().clone()
+    };
+    let before = page.paint();
+    assert!(!before.repainted().contains(&Some(a)));
+    let after = page.set_style("a", "mask-image: linear-gradient(red, lime)");
+    assert_ne!(mask(&before, a), mask(&after, a));
+    assert!(!after.repainted().contains(&Some(b)));
+    let wider = page.set_style("in", "width: 200px; background: blue");
+    assert!(!wider.repainted().contains(&Some(a)));
+    assert_eq!(mask(&wider, b).visual_rect.width, 200.0);
+}
+
+/// Nothing of a box shows till its mask's image came: it is walked again
+/// for that each time, though no fragment changed.
+#[test]
+fn a_box_shows_once_its_masks_image_came() {
+    let mut page = Page::new(
+        "<section><div id=a style='width: 20px; height: 20px; background: green; \
+         mask-image: url(http://t/loading.png)'></div></section>",
+    );
+    let opacities = |page: &Page| -> Vec<f32> {
+        let trees = &page.pre.as_ref().unwrap().trees;
+        trees.effect.iter().map(|node| node.opacity).collect()
+    };
+    assert_eq!(opacities(&page), [1.0, 0.0, 1.0]);
+    page.page.load_images();
+    page.controller.invalidate([page.page.id("a")]);
+    let painted = page.paint();
+    assert_eq!(opacities(&page), [1.0; 3]);
+    let mask = painted.artifact.items.last().unwrap();
+    assert_eq!(mask.kind, paint::DisplayItemKind::Mask);
+    assert!(compositor_paint::op_has_image(&mask.op));
+    assert!(!painted.invalidation.is_empty());
+}

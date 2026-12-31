@@ -2522,11 +2522,12 @@ impl FrameView {
         // loads its pending images), and looked for again once some came.
         self.load_style_images(cx);
         let document = self.document.get(cx.gc);
-        let painted = self.style_images.settle(cx, document);
-        if !painted.is_empty() {
-            self.paint_controller.invalidate(painted);
+        let settled = self.style_images.settle(cx, document);
+        if !settled.painted.is_empty() {
+            self.paint_controller.invalidate(settled.painted);
             self.paint_dirty = true;
         }
+        self.needs_pre_paint |= settled.masks;
         let has_font_rules = !font_rules.is_empty();
         if (has_font_rules || self.has_document_font_rules)
             && self
@@ -7237,6 +7238,65 @@ mod tests {
         assert!(page.dom.take_image_fetches().is_empty());
     }
 
+    /// A mask's image is fetched with CORS, on its own though the same URL is
+    /// a background's too. Till it comes nothing of the element shows, and
+    /// it does then, with no box laid out again; one that failed hides it
+    /// for good, but waits for nothing.
+    #[test]
+    fn a_masks_image_is_fetched_with_cors_and_shows_what_it_masks() {
+        for comes in [true, false] {
+            let mut page = Page::new(
+                "<!doctype html><style>div { width: 20px; height: 10px; \
+                   background-image: url(a.png); mask-image: url(a.png) }</style>\
+                 <body style='margin: 0'><div></div>",
+            );
+            let document = page.view.document.clone();
+            page.dom.mutate(|cx| {
+                cx.set_document_url(document.get(cx.gc), "https://example.test/");
+            });
+            // The opacities of what is painted, and where its mask is drawn.
+            let shown = |page: &Page| {
+                let artifact = page.view.paint_controller.last_artifact().expect("painted");
+                let mut items = artifact.items.iter();
+                let mask = items.find(|item| item.kind == paint::DisplayItemKind::Mask);
+                let effects = &page.view.pre.as_ref().unwrap().1.trees.effect;
+                let opacities: Vec<_> = effects.iter().map(|effect| effect.opacity).collect();
+                (opacities, mask.map(|item| item.visual_rect.width))
+            };
+            page.update(SIZE, 1.0);
+            let laid_out = page.view.fragment.clone().unwrap();
+            let fetches = page.dom.take_image_fetches();
+            let cors: Vec<_> = fetches.iter().map(|fetch| fetch.key.cors).collect();
+            assert_eq!(cors, [None, Some(dom::ScriptCors::Anonymous)]);
+            assert!(
+                fetches
+                    .iter()
+                    .all(|f| f.key.url == "https://example.test/a.png")
+            );
+            assert_eq!(shown(&page), (vec![1.0, 0.0, 1.0], None));
+            let image = || {
+                let pixels = gfx::ImageData::new(vec![0u8; 4]);
+                dom::Image::Raster(pixels, gfx::Size::new(2, 1))
+            };
+            // The background is there to be masked, but still hidden.
+            page.dom
+                .mutate(|cx| cx.image_fetched_for(&fetches[0].key, Some(image()), false));
+            page.view.images_changed();
+            page.update(SIZE, 1.0);
+            assert_eq!(shown(&page), (vec![1.0, 0.0, 1.0], Some(0.0)));
+            page.dom.mutate(|cx| {
+                cx.image_fetched_for(&fetches[1].key, comes.then(image), true);
+            });
+            page.view.images_changed();
+            page.update(SIZE, 1.0);
+            let width = if comes { 20.0 } else { 0.0 };
+            assert_eq!(shown(&page), (vec![1.0; 3], Some(width)));
+            assert!(Arc::ptr_eq(&laid_out, page.view.fragment.as_ref().unwrap()));
+            assert!(page.view.style_images.awaited().is_empty());
+            assert!(page.dom.take_image_fetches().is_empty());
+        }
+    }
+
     /// Elements styled with a background while its image loads wait for
     /// it with the first, each once, without asking for it again, and are
     /// drawn as it comes; another image coming first leaves it waited for.
@@ -11607,6 +11667,47 @@ mod tests {
         scroll_by(&mut page, -1480.0);
         assert!(page.view.next_progress_bar_due().is_none());
         assert!(!page.view.advance_progress_bars(due + TICK * 5));
+    }
+
+    /// An animated image in a mask plays: alone, in one of its layers, and
+    /// clipped to the text.
+    #[test]
+    fn an_animated_mask_plays() {
+        for mask in [
+            "mask: url(anim.webp)",
+            "mask: linear-gradient(red, blue), url(anim.webp)",
+            "mask: url(anim.webp), linear-gradient(red, blue); mask-composite: exclude",
+            "mask-image: url(anim.webp); -webkit-mask-clip: text",
+            "mask-image: url(anim.webp), linear-gradient(red, blue); -webkit-mask-clip: text",
+        ] {
+            let mut page = Page::new(&format!(
+                "<!doctype html><body style='margin:0'><div style='width: 20px; height: 20px; \
+                   background: green; {mask}'>text</div>"
+            ));
+            let document = page.view.document.clone();
+            page.dom.mutate(|cx| {
+                cx.set_document_url(document.get(cx.gc), "https://example.test/");
+            });
+            page.update(SIZE, 1.0);
+            let fetches = page.dom.take_image_fetches();
+            let [fetch] = &fetches[..] else {
+                panic!("{mask}: {fetches:?}")
+            };
+            let data = gfx::ImageData::new(ANIM_WEBP_RED_BLUE_INF.to_vec());
+            let image_id = data.id;
+            page.dom.mutate(|cx| {
+                let image = dom::Image::Raster(data, gfx::Size::new(4, 2));
+                cx.image_fetched_for(&fetch.key, Some(image), true);
+            });
+            page.view.images_changed();
+            page.update(SIZE, 1.0);
+            assert_eq!(page.view.active_animated_images(), 1, "{mask}");
+            let due = page.view.next_animated_image_due().expect("it plays");
+            assert!(page.view.advance_animated_images(&page.dom, due).0);
+            assert_eq!(page.view.animated_image_frame(image_id), 1);
+            page.update(SIZE, 1.0);
+            assert!(page.view.next_animated_image_due().is_some(), "{mask}");
+        }
     }
 
     /// An animated image below the viewport (even while inside `cull_rect`'s

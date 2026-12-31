@@ -2539,3 +2539,123 @@ fn declarations_are_listed_for_devtools() {
         ]
     );
 }
+
+/// `mask` and its longhands, parsed and written as Chrome does (WPT's
+/// `css/css-masking/parsing/`): each layer with what isn't at its initial
+/// value.
+#[test]
+fn mask_values() {
+    let set = |property: &str, value: &str| {
+        let mut block = CssPropertyValueSet::default();
+        block.set_property(property, value, "").then_some(block)
+    };
+    for (property, value, expected) in [
+        ("mask", "none", "none"),
+        ("mask", "none, none", "none, none"),
+        ("mask", "url(a)", r#"url("a")"#),
+        ("mask", "url(#a)", r##"url("#a")"##),
+        (
+            "mask",
+            "add match-source border-box repeat 0% 0% / auto",
+            "none",
+        ),
+        ("mask", "url(a) left top", r#"url("a") left top"#),
+        ("mask", "1px / 2px", "1px center / 2px auto"),
+        ("mask", "0% 0% / contain", "0% 0% / contain"),
+        ("mask", "no-repeat url(a)", r#"url("a") no-repeat"#),
+        ("mask", "content-box", "content-box"),
+        ("mask", "no-clip", "no-clip"),
+        ("mask", "border-box no-clip", "no-clip"),
+        ("mask", "no-clip content-box", "content-box no-clip"),
+        ("mask", "border-box view-box", "border-box view-box"),
+        ("mask", "fill-box stroke-box", "fill-box stroke-box"),
+        (
+            "mask",
+            "luminance exclude padding-box space 1px 2px / 3px 4px url(a), subtract",
+            r#"url("a") 1px 2px / 3px 4px space padding-box exclude luminance, subtract"#,
+        ),
+        ("-webkit-mask", "url(a) content", r#"url("a") content-box"#),
+        ("-webkit-mask", "padding text", "padding-box text"),
+        ("-webkit-mask", "text", "border-box text"),
+        ("-webkit-mask", "url(a) intersect", r#"url("a") intersect"#),
+        ("mask-image", "url(a), none", r#"url("a"), none"#),
+        ("-webkit-mask-image", "none", "none"),
+        (
+            "mask-position",
+            "left 10px, center",
+            "left 10px, center center",
+        ),
+        ("-webkit-mask-position", "1px 2px", "1px 2px"),
+        ("-webkit-mask-position", "left 1px top", "left 1px top"),
+        ("mask", "left 1px top", "left 1px top"),
+        ("-webkit-mask-position-x", "right 1px", "right 1px"),
+        ("-webkit-mask-size", "cover, 1px", "cover, 1px auto"),
+        ("mask-repeat", "repeat no-repeat", "repeat-x"),
+        (
+            "mask-origin",
+            "VIEW-BOX, content-box",
+            "view-box, content-box",
+        ),
+        ("mask-clip", "no-clip, fill-box", "no-clip, fill-box"),
+        ("mask-composite", "add, exclude", "add, exclude"),
+        ("mask-mode", "alpha, match-source", "alpha, match-source"),
+        ("-webkit-mask-clip", "border, text", "border-box, text"),
+        ("-webkit-mask-origin", "content", "content-box"),
+        (
+            "-webkit-mask-composite",
+            "clear, copy, source-over, source-in, source-out, source-atop",
+            "clear, copy, source-over, source-in, source-out, source-atop",
+        ),
+        (
+            "-webkit-mask-composite",
+            "destination-over, destination-in, destination-out, destination-atop, xor, plus-lighter",
+            "destination-over, destination-in, destination-out, destination-atop, xor, plus-lighter",
+        ),
+    ] {
+        let block = set(property, value).unwrap_or_else(|| panic!("{property}: {value}"));
+        assert_eq!(
+            block.property_value(property),
+            expected,
+            "{property}: {value}"
+        );
+    }
+    for (property, value) in [
+        ("mask", ""),
+        ("mask", "url(a) url(b)"),
+        ("mask", "/ 1px"),
+        ("mask", "red"),
+        ("mask", "text"),
+        ("mask", "content"),
+        ("mask", "border-box border-box border-box"),
+        ("mask", "no-clip no-clip"),
+        ("mask", "add subtract"),
+        ("mask", "alpha luminance"),
+        ("mask", "source-over"),
+        ("-webkit-mask", "no-clip"),
+        ("-webkit-mask", "view-box"),
+        ("-webkit-mask", "source-over"),
+        ("mask-position", "left 1px top"),
+        ("mask-origin", "no-clip"),
+        ("mask-origin", "margin-box"),
+        ("mask-clip", "text"),
+        ("mask-clip", "border"),
+        ("mask-composite", "xor"),
+        ("mask-mode", "auto"),
+        ("-webkit-mask-clip", "no-clip"),
+        ("-webkit-mask-clip", "fill-box"),
+        ("-webkit-mask-origin", "text"),
+        ("-webkit-mask-composite", "add"),
+        ("-webkit-mask-mode", "alpha"),
+    ] {
+        assert!(set(property, value).is_none(), "{property}: {value}");
+    }
+    // Lists that aren't one length are no `mask`.
+    let mut block = set("mask", "url(a), url(b)").unwrap();
+    assert!(block.set_property("mask-mode", "alpha", ""));
+    assert_eq!(block.property_value("mask"), "");
+    // One of the longhands' names is an alias' own.
+    assert_eq!(
+        block.property_value("-webkit-mask-image"),
+        r#"url("a"), url("b")"#
+    );
+}

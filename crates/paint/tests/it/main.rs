@@ -21,6 +21,7 @@ mod hit_test;
 mod ink;
 mod intersection;
 mod layerize;
+mod mask;
 mod page;
 mod paint_controller;
 mod property_trees;

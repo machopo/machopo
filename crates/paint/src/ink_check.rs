@@ -91,12 +91,15 @@ impl InkCheck {
     /// editable element it is as tall as a line would be, past the element
     /// if that is shorter. Nor what draws nothing (an empty visual rect: a
     /// run of a zero width space, a `<line>`'s fill), to which a rotation
-    /// would give an area.
+    /// would give an area. Nor a mask, which adds nothing to what it is over,
+    /// though its rect may be past that.
     pub(crate) fn check(&mut self, pre: &PrePaint, state: PropertyTreeState, item: &DisplayItem) {
         let Some(owner) = self.owner else {
             return;
         };
-        if item.kind == DisplayItemKind::Caret || item.visual_rect.is_empty() {
+        if matches!(item.kind, DisplayItemKind::Caret | DisplayItemKind::Mask)
+            || item.visual_rect.is_empty()
+        {
             return;
         }
         let trees = &pre.trees;

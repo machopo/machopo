@@ -1281,6 +1281,53 @@
         });
       })();
     </script>
+    <div class="script" id="mask-demo">
+      <p>CSS <code>mask</code>: an icon that takes the text's color (an SVG image as its mask), a
+         fade at the edges (a gradient), a border with a gradient (<code>mask-composite:
+         exclude</code> cuts out the inside), and a photo-like mask read by its luminance. What a
+         mask hides can still be clicked.</p>
+      <style>
+        #mask-demo .row { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+        #mk-icon { width: 48px; height: 48px; background: currentColor; }
+        #mk-fade { width: 200px; padding: 10px 0; background: #1a73e8; color: #fff; font-weight: 700;
+          text-align: center; }
+        #mk-border { width: 120px; height: 48px; padding: 4px; border-radius: 14px;
+          background: linear-gradient(90deg, #ea4335, #fbbc04, #34a853); }
+        #mk-luma { width: 96px; height: 64px; background: linear-gradient(#9b5de5, #f15bb5); }
+        .masked #mk-icon { mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2l3 7 7 .6-5.3 4.7 1.6 7.2L12 17.6 5.7 21.5l1.6-7.2L2 9.6 9 9z'/%3E%3C/svg%3E") center / contain no-repeat; }
+        .masked #mk-fade { mask-image: linear-gradient(90deg, transparent, black 25%, black 75%, transparent); }
+        .masked #mk-border { mask: linear-gradient(black 0 0) content-box exclude, linear-gradient(black 0 0); }
+        .masked #mk-luma { mask: radial-gradient(white 40%, black 60%) luminance; }
+      </style>
+      <div class="row masked" id="mk-row" style="color: #137333">
+        <div id="mk-icon"></div>
+        <div id="mk-fade">Fades at both ends</div>
+        <div id="mk-border"></div>
+        <div id="mk-luma"></div>
+        <div>
+          <button id="mk-toggle" type="button">Toggle the masks</button>
+          <button id="mk-color" type="button">Another color</button>
+          <p id="mk-note">Masked.</p>
+        </div>
+      </div>
+    </div>
+    <script>
+      (() => {
+        const row = document.getElementById("mk-row");
+        const note = document.getElementById("mk-note");
+        document.getElementById("mk-toggle").addEventListener("click", () => {
+          note.textContent = row.classList.toggle("masked") ? "Masked." : "Not masked.";
+        });
+        document.getElementById("mk-color").addEventListener("click", () => {
+          row.style.color = row.style.color === "rgb(19, 115, 51)" ? "#b3261e" : "#137333";
+          note.textContent = `The icon is ${getComputedStyle(row).color}.`;
+        });
+        // The middle of the border's box is cut out, but is still the box's.
+        document.getElementById("mk-border").addEventListener("click", () => {
+          note.textContent = "Clicked where the mask hides.";
+        });
+      })();
+    </script>
     <div class="script" id="transforms-3d-demo">
       <p>CSS 3D Transforms (<code>perspective</code>, <code>rotateY()</code>,
          <code>translate3d()</code>, <code>backface-visibility: hidden</code>, and individual

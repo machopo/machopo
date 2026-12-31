@@ -673,6 +673,69 @@ fn background_values() {
     );
 }
 
+/// The `mask` longhands and `mask`, computed (WPT's
+/// `css/css-masking/parsing/*-computed.html`): a reference into the document
+/// stays as written, and the shorthand has a layer for each image.
+#[test]
+fn mask_values() {
+    let html = r##"<style>
+      div { font-size: 20px }
+      #a { mask: url(#m), url(http://x.test/a.png) right 10% top 2em / 1em no-repeat
+                 content-box no-clip exclude luminance }
+      #b { mask-image: none, url(http://x.test/b.png), linear-gradient(red, blue);
+           mask-size: 1px, cover; mask-composite: subtract; mask-clip: padding-box, no-clip }
+      #c { -webkit-mask-composite: xor; -webkit-mask-clip: text; --m: content-box;
+           mask-origin: var(--m) }
+    </style><div id=a></div><div id=b></div><div id=c></div><div id=d></div>"##;
+    let v = |id: &str, property: &str| value(html, id, property);
+    assert_eq!(
+        v("a", "mask-image"),
+        r##"url("#m"), url("http://x.test/a.png")"##
+    );
+    assert_eq!(v("a", "-webkit-mask-position-x"), "0%, 90%");
+    assert_eq!(v("a", "-webkit-mask-position-y"), "0%, 40px");
+    assert_eq!(v("a", "mask-size"), "auto, 20px auto");
+    assert_eq!(v("a", "mask-repeat"), "repeat, no-repeat");
+    assert_eq!(v("a", "mask-origin"), "border-box, content-box");
+    assert_eq!(v("a", "mask-clip"), "border-box, no-clip");
+    assert_eq!(v("a", "mask-composite"), "add, exclude");
+    assert_eq!(v("a", "mask-mode"), "match-source, luminance");
+    assert_eq!(v("c", "mask-composite"), "xor");
+    assert_eq!(v("c", "mask-clip"), "text");
+    assert_eq!(v("c", "mask-origin"), "content-box");
+    let styles = styles(html);
+    let shorthand = |id: &str, name: &str| {
+        let style = styles.get(id).unwrap();
+        let values: Vec<(&str, String)> = shorthand_longhands(name)
+            .unwrap()
+            .into_iter()
+            .map(|name| (name, computed_value(style, name).unwrap()))
+            .collect();
+        shorthand_value(name, &values)
+    };
+    assert_eq!(
+        shorthand("a", "mask").as_deref(),
+        Some(
+            "url(\"#m\"), url(\"http://x.test/a.png\") 90% 40px / 20px auto no-repeat content-box \
+             no-clip exclude luminance"
+        )
+    );
+    assert_eq!(
+        shorthand("a", "mask-position").as_deref(),
+        Some("0% 0%, 90% 40px")
+    );
+    assert_eq!(
+        shorthand("b", "mask").as_deref(),
+        Some(
+            "0% 0% / 1px auto border-box padding-box subtract, \
+             url(\"http://x.test/b.png\") 0% 0% / cover no-clip subtract, \
+             linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 0% 0% / 1px auto border-box \
+             padding-box subtract"
+        )
+    );
+    assert_eq!(shorthand("d", "mask").as_deref(), Some("none"));
+}
+
 /// A conic gradient computed: angles in degrees, a math function of an angle
 /// and a percentage worked out against the turn, one of percentages alone a
 /// percentage; the defaults left out (Blink's `ResolveAngle`).

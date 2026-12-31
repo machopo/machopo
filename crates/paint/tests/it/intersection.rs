@@ -640,8 +640,8 @@ fn a_scrolled_element_root() {
 }
 
 /// Whether a target is visible, when asked (Blink's
-/// `HasDistortingVisualEffects`): not under an opacity below 1 or a
-/// filter, its own or an ancestor's, also with an effect between that shows
+/// `HasDistortingVisualEffects`): not under an opacity below 1, a
+/// filter or a mask, its own or an ancestor's, also with an effect between that shows
 /// nothing (`will-change: opacity`'s); nor transformed but by a translation
 /// and the same scale up on both axes (a rotation or a skew distorts, also
 /// with such a scale). Not asked, or not meeting the root, it isn't.
@@ -658,6 +658,7 @@ fn what_distorts_a_target() {
         <div style='will-change: opacity, filter'><div id=announced></div></div>\
         <div style='opacity: 0.5'><div id=faded-around style='will-change: opacity'></div></div>\
         <div><div id=blurred style='filter: blur(1px)'></div></div>\
+        <div style='mask: linear-gradient(red, red)'><div id=masked></div></div>\
         <div style='transform: translate(5px, 5px)'><div id=moved></div></div>\
         <div style='transform: scale(2)'><div id=bigger></div></div>\
         <div style='transform: scale(0.5)'><div id=smaller></div></div>\
@@ -681,6 +682,7 @@ fn what_distorts_a_target() {
         "announced",
         "faded-around",
         "blurred",
+        "masked",
         "moved",
         "bigger",
         "smaller",
@@ -854,6 +856,15 @@ fn what_covers_a_target() {
             "an empty box",
             "<div class=o style='left: 20px; top: 10px'></div>",
             false,
+        ),
+        (
+            "a mask past its box",
+            // Its rect reaches over the target, to the other box it masks,
+            // but it shows nothing of its own there.
+            "<div class=o style='left: 200px; top: 10px; background: red; \
+             mask: linear-gradient(red, red) no-clip'><i style='position: absolute; left: -400px; \
+             width: 10px; height: 10px; background: red'></i></div>",
+            true,
         ),
         (
             "text by its glyphs' ink, in its text box",

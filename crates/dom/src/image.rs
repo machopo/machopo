@@ -407,6 +407,9 @@ pub struct BackgroundAsker {
     /// sheet script may not read asks for (Blink's
     /// `FetchParameters::SetFromOriginDirtyStyleSheet`).
     pub told: bool,
+    /// The CORS mode it is fetched with: a mask's (css-masking 1), whose
+    /// pixels show in what they let through; a background's has none.
+    pub cors: Option<ScriptCors>,
 }
 
 impl BackgroundAsker {
@@ -419,6 +422,7 @@ impl BackgroundAsker {
             }),
             referrer_policy: crate::ReferrerPolicy::Default,
             told: true,
+            cors: None,
         }
     }
 }
@@ -1852,6 +1856,7 @@ impl<'gc> Cx<'_, 'gc> {
             initiator,
             referrer_policy,
             told,
+            cors,
         } = asker;
         let doc = self.node_by_id(document);
         let resource_initiator = match &initiator {
@@ -1893,7 +1898,7 @@ impl<'gc> Cx<'_, 'gc> {
         let effective_policy = referrer_policy.or_fallback(doc_policy).effective();
         let key = ImageCacheKey {
             url: effective_url,
-            cors: None,
+            cors,
             origin: self.image_origin_key_by_id(document),
         };
         let mut cache = self.changes.images.borrow_mut();

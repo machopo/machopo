@@ -345,6 +345,29 @@ fn adopted_sheets_cascade_after_the_documents_own() {
     assert_eq!(referrer("own-url"), None);
 }
 
+/// A mask's `url()` of a fragment alone is an element of the document, not
+/// an image of the document's URL: it stays as written and masks nothing.
+#[test]
+fn a_masks_fragment_is_no_image() {
+    let s = styles_adopting(
+        "<style>#local { mask: url(#m) } #image { mask: url(a.svg#m) }</style>
+         <div id=local></div><div id=image></div>",
+        Vec::new(),
+        Some(url::Url::parse("http://example.test/dir/page.html").unwrap()),
+    );
+    for (id, url, masks) in [
+        ("local", "#m", false),
+        ("image", "http://example.test/dir/a.svg#m", true),
+    ] {
+        let style = style_of(&s, id);
+        assert_eq!(
+            style.rare.masks.image[..],
+            [BackgroundImage::Url(url.into())]
+        );
+        assert_eq!(style.has_mask(), masks, "{url}");
+    }
+}
+
 #[test]
 fn user_agent_stylesheet() {
     let s = styles(
@@ -1126,18 +1149,19 @@ fn a_markers_rules_say_whether_its_lines_skip_ink() {
 }
 
 /// Each image is told of with what it is shown as: painted, an element's
-/// or a pseudo-element's box, or neither (a `list-style-image` on what isn't
+/// or its mask, or a pseudo-element's box, or neither (a `list-style-image` on what isn't
 /// a list item, for the items in it). One that is set and is loading is told
 /// of again, for the elements styled since to wait for it too; one that came
 /// or failed isn't.
 #[test]
 fn images_are_asked_for_with_what_they_are_shown_as() {
-    use style::ImageUse::{Content, Generated, Inherited, Painted};
+    use style::ImageUse::{Content, Generated, Inherited, Mask, Painted};
     let mut page = Page::new(
         "<style>
            #p::before { content: url(before.png) 'x' url(b2.png); background: url(bg.png) }
            #p::after { content: linear-gradient(red, blue) }
-           #e { content: url(own.png); border-image: url(border.png) }
+           #e { content: url(own.png); border-image: url(border.png);
+                mask: url(mask.png), none, linear-gradient(red, blue), url(#in-the-page) }
            ul { list-style-image: url(marker.png) }
            #m::marker { content: url(m.png) }
          </style><p id=p></p><p id=e></p><ul id=u><li id=l></li></ul><li id=m></li>",
@@ -1168,6 +1192,7 @@ fn images_are_asked_for_with_what_they_are_shown_as() {
             ("p", "before.png", Generated),
             ("p", "b2.png", Generated),
             ("e", "border.png", Painted),
+            ("e", "mask.png", Mask),
             ("e", "own.png", Content),
             ("u", "marker.png", Inherited),
             ("l", "marker.png", Inherited),
@@ -1184,6 +1209,7 @@ fn images_are_asked_for_with_what_they_are_shown_as() {
     let got: Vec<_> = got.iter().map(|(a, b, c)| (&**a, &**b, *c)).collect();
     let loading = [
         ("e", "border.png", Painted),
+        ("e", "mask.png", Mask),
         ("e", "own.png", Content),
         ("l", "marker.png", Generated),
     ];

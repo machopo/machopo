@@ -84,6 +84,12 @@ impl ImageUrl {
         }))
     }
 
+    /// Whether it is an element of the document it is in: a fragment alone,
+    /// which a mask keeps as written.
+    pub fn is_local_reference(&self) -> bool {
+        self.url.starts_with('#')
+    }
+
     /// The image it is, once it was asked for: `None` for a style that
     /// isn't shown.
     pub fn image(&self) -> Option<&Arc<StyleImage>> {
