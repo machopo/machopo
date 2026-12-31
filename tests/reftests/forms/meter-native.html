@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<title>A meter's native look: a bar half as high as it, its value's part in one of three colors</title>
+<link rel="match" href="meter-native-ref.html">
+<!-- WPT's are of a meter without a native look. -->
+<style>
+  body { margin: 0 }
+  meter { display: block; width: 202px; height: 40px; margin: 10px }
+</style>
+<meter value=0.25></meter>
+<meter value=3 max=4></meter>
+<meter value=2 max=10 low=3 high=7></meter>
+<meter value=2 max=10 low=3 high=7 optimum=9></meter>
+<meter value=0.25 dir=rtl></meter>
+<meter></meter>
+<meter id=changed value=9 max=10 low=3 high=7 optimum=9></meter>
+<script>
+  document.body.offsetHeight;
+  document.getElementById("changed").value = 5;
+</script>

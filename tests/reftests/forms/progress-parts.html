@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<title>A progress bar's parts take an author's styles, and are as long as its value</title>
+<link rel="match" href="progress-parts-ref.html">
+<!-- WPT has a meter's only. -->
+<style>
+  body { margin: 0 }
+  progress { appearance: none; display: block; width: 204px; height: 20px;
+             margin: 10px; border: 2px solid black }
+  ::-webkit-progress-bar { background: silver }
+  ::-webkit-progress-value { background: blue }
+  /* An author's border turns the native look off, as `appearance` does. */
+  #as-it-is { appearance: auto }
+</style>
+<progress value=0.25></progress>
+<progress value=30 max=40></progress>
+<progress value=2></progress>
+<progress value=0.25 dir=rtl></progress>
+<progress></progress>
+<progress id=changed value=1></progress>
+<progress id=as-it-is value=0.5></progress>
+<script>
+  document.body.offsetHeight;
+  document.getElementById("changed").value = 0.1;
+</script>

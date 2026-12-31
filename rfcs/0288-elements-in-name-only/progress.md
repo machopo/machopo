@@ -18,7 +18,7 @@
 | 3a. `<progress>` 和 `<meter>`：shadow tree、UA 樣式、數字，`<meter>` 的原生樣子 | ✅ | 2026-12-31 |
 | 3b. `<progress>` 的原生樣子 | ✅ | 2026-12-31 |
 | 3c. 不知道進度的 `<progress>` 的動畫 | ✅ | 2026-12-31 |
-| 3d. WPT 的清單、reftest、情境、`about:demo`、文件，整段的檢查 | ⬜ | |
+| 3d. WPT 的清單、reftest、情境、`about:demo`、文件，整段的檢查 | ✅ | 2026-12-31 |
 | 4. 載入失敗的圖片 | ⬜ | |
 
 ## 驗收
@@ -55,6 +55,9 @@
 | 3b：值改了、hover、動了一步時只重畫它 | `cargo test -p paint --test it paint_controller::a_progress` |
 | 3c：多久走一步、走到哪裡、看不到時停 | `cargo test -p renderer --lib progress_bars` |
 | 3c：頁面閒著時自己會動 | `cargo test -p shell --test it a_progress_bar_moves` |
+| 3d：`<meter>` 的原生樣子、網頁給 `<progress>` 的 part 寫的樣式 | `python3 scripts/test.py reftest forms/` |
+| 3d：在 `about:demo` 改值、變成不知道進度 | `python3 scripts/test.py scenarios progress` |
+| 3d：WPT 的目錄 | `python3 scripts/test.py wpt html/semantics/forms/the-meter-element html/semantics/forms/the-progress-element html/rendering/widgets css/css-ui` |
 | 2a：`legend.align` | `cargo test -p dom_js --test it html_elements::` |
 | 1e：WPT 的清單和標記 | `python3 scripts/test.py wpt css/css-lists/ css/CSS2/lists/ css/CSS2/generated-content/ css/css-pseudo/ html/rendering/non-replaced-elements/lists/ html/rendering/the-details-element/` |
 
@@ -239,3 +242,12 @@
 **測試抓到的**：part 的規則要知道 host 有沒有原生樣子。第一版在算 host 的樣式時記下來，但 shadow tree 可能在那之後才建，就漏了。改成走進 shadow tree 之前記，每一條路都經過那裡。
 
 **mutation test**（`mutants-3a.toml`、`mutants-3b.toml`）：第一輪 66 條抓到 63 條。漏掉的 3 條都是測試不夠，補上了（`high` 改了要換區間、新的 pseudo-class 序列化回來要一樣、盒子的邊不在整個 device pixel 上），補完都抓到。
+
+### 3d（2026-12-31，同一台）
+
+- **WPT 的清單**：兩個目錄整個加進去，另外加了背景的顏色和圖會關掉這兩個元素原生樣子的 4 個；`default-styles.html` 的預期更新了。跑了 `html/semantics/forms`、`html/rendering`、`css/css-ui`、`css/css-pseudo`、`shadow-dom` 清單裡的 1384 個，沒有退步。
+- **reftest**：WPT 沒有測 `<progress>` 的 part 怎麼排、也沒有測 `<meter>` 的原生樣子，寫了兩個，在 Chrome 160 上也和參考頁一樣。
+- **情境**：新的 `progress`，過；真的視窗（`--window`，GNOME Wayland）也過。`demo-*` 照舊過。
+- **整段的檢查**：`cargo test --workspace` 通過（12152 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。
+
+**不穩定的測試**（和這份無關，沒有改）：`shell` 的 `devtools_lifecycle::a_subresource_on_its_way_keeps_the_network_busy` 和 WPT 同時跑時失敗過一次，單獨跑 10 次都過。原因：它等主 frame 的 `networkIdle`，但沒有看是哪一次載入的；機器忙時起始的 `about:blank` 的那一個晚到，被當成新頁面的。

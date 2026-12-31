@@ -2709,13 +2709,8 @@ html/semantics/forms/form-control-infrastructure/form_owner_and_table_2.html
 html/semantics/forms/form-control-infrastructure/form_owner_and_table_3.html
 html/semantics/forms/the-output-element/mutations.window.js
 html/semantics/forms/the-output-element/output.html
-html/semantics/forms/the-meter-element/meter-leading-plus-sign.html
-html/semantics/forms/the-meter-element/meter.html
-html/semantics/forms/the-progress-element/progress-2.html
-html/semantics/forms/the-progress-element/progress-max-setting.html
-html/semantics/forms/the-progress-element/progress.html
-html/semantics/forms/the-progress-element/progress.window.js
-html/semantics/forms/the-progress-element/serialization-regression-test.html
+html/semantics/forms/the-meter-element/
+html/semantics/forms/the-progress-element/
 
 # The files of `the-input-element/` that run without testdriver.
 html/semantics/forms/the-input-element/button.html
@@ -9302,7 +9297,11 @@ css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-input-submit-ba
 css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-input-text-background-attachment-001.html
 css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-link-background-attachment-001.html
 css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-meter-background-attachment-001.html
+css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-meter-background-color-001.html
+css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-meter-background-image-001.html
 css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-progress-background-attachment-001.html
+css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-progress-background-color-001.html
+css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-progress-background-image-001.html
 css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-radio-input-background-attachment-001.html
 css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-range-background-attachment-001.html
 css/css-ui/compute-kind-widget-generated/kind-of-widget-fallback-select-dropdown-box-background-attachment-001.html

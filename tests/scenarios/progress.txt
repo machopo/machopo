@@ -1,0 +1,28 @@
+# Progress bars and a meter, on about:demo: they follow their value, the
+# meter's color what the value is worth, and a bar whose position isn't known
+# moves by itself. How they look is checked in the screenshots.
+window size=800x600
+navigate about:demo
+wait-loaded
+scroll-to #progress-demo
+capture bad
+screenshot bad
+click #demo-further
+wait-text #progress-note "At 40%."
+expect-differs bad #demo-progress
+expect-differs bad #demo-styled
+expect-differs bad #demo-meter
+screenshot middling
+click #demo-further
+wait-text #progress-note "At 60%."
+click #demo-further
+wait-text #progress-note "At 80%."
+screenshot good
+click #demo-unknown
+wait-text #progress-note "Not known (position -1)."
+capture moving
+expect-differs moving #demo-progress
+screenshot unknown
+click #demo-further
+wait-text #progress-note "At 100%."
+screenshot done
