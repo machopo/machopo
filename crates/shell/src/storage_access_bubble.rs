@@ -844,15 +844,16 @@ mod tests {
             // Prompting state paints accent notification dot; Active state omits it.
             let frame_prompting = chrome.tree.paint().unwrap();
             let accent = BrowserTheme::light().color(ColorToken::BubbleAccent);
-            assert!(
-                frame_prompting.layers[0]
-                    .display_list
-                    .ops()
+            let has_dot = |frame: &ui::Frame| {
+                let mut ops = frame
+                    .layers
                     .iter()
-                    .any(|op| {
-                        matches!(op, PaintOp::DrawRRect { flags, .. } if flags.color == accent)
-                    })
-            );
+                    .flat_map(|layer| layer.display_list.ops());
+                ops.any(
+                    |op| matches!(op, PaintOp::DrawRRect { flags, .. } if flags.color == accent),
+                )
+            };
+            assert!(has_dot(&frame_prompting));
 
             chrome.update(UiState {
                 layout,
@@ -864,9 +865,7 @@ mod tests {
                 ..UiState::default()
             });
             let frame_active = chrome.tree.paint().unwrap();
-            assert!(!frame_active.layers[0].display_list.ops().iter().any(|op| {
-                matches!(op, PaintOp::DrawRRect { flags, .. } if flags.color == accent)
-            }));
+            assert!(!has_dot(&frame_active));
             assert_eq!(chrome.tree.stale_views(), []);
         }
     }

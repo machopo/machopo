@@ -14,8 +14,8 @@ use ui::taffy::{
     AlignItems, Display, FlexDirection, JustifyContent, Overflow, Point, Position, Size, Style,
 };
 use ui::{
-    AnyViewId, Checkbox, Clipboard, Component, CreateCtx, Element, EventCtx, ScrollView,
-    TextContexts, TextField, View, ViewId, ViewTree,
+    Animated, AnimationStep, AnyViewId, Checkbox, Clipboard, Component, CreateCtx, Element,
+    EventCtx, ScrollView, TextContexts, TextField, View, ViewId, ViewTree,
 };
 
 use crate::browser_view::Command;
@@ -580,9 +580,19 @@ pub struct WebViewSlotProps {
 /// Where a web view is (Chromium's `views::WebView`): it draws nothing and
 /// isn't hit itself; the browser view puts the web contents' surface where
 /// it is laid out, and sends it the input there.
+///
+/// Laid out at another size as the sidebar slides, it shows its page at that
+/// size once there is something to show of it, which fades in where it is
+/// over what it showed before (Safari's). It is where it is laid out at
+/// once: only its left edge is still drawn beside the sidebar's.
 pub struct WebViewSlot {
     tab: TabId,
     radius: f32,
+    /// How much shows of its page at the size it is now.
+    opacity: Animated,
+    /// Where its left edge is drawn, CSS px of the window, while that isn't
+    /// where it is laid out.
+    left: Option<Animated>,
 }
 
 impl WebViewSlot {
@@ -594,6 +604,45 @@ impl WebViewSlot {
     pub fn radius(&self) -> f32 {
         self.radius
     }
+
+    /// How much shows of its page at the size it is now, over what it showed
+    /// before.
+    pub fn opacity(&self) -> f32 {
+        self.opacity.value()
+    }
+
+    /// Where its left edge is drawn, CSS px of the window, if not where it is
+    /// laid out.
+    pub fn left(&self) -> Option<f32> {
+        self.left.map(|left| left.value())
+    }
+
+    /// Whether it is drawn as it is laid out.
+    pub fn is_settled(&self) -> bool {
+        self.left.is_none() && self.opacity.value() == 1.0
+    }
+
+    /// Its left edge was laid out at `from`, CSS px of the window, and is at
+    /// `to` now, where nothing shows of its page yet.
+    pub fn slide(&mut self, from: f32, to: f32, ctx: &mut EventCtx<'_, BrowserUi>) {
+        self.opacity.snap_to(0.0);
+        // On its way already, it turns from where it is drawn.
+        let left = self.left.get_or_insert(Animated::new(from));
+        ctx.animate(left, to, motion::SIDEBAR);
+    }
+
+    /// There is something to show of its page at the size it is now.
+    pub fn fade_in(&mut self, ctx: &mut EventCtx<'_, BrowserUi>) {
+        if self.opacity.target() != 1.0 {
+            ctx.animate(&mut self.opacity, 1.0, motion::PAGE);
+        }
+    }
+
+    /// It is drawn as it is laid out from now on.
+    pub fn settle(&mut self) {
+        self.opacity.snap_to(1.0);
+        self.left = None;
+    }
 }
 
 impl Component<BrowserUi> for WebViewSlot {
@@ -603,6 +652,8 @@ impl Component<BrowserUi> for WebViewSlot {
         Self {
             tab: props.tab,
             radius: props.radius,
+            opacity: Animated::new(1.0),
+            left: None,
         }
     }
 
@@ -616,6 +667,15 @@ impl View<BrowserUi> for WebViewSlot {
     fn hit_test(&self, _: PointF) -> bool {
         false
     }
+
+    // It draws nothing: the browser view asks it how its surface is drawn.
+    fn on_animation_frame(&mut self, ctx: &mut EventCtx<'_, BrowserUi>, step: AnimationStep) {
+        ctx.advance(&mut self.opacity, step);
+        if let Some(left) = &mut self.left {
+            ctx.advance(left, step);
+            self.left.take_if(|left| !left.is_running());
+        }
+    }
 }
 
 /// Which of the UI's layers are over others of it, from the lowest: all but
@@ -624,6 +684,8 @@ impl View<BrowserUi> for WebViewSlot {
 pub enum UiStack {
     /// What scrolls in the window's own layer.
     Window,
+    /// The sidebar beside the page, which it is over only as it slides.
+    BesidePage,
     /// The page's dialog.
     Dialog,
     /// The sidebar floated over the page.
@@ -743,7 +805,16 @@ impl Chrome {
             self.tab_list,
             self.state.tabs.get(self.state.active).copied(),
         );
+        // The sidebar slides as it is collapsed and shown again, not as the
+        // window becomes another one with it or without.
+        let same = (state.layout, state.fullscreen) == (self.state.layout, self.state.fullscreen);
+        let before = self.sidebar_panel();
         self.describe(&state);
+        if !same {
+            for panel in before.into_iter().chain(self.sidebar_panel()) {
+                self.tree.skip_transition(panel);
+            }
+        }
         self.state = state;
         // Another tab shown, or the list new (the sidebar laid out anew):
         // its row is scrolled to, if it is out of sight.
@@ -814,17 +885,39 @@ impl Chrome {
 
     /// The corners' radius of the web view showing `tab`, CSS px.
     pub fn web_view_radius(&self, tab: TabId) -> f32 {
-        let tree = &self.tree;
-        tree.find_all::<WebViewSlot>()
-            .into_iter()
-            .filter_map(|id| tree.get(id))
-            .find(|slot| slot.tab() == tab)
-            .map_or(0.0, WebViewSlot::radius)
+        self.web_view_slot(tab).map_or(0.0, WebViewSlot::radius)
+    }
+
+    /// Where the web view showing `tab` is, and how much of it shows.
+    pub fn web_view_slot(&self, tab: TabId) -> Option<&WebViewSlot> {
+        self.tree.get(self.web_view_slot_id(tab)?)
+    }
+
+    fn web_view_slot_id(&self, tab: TabId) -> Option<ViewId<WebViewSlot>> {
+        let slots = self.tree.find_all::<WebViewSlot>().into_iter();
+        let shows = |id: &ViewId<WebViewSlot>| self.tree.get(*id).map(WebViewSlot::tab);
+        slots.into_iter().find(|id| shows(id) == Some(tab))
+    }
+
+    /// Changes the slot of the web view showing `tab`, if it is shown.
+    pub fn update_web_view_slot(
+        &mut self,
+        tab: TabId,
+        change: impl FnOnce(&mut WebViewSlot, &mut EventCtx<'_, BrowserUi>),
+    ) {
+        if let Some(slot) = self.web_view_slot_id(tab) {
+            self.tree.update(slot, change);
+        }
+    }
+
+    /// The sidebar, while it is laid out, shown or not.
+    fn sidebar_panel(&self) -> Option<ViewId<SidebarPanel>> {
+        self.tree.find("sidebar")
     }
 
     /// The sidebar, while it floats over the page (collapsed and shown).
     pub fn floating_panel(&self) -> Option<ViewId<SidebarPanel>> {
-        let panel = self.tree.find::<SidebarPanel>("sidebar")?;
+        let panel = self.sidebar_panel()?;
         let floating = self.tree.get(panel)?.is_floating();
         let shown = self
             .tree
@@ -850,6 +943,8 @@ impl Chrome {
             UiStack::Bubble
         } else if is_in(self.floating_panel().map(ViewId::any)) {
             UiStack::Sidebar
+        } else if is_in(self.sidebar_panel().map(ViewId::any)) {
+            UiStack::BesidePage
         } else if is_in(self.dialog_view().map(ViewId::any)) {
             UiStack::Dialog
         } else {
@@ -2124,8 +2219,8 @@ mod sidebar_tests {
         wheel(&mut chrome, PointF::new(100.0, 300.0), 100.0);
         assert_eq!(scrolled(&chrome), 100.0);
         let frame = chrome.tree.paint().unwrap();
-        let [_, rows] = &frame.layers[..] else {
-            panic!("the tree's layer and the rows'")
+        let [_, _, rows] = &frame.layers[..] else {
+            panic!("the tree's layer, the sidebar's and the rows'")
         };
         assert_eq!(rows.owner, Some(list.any()));
         // 20 rows of 36, 2 apart; moved up by the scroll, cut to the list.
@@ -2253,9 +2348,106 @@ mod sidebar_tests {
         assert_eq!(chrome.floating_panel(), None);
         assert_eq!(
             chrome.tree.paint().unwrap().layers.len(),
-            2,
-            "the tree's and the list's"
+            3,
+            "the tree's, the sidebar's and the list's"
         );
+    }
+
+    #[test]
+    fn the_sidebar_slides_only_as_it_is_collapsed_and_shown_again() {
+        let mut chrome = chrome(state());
+        chrome.tree.set_animation_mode(ui::AnimationMode::Full);
+        let base = state();
+        let collapsed = UiState {
+            sidebar_collapsed: true,
+            ..state()
+        };
+        let across = UiState {
+            layout: UiLayout::Horizontal,
+            ..state()
+        };
+        let fullscreen = UiState {
+            fullscreen: true,
+            ..state()
+        };
+        for (to, slides) in [
+            (&collapsed, true),
+            (&base, true),
+            (&across, false),
+            (&base, false),
+            (&fullscreen, false),
+            (&base, false),
+        ] {
+            chrome.update(to.clone());
+            let frame = chrome.tree.paint().unwrap();
+            // Its layer, and its rows'.
+            let on_the_way = frame.layers.iter().filter(|layer| layer.effect.is_some());
+            assert_eq!(on_the_way.count(), if slides { 2 } else { 0 }, "{to:?}");
+            assert_eq!(chrome.tree.wants_animation_frame(), slides);
+            chrome.tree.finish_animations();
+            chrome.tree.paint();
+        }
+    }
+
+    #[test]
+    fn a_web_view_s_page_shows_as_its_slot_says() {
+        let mut chrome = chrome(state());
+        chrome.tree.set_animation_mode(ui::AnimationMode::Full);
+        let (tab, mut time) = (TabId(2), 0.0);
+        let mut step = |chrome: &mut Chrome, ms: f64| {
+            time += ms;
+            chrome.tree.animation_frame(time, ms);
+        };
+        let slot = |chrome: &Chrome| {
+            let slot = chrome.web_view_slot(tab).unwrap();
+            (slot.left(), slot.opacity(), slot.is_settled())
+        };
+        assert_eq!(slot(&chrome), (None, 1.0, true));
+        chrome.update_web_view_slot(tab, |slot, ctx| slot.slide(268.0, 8.0, ctx));
+        assert_eq!(slot(&chrome), (Some(268.0), 0.0, false));
+        // Its edge doesn't wait for the page.
+        step(&mut chrome, 100.0);
+        let (left, opacity, _) = slot(&chrome);
+        let left = left.expect("on its way");
+        assert!((50.0..250.0).contains(&left), "{left}");
+        assert_eq!(opacity, 0.0);
+        // Turned back, it goes on from where it is, and a little further at
+        // first: it was on its way there.
+        chrome.update_web_view_slot(tab, |slot, ctx| slot.slide(8.0, 268.0, ctx));
+        assert_eq!(slot(&chrome), (Some(left), 0.0, false));
+        step(&mut chrome, 5.0);
+        assert!(slot(&chrome).0.is_some_and(|now| now < left));
+        // There, it still waits; then the page fades in, once.
+        step(&mut chrome, 5000.0);
+        assert_eq!(slot(&chrome), (None, 0.0, false));
+        assert!(!chrome.tree.wants_animation_frame());
+        chrome.update_web_view_slot(tab, |slot, ctx| slot.fade_in(ctx));
+        step(&mut chrome, 100.0);
+        let (_, halfway, _) = slot(&chrome);
+        assert!((0.1..0.9).contains(&halfway), "{halfway}");
+        chrome.update_web_view_slot(tab, |slot, ctx| slot.fade_in(ctx));
+        assert_eq!(slot(&chrome).1, halfway);
+        chrome.update_web_view_slot(tab, |slot, _| slot.settle());
+        assert_eq!(slot(&chrome), (None, 1.0, true));
+        // Settled before anything of it is there.
+        chrome.update_web_view_slot(tab, |slot, ctx| slot.slide(268.0, 8.0, ctx));
+        chrome.update_web_view_slot(tab, |slot, _| slot.settle());
+        assert_eq!(slot(&chrome), (None, 1.0, true));
+        // An edge that has far to go is still on its way with all of the page
+        // there.
+        chrome.update_web_view_slot(tab, |slot, ctx| {
+            slot.slide(1e7, 8.0, ctx);
+            slot.fade_in(ctx);
+        });
+        while slot(&chrome).1 < 1.0 {
+            step(&mut chrome, 10.0);
+        }
+        let (left, _, settled) = slot(&chrome);
+        assert!(left.is_some() && !settled);
+        step(&mut chrome, 5000.0);
+        assert_eq!(slot(&chrome), (None, 1.0, true));
+        // Another tab's has none.
+        assert!(chrome.web_view_slot(TabId(1)).is_none());
     }
 
     #[test]

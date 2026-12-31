@@ -1,0 +1,496 @@
+# The fourth stage: the sidebar beside the page slides as it is collapsed and
+# shown again, and the page fades in at its new size over what it showed.
+test = ["cargo", "test", "-q", "-p", "ui"]
+timeout = 240
+
+[[mutant]]
+name = "skipped: one on its way stays on it"
+file = "crates/ui/src/tree.rs"
+from = '''
+            if self.skipped.contains(&transition.view) {
+                transition.step'''
+to = '''
+            if false {
+                transition.step'''
+
+[[mutant]]
+name = "skipped: one shown comes in"
+file = "crates/ui/src/tree.rs"
+from = '''
+                let mode = self.transition_mode(id, mode);
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "skipped: one gone goes out"
+file = "crates/ui/src/tree.rs"
+from = '''
+                let mode = self.transition_mode(view, mode);
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "skipped: from then on"
+file = "crates/ui/src/tree.rs"
+from = '''
+        self.skipped.clear();
+'''
+to = '''
+'''
+
+[[mutant]]
+name = "skipped: all of them"
+file = "crates/ui/src/tree.rs"
+from = '''
+        if self.skipped.contains(&id) {'''
+to = '''
+        if !self.skipped.is_empty() {'''
+
+[[mutant]]
+name = "the sidebar beside the page is in the window's layer"
+file = "crates/shell/src/sidebar.rs"
+from = '''
+    fn paints_to_layer(&self) -> bool {
+        true'''
+to = '''
+    fn paints_to_layer(&self) -> bool {
+        self.floating'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "the sidebar beside the page doesn't slide"
+file = "crates/shell/src/sidebar.rs"
+from = '''
+        Some(LayerTransition {
+            enter: away,'''
+to = '''
+        self.floating.then_some(LayerTransition {
+            enter: away,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "the sidebar slides with another layout"
+file = "crates/shell/src/chrome.rs"
+from = '''
+let same = (state.layout, state.fullscreen) == (self.state.layout, self.state.fullscreen);'''
+to = '''
+let same = state.fullscreen == self.state.fullscreen;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "the sidebar slides with fullscreen"
+file = "crates/shell/src/chrome.rs"
+from = '''
+let same = (state.layout, state.fullscreen) == (self.state.layout, self.state.fullscreen);'''
+to = '''
+let same = state.layout == self.state.layout;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "the sidebar gone with another layout slides out"
+file = "crates/shell/src/chrome.rs"
+from = '''
+for panel in before.into_iter().chain(self.sidebar_panel()) {'''
+to = '''
+for panel in self.sidebar_panel() {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "the sidebar come with another layout slides in"
+file = "crates/shell/src/chrome.rs"
+from = '''
+for panel in before.into_iter().chain(self.sidebar_panel()) {'''
+to = '''
+for panel in before {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "slot: what it shows at a new size is there at once"
+file = "crates/shell/src/chrome.rs"
+from = '''
+        self.opacity.snap_to(0.0);
+        // On its way'''
+to = '''
+        // On its way'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "slot: turned back it starts anew"
+file = "crates/shell/src/chrome.rs"
+from = '''
+let left = self.left.get_or_insert(Animated::new(from));'''
+to = '''
+let left = self.left.insert(Animated::new(from));'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "slot: its edge stays"
+file = "crates/shell/src/chrome.rs"
+from = '''
+            ctx.advance(left, step);
+            self.left'''
+to = '''
+            self.left'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "slot: its edge is never where it is laid out"
+file = "crates/shell/src/chrome.rs"
+from = '''
+            ctx.advance(left, step);
+            self.left.take_if(|left| !left.is_running());'''
+to = '''
+            ctx.advance(left, step);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "slot: settled before its page has faded in"
+file = "crates/shell/src/chrome.rs"
+from = '''
+self.left.is_none() && self.opacity.value() == 1.0'''
+to = '''
+self.left.is_none()'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "slot: settled before its edge is there"
+file = "crates/shell/src/chrome.rs"
+from = '''
+self.left.is_none() && self.opacity.value() == 1.0'''
+to = '''
+self.opacity.value() == 1.0'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "slot: settled, its page still fades"
+file = "crates/shell/src/chrome.rs"
+from = '''
+        self.opacity.snap_to(1.0);
+        self.left = None;'''
+to = '''
+        self.left = None;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "slot: settled, its edge still moves"
+file = "crates/shell/src/chrome.rs"
+from = '''
+        self.opacity.snap_to(1.0);
+        self.left = None;'''
+to = '''
+        self.opacity.snap_to(1.0);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "the sidebar is under the page"
+file = "crates/shell/src/chrome.rs"
+from = '''
+            UiStack::BesidePage
+        } else if is_in(self.dialog'''
+to = '''
+            UiStack::Window
+        } else if is_in(self.dialog'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "fade: what showed nothing is drawn"
+file = "crates/shell/src/web_view_fade.rs"
+from = '''
+.filter(|shown| shown.opacity > 0.0)'''
+to = '''
+.filter(|_| true)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "fade: what was before is still current"
+file = "crates/shell/src/web_view_fade.rs"
+from = '''
+            is_current: false,
+            ..shown
+        });
+        let before'''
+to = '''
+            ..shown
+        });
+        let before'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "fade: goes on somewhere else"
+file = "crates/shell/src/web_view_fade.rs"
+from = '''
+bounds == self.bounds && same_page'''
+to = '''
+same_page'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "fade: goes on for another sink"
+file = "crates/shell/src/web_view_fade.rs"
+from = '''
+current.frame_sink_id == was.frame_sink_id
+            && '''
+to = '''
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "fade: goes on for another page of a sink"
+file = "crates/shell/src/web_view_fade.rs"
+from = '''
+current.frame_sink_id == was.frame_sink_id
+            && current.local_surface_id.embed_token == was.local_surface_id.embed_token;'''
+to = '''
+current.frame_sink_id == was.frame_sink_id;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "fade: what Viz let go of is drawn"
+file = "crates/shell/src/web_view_fade.rs"
+from = '''
+newer < viz::MAX_ACTIVE_SURFACES_PER_SINK'''
+to = '''
+newer <= viz::MAX_ACTIVE_SURFACES_PER_SINK'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "fade: one Viz has is let go of"
+file = "crates/shell/src/web_view_fade.rs"
+from = '''
+newer < viz::MAX_ACTIVE_SURFACES_PER_SINK'''
+to = '''
+newer + 1 < viz::MAX_ACTIVE_SURFACES_PER_SINK'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "fade: what is behind the window shows through the lowest"
+file = "crates/shell/src/web_view_fade.rs"
+from = '''
+            lowest.opacity = 1.0;
+'''
+to = '''
+            let _ = lowest;
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "fade: goes on over nothing"
+file = "crates/shell/src/web_view_fade.rs"
+from = '''
+same_page && !self.before.is_empty()'''
+to = '''
+same_page'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "cut: as wide as before"
+file = "crates/shell/src/web_view_fade.rs"
+from = '''
+bounds.width.saturating_sub(cut)'''
+to = '''
+bounds.width'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "chrome::", "web_view_fade::", "sidebar::"]
+
+[[mutant]]
+name = "view: the page before isn't kept"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+            fades.retain(|fade| fade.contents != tab);
+            fades.push(WebViewFade::new('''
+to = '''
+            fades.retain(|fade| fade.contents != tab);
+            let _ = (WebViewFade::new('''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: a fade before is kept too"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+            fades.retain(|fade| fade.contents != tab);
+'''
+to = '''
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: a fade isn't ended"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+            goes_on
+        });
+        self.web_view_fades = fades;'''
+to = '''
+            goes_on || true
+        });
+        self.web_view_fades = fades;'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: ended, its slot goes on"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+            if !goes_on {
+                self.chrome
+                    .update_web_view_slot(tab, |slot, _| slot.settle());
+            }
+'''
+to = '''
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: placed anew the fades go on"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+            .collect();
+        self.end_web_view_fades();
+'''
+to = '''
+            .collect();
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: faded in, what was before stays"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+                self.hover_ui_under_pointer();
+            }
+            self.end_web_view_fades();
+'''
+to = '''
+                self.hover_ui_under_pointer();
+            }
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: fades in before there is a frame"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+if contents.any(WebContents::has_frame_of_latest_size) {'''
+to = '''
+if contents.any(|_| true) {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: Viz's frame isn't heard"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+                if is_frame_token_changed {
+                    self.fade_in_web_views();
+                }
+'''
+to = '''
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: what was before isn't cut"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+                    clip: right_of(shown.bounds, left),
+'''
+to = '''
+'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: what is now isn't cut"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+                    clip: right_of(view.bounds, left),'''
+to = '''
+                    clip: view.bounds,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: animated though it is off"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+if self.animation_mode() == ui::AnimationMode::Off {
+                    self.relayout();'''
+to = '''
+if false {
+                    self.relayout();'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: it is clicked in what was before"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+                    hit_testable: is_current,'''
+to = '''
+                    hit_testable: true,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: only what was before is clicked"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+                    hit_testable: is_current,'''
+to = '''
+                    hit_testable: !is_current,'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: the opacity isn't drawn"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+let effect = if placed.opacity < 1.0 {'''
+to = '''
+let effect = if false {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: cut without round corners"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+let clip = if radius > 0.0 || placed.clip != bounds {'''
+to = '''
+let clip = if radius > 0.0 && placed.clip == bounds {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "view: fades go on without the GPU's"
+file = "crates/shell/src/browser_view.rs"
+from = '''
+        let fades = std::mem::take(&mut self.web_view_fades);
+        for fade in &fades {'''
+to = '''
+        let fades: Vec<WebViewFade> = Vec::new();
+        for fade in &fades {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "browser_view::the_page_fades", "browser_view::a_sidebar_turned", "browser_view::a_page_fading", "browser_view::with_less_motion", "browser_view::collapsed_the_sidebar", "browser_view::top_level_resize", "browser_view::the_page_beside"]
+
+[[mutant]]
+name = "contents: a child's frame is the page's"
+file = "crates/browser/src/web_contents.rs"
+from = '''
+        if sink == self.main_frame_sink_id() {
+            self.activated_surface'''
+to = '''
+        {
+            self.activated_surface'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "resize_interactive"]
+
+[[mutant]]
+name = "contents: any frame is of the latest size"
+file = "crates/browser/src/web_contents.rs"
+from = '''
+                    && id.is_same_or_newer_than(&latest.local_surface_id)
+'''
+to = '''
+'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "resize_interactive"]
+
+[[mutant]]
+name = "contents: the size not told yet is not the latest"
+file = "crates/browser/src/web_contents.rs"
+from = '''
+        self.desired_resize.is_none()
+            && self.activated'''
+to = '''
+        self.activated'''
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "--", "resize_interactive"]

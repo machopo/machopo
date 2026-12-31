@@ -28,6 +28,7 @@ machopo 自己的 UI 框架：瀏覽器的分頁列、工具列、網址列是�
   - 每一格只有 `FrameLayer::effect` 變，裡面的東西不重畫，變了的範圍是空的。使用的一方照它移動、縮放、淡化；同一個 `effect.view` 的 layer（它的和裡面會捲動的）要先合起來再一起淡。
   - 拿掉或隱藏的 view，樹留著它最後畫的樣子（`FrameLayer::leaving`）直到走完，排在樹的 layer 之後、其他的之前。這時 view 可能已經不在樹裡，`is_within` 查不到，疊在哪要先記著。它點不到，也沒有焦點。
   - 走到一半又出現的 view 從當下的位置和速度接回來。
+  - 變的是別的東西、它只是跟著在或不在時（瀏覽器換版面時的側邊欄），先呼叫 `ViewTree::skip_transition`，下一次畫時它直接在或不在。
 - **點到的是畫在那裡的**：換位置和進退場的途中，hit test 和事件的座標照現在畫的位置算；`absolute_bounds` 是排版的位置。東西可能自己移到不動的指標底下（`is_moving`），使用的一方要再送一次指標的位置，hover 才會跟上。
 - **主題**：app 用 `tokens!` 宣告 token 的 enum，`TokenTable` 是每份主題的值（用 `match` 建，少一個 token 編不過）。
 - **通用元件**（`controls.rs`）：

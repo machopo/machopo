@@ -11,7 +11,7 @@
 | 1 底座，和側邊欄分頁的 `×` | ✅ | 2026-12-31（macOS；Windows 和 Linux 還沒驗證，見「做過的檢查」） |
 | 2 進場和退場：氣泡、全螢幕提示、浮出的側邊欄 | ✅ | 2026-12-31（macOS；Windows 和 Linux 還沒驗證，見「做過的檢查」） |
 | 3 分頁：橫式的分頁列、側邊欄的列 | ✅ | 2026-12-31（macOS；Windows 和 Linux 還沒驗證，見「做過的檢查」） |
-| 4 收合和展開側邊欄 | 還沒開始 | |
+| 4 收合和展開側邊欄 | ✅ | 2026-12-31（macOS；Windows 和 Linux 還沒驗證，見「做過的檢查」） |
 
 ## 驗收
 
@@ -34,6 +34,12 @@
 | 打開動畫時開分頁、連關、改視窗大小，點到的都對 | `python3 scripts/test.py scenarios ui-animations-tabs` |
 | 視窗裡：側邊欄滑進滑出、滑到滑鼠底下時那一列亮起來；氣泡從圖示長出來、多大一點再縮回來、關掉時在原地淡出、點到的是後面的網頁；全螢幕提示淡入淡出；走完就不再要 `BeginFrame` | `cargo test -p shell --test it -- the_sidebar_slides a_bubble_grows the_fullscreen_hint_fades` |
 | 打開動畫時，等東西到了滑鼠底下再按 | `python3 scripts/test.py scenarios ui-animations-panels` |
+| `skip_transition`：正要進場、正要退場、走到一半的都直接到位，只有那一個、只有那一次 | `cargo test -p ui tests::a_layer_whose_way_is_skipped` |
+| 側邊欄只在收合和展開時滑，換版面和進出全螢幕不滑；網頁的透明度和左邊緣各走各的，中途轉向接得上 | `cargo test -p shell --lib chrome::` |
+| 哪些舊畫面還留著、什麼時候不再淡化、左邊裁到哪裡 | `cargo test -p shell --lib web_view_fade` |
+| Viz 有沒有最後那個大小的畫面：舊的大小、還沒送出的大小、iframe 的都不算，等很久之後才來的算 | `cargo test -p browser --lib resize_interactive` |
+| 視窗裡：網頁慢的時候側邊欄照樣滑、舊畫面留在原地；來了才淡入；卡片的邊跟著側邊欄；中途轉向和連按很多次；點到的是新的位置；視窗改大小、當掉、換頁、換分頁、GPU 沒了時直接到位；減少動態效果時只有網頁淡入；走完就不再要 `BeginFrame` | `cargo test -p shell --test it -- browser_view::the_page_fades browser_view::a_sidebar_turned browser_view::a_page_fading browser_view::with_less_motion` |
+| 打開動畫時收合、展開、連按，點到的都對 | `python3 scripts/test.py scenarios ui-animations-collapse` |
 
 ## 做過的檢查
 
@@ -105,5 +111,42 @@
 **原因還沒找到的失敗**：真的視窗裡的 `fullscreen` 失敗過一次。按 Esc 離開全螢幕之後馬上再按進入，10 秒內沒有進去。之後單獨跑 13 次、用暫時的情境連續進出 12 輪都過，重現不了。這個情境沒有打開介面的動畫，這一段也沒有動全螢幕的程式。猜是那一下點擊落在視窗還在變回原本大小的時候，或當時有人動了滑鼠，都沒有證實。
 
 **用手看**：在視窗裡連開分頁、滑鼠不動連關幾個、移開後變寬、用鍵盤關，再換到側邊欄開和關，看起來都正常。
+
+**沒有驗證的**：Windows 和 Linux。
+
+### 第 4 段（2026-12-31，macOS 26.7，Apple M4）
+
+**mutation test**：`mutants-4.toml` 的 49 條全部抓到。第一次的 55 條有 13 條沒抓到：
+
+- 六條弄壞的是多餘的程式，拿掉了（這幾條也跟著拿掉）：`right_of` 的兩個夾限（後面的飽和轉型和飽和減法已經管到）、減少動態效果時當場收掉左邊緣（下一格本來就會收）、當掉時結束淡化（換成新的 renderer 時就會結束）、開始淡入時自己要 `BeginFrame`（收到訊息和送出 frame 之後本來就會要）、淡化時不請 Viz 等（compositor 不畫透明度 0 的 surface，也就不等它）。
+- 七條是測試看不出來，補了：淡完之後舊的 surface 不再送給 Viz，舊的 surface 點不到，轉向之後的那一格接得上，淡化被打斷時側邊欄還蓋在網頁上面，走到一半就直接到位，左邊緣比淡入晚到時還不算完。
+
+**看過的畫面**：2x 的視窗裡，用 `sqlite` 的頁面把收合和展開的每一格都讀回來看過：舊畫面留在原地，新畫面原地淡入，卡片的左邊緣和圓角跟著側邊欄走，字清楚。收合時，舊畫面左邊原本沒有網頁的那一塊，新畫面直接蓋在視窗的底色上淡入，所以淡到一半時看得到舊畫面左邊緣的一條界線。
+
+**寫測試時改的**：`ui-animations-collapse` 情境原本展開之後馬上點側邊欄的列，那時側邊欄可能還沒滑到，能過是剛好。改成先等網址列滑到指標底下。`ui-animations-panels` 收合之後馬上把指標移到左邊緣，現在會接到還沒滑走的側邊欄，沒測到從邊緣滑進來；改成先改視窗的寬度，讓它直接走完。
+
+**每格花多久**：release，2x，寬 1440，沒有視窗，收合和展開共 8 次，看 trace 的 `BrowserView::AnimateUi`。目標是 4 ms 以內。
+
+| 網頁 | 中位數 | 95% | 最慢 |
+| --- | --- | --- | --- |
+| `sqlite`（短的） | 0.26 ms | 0.33 ms | 0.40 ms |
+| `gutenberg`（一整本書） | 0.24 ms | 0.33 ms | 0.51 ms |
+
+每格只換 layer 的位置和透明度，沒有東西要重新 raster，所以和網頁多重無關。Viz 把兩張網頁和介面合成一張（`Display::Aggregate`）的中位數不到 0.1 ms。
+
+**顯示卡**：真的視窗，2x，1440×860，60 Hz，`sqlite`，連續 16 次，每次隔 0.55 秒。對照組是同一個視窗裡浮出的側邊欄滑進滑出，只畫一張網頁。每格的間隔看 `CrGpuMain::DrawFrame`，使用率是 `ioreg` 回報的。
+
+| 做什麼 | 格數 | 間隔的中位數、95% | 晚到的（超過 25 ms） | 顯示卡使用率的中位數、最高 |
+| --- | --- | --- | --- | --- |
+| 側邊欄浮出、收回 | 583 | 16.7、16.9 ms | 1 | 53%、64% |
+| 收合、展開，網頁交叉淡化 | 548 | 16.7、17.0 ms | 2 | 86%、94% |
+
+60 Hz 都跟得上，但使用率高出不少：新的那張透明，要先整張畫好再疊上去，舊的也要畫。使用率是相對於當時的時脈，系統忙起來會再升，所以不能直接換算成還剩多少。更大的螢幕和 120 Hz 沒有量。
+
+**整個階段**：`cargo test --workspace` 88 個執行檔、12174 個測試通過，0 個失敗；`cargo fmt --check`、clippy（`-D warnings`）、`sanity.py` 的 `deps`、`spans`、`boundary`、`tla`、`unsafe`、`tests`、`numerics`、`docs` 和 `protocol_overview.py --check` 都過。沒有視窗的情境跑了和介面有關的那些，43 次，都過；新的 `ui-animations-collapse` 另外連跑 5 遍都過。
+
+**真的視窗**：`test.py scenarios --window` 139 次和 automation pipe 的測試都過，0 個失敗；242 張截圖看過。其中 `ui-animations-panels` 的側邊欄那張拍到前面那個氣泡淡出的尾巴，原因就是上面說的時機，不是氣泡沒有收掉；改完情境之後和介面有關的 7 個在真的視窗裡重跑，都過，那一張也乾淨了。
+
+**用手看**：在視窗裡收合和展開、很快地連按、網頁卡住 3 秒時收合、收合之後讓側邊欄浮出來再收回，看起來都正常。
 
 **沒有驗證的**：Windows 和 Linux。

@@ -41,6 +41,9 @@ key primary+shift+,
 hover-at 500 300
 wait-cursor crosshair
 key primary+shift+l
+# With another width of the window it is out of it at once, not back from
+# where it had come to.
+resize 812 600
 hover-at 2 300
 hover-at 257 300
 wait-cursor default

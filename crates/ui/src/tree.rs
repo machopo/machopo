@@ -207,6 +207,9 @@ pub struct ViewTree<A: App> {
     /// The views shown that have a [`View::layer_transition`], and those
     /// whose layers are on their way out.
     transitions: Vec<Transition>,
+    /// The views whose layers are where they are shown, or gone, at once at
+    /// the next paint ([`ViewTree::skip_transition`]).
+    skipped: Vec<AnyViewId>,
     /// The views under the pointer, from the root down.
     hovered: Vec<AnyViewId>,
     /// The view that handled the press of a button still down, which gets
@@ -252,6 +255,7 @@ impl<A: App> ViewTree<A> {
             damage: Vec::new(),
             layers: Vec::new(),
             transitions: Vec::new(),
+            skipped: Vec::new(),
             hovered: Vec::new(),
             captured: None,
             focused: None,
@@ -760,6 +764,13 @@ impl<A: App> ViewTree<A> {
         self.step_animations(AnimationStep::new(0.0, AnimationMode::Off));
     }
 
+    /// The layer of `view` is at the next paint where it is shown, or gone,
+    /// at once, whatever its [`View::layer_transition`] says: for when it is
+    /// something else of what is shown that changes, the view with it.
+    pub fn skip_transition(&mut self, view: impl Into<AnyViewId>) {
+        self.skipped.push(view.into());
+    }
+
     fn step_animations(&mut self, step: AnimationStep) {
         for id in std::mem::take(&mut self.animating) {
             // Those not there yet ask for the next.
@@ -1103,6 +1114,11 @@ impl<A: App> ViewTree<A> {
         } else {
             self.shared.animation_mode
         };
+        for transition in &mut self.transitions {
+            if self.skipped.contains(&transition.view) {
+                transition.step(AnimationStep::new(0.0, AnimationMode::Off));
+            }
+        }
         // The views whose layers were on their way out, and are shown again.
         let mut back = Vec::new();
         // A view, where its parent is in their layer, and that layer.
@@ -1127,6 +1143,7 @@ impl<A: App> ViewTree<A> {
                 let index = layers.len();
                 let size = node.bounds.size();
                 let at = PointF::new(around.origin.x + origin.x, around.origin.y + origin.y);
+                let mode = self.transition_mode(id, mode);
                 let transition = self.transition_of_shown(id, size, at, mode, &mut back);
                 debug_assert!(
                     transition.is_none() || around.transition.is_none(),
@@ -1238,6 +1255,7 @@ impl<A: App> ViewTree<A> {
             );
         }
         let leaving = self.update_transitions(&mut layers, mode);
+        self.skipped.clear();
         let places = layers.iter().map(|layer| layer.place);
         let places = places.chain(leaving.iter().map(|(place, _)| *place));
         if !places.eq(self.layers.iter().map(|(place, _)| *place)) {
@@ -1305,6 +1323,16 @@ impl<A: App> ViewTree<A> {
         Some(frame)
     }
 
+    /// What of the transition of `id` is animated, where `mode` is of the
+    /// others'.
+    fn transition_mode(&self, id: AnyViewId, mode: AnimationMode) -> AnimationMode {
+        if self.skipped.contains(&id) {
+            AnimationMode::Off
+        } else {
+            mode
+        }
+    }
+
     /// The transition of `id`, if it has one: a view `size` large whose layer
     /// is at `origin` in the tree, and shown. One that wasn't comes in from
     /// now on; one whose layer was on its way out does from there, and is put
@@ -1361,6 +1389,7 @@ impl<A: App> ViewTree<A> {
             if transition.leaving.is_none() {
                 let last = self.layers.iter();
                 let last = last.filter(|(place, _)| place.transition == Some(view));
+                let mode = self.transition_mode(view, mode);
                 transition.leave(last.cloned().collect(), mode);
             }
             !transition.has_left()

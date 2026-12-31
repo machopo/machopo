@@ -86,6 +86,9 @@ struct Window {
     /// The clients whose first frame has come, as Viz tells each once.
     /// How many shared images the browser's own compositor made.
     toolbar_images: usize,
+    /// How many surfaces the browser's last frame had, and how long it waits
+    /// for them.
+    embedded: (usize, u32),
     /// Receives each `BeginFrame` Viz issues for `BROWSER_FRAME_SINK`.
     ui_begin_frames: Receiver<BeginFrameArgs>,
     /// Receives one signal each time Viz tells `BROWSER_FRAME_SINK` its
@@ -142,6 +145,7 @@ impl Window {
             ),
             clients: HashMap::new(),
             toolbar_images: 0,
+            embedded: (0, 0),
             ui_begin_frames,
             ui_context_lost,
             clipboard,
@@ -466,6 +470,14 @@ impl Window {
         else {
             return None;
         };
+        if sink == BROWSER_FRAME_SINK {
+            let passes = frame.render_pass_list.iter();
+            let quads = passes.flat_map(|pass| &pass.quad_list);
+            let surfaces = quads
+                .filter(|quad| matches!(quad.material, protocol::viz::Material::Surface { .. }))
+                .count();
+            self.embedded = (surfaces, frame.metadata.deadline_in_frames);
+        }
         let activated = self
             .display
             .submit_compositor_frame(sink, local_surface_id, frame);
@@ -1548,6 +1560,8 @@ fn keys_go_to_the_web_view_pressed_last() {
 
 const BLUE_PAGE: &str =
     "<!DOCTYPE html><title>blue</title><style>html { background-color: blue }</style>";
+const RED_PAGE: &str =
+    "<!DOCTYPE html><title>red</title><style>html { background-color: red }</style>";
 
 #[test]
 fn tabs_open_switch_and_close_with_shortcuts() {
@@ -2672,6 +2686,267 @@ fn the_sidebar_slides_over_the_page_and_back() {
     while window.next_ui_frame().is_some() {}
     assert_eq!(over(&window.drawn()), none);
     assert!(window.next_ui_begin_frame().is_none());
+    window.close();
+}
+
+/// A page green beside the sidebar and blue without it, in a window 800 wide;
+/// red once it is clicked 92 from its left.
+const BLUE_WHEN_WIDE: &str = "<style>html{height:100%;background:#008000}\
+    @media(min-width:600px){html{background:#0000ff}}</style>\
+    <script>onclick=e=>{if(e.clientX==92)document.documentElement.style.background='#ff0000'}\
+    </script>";
+
+fn pixel_of(copy: &CopyOutputResult, x: u32, y: u32) -> [u8; 4] {
+    let at = ((y * copy.size.width + x) * 4) as usize;
+    copy.pixels[at..at + 4].try_into().unwrap()
+}
+
+impl Window {
+    /// 800 by 600, `BLUE_WHEN_WIDE` beside the sidebar, animated from now on.
+    fn beside_the_sidebar(server: &TestServer) -> Self {
+        let mut window = Self::open(Size::new(800, 600), 1.0);
+        window.load(&server.url("/"));
+        window.toggle_sidebar();
+        window.view.pointer_moved(PointF::new(500.0, 300.0));
+        window.until_pixel(500, 300, GREEN);
+        window.view.set_animation_mode(ui::AnimationMode::Full);
+        window
+    }
+
+    /// Until the browser hears that Viz has the page at the size it was told
+    /// last, with no frame of the UI's meanwhile.
+    fn until_page_resized(&mut self) {
+        self.until_view("the page is drawn at its new size", |view| {
+            view.web_contents().has_frame_of_latest_size()
+        });
+    }
+
+    /// How wide the page is wherever Viz says that input is its, as of the
+    /// last frame drawn.
+    fn page_regions(&self) -> Vec<f32> {
+        let page = self.view.web_contents().surface_id().frame_sink_id;
+        let regions = self.display.hit_test_regions().expect("drawn");
+        let regions = regions.iter().filter(|region| region.frame_sink_id == page);
+        regions.map(|region| region.rect.width).collect()
+    }
+
+    /// Collapses the sidebar, or shows it again, and draws `frames` of the UI's
+    /// once the page is drawn at its new size.
+    fn slide_sidebar(&mut self, frames: usize) -> Vec<CopyOutputResult> {
+        toggle_collapsed(self);
+        self.until_page_resized();
+        let seen = std::iter::from_fn(|| self.next_ui_frame());
+        seen.take(frames).collect()
+    }
+}
+
+#[test]
+fn the_page_fades_in_at_its_new_size_beside_the_sliding_sidebar() {
+    let server = server(&[("/", BLUE_WHEN_WIDE)]);
+    let mut window = Window::beside_the_sidebar(&server);
+    // Where the page's card starts.
+    let edge = |copy: &CopyOutputResult| run_of(copy, 500, SIDEBAR);
+    let middle = |copy: &CopyOutputResult| pixel_of(copy, 600, 300);
+    assert_eq!(edge(&window.drawn()), 268);
+
+    // Its renderer takes long (what Viz tells the browser isn't handed on):
+    // the page before stays where it was, however far the sidebar is.
+    toggle_collapsed(&mut window);
+    let card = Some(RectF::new(8.0, 8.0, 784.0, 584.0));
+    assert_eq!(window.view.web_view_bounds(TabId(0)), card);
+    let mut waited = 0;
+    while let Some(copy) = window.next_ui_frame() {
+        assert_eq!((edge(&copy), middle(&copy)), (268, GREEN));
+        waited += 1;
+    }
+    assert!((15..=40).contains(&waited), "{waited}");
+
+    // It is there: over the one before and where that wasn't, at once.
+    window.until_page_resized();
+    let mut seen = Vec::new();
+    while let Some(copy) = window.next_ui_frame() {
+        assert_eq!(edge(&copy), 8);
+        seen.push((middle(&copy), pixel_of(&copy, 100, 300)));
+        // It is clicked where it is, not where it was.
+        assert_eq!(window.page_regions(), [784.0]);
+    }
+    // What was before isn't drawn under it anymore.
+    assert_eq!(window.embedded.0, 1);
+    let blue = |pixel: &[u8; 4]| pixel[2];
+    assert!(seen.is_sorted_by_key(|(over, _)| blue(over)), "{seen:?}");
+    assert!((20..=60).contains(&seen.len()), "{seen:?}");
+    let between = |(over, alone): &([u8; 4], [u8; 4])| {
+        // Both of the page before and of it; and of the window and of it.
+        (64..192).contains(&blue(over)) && (32..96).contains(&over[1]) && alone[0] > 60
+    };
+    assert!(seen.iter().any(between), "{seen:?}");
+    assert_eq!(seen.last(), Some(&(BLUE, BLUE)));
+    let copy = window.drawn();
+    assert_eq!(pixel_of(&copy, 8, 8), SIDEBAR, "its corner is round");
+    assert_eq!(pixel_of(&copy, 16, 16), BLUE);
+    assert!(window.next_ui_begin_frame().is_none());
+
+    // The sidebar comes back over the page before, whose card's edge goes
+    // with the sidebar's.
+    let updates = window.view.ui_updates_for_testing();
+    let seen = window.slide_sidebar(usize::MAX);
+    let edges: Vec<usize> = seen.iter().map(edge).collect();
+    assert!(edges.is_sorted(), "{edges:?}");
+    let on_the_way = seen.iter().find(|copy| (80..200).contains(&edge(copy)));
+    let on_the_way = on_the_way.unwrap_or_else(|| panic!("{edges:?}"));
+    let (left, top) = (edge(on_the_way) as u32, 8);
+    assert_eq!(pixel_of(on_the_way, left, 300), BLUE);
+    assert_eq!(pixel_of(on_the_way, left, top), SIDEBAR, "round there too");
+    assert_eq!(edges.last(), Some(&268));
+    assert_eq!(seen.last().map(middle), Some(GREEN));
+    // Brought up to date as it was collapsed and as the page's frames came,
+    // not at each of the UI's.
+    assert!(window.view.ui_updates_for_testing() < updates + 10);
+    window.close();
+}
+
+#[test]
+fn a_sidebar_turned_back_goes_on_from_where_it_is_and_so_does_the_page() {
+    let server = server(&[("/", BLUE_WHEN_WIDE)]);
+    let mut window = Window::beside_the_sidebar(&server);
+    let edge = |copy: &CopyOutputResult| run_of(copy, 500, SIDEBAR);
+    let middle = |copy: &CopyOutputResult| pixel_of(copy, 600, 300);
+    let seen = window.slide_sidebar(9);
+    let before = seen.last().expect("on its way");
+    assert!((20..200).contains(&edge(before)), "{}", edge(before));
+    assert!(
+        (64..192).contains(&middle(before)[2]),
+        "{:?}",
+        middle(before)
+    );
+    toggle_collapsed(&mut window);
+    let turned = window.drawn();
+    assert_eq!(
+        (edge(&turned), middle(&turned)),
+        (edge(before), middle(before))
+    );
+    window.until_page_resized();
+    let next = window.next_ui_frame().expect("it goes on");
+    assert!(edge(&next).abs_diff(edge(before)) < 60, "{}", edge(&next));
+    let blue = |copy: &CopyOutputResult| middle(copy)[2];
+    assert!(blue(&next) > blue(before) / 2, "{:?}", middle(&next));
+    let mut last = next;
+    while let Some(copy) = window.next_ui_frame() {
+        last = copy;
+    }
+    assert_eq!((edge(&last), middle(&last)), (268, GREEN));
+
+    // Over and over, faster than the page fades in: always the page, of one
+    // size or the other, and never what is behind it.
+    for _ in 0..7 {
+        for copy in window.slide_sidebar(2) {
+            assert_eq!(middle(&copy)[0], 0, "{:?}", middle(&copy));
+        }
+    }
+    // And faster than it is drawn at any of the sizes.
+    toggle_collapsed(&mut window);
+    for _ in 0..6 {
+        let told = window.view.web_contents().surface_id();
+        toggle_collapsed(&mut window);
+        window.until_view("told the next size", |view| {
+            view.web_contents().surface_id() != told
+        });
+        let copy = window.drawn();
+        assert_eq!(middle(&copy)[0], 0, "{:?}", middle(&copy));
+    }
+    window.until_page_resized();
+    while window.next_ui_frame().is_some() {}
+    // Turned an even number of times.
+    assert_eq!(middle(&window.drawn()), GREEN);
+    window.close();
+}
+
+#[test]
+fn a_page_fading_in_is_there_at_once_when_something_else_changes_it() {
+    let server = server(&[("/", BLUE_WHEN_WIDE), ("/red", RED_PAGE)]);
+    let there = |mut window: Window, color| {
+        // Without a frame of the UI's after it.
+        window.until_pixel(600, 300, color);
+        // And once the sidebar has gone.
+        while window.next_ui_frame().is_some() {}
+        window.until_pixel(100, 300, color);
+        window.close();
+    };
+    let halfway = || {
+        let mut window = Window::beside_the_sidebar(&server);
+        let seen = window.slide_sidebar(6);
+        assert_eq!(seen.len(), 6);
+        window
+    };
+
+    // It is clicked where it is laid out, the sidebar still over it.
+    let mut window = halfway();
+    window.click(100.0, 500.0);
+    while window.next_ui_frame().is_some() {}
+    there(window, RED);
+
+    let mut window = halfway();
+    window.view.resize(Size::new(790, 600), 1.0);
+    there(window, BLUE);
+
+    let mut window = halfway();
+    window
+        .view
+        .on_renderer_message(TabId(0), &RendererHostMsg::RendererGone);
+    let sad = Color::rgb(248, 249, 250).premultiplied();
+    window.until_pixel(100, 500, sad);
+    window.view.navigate(&server.url("/"));
+    there(window, BLUE);
+
+    // Another site's, in another renderer.
+    let mut window = halfway();
+    window
+        .view
+        .navigate(&server.url_for_host("localhost", "/red"));
+    there(window, RED);
+
+    // Another tab, and back.
+    let mut window = halfway();
+    window.shortcut("t");
+    window.shortcut("1");
+    there(window, BLUE);
+
+    // What it showed before is gone with the GPU, before there is anything to
+    // fade in and after.
+    let mut window = halfway();
+    window.view.did_lose_context();
+    there(window, BLUE);
+    let mut window = Window::beside_the_sidebar(&server);
+    toggle_collapsed(&mut window);
+    window.next_ui_frame().expect("the sidebar slides");
+    window.view.did_lose_context();
+    window.until_pixel(600, 300, BLUE);
+    // The sidebar goes on, over it.
+    assert_eq!(window.pixel(100, 300), SIDEBAR);
+    there(window, BLUE);
+}
+
+#[test]
+fn with_less_motion_the_sidebar_goes_at_once_and_the_page_fades_in() {
+    let server = server(&[("/", BLUE_WHEN_WIDE)]);
+    let mut window = Window::beside_the_sidebar(&server);
+    window.view.set_animation_mode(ui::AnimationMode::Reduced);
+    // The address field's ground.
+    assert_ne!(window.pixel(12, 57), SIDEBAR);
+    toggle_collapsed(&mut window);
+    assert_eq!(window.pixel(12, 57), SIDEBAR);
+    // The page isn't waited for.
+    assert_eq!(window.embedded.1, 0);
+    while let Some(copy) = window.next_ui_frame() {
+        assert_eq!(pixel_of(&copy, 600, 300), GREEN);
+    }
+    window.until_page_resized();
+    let copy = window.next_ui_frame().expect("the page fades in");
+    assert_eq!(run_of(&copy, 500, SIDEBAR), 8);
+    let [_, green, blue, _] = pixel_of(&copy, 600, 300);
+    assert!(green > 64 && blue > 0 && blue < 64, "{green} {blue}");
+    while window.next_ui_frame().is_some() {}
+    assert_eq!(window.pixel(600, 300), BLUE);
     window.close();
 }
 

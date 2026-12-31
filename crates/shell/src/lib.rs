@@ -58,6 +58,7 @@ pub mod toolbar;
 pub mod trace;
 pub mod url_fixup;
 pub mod version_info;
+mod web_view_fade;
 pub mod windowless;
 
 use std::sync::Mutex;

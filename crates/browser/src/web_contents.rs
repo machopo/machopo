@@ -611,6 +611,8 @@ pub struct WebContents {
     /// In-flight interactive resize awaiting Viz surface activation
     /// (Chromium's `RenderWidgetHostImpl::visual_properties_ack_pending_`).
     resize_ack_pending: Option<PendingResizeAck>,
+    /// The main frame's surface that Viz activated last.
+    activated_surface: Option<SurfaceId>,
     /// Where the web view viewport itself sits on the screen, CSS px
     /// (`RendererMsg::UpdateScreenRects`, Blink's `Widget::view_screen_rect`).
     view_screen_rect: Option<RectF>,
@@ -1935,6 +1937,7 @@ impl WebContents {
             visual_properties,
             desired_resize: None,
             resize_ack_pending: None,
+            activated_surface: None,
             view_screen_rect: None,
             window_screen_rect: None,
             screen_info: None,
@@ -2164,6 +2167,7 @@ impl WebContents {
             visual_properties,
             desired_resize: None,
             resize_ack_pending: None,
+            activated_surface: None,
             view_screen_rect: None,
             window_screen_rect: None,
             screen_info: None,
@@ -9771,6 +9775,18 @@ impl WebContents {
         self.resize_ack_pending.is_some()
     }
 
+    /// Whether Viz has a frame of the page at the size the tab was given last,
+    /// however long after ([`Self::is_resize_ack_pending`] stops waiting).
+    pub fn has_frame_of_latest_size(&self) -> bool {
+        let latest = self.surface_id();
+        self.desired_resize.is_none()
+            && self.activated_surface.is_some_and(|activated| {
+                let id = activated.local_surface_id;
+                activated.frame_sink_id == latest.frame_sink_id
+                    && id.is_same_or_newer_than(&latest.local_surface_id)
+            })
+    }
+
     /// Whether this tab still needs UI `BeginFrame` ticks to expire
     /// backpressure or flush a deferred interactive resize.
     pub fn has_pending_resize_work(&self) -> bool {
@@ -12640,12 +12656,14 @@ impl WebContents {
             .entry(sink)
             .and_modify(|seen| *seen = (*seen).max(token))
             .or_insert(token);
-        if sink == self.main_frame_sink_id()
-            && self.resize_ack_pending.is_some_and(|pending| {
+        if sink == self.main_frame_sink_id() {
+            self.activated_surface = Some(SurfaceId {
+                frame_sink_id: sink,
+                local_surface_id,
+            });
+            self.resize_ack_pending.take_if(|pending| {
                 local_surface_id.is_same_or_newer_than(&pending.local_surface_id)
-            })
-        {
-            self.resize_ack_pending = None;
+            });
         }
         self.advance_visual_states();
     }
@@ -18275,7 +18293,10 @@ mod tests {
         assert!(!contents.is_resize_ack_pending());
         assert!(contents.has_pending_resize_work());
 
+        // That is a frame of a size, but not of the latest.
+        assert!(!contents.has_frame_of_latest_size());
         assert!(contents.flush_deferred_resize());
+        assert!(!contents.has_frame_of_latest_size());
         let third = drain_updates(&mut hosts);
         assert_eq!(third.len(), 1);
         assert_eq!(third[0].viewport_size, Size::new(700, 350));
@@ -18291,6 +18312,7 @@ mod tests {
         assert!(!contents.is_resize_ack_pending());
         assert!(!contents.has_pending_resize_work());
         assert!(!contents.flush_deferred_resize());
+        assert!(contents.has_frame_of_latest_size());
 
         // 7. Dragging back to the already-in-flight `(size, scale)` drops
         //    `desired_resize` so activation triggers no redundant resize.
@@ -18303,6 +18325,19 @@ mod tests {
         assert!(!contents.has_pending_resize_work());
         assert!(!contents.flush_deferred_resize());
         assert!(drain_updates(&mut hosts).is_empty());
+
+        // 8. A renderer that takes longer than the backpressure waits has
+        //    still drawn nothing of the latest size, nor has a child's sink.
+        assert!(contents.has_frame_of_latest_size());
+        assert!(contents.resize_interactive(Size::new(900, 400), 2.0));
+        while !contents.tick_resize_backpressure() {}
+        assert!(!contents.is_resize_ack_pending());
+        assert!(!contents.has_frame_of_latest_size());
+        let lsid_5 = contents.surface_id().local_surface_id;
+        contents.on_frame_token_changed(child_sink, 7, lsid_5);
+        assert!(!contents.has_frame_of_latest_size());
+        contents.on_frame_token_changed(main_sink, 7, lsid_5);
+        assert!(contents.has_frame_of_latest_size());
 
         contents.shutdown(&mut hosts);
     }

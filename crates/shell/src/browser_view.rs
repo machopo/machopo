@@ -40,7 +40,7 @@ use protocol::renderer::{
 use protocol::viz::{
     AggregatedHitTestRegion, BeginFrameArgs, ChildProcessId, CompositorFrameSinkClientMsg,
     CompositorFrameSinkSender, DEFAULT_ACTIVATION_DEADLINE_IN_FRAMES, FrameSinkClient, FrameSinkId,
-    ParentLocalSurfaceIdAllocator, SurfaceRange, VizMsg, VizSender,
+    ParentLocalSurfaceIdAllocator, VizMsg, VizSender,
 };
 use protocol::{LocalFrameToken, TabId};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
@@ -69,6 +69,7 @@ use crate::tab_strip::TabStrip;
 use crate::tab_strip_model::TabStripModel;
 use crate::theme::{BrowserTheme, ColorMode, SizeToken};
 use crate::url_fixup::fixup_url;
+use crate::web_view_fade::{PlacedSurface, WebViewFade, right_of};
 
 /// The browser's own frame sink: the root of a window's `Display`.
 pub const BROWSER_FRAME_SINK: FrameSinkId = FrameSinkId {
@@ -237,6 +238,7 @@ enum Target {
 /// one of the view's web contents. Its bounds are the one place the page's
 /// position comes from: the size its renderer is told, where its surface
 /// is drawn, and the point its input is at.
+#[derive(Debug, Clone, Copy)]
 struct WebView {
     contents: TabId,
     /// Physical px of the window.
@@ -306,6 +308,9 @@ pub struct BrowserView {
     factory: Option<Box<dyn TabFactory>>,
     /// The first shows the active tab.
     web_views: Vec<WebView>,
+    /// Those that the sidebar made another size, until what they show at it
+    /// has faded in.
+    web_view_fades: Vec<WebViewFade>,
     /// Latest Viz aggregated hit-test snapshot, propagated to all live tabs
     /// and any newly created tabs.
     hit_test_regions: Arc<[AggregatedHitTestRegion]>,
@@ -356,9 +361,8 @@ pub struct BrowserView {
     sad_tab: SadTab,
     /// Where sad tabs were last drawn, physical px, and their corners.
     sad_drawn: Vec<(Rect, f32, sad_tab::Reason)>,
-    /// Live web views last placed as `Layer::Surface`, physical px, corners,
-    /// and acceptable surface range.
-    surfaces_drawn: Vec<(Rect, f32, SurfaceRange)>,
+    /// The surfaces of live web views last placed as `Layer::Surface`.
+    surfaces_drawn: Vec<PlacedSurface>,
     /// Device scale factor at which `surfaces_drawn` was last submitted.
     scale_drawn: f32,
     /// Viz channel for `BROWSER_FRAME_SINK`'s `FrameSinkHierarchy` updates.
@@ -532,6 +536,7 @@ impl BrowserView {
             factory: None,
             // Where the UI lays them out, once the window has a size.
             web_views: Vec::new(),
+            web_view_fades: Vec::new(),
             hit_test_regions: Arc::from([]),
             hovered_web_view: None,
             openers: HashMap::new(),
@@ -2036,6 +2041,7 @@ impl BrowserView {
             if moves {
                 self.hover_ui_under_pointer();
             }
+            self.end_web_view_fades();
         }
 
         let submitted = if needs_update {
@@ -2107,6 +2113,110 @@ impl BrowserView {
         self.send_screen_rects();
     }
 
+    /// Like [`Self::relayout_interactive`], as the sidebar slides: each web
+    /// view of another size now fades in at it over what it showed `before`,
+    /// and its left edge stays beside the sidebar's.
+    fn relayout_sliding(&mut self, before: Vec<(WebView, Vec<PlacedSurface>)>) {
+        // Those that go on do so from how they are drawn now.
+        let mut fades = std::mem::take(&mut self.web_view_fades);
+        self.relayout_interactive();
+        for (was, shown) in before {
+            let tab = was.contents;
+            let Some(&now) = self.web_view(tab) else {
+                continue;
+            };
+            let Some(contents) = self.contents(tab) else {
+                continue;
+            };
+            if now.bounds == was.bounds || now.bounds.is_empty() || contents.is_crashed() {
+                continue;
+            }
+            fades.retain(|fade| fade.contents != tab);
+            fades.push(WebViewFade::new(
+                tab,
+                now.bounds,
+                contents.surface_id(),
+                shown,
+            ));
+            let css = |x: i32| x as f32 / self.scale;
+            let (from, to) = (css(was.bounds.x), css(now.bounds.x));
+            self.chrome
+                .update_web_view_slot(tab, |slot, ctx| slot.slide(from, to, ctx));
+        }
+        self.web_view_fades = fades;
+        self.fade_in_web_views();
+    }
+
+    /// What each web view that shows a page shows now: its surface, over
+    /// those of the sizes it was before, while it fades in.
+    fn surfaces_by_web_view(&self) -> Vec<(WebView, Vec<PlacedSurface>)> {
+        let shown = self.web_views.iter();
+        shown
+            .filter(|view| !view.bounds.is_empty() && !self.crashed(view.contents))
+            .filter_map(|&view| {
+                let tab = view.contents;
+                let range = self.contents(tab)?.surface_range();
+                let slot = self.chrome.web_view_slot(tab)?;
+                let laid_out = view.bounds.x as f32;
+                let left = slot.left().map_or(laid_out, |left| left * self.scale);
+                let fade = self.web_view_fades.iter().find(|fade| fade.contents == tab);
+                let before = fade.map_or(&[][..], WebViewFade::before).iter();
+                let before = before.map(|&shown| PlacedSurface {
+                    clip: right_of(shown.bounds, left),
+                    ..shown
+                });
+                let current = PlacedSurface {
+                    range,
+                    bounds: view.bounds,
+                    clip: right_of(view.bounds, left),
+                    radius: view.radius,
+                    opacity: slot.opacity(),
+                    is_current: true,
+                };
+                Some((view, before.chain([current]).collect()))
+            })
+            .collect()
+    }
+
+    /// Has each web view that waits for a frame of its page at the size it is
+    /// now fade it in, if Viz has it.
+    fn fade_in_web_views(&mut self) {
+        if self.web_view_fades.is_empty() {
+            return;
+        }
+        for fade in &self.web_view_fades {
+            let tab = fade.contents;
+            let contents = self.tabs.iter().chain(&self.others);
+            let mut contents = contents.filter(|contents| contents.tab() == tab);
+            if contents.any(WebContents::has_frame_of_latest_size) {
+                self.chrome
+                    .update_web_view_slot(tab, |slot, ctx| slot.fade_in(ctx));
+            }
+        }
+    }
+
+    /// Forgets what the web views showed before that have faded in, or show
+    /// something else by now.
+    fn end_web_view_fades(&mut self) {
+        let mut fades = std::mem::take(&mut self.web_view_fades);
+        fades.retain_mut(|fade| {
+            let tab = fade.contents;
+            let goes_on = self.web_view(tab).is_some_and(|view| {
+                self.contents(tab)
+                    .is_some_and(|contents| fade.goes_on(view.bounds, contents.surface_id()))
+            }) && self
+                .chrome
+                .web_view_slot(tab)
+                .is_some_and(|slot| !slot.is_settled());
+            if !goes_on {
+                self.chrome
+                    .update_web_view_slot(tab, |slot, _| slot.settle());
+            }
+            goes_on
+        });
+        self.web_view_fades = fades;
+    }
+
     /// The web views where the UI lays them out now, each renderer told its
     /// size (`WebContents::resize` / `resize_interactive` skips the same one).
     /// A web view no more shown lets go of the pointer's capture.
@@ -2132,6 +2242,7 @@ impl BrowserView {
                 }
             })
             .collect();
+        self.end_web_view_fades();
         if let Some(Target::WebView(tab)) = self.captured
             && self.web_view(tab).is_none()
         {
@@ -3040,8 +3151,13 @@ impl BrowserView {
             // Nothing to collapse across the top.
             Command::ToggleSidebarCollapsed if self.ui_layout == UiLayout::Sidebar => {
                 self.close_bubble();
+                let before = self.surfaces_by_web_view();
                 self.sidebar_collapsed = !self.sidebar_collapsed;
-                self.relayout();
+                if self.animation_mode() == ui::AnimationMode::Off {
+                    self.relayout();
+                } else {
+                    self.relayout_sliding(before);
+                }
             }
             Command::ToggleSidebarCollapsed => {}
         }
@@ -3411,6 +3527,9 @@ impl BrowserView {
                     .is_some_and(WebContents::is_resize_ack_pending);
                 if let Some((contents, mut peers, hosts)) = self.contents_peers_and_hosts_mut(tab) {
                     contents.on_navigation_event_with(hosts, &mut peers, event);
+                }
+                if is_frame_token_changed {
+                    self.fade_in_web_views();
                 }
                 let cleared_resize_ack = is_frame_token_changed
                     && was_resize_pending
@@ -4020,15 +4139,8 @@ impl BrowserView {
                 (view.bounds, view.radius, sad_tab::Reason::of(exit))
             })
             .collect();
-        let surfaces: Vec<(Rect, f32, SurfaceRange)> = self
-            .web_views
-            .iter()
-            .filter(|view| !view.bounds.is_empty() && !self.crashed(view.contents))
-            .filter_map(|view| {
-                let contents = self.contents(view.contents)?;
-                Some((view.bounds, view.radius, contents.surface_range()))
-            })
-            .collect();
+        let surfaces = self.surfaces_by_web_view().into_iter();
+        let surfaces: Vec<PlacedSurface> = surfaces.flat_map(|(_, shown)| shown).collect();
         self.sync_surface_hierarchy(&surfaces);
         let popup_dirty = std::mem::take(&mut self.popup_dirty);
         // The UI's tree, painted where it changed (`None`: nothing did).
@@ -4047,8 +4159,9 @@ impl BrowserView {
             self.chrome_layer_ids
                 .retain(|owner, _| layers_now.iter().any(|layer| layer.owner == Some(*owner)));
             let mut layers: Vec<Layer> = Vec::new();
-            // The page's dialog, the floating sidebar's layers and the
-            // bubbles go after the web views in paint order.
+            // The sidebar's layers, the page's dialog and the bubbles go
+            // after the web views in paint order.
+            let mut beside_layers: Vec<Layer> = Vec::new();
             let mut dialog_layers: Vec<Layer> = Vec::new();
             let mut floating_layers: Vec<Layer> = Vec::new();
             let mut bubble_layers: Vec<Layer> = Vec::new();
@@ -4100,6 +4213,7 @@ impl BrowserView {
                             paths: None,
                         });
                         let target = match stack {
+                            UiStack::BesidePage => &mut beside_layers,
                             UiStack::Bubble => &mut bubble_layers,
                             UiStack::Sidebar => &mut floating_layers,
                             UiStack::Dialog => &mut dialog_layers,
@@ -4155,20 +4269,39 @@ impl BrowserView {
             // In the web views' order: a later one is drawn over an earlier
             // one, as it is hit first. The compositor rounds them back to the
             // bounds' whole pixels.
-            for (&(bounds, radius, surface_range), id) in surfaces.iter().zip(2..) {
+            let (mut current_ids, mut before_ids) = (2.., 60..);
+            for placed in &surfaces {
+                let PlacedSurface {
+                    range: surface_range,
+                    bounds,
+                    radius,
+                    is_current,
+                    ..
+                } = *placed;
+                let ids = if is_current {
+                    &mut current_ids
+                } else {
+                    &mut before_ids
+                };
+                let id = ids.next().expect("few web views");
                 let at = css(bounds);
-                let clip = if radius > 0.0 {
+                let clip = if radius > 0.0 || placed.clip != bounds {
                     let clip = ClipNodeId(trees.clip.len());
                     trees.clip.push(ClipNode {
                         parent: Some(ClipNodeId(0)),
                         transform: TransformNodeId(0),
-                        rect: Some(at),
+                        rect: Some(css(placed.clip)),
                         radii: [SizeF::new(radius, radius); 4],
                         paths: None,
                     });
                     clip
                 } else {
                     ClipNodeId(0)
+                };
+                let effect = if placed.opacity < 1.0 {
+                    push_opacity(&mut trees, placed.opacity, None)
+                } else {
+                    EffectNodeId(0)
                 };
                 // Request Viz's 4-frame activation sync when an already-embedded
                 // surface advances its sequence number (window/sidebar resize or
@@ -4178,13 +4311,15 @@ impl BrowserView {
                 // deadline-0 frame that would cancel the pending sync wait).
                 // Pure chrome redraws (typing in the omnibox) and cross-site
                 // swaps keep `None` so slow pages never stall UI.
-                let resized = self.surfaces_drawn.iter().any(|(prev_bounds, _, prev)| {
-                    prev.end.frame_sink_id == surface_range.end.frame_sink_id
-                        && (prev
-                            .end
+                // Nor does one that is to fade in: the compositor embeds nothing
+                // that is transparent, and Viz has the ones under it.
+                let resized = self.surfaces_drawn.iter().any(|prev| {
+                    let end = prev.range.end;
+                    end.frame_sink_id == surface_range.end.frame_sink_id
+                        && (end
                             .local_surface_id
                             .is_older_than(&surface_range.end.local_surface_id)
-                            || ((*prev_bounds != bounds || scale != self.scale_drawn)
+                            || ((prev.bounds != bounds || scale != self.scale_drawn)
                                 && self
                                     .contents_for_sink(surface_range.end.frame_sink_id)
                                     .is_some_and(WebContents::is_resize_ack_pending)))
@@ -4198,12 +4333,15 @@ impl BrowserView {
                     properties: LayerProperties {
                         origin: PointF::new(at.x, at.y),
                         clip,
+                        effect,
                         ..Default::default()
                     },
-                    hit_testable: true,
+                    hit_testable: is_current,
                     hit_test_ask: false,
                 }));
             }
+            // The sidebar beside the page, over it as it slides.
+            layers.extend(beside_layers);
             layers.extend(dialog_layers);
             // The sidebar floated over the page, and what scrolls in it.
             layers.extend(floating_layers);
@@ -4248,10 +4386,10 @@ impl BrowserView {
 
     /// Keeps Viz's `FrameSinkHierarchy` for `BROWSER_FRAME_SINK` in sync with
     /// the primary and fallback surfaces embedded by live web views.
-    fn sync_surface_hierarchy(&mut self, surfaces: &[(Rect, f32, SurfaceRange)]) {
+    fn sync_surface_hierarchy(&mut self, surfaces: &[PlacedSurface]) {
         let mut want = HashSet::new();
-        for &(_, _, range) in surfaces {
-            for sid in range.surface_ids() {
+        for placed in surfaces {
+            for sid in placed.range.surface_ids() {
                 want.insert(sid.frame_sink_id);
             }
         }
@@ -4309,9 +4447,17 @@ impl BrowserView {
     /// again): its tiles go on again, and it says again whether it wants
     /// `BeginFrame`s. (The renderers hear of it by their own sinks' ends.)
     pub fn did_lose_context(&mut self) {
+        // What the web views showed before is gone too.
+        let fades = std::mem::take(&mut self.web_view_fades);
+        for fade in &fades {
+            self.chrome
+                .update_web_view_slot(fade.contents, |slot, _| slot.settle());
+        }
         self.compositor.did_lose_layer_tree_frame_sink();
         self.update_ui_needs_begin_frame();
-        if !self.size.is_empty() {
+        if !fades.is_empty() {
+            self.draw();
+        } else if !self.size.is_empty() {
             self.compositor.composite();
         }
     }
@@ -4363,18 +4509,29 @@ fn push_ui_effect(
         will_change_transform: true,
         ..TransformNode::default()
     });
+    let as_one = Some(RenderSurfaceReason::Opacity);
+    (transform, push_opacity(trees, now.opacity, as_one))
+}
+
+/// The node of what is `opacity` opaque; of more than one layer, as one with
+/// a reason for a surface of its own.
+fn push_opacity(
+    trees: &mut PropertyTrees,
+    opacity: f32,
+    render_surface_reason: Option<RenderSurfaceReason>,
+) -> EffectNodeId {
     let effect = EffectNodeId(trees.effect.len());
     trees.effect.push(EffectNode {
         parent: Some(EffectNodeId(0)),
         transform: TransformNodeId(0),
         clip: ClipNodeId(0),
-        opacity: now.opacity,
+        opacity,
         filter: None,
         backdrop_filter: None,
         backdrop_filter_bounds: None,
-        render_surface_reason: Some(RenderSurfaceReason::Opacity),
+        render_surface_reason,
     });
-    (transform, effect)
+    effect
 }
 
 /// What a tab is called: its page's title, or its URL while it has none:

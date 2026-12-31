@@ -299,8 +299,10 @@ pub mod motion {
     pub const FADE: Motion = Motion::fades(200.0);
     /// A tab, to its new place, and as wide as it is there.
     pub const TAB: Motion = Motion::moves(210.0);
-    /// The sidebar, over the page and away.
+    /// The sidebar, over the page and away, and the page's edge beside it.
     pub const SIDEBAR: Motion = Motion::moves(350.0);
+    /// The page at another size, over what it was before.
+    pub const PAGE: Motion = Motion::fades(470.0);
     /// A bubble out of its icon.
     pub const BUBBLE: Motion = Motion::scales(320.0).with_bounce(BUBBLE_BOUNCE);
     /// How much of it shows, which goes with its size.

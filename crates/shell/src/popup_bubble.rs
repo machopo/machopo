@@ -597,9 +597,16 @@ mod tests {
             // Blocked state paints the red badge; Allowed state omits it.
             let frame_blocked = chrome.tree.paint().unwrap();
             let badge_color = BrowserTheme::light().color(ColorToken::PopupBadge);
-            assert!(frame_blocked.layers[0].display_list.ops().iter().any(|op| {
-                matches!(op, PaintOp::DrawRRect { flags, .. } if flags.color == badge_color)
-            }));
+            let has_badge = |frame: &ui::Frame| {
+                let mut ops = frame
+                    .layers
+                    .iter()
+                    .flat_map(|layer| layer.display_list.ops());
+                ops.any(|op| {
+                    matches!(op, PaintOp::DrawRRect { flags, .. } if flags.color == badge_color)
+                })
+            };
+            assert!(has_badge(&frame_blocked));
 
             chrome.update(UiState {
                 layout,
@@ -610,11 +617,7 @@ mod tests {
                 ..UiState::default()
             });
             let frame_allowed = chrome.tree.paint().unwrap();
-            assert!(
-                !frame_allowed.layers[0].display_list.ops().iter().any(|op| {
-                    matches!(op, PaintOp::DrawRRect { flags, .. } if flags.color == badge_color)
-                })
-            );
+            assert!(!has_badge(&frame_allowed));
             assert_eq!(chrome.tree.stale_views(), []);
         }
     }

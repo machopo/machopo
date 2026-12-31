@@ -1,0 +1,42 @@
+# The sidebar beside the page collapsed and shown again, animated as a person
+# has it: the sidebar slides, and the page fades in at its new size over what
+# it showed before. The page is pressed where it is laid out now, the sidebar
+# where it is drawn by then: its rows' middles come to (100, 144) and
+# (100, 182), and its field, whose cursor tells that it is there, to (200, 57).
+window size=800x600 ui-animations=on block-popups=on
+navigate pages/tab-one.html
+wait-loaded
+wait-text #name "one"
+key primary+t
+navigate-site a.test pages/ui-animations.html
+wait-loaded
+wait-text #clicks "0 clicks"
+key primary+shift+,
+hover-at 500 300
+wait-cursor crosshair
+capture beside
+# Collapsed: the page has the window at once, also where the sidebar still is.
+key primary+shift+l
+click-at 100 400
+wait-text #clicks "1 clicks"
+click #clicks
+wait-text #clicks "2 clicks"
+expect-differs beside
+# Shown again: the rows are there to press once it has slid in that far.
+key primary+shift+l
+hover-at 200 57
+wait-cursor text
+click-at 100 144
+wait-text #name "one"
+click-at 100 182
+wait-text #clicks "2 clicks"
+# Turned back over and over, faster than the page is drawn at any size: it is
+# collapsed in the end.
+hover-at 500 300
+key primary+shift+l
+key primary+shift+l
+key primary+shift+l
+key primary+shift+l
+key primary+shift+l
+click-at 100 400
+wait-text #clicks "3 clicks"

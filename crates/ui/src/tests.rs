@@ -2680,6 +2680,42 @@ fn with_a_new_size_layers_are_there_or_gone_at_once() {
     assert!(!tree.wants_animation_frame());
 }
 
+#[test]
+fn a_layer_whose_way_is_skipped_is_there_or_gone_at_once() {
+    let (mut tree, id) = with_a_popover(GROWS);
+    tree.skip_transition(id);
+    assert_eq!(next_layer(&mut tree).effect, None);
+    assert!(!tree.wants_animation_frame());
+    // Only this once.
+    tree.remove(id);
+    assert_eq!(tree.paint().unwrap().layers.len(), 2);
+    // On its way out, gone.
+    tree.animation_frame(0.0, 40.0);
+    tree.skip_transition(id);
+    assert_eq!(tree.paint().unwrap().layers.len(), 1);
+    // On its way in, there; and gone once it isn't shown.
+    let id = popover(&mut tree, GROWS);
+    tree.append_child(tree.root(), id);
+    assert!(next_layer(&mut tree).effect.is_some());
+    tree.skip_transition(id);
+    assert_eq!(next_layer(&mut tree).effect, None);
+    tree.remove(id);
+    tree.skip_transition(id);
+    assert_eq!(tree.paint().unwrap().layers.len(), 1);
+    assert!(!tree.wants_animation_frame());
+    // The others are on theirs.
+    let [one, other] = [(); 2].map(|()| {
+        let id = popover(&mut tree, GROWS);
+        tree.append_child(tree.root(), id);
+        id
+    });
+    tree.skip_transition(one);
+    let layers = tree.paint().unwrap().layers;
+    let moving: Vec<_> = layers.iter().filter_map(|layer| layer.effect).collect();
+    assert_eq!(moving.len(), 1);
+    assert_eq!(moving[0].view, other.any());
+}
+
 /// A view drawn in the layer around it that gets one of its own, or the
 /// other way, is shown already.
 #[test]
