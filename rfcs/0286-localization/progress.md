@@ -217,8 +217,21 @@
 | `test.py boundary` 和 `--explore 20` | 84 個情境都照預期，20 個新的種子都過 |
 | 和載入失敗有關的 WPT：`x-frame-options`、`content-security-policy`、`mixed-content`、`resource-timing`，`html/browsers/` 的 `sandboxing`、`browsing-the-web`、`history`、`windows`，`the-iframe-element` | 2 個和清單寫的不同，`main` 也一樣（下一段） |
 
-- `browser` 的 `gpu_process::viz_in_a_gpu_process_draws_a_clients_frames` 在和其他繪圖的測試同時跑時失敗一次：GPU process 結束花了超過 2 秒。單獨跑整個 `browser` 的測試兩次都過。
+- `browser` 的 `gpu_process::viz_in_a_gpu_process_draws_a_clients_frames` 要 GPU process 在 2 秒內結束。執行檔剛編好、旁邊又同時跑著四組測試時偶爾超過；`main` 在同樣的條件下也會（約 10 輪裡 4 輪）。單獨跑、或照 `cargo test` 一個接一個跑都過。測試沒有改。
 - WPT 的 `script-src/nonce-enforce-blocked.html` 清單說會逾時，現在會過。`cross-document-traversal-cross-document-nav.html` 的「slow … traversal」看哪一個先到：這份 8 次失敗 5 次，`main` 8 次失敗 6 次，清單說會過。清單都沒有改。
-- `test.py browser fuzz` 沒有跑：Browser 收訊息的程式沒有改，只確認編得過。
+- `test.py browser fuzz` 五個各 5 分鐘，沒有找到問題。
+
+**接到新的 `main` 之後再跑一次**（2026-12-31，`54dd5d029`，多了 [RFC 0287](../0287-ui-animation/README.md)）。兩份改到同一批介面的檔案，衝突都是各加各的。另外改了兩處：換語言的測試只看第一個圖層，側邊欄現在自己是一層，改成看全部；情境 `ui-animations-panels` 寫死了氣泡裡那一列的位置，這份的標籤太長時會換行，那一列低了 18 px。
+
+| 跑什麼 | 結果 |
+| --- | --- |
+| 整個 workspace 的測試、巨集、文件範例 | 12,254 項、31 項；上面說的 GPU process 那一個同時跑時又沒過，單獨跑三次都過，其他全過 |
+| `cargo fmt --check`、clippy、`sanity.py` 的 8 項、`protocol_overview.py --check` | 都過 |
+| 全部的情境，沒有視窗的 | 197 次，只有 `ui-animations-tabs` 的兩次沒過，`main` 也一樣（下一段） |
+| 情境 `ui-language`、`error-pages`、`popup-blocker`、`ui-animations`，真的視窗的 | 10 次，都過 |
+| `test.py boundary` 和 `--explore 20` | 84 個情境都照預期，20 個新的種子都過 |
+| 第 2b 段和第 3 段跑過的 WPT 目錄，21 個 | 3,557 個測試，11 個和清單寫的不同，就是前面記下的那些 |
+
+`ui-animations-tabs` 在這台 Windows 上每次都停在第 20 行：前面的分頁還沒有滑到定位，情境就按下去了，那裡還沒有分頁。`main` 自己跑三次也都一樣，真的視窗裡會過；情境沒有改。
 
 **還沒做的**：簡體中文、日文、韓文的 27 句是照 Chrome 的用詞起草的，還沒有讀那種語言的人看過。沒有在 macOS 和 Linux 上跑。
