@@ -23,7 +23,7 @@
 目標：
 
 1. Google 地圖的連結和 htmx 會動；WPT 的 `domxpath/` 過，沒過的寫明原因。
-2. 結果和 Chrome 一樣，除了兩處：數字變成字串照規範（「已決定的事項」第 2 條），和最多 1,000 層（「解析」）。
+2. 結果和 Chrome 一樣，除了 `details.md` 的「刻意和 Chrome 不同的」那幾處；主要是數字變成字串照規範（「已決定的事項」第 2 條），和最多 1,000 層（「解析」）。
 3. 常見的寫法不比 Chrome 慢一個數量級；網頁給什麼字串都不會讓分頁當掉。
 
 **不在範圍內**：
@@ -72,7 +72,7 @@ let found = query.evaluate(element);
 | 在哪裡 | 放什麼 |
 | --- | --- |
 | 新的 crate `xpath` | 字串變成 `Expression`（lexer、parser、化簡）；數字和字串的規則；27 個內建函式裡不碰 DOM 的部分。不依賴 workspace 的其他 crate |
-| `dom` 的 `xpath.rs` | 兩個 GC 物件：`XPathExpression`（解析好的運算式，名稱已經換成 DOM 的編號）和 `XPathResult`（種類、值、節點的清單、當時的 `tree_version`） |
+| `dom` 的 `xpath.rs` | 三個 GC 物件：`XPathEvaluator`（沒有狀態）、`XPathExpression`（解析好的運算式，名稱已經換成 DOM 的編號）和 `XPathResult`（種類、值、節點的清單；迭代器還有文件和當時改過幾次） |
 | `dom_api` 的 `xpath.rs` | 計算：沿著軸走、比對、篩選、排序；宣告表的三個 interface 和 `Document` 的三個 method；WebDriver 和 DevTools 用的入口 |
 
 ### 解析
@@ -80,7 +80,7 @@ let found = query.evaluate(element);
 - lexer 照規範的特別規則：`*` 和 `and`、`or`、`div`、`mod` 是運算子還是名稱，看前一個 token。
 - parser 是手寫的遞迴下降，運算子用優先順序的表。`Expression` 的節點放在一個 `Vec`，彼此用編號指；同一級的運算（`1 + 1 + …`、`a | b | …`）、路徑的步驟和連續的負號各是一串，不是一層包一層。所以計算和釋放時遞迴多深，只看括號、中括號和函式的參數包了幾層。
 - **最多 1,000 層，超過是 `SyntaxError`**。Chrome 沒有上限：100,000 個負號會讓整個分頁當掉（`details.md`）。Rust 的 stack 用完也一樣是整個 process 結束，所以一定要有。
-- 前綴：先解析完，再照出現的順序一個一個問網頁給的 resolver，每出現一次問一次（WPT 數著）。resolver 是網頁的函式，在 DOM 的操作外呼叫，走 `NodeFilter` 那條路。它丟的錯照 Chrome：回報到 `window.onerror`，`evaluate()` 自己丟 `NamespaceError`。沒有前綴的運算式（絕大多數）整個在一次操作裡做完，不離開。
+- 前綴：先解析完，再照出現的順序一個一個問網頁給的 resolver，每出現一次問一次（WPT 數著）。resolver 是網頁的函式，在 DOM 的操作外呼叫，走 `NodeFilter` 那條路。它丟的錯照 Chrome：回報到 `window.onerror`，`evaluate()` 自己丟 `NamespaceError`。沒有 `lookupNamespaceURI` 可以呼叫、回傳值的 `toString()` 丟錯，也照 WebIDL 回報（WPT 要求，Chrome 不報）。呼叫時進入 resolver 自己的 realm，`TypeError` 是它的；`NodeFilter` 走同一段，一起變對。沒有前綴的運算式（絕大多數）整個在一次操作裡做完，不離開。
 
 ### 計算
 
@@ -88,15 +88,15 @@ let found = query.evaluate(element);
 
 - **屬性不先建成 `Attr`**：計算時用（元素、第幾個屬性）表示，只有交給網頁的才建。htmx 的運算式會看每個元素的每個屬性，Blink 在這裡替每一個都建一個 `Attr`。
 - **比對名稱比編號**，不比字串。HTML 文件的 HTML 元素不分大小寫：先比小寫的編號，元素的名稱裡有大寫（`createElementNS` 建的）才比字串。逐條的規則在 `details.md`。
-- **三家都有的化簡**：`//x` 變成一步的 `descendant::x`（後面的條件和位置無關時）；和「總共幾個」無關的條件一邊走一邊判斷，不先收集。
+- **三家都有的化簡**：`//x` 變成一步的 `descendant::x`（後面的條件和位置無關時）；和「總共幾個」無關的條件一邊走一邊判斷，不先收集。Blink 只有第一個條件可以看位置，這裡每個條件自己數位置，所以看位置的都可以，直到第一個用 `last()` 的。
 - **三家都沒有、這份加上的**：
-  - 條件是固定的數字（`[1]`）時，走到第幾個就停。Chrome 的 `//span/following::a[1]` 在 16,000 個元素的頁面要 1.5 秒，因為每個 `span` 都走到文件的最後。
+  - 條件是固定的數字（`[1]`）時，走到第幾個就停，`(//a)[1]` 的也是。Chrome 的 `//span/following::a[1]` 在 16,000 個元素的頁面要 1.5 秒，因為每個 `span` 都走到文件的最後。
   - 只要一個節點或只問有沒有（`FIRST_ORDERED_NODE_TYPE`、`ANY_UNORDERED_NODE_TYPE`、`BOOLEAN_TYPE`）、而且化簡後只剩一步往前走的路徑時，找到就停。Google 地圖的那一種就是。
 - **順序和重複**：照 Blink，記著目前的節點排好了沒、會不會有重複，需要時才去重、排序。沒有指定順序的種類不排，拿到的是走過的順序，和 Chrome 一樣。排序：節點少時比祖先，多的時候整棵樹走一遍。
 
 ### 結果
 
-- `XPathResult` 拿著節點，節點被移出文件也還在。迭代器比對 `Cx::tree_version`：任何一棵樹變了都算，和 Chrome 一樣。
+- `XPathResult` 拿著節點，節點被移出文件也還在。迭代器只在它那份文件的節點變了之後失效（子節點、屬性、文字，在不在樹上都算），和 Chrome 一樣，所以一邊走一邊改別的文件、`template.content` 或 `style.color` 都可以。不用現成的 `Cx::tree_version`：它不分文件，連選取範圍、`:hover` 都算，會讓在 Chrome 能跑的迴圈丟錯。每份文件自己數，做過第一個迭代器之後才開始數，沒用 XPath 的頁面每次改動只多看一個旗標。
 - 只給 JS 的頁面：`dom_wasm` 的 WIT 不加，和其他比較新的 API 一樣。
 - `evaluate()` 的最後一個參數（重複用的 `XPathResult`）收任何物件或 null，不理它，照 Chrome。
 - 規範沒寫的照 Chrome：不認得的變數（`$x`）是空字串，不是錯誤；型別不合的運算（`count(1)`）是 `SyntaxError`；文件類型、fragment 和 shadow root 不能當起點，是 `NotSupportedError`。

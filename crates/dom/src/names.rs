@@ -437,6 +437,15 @@ pub(crate) fn node_name(prefix: NameId, local: NameId, uppercase: bool) -> NameI
     number
 }
 
+/// The number of the qualified name of `prefix` and `local` as they are
+/// (`prefix:local`).
+pub fn qualified_name(prefix: NameId, local: NameId) -> NameId {
+    if prefix == NONE {
+        return local;
+    }
+    node_name(prefix, local, false)
+}
+
 /// An element's or an attribute's name, its namespace, prefix and local
 /// name, as one number (Blink's `QualifiedName`, one pointer): a node holds
 /// it in 4 bytes, not 12. A name with no prefix in no namespace or the

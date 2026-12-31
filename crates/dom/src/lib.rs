@@ -157,6 +157,7 @@ mod window;
 mod worker;
 mod worker_global;
 mod xhr;
+mod xpath;
 
 pub use ::canvas::bitmap::ImageBitmapData;
 pub use abort::{AbortAction, AbortAlgorithm, AbortController, AbortSignalData, DependentRef};
@@ -380,6 +381,10 @@ pub use window::{
 pub use worker::WorkerObjectData;
 pub use worker_global::{GlobalRef, GlobalRoot, WorkerGlobalScope, WorkerKind};
 pub use xhr::{XhrData, XhrReadyState, XhrResponseType, XhrState, XhrUploadData};
+pub use xpath::{
+    BoundXPath, XPathEvaluator, XPathExpression, XPathLocalName, XPathName, XPathNamespace,
+    XPathResult, XPathValue,
+};
 
 pub use elise::LocalToken;
 pub use gfx::{NodeId, NodeIdHashMap, NodeIdHashSet};
@@ -775,6 +780,9 @@ pub struct DocumentData {
     /// mixed-content flag, or insecure-requests policy changes, so the
     /// renderer's web-font store refreshes its copy only on actual changes.
     web_font_context_version: Cell<u64>,
+    /// How many times its nodes changed since an XPath iterator was first
+    /// made (`xpath`).
+    version: Cell<u64>,
     /// Its `[SameObject]` `document.permissionsPolicy` JS reflector, lazily
     /// allocated on first access.
     pub(crate) permissions_policy_object: Member<crate::PermissionsPolicy>,
@@ -1387,6 +1395,9 @@ pub struct Dom {
 #[derive(Default)]
 struct Changes {
     version: Cell<u64>,
+    /// Whether an XPath iterator was ever made: from then on each
+    /// document's changes are counted (`xpath`).
+    xpath_iterated: Cell<bool>,
     /// The counts of the changes that clear collections' index caches
     /// (`collection`).
     collections: collection::CollectionVersions,

@@ -411,6 +411,9 @@ pub enum ObjectRef<'gc> {
     Range(Gc<'gc, crate::Range>),
     NodeIterator(Gc<'gc, crate::NodeIterator>),
     TreeWalker(Gc<'gc, crate::TreeWalker>),
+    XPathEvaluator(Gc<'gc, crate::XPathEvaluator>),
+    XPathExpression(Gc<'gc, crate::XPathExpression>),
+    XPathResult(Gc<'gc, crate::XPathResult>),
     Selection(Gc<'gc, crate::Selection>),
     CssStyleDeclaration(Gc<'gc, CssStyleDeclaration>),
     MutationObserver(Gc<'gc, MutationObserver>),
@@ -531,6 +534,9 @@ impl<'gc> ObjectRef<'gc> {
             Self::Range(object) => object.erase(),
             Self::NodeIterator(object) => object.erase(),
             Self::TreeWalker(object) => object.erase(),
+            Self::XPathEvaluator(object) => object.erase(),
+            Self::XPathExpression(object) => object.erase(),
+            Self::XPathResult(object) => object.erase(),
             Self::Selection(object) => object.erase(),
             Self::CssStyleDeclaration(object) => object.erase(),
             Self::MutationObserver(object) => object.erase(),
@@ -1231,6 +1237,24 @@ impl<'gc> From<Gc<'gc, crate::TreeWalker>> for ObjectRef<'gc> {
     }
 }
 
+impl<'gc> From<Gc<'gc, crate::XPathEvaluator>> for ObjectRef<'gc> {
+    fn from(evaluator: Gc<'gc, crate::XPathEvaluator>) -> Self {
+        Self::XPathEvaluator(evaluator)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::XPathExpression>> for ObjectRef<'gc> {
+    fn from(expression: Gc<'gc, crate::XPathExpression>) -> Self {
+        Self::XPathExpression(expression)
+    }
+}
+
+impl<'gc> From<Gc<'gc, crate::XPathResult>> for ObjectRef<'gc> {
+    fn from(result: Gc<'gc, crate::XPathResult>) -> Self {
+        Self::XPathResult(result)
+    }
+}
+
 impl<'gc> From<Gc<'gc, DomStringMap>> for ObjectRef<'gc> {
     fn from(map: Gc<'gc, DomStringMap>) -> Self {
         Self::DomStringMap(map)
@@ -1338,6 +1362,9 @@ pub enum ObjectRoot {
     Range(Persistent<crate::Range>),
     NodeIterator(Persistent<crate::NodeIterator>),
     TreeWalker(Persistent<crate::TreeWalker>),
+    XPathEvaluator(Persistent<crate::XPathEvaluator>),
+    XPathExpression(Persistent<crate::XPathExpression>),
+    XPathResult(Persistent<crate::XPathResult>),
     Selection(Persistent<crate::Selection>),
     CssStyleDeclaration(Persistent<CssStyleDeclaration>),
     MutationObserver(Persistent<MutationObserver>),
@@ -1461,6 +1488,9 @@ impl ObjectRoot {
             Self::Range(root) => ObjectRef::Range(root.get(cx)),
             Self::NodeIterator(root) => ObjectRef::NodeIterator(root.get(cx)),
             Self::TreeWalker(root) => ObjectRef::TreeWalker(root.get(cx)),
+            Self::XPathEvaluator(root) => ObjectRef::XPathEvaluator(root.get(cx)),
+            Self::XPathExpression(root) => ObjectRef::XPathExpression(root.get(cx)),
+            Self::XPathResult(root) => ObjectRef::XPathResult(root.get(cx)),
             Self::Selection(root) => ObjectRef::Selection(root.get(cx)),
             Self::CssStyleDeclaration(root) => ObjectRef::CssStyleDeclaration(root.get(cx)),
             Self::MutationObserver(root) => ObjectRef::MutationObserver(root.get(cx)),
@@ -2942,6 +2972,11 @@ impl<'gc> Cx<'_, 'gc> {
             ObjectRef::Range(range) => self.range_wrapper_edge(range),
             ObjectRef::NodeIterator(iterator) => self.node_iterator_wrapper_edge(iterator),
             ObjectRef::TreeWalker(walker) => self.tree_walker_wrapper_edge(walker),
+            ObjectRef::XPathEvaluator(evaluator) => self.xpath_evaluator_wrapper_edge(evaluator),
+            ObjectRef::XPathExpression(expression) => {
+                self.xpath_expression_wrapper_edge(expression)
+            }
+            ObjectRef::XPathResult(result) => self.xpath_result_wrapper_edge(result),
             ObjectRef::Selection(selection) => self.selection_wrapper_edge(selection),
             ObjectRef::CssStyleDeclaration(declaration) => {
                 self.style_declaration_wrapper_edge(declaration)
@@ -3167,6 +3202,15 @@ impl<'gc> Cx<'_, 'gc> {
             }
             ObjectRef::TreeWalker(walker) => {
                 ObjectRoot::TreeWalker(Persistent::new(self.gc, walker))
+            }
+            ObjectRef::XPathEvaluator(evaluator) => {
+                ObjectRoot::XPathEvaluator(Persistent::new(self.gc, evaluator))
+            }
+            ObjectRef::XPathExpression(expression) => {
+                ObjectRoot::XPathExpression(Persistent::new(self.gc, expression))
+            }
+            ObjectRef::XPathResult(result) => {
+                ObjectRoot::XPathResult(Persistent::new(self.gc, result))
             }
             ObjectRef::Selection(selection) => {
                 ObjectRoot::Selection(Persistent::new(self.gc, selection))

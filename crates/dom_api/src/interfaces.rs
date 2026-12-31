@@ -81,8 +81,8 @@ use crate::typed::{
     TimelineArg, TimerHandler, ToggleEventObject, TogglePopoverOptionsArg, ToggleSourceObject,
     TrackEventObject, TrackObject, TransitionEventObject, U16Default302, UaBrands,
     UaDataValuesPromise, UaLowEntropyJson, UiEventObject, Uint8ClampedArray, Uint32List,
-    Uint32ListPart, UnrestrictedDouble, UnrestrictedFloat, VideoFrameRequestCallback, ViewObject,
-    ViewPart, VisualViewportObject, WakeLockSentinelObject, WebGlBufferObject,
+    Uint32ListPart, UnrestrictedDouble, UnrestrictedFloat, UnusedObject, VideoFrameRequestCallback,
+    ViewObject, ViewPart, VisualViewportObject, WakeLockSentinelObject, WebGlBufferObject,
     WebGlContextEventObject, WebGlFramebufferObject, WebGlParameter, WebGlProgramObject,
     WebGlQueryObject, WebGlRenderbufferObject, WebGlSamplerObject, WebGlShaderObject,
     WebGlSyncObject, WebGlTextureObject, WebGlTransformFeedbackObject, WebGlVertexArrayObject,
@@ -105,7 +105,7 @@ use crate::{
     response, screen, script, scroll, select, selection, shadow_root, simple_dialogs, slot,
     storage, storage_access, storage_manager, svg, svg_geometry, table, text_control,
     text_encoding, text_track, timer, token_list, traversal, ui_event, url, validity, wake_lock,
-    webgl, websocket, window, window_or_worker_global_scope, worker, xhr,
+    webgl, websocket, window, window_or_worker_global_scope, worker, xhr, xpath,
 };
 
 crate::declare! {
@@ -2860,6 +2860,21 @@ crate::declare! {
         #[front]
         method createTreeWalker(root: Node, whatToShow?: WhatToShow, filter?: Option<NodeFilter>) -> TreeWalker =
             traversal::create_tree_walker;
+        // `XPathEvaluatorBase`'s.
+        #[calls_script]
+        #[first(xpath::create_expression_first)]
+        method createExpression(expression: DomString, resolver?: Option<XPathNSResolver>) -> XPathExpression =
+            xpath::create_expression;
+        method createNSResolver(nodeResolver: Node) -> Node = xpath::create_ns_resolver;
+        #[calls_script]
+        #[first(xpath::evaluate_first)]
+        method evaluate(
+            expression: DomString,
+            contextNode: Node,
+            resolver?: Option<XPathNSResolver>,
+            r#type?: u16,
+            inResult?: UnusedObject,
+        ) -> XPathResult = xpath::evaluate_with;
         method createRange() -> Range = range::create_range;
         // The Selection API's.
         method getSelection() -> Option<Selection> = selection::get_selection;
@@ -9257,6 +9272,54 @@ crate::declare! {
         constructor() = attr::construct_dom_parser;
         // `DOMParserSupportedType`, as a string (`attr::parse_from_string`).
         method parseFromString(string: DomString, r#type: DomString) -> Document = attr::parse_from_string;
+    }
+
+    // A callback interface without constants.
+    callback XPathNSResolver;
+
+    interface XPathEvaluator [type = dom::XPathEvaluator] {
+        constructor() = xpath::construct_xpath_evaluator;
+        #[calls_script]
+        #[first(xpath::create_expression_first)]
+        method createExpression(expression: DomString, resolver?: Option<XPathNSResolver>) -> XPathExpression =
+            xpath::create_expression;
+        method createNSResolver(nodeResolver: Node) -> Node = xpath::create_ns_resolver;
+        #[calls_script]
+        #[first(xpath::evaluate_first)]
+        method evaluate(
+            expression: DomString,
+            contextNode: Node,
+            resolver?: Option<XPathNSResolver>,
+            r#type?: u16,
+            inResult?: UnusedObject,
+        ) -> XPathResult = xpath::evaluate_with;
+    }
+
+    interface XPathExpression [type = dom::XPathExpression] {
+        method evaluate(contextNode: Node, r#type?: u16, inResult?: UnusedObject) -> XPathResult =
+            xpath::evaluate_expression;
+    }
+
+    interface XPathResult [type = dom::XPathResult] {
+        const ANY_TYPE: u32 = 0;
+        const NUMBER_TYPE: u32 = 1;
+        const STRING_TYPE: u32 = 2;
+        const BOOLEAN_TYPE: u32 = 3;
+        const UNORDERED_NODE_ITERATOR_TYPE: u32 = 4;
+        const ORDERED_NODE_ITERATOR_TYPE: u32 = 5;
+        const UNORDERED_NODE_SNAPSHOT_TYPE: u32 = 6;
+        const ORDERED_NODE_SNAPSHOT_TYPE: u32 = 7;
+        const ANY_UNORDERED_NODE_TYPE: u32 = 8;
+        const FIRST_ORDERED_NODE_TYPE: u32 = 9;
+        attribute resultType: u32, get = xpath::result_type;
+        attribute numberValue: f64, get = xpath::number_value;
+        attribute stringValue: DomString, get = xpath::string_value;
+        attribute booleanValue: bool, get = xpath::boolean_value;
+        attribute singleNodeValue: Option<Node>, get = xpath::single_node_value;
+        attribute invalidIteratorState: bool, get = xpath::invalid_iterator_state;
+        attribute snapshotLength: u32, get = xpath::snapshot_length;
+        method iterateNext() -> Option<Node> = xpath::iterate_next;
+        method snapshotItem(index: u32) -> Option<Node> = xpath::snapshot_item;
     }
 
     interface XMLSerializer [type = dom::XmlSerializer] {

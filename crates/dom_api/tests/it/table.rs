@@ -411,6 +411,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
             "Attr",
             "NamedNodeMap",
             "DOMParser",
+            "XPathEvaluator",
+            "XPathExpression",
+            "XPathResult",
             "XMLSerializer",
             "CDATASection",
             "AbstractRange",
@@ -707,6 +710,9 @@ fn interfaces_have_their_parents_and_kinds_parents_first() {
                 | "CSSPropertyRule"
                 | "NamedNodeMap"
                 | "DOMParser"
+                | "XPathEvaluator"
+                | "XPathExpression"
+                | "XPathResult"
                 | "XMLSerializer"
                 | "TextDecoder"
                 | "TextEncoder"

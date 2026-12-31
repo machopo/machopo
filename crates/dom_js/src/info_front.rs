@@ -2995,6 +2995,20 @@ impl<'s, K: InfoKind<'s>> dom_api::typed::ScriptFront for InfoFront<'s, K> {
             .with_scope(|mut scope, _| crate::frames::send_fetches(&mut scope));
     }
 
+    fn lookup_namespace_uri(
+        &mut self,
+        resolver: &Callback<v8::Local<'s, v8::Value>>,
+        prefix: &str,
+    ) -> Option<String> {
+        let resolver =
+            v8::Local::<v8::Object>::try_from(resolver.0).expect("a callback interface, checked");
+        self.info.with_scope(|mut scope, _| {
+            crate::listeners::call_function(&mut scope, |scope| {
+                crate::listeners::lookup_namespace_uri(scope, resolver, prefix)
+            })
+        })
+    }
+
     fn call_node_filter(
         &mut self,
         traversal: &dom::TraversalRoot,

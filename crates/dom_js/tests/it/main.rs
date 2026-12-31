@@ -132,6 +132,7 @@ mod window_open;
 mod worker;
 mod wrappers;
 mod xml_pipeline;
+mod xpath;
 
 // Forced GCs: `--expose-gc` lets a test ask V8 for one.
 ::bindings::initialize_v8_before_main!("--expose-gc");

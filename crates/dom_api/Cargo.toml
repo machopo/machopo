@@ -58,3 +58,7 @@ url.workspace = true
 webcrypto.workspace = true
 # WebGL's data and steps, apart from the DOM.
 webgl.workspace = true
+# XPath's expressions, and its rules apart from the DOM.
+xpath.workspace = true
+# Sets of nodes, by their addresses (`xpath`).
+rustc-hash.workspace = true

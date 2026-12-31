@@ -58,6 +58,7 @@ dom_js = { path = "crates/dom_js" }
 canvas = { path = "crates/canvas" }
 webcrypto = { path = "crates/webcrypto" }
 webgl = { path = "crates/webgl" }
+xpath = { path = "crates/xpath" }
 html = { path = "crates/html" }
 css = { path = "crates/css" }
 animation = { path = "crates/animation" }

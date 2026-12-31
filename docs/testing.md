@@ -141,6 +141,7 @@ CI（設定由使用者維護）每天跑 `test.py` 的 `wdspec`、`reftest`、`
 | 清單的編號和 CSS counters（`layout`） | 每次建完、更新完也跑一次整份文件的 pass，比對每個 marker 和 `counter()` 的文字 |
 | 瀏覽器 UI 的 view 留著的錄製（`ui` 的 `ViewTree::paint`） | 每次 paint 之後每個 view 重錄一次，比對和留著的相同（改了卻沒要求重畫的 view 會被找到）；`ui` 自己數 paint 次數的測試關掉它（`set_check_recordings`） |
 | parse 的 fast path（`html`） | 收下時也用 tokenizer 和 tree builder parse 一次，比對兩棵樹 |
+| XPath 的化簡和提早停（`xpath` 的 `Expression::parse`、`dom_api` 的 `xpath/evaluate.rs`） | 每次計算之後，把照寫的運算式從頭算一次（每一步都去重、排序，不提早停），比對值或節點；走過的節點太多時放棄比對 |
 | cppgc 的讀取在 Rust 裡 inline（`v8` crate 的 fork） | 每次讀取也呼叫 C++ 的 `Get` 比對 |
 
 paint 的快取另外由測試的 harness 守著（`paint` 的 `paint_controller`）：每一步把沿用的結果（item、chunk、hit test 的目標、raster invalidation）和整個重畫、逐個比對的比對。

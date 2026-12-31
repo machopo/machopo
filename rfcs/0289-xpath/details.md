@@ -37,7 +37,7 @@
 | 只要一個時提早停 | 沒有 | 沒有 | 沒有 |
 | 排序 | 比祖先的清單；超過 10,000 個時走一遍整棵樹 | 同左 | 清單永遠照文件的順序，合併時插進去 |
 | 運算式的快取 | 沒有 | 沒有 | 沒有 |
-| 迭代器失效 | 任何一棵樹變了 | 那份文件變了 | 那份文件變了，不同的 UA shadow tree 不算 |
+| 迭代器失效 | 那份文件變了 | 那份文件變了 | 那份文件變了，不同的 UA shadow tree 不算 |
 | 變數 `$x` | 空字串 | 空字串 | 丟錯 |
 | resolver 丟錯 | 回報，`NamespaceError` | — | 吞掉，`NamespaceError` |
 | `evaluate()` 的最後一個參數 | 任何物件，不理 | `XPathResult`，不理 | 任何物件，是 `XPathResult` 就重複用 |
@@ -57,7 +57,7 @@ WPT 的 `domxpath/`（wpt.fyi，2026-12-18 的 stable，通過的 subtest／全�
 | `*` | 有前綴時看命名空間，沒有就全部 |
 | HTML 文件的 HTML 元素的屬性，沒有前綴 | 不分大小寫；屬性自己也要沒有命名空間 |
 | 其他的屬性 | 分大小寫，命名空間要一樣 |
-| `xmlns` 的宣告 | 不算屬性，配不到 |
+| `xmlns` 的宣告 | 名稱和 `*` 配不到；`@node()` 配得到 |
 
 看的是節點所在的文件，不是呼叫哪一份文件的 `evaluate()`。
 
@@ -97,6 +97,7 @@ WPT 的 `domxpath/`（wpt.fyi，2026-12-18 的 stable，通過的 subtest／全�
 | `count(1)`、`1\|2`、`(1)[1]` | `SyntaxError` | 計算時才發現的也是 |
 | 沒有的函式、參數的數量不對 | `SyntaxError` | |
 | `a:b`，沒有 resolver | `NamespaceError` | 語法也錯時是 `SyntaxError`，不問 resolver |
+| `//b:x/a:y[@c:d]` 問前綴的順序 | b、c、a | 條件的先問，因為 bison 先收好條件。machopo 照出現的順序（b、a、c），Firefox 也是 |
 | `namespace::*` | 0 個 | |
 
 節點和結果：
@@ -105,6 +106,7 @@ WPT 的 `domxpath/`（wpt.fyi，2026-12-18 的 stable，通過的 subtest／全�
 - 相鄰的兩個 text 節點算兩個。
 - 找到的屬性就是 `getAttributeNode()` 給的那一個 `Attr`。
 - 迭代器在這些之後都失效：改屬性（一樣的值也算）、改文字、加節點、改一棵不在文件裡的樹、改 shadow tree。
+- 這些不會：改別的文件和 `<template>` 的內容、`style.color = …`、選取、focus、勾選、`insertRule()`。
 - snapshot 不受影響，移掉的節點還在裡面。
 - 不認得的種類（10）不是錯誤，當成迭代器。
 
@@ -153,6 +155,22 @@ Rust 的 `f64` 印出來就是規範要的樣子（最短、不用科學記號�
 | `./p/a` | 2 µs |
 
 這是定目標用的參考，不是驗收的數字：驗收數走過的節點。
+
+## 刻意和 Chrome 不同的
+
+`crates/dom_js/tests/it/xpath.rs` 的 `DIFFERENT` 和各個測試列著每一條。
+
+| 什麼 | Chrome | machopo | 為什麼 |
+| --- | --- | --- | --- |
+| 數字變成字串 | 六位，一百萬以上用科學記號 | 全部位數 | 規範和 Firefox；「已決定的事項」第 2 條 |
+| 包很多層 | 沒有上限，太深時分頁當掉 | 1,000 層，再多是 `SyntaxError` | 網頁給什麼都不能讓 process 結束 |
+| 從屬性開始的 `/…` | 0 個 | 從文件開始 | 規範：`/` 是那個節點所在的樹的根。WPT 也這樣要求 |
+| 同一個元素的屬性，排序之後誰先 | 看當時走到的先後（`//@lang \| //@id` 是 `lang` 先，`//*/*/@*` 有的倒過來） | 元素上的順序 | 規範說由瀏覽器決定 |
+| `substring()` 切在 emoji 這種兩個單位的字元中間 | 給半個字元 | 給整個 | 計算用的是 Rust 的字串，放不下半個字元；位置照樣用 UTF-16 數 |
+| `sum()` 照什麼順序加 | 走過的順序，往回走的軸會差在最後一位 | 文件的順序 | Firefox 也是；換個寫法，答案不該變 |
+| 兩棵樹的節點（`. \| id('a')`，起點不在文件裡），排序之後誰先 | 不一定 | 先走到的那棵樹先 | DOM 說由瀏覽器決定 |
+| 沒有 `lookupNamespaceURI`、`toString()` 丟錯的 resolver | 不回報 | 回報到 `window.onerror` | WebIDL，WPT 要求 |
+| 問前綴的先後 | 條件裡的先 | 照出現的順序 | Firefox 也是；bison 的先後不值得照做 |
 
 ## htmx 的運算式
 

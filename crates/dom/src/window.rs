@@ -2516,6 +2516,7 @@ pub(crate) fn new_document_data<'gc>() -> DocumentDataInit<'gc> {
             site::mixed_content::InsecureRequestPolicy::LEAVE_INSECURE_REQUESTS_ALONE,
         )),
         web_font_context_version: Cell::new(1),
+        version: Cell::new(0),
         permissions_policy_object: None,
         current_script: None,
         ready_state: Cell::new(ready_state_bits(DocumentReadyState::Complete)),

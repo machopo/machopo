@@ -1595,6 +1595,94 @@ fn call_callback<'s>(
     false
 }
 
+/// A callback's realm, if it can run script (Blink's
+/// `IsCallbackFunctionRunnable`): its document is fully active.
+fn runnable_realm<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    callback: v8::Local<'s, v8::Object>,
+) -> Option<v8::Local<'s, v8::Context>> {
+    let realm = callback.get_creation_context(scope.scope())?;
+    let global = realm.global(scope.scope());
+    let (state, mut no_gc) = scope.state();
+    state
+        .dom
+        .read(|cx| {
+            no_gc
+                .unwrap::<dom::Window>(cx.gc, global)
+                .is_some_and(|window| !cx.is_discarded(cx.window_document(window)))
+        })
+        .then_some(realm)
+}
+
+/// The `TypeError` of a callback that has none (`runnable_realm`), in
+/// Blink's words.
+const NOT_RUNNABLE: &str = "The provided callback is no longer runnable.";
+
+/// WebIDL's "call a user object's operation" of a callback interface with
+/// one operation, `name`: `callback` itself if it is a function, with `this`
+/// undefined, else its `name`, with `this` the object. None if it threw, or
+/// its `name` isn't a function, a `TypeError`. In `realm`, the callback's:
+/// what goes wrong is an error of its (Blink's
+/// `callback_relevant_context_scope`).
+fn call_operation<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    realm: v8::Local<'s, v8::Context>,
+    callback: v8::Local<'s, v8::Object>,
+    name: &str,
+    argument: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let scope = &mut v8::ContextScope::new(scope, realm);
+    if let Ok(function) = v8::Local::<v8::Function>::try_from(callback) {
+        let undefined = v8::undefined(scope);
+        return function.call(scope, undefined.into(), &[argument]);
+    }
+    let key = string(scope, name);
+    let operation = callback.get(scope, key.into())?;
+    let Ok(operation) = v8::Local::<v8::Function>::try_from(operation) else {
+        crate::throw_type_error(
+            scope,
+            &format!("The provided callback is not callable: '{name}' is not a function."),
+        );
+        return None;
+    };
+    operation.call(scope, callback.into(), &[argument])
+}
+
+/// An `XPathNSResolver` asked for `prefix`'s namespace
+/// (`ScriptHost::lookup_namespace_uri`): its result as a string, none if it
+/// is null or undefined, or if it threw, which is reported in its realm.
+pub(crate) fn lookup_namespace_uri<'s>(
+    scope: &mut Scope<'_, 's, '_>,
+    resolver: v8::Local<'s, v8::Object>,
+    prefix: &str,
+) -> Option<String> {
+    if stopped(scope.scope()) {
+        return None;
+    }
+    let realm = runnable_realm(scope, resolver);
+    v8::tc_scope!(let tc, scope.scope());
+    let result = if let Some(realm) = realm {
+        let prefix = string(tc, prefix);
+        call_operation(tc, realm, resolver, "lookupNamespaceURI", prefix.into())
+    } else {
+        crate::throw_type_error(tc, NOT_RUNNABLE);
+        None
+    };
+    let namespace = result.and_then(|namespace| {
+        if namespace.is_null_or_undefined() {
+            return None;
+        }
+        // Its `toString()` may throw too.
+        let namespace = namespace.to_string(tc)?;
+        Some(namespace.to_rust_string_lossy(tc))
+    });
+    if namespace.is_none() {
+        // Nothing, if it gave null.
+        report_caught(tc, ReportAt::RealmOf(resolver));
+    }
+    namespace
+}
+
 /// A traversal's filter called with `node` (DOM's "filter", its call of
 /// a user object's operation: a function with `this` undefined, or an
 /// object's `acceptNode` with `this` the object), in a `TryCatch`; its
@@ -1620,43 +1708,14 @@ pub(crate) fn call_node_filter<'s>(
     let filter = filter
         .and_then(|filter| v8::Local::<v8::Object>::try_from(filter).ok())
         .expect("a traversal made with a filter has it");
-    // Blink's `IsCallbackFunctionRunnable`: its realm's document fully
-    // active (an error, Blink's message; the table has `TypeError`).
-    let global = filter
-        .get_creation_context(scope.scope())
-        .map(|context| context.global(scope.scope()));
-    let runnable = {
-        let (state, mut no_gc) = scope.state();
-        state.dom.read(|cx| {
-            global
-                .and_then(|global| no_gc.unwrap::<dom::Window>(cx.gc, global))
-                .is_some_and(|window| !cx.is_discarded(cx.window_document(window)))
-        })
-    };
+    let realm = runnable_realm(scope, filter);
     let argument = wrap(scope, argument);
     v8::tc_scope!(let tc, scope.scope());
-    if !runnable {
-        crate::throw_type_error(tc, "The provided callback is no longer runnable.");
+    let Some(realm) = realm else {
+        crate::throw_type_error(tc, NOT_RUNNABLE);
         return Err(tc.exception().unwrap_or_else(|| v8::undefined(tc).into()));
-    }
-    let result = match v8::Local::<v8::Function>::try_from(filter) {
-        Ok(function) => {
-            let undefined = v8::undefined(tc);
-            function.call(tc, undefined.into(), &[argument.into()])
-        }
-        Err(_) => {
-            let key = string(tc, "acceptNode");
-            filter.get(tc, key.into()).and_then(|accept| {
-                match v8::Local::<v8::Function>::try_from(accept) {
-                    Ok(accept) => accept.call(tc, filter.into(), &[argument.into()]),
-                    Err(_) => {
-                        crate::throw_type_error(tc, "The provided callback is not callable: 'acceptNode' is not a function.");
-                        None
-                    }
-                }
-            })
-        }
     };
+    let result = call_operation(tc, realm, filter, "acceptNode", argument.into());
     // WebIDL's `unsigned short`: `ToUint32`'s low bits.
     let converted = result.and_then(|value| crate::front::to_uint32(tc, value));
     match converted {

@@ -733,6 +733,17 @@ pub trait ScriptFront: Front {
         unreachable!("a front end binding a traversal calls its filter")
     }
 
+    /// `ScriptHost::lookup_namespace_uri`.
+    fn lookup_namespace_uri(
+        &mut self,
+        resolver: &Callback<Self::Callback>,
+        prefix: &str,
+    ) -> Option<String> {
+        const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
+        let _ = (resolver, prefix);
+        unreachable!("a front end binding XPath calls its resolvers")
+    }
+
     /// `ScriptHost::import_script`, for `importScripts()`.
     fn import_script(&mut self, url: &url::Url) -> Result<(), crate::ImportError> {
         const { assert!(Self::STUBS, "a front end with no stubs reaches one") };
@@ -3309,6 +3320,19 @@ pub trait ScriptHost {
         unreachable!("a host running traversals calls their filters")
     }
 
+    /// Calls an `XPathNSResolver` with `prefix`: a function, or an object's
+    /// `lookupNamespaceURI`, `this` the resolver. The namespace it gives;
+    /// none for null and undefined, and where it throws, which is reported
+    /// (HTML's "report the exception"), as Blink's `XPathNSResolver` does.
+    fn lookup_namespace_uri(
+        &mut self,
+        resolver: &Callback<Self::Callback>,
+        prefix: &str,
+    ) -> Option<String> {
+        let _ = (resolver, prefix);
+        unreachable!("a host running XPath calls its resolvers")
+    }
+
     /// HTML's "getting the current value of the event handler" of
     /// `target`'s handler of `event_type`, if its listener holds an
     /// uncompiled one: compiled (its function in the listener's callback,
@@ -4232,6 +4256,14 @@ impl<F: ScriptFront> ScriptHost for FrontHost<'_, F> {
         self.0.call_node_filter(traversal, node)
     }
 
+    fn lookup_namespace_uri(
+        &mut self,
+        resolver: &Callback<Self::Callback>,
+        prefix: &str,
+    ) -> Option<String> {
+        self.0.lookup_namespace_uri(resolver, prefix)
+    }
+
     fn import_script(&mut self, url: &url::Url) -> Result<(), crate::ImportError> {
         self.0.import_script(url)
     }
@@ -4467,6 +4499,18 @@ impl<'gc> Unroot<'gc, Gc<'gc, dom::NodeList>> for Persistent<dom::NodeList> {
     }
 }
 
+impl<'gc> Unroot<'gc, Gc<'gc, dom::XPathExpression>> for Persistent<dom::XPathExpression> {
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Gc<'gc, dom::XPathExpression> {
+        self.get(cx.gc)
+    }
+}
+
+impl<'gc> Unroot<'gc, Gc<'gc, dom::XPathResult>> for Persistent<dom::XPathResult> {
+    fn unroot(self, cx: &ApiCx<'_, 'gc>) -> Gc<'gc, dom::XPathResult> {
+        self.get(cx.gc)
+    }
+}
+
 /// A `DOMString?` (`prompt()`'s), which roots nothing.
 impl<'gc> Unroot<'gc, NullableStr<'gc>> for Option<DomString> {
     fn unroot(self, _: &ApiCx<'_, 'gc>) -> NullableStr<'gc> {
@@ -4601,6 +4645,31 @@ impl<'gc, H> Root<'gc> for Callback<H> {
     type Rooted = Callback<H>;
 
     fn root(self, _: &ApiCx<'_, 'gc>) -> Callback<H> {
+        self
+    }
+}
+
+/// A number argument of a member that calls script.
+impl<'gc> Root<'gc> for u16 {
+    type Rooted = u16;
+
+    fn root(self, _: &ApiCx<'_, 'gc>) -> u16 {
+        self
+    }
+}
+
+/// An argument nothing is done with (`UnusedObject`).
+impl<'gc> Root<'gc> for () {
+    type Rooted = ();
+
+    fn root(self, _: &ApiCx<'_, 'gc>) {}
+}
+
+/// An optional one of a member that calls script.
+impl<'gc, H> Root<'gc> for Option<Callback<H>> {
+    type Rooted = Option<Callback<H>>;
+
+    fn root(self, _: &ApiCx<'_, 'gc>) -> Option<Callback<H>> {
         self
     }
 }
@@ -5589,6 +5658,30 @@ impl ArgType for PositionErrorCallback {
         _: usize,
     ) -> Result<Option<Callback<O::Callback>>, ApiError> {
         Ok(*taken)
+    }
+}
+
+/// WebIDL's `optional object? = null` that nothing is done with
+/// (`Document.evaluate()`'s `inResult`): anything else a `TypeError`.
+pub struct UnusedObject;
+
+impl ArgType for UnusedObject {
+    const DESC: TypeDesc = TypeDesc::Any;
+    const UNDEFINED_IS_DEFAULT: bool = true;
+    type Taken<T: FrontTypes> = ();
+    type Param<'a, 'gc, T: FrontTypes + 'a> = ();
+
+    fn take<F: Front>(front: &mut F, index: usize) -> Option<()> {
+        front.callback_arg(index, "object").map(|_| ())
+    }
+
+    fn param<'a, 'gc, O: OpFront + 'a>(
+        _: &mut O,
+        _: &ApiCx<'_, 'gc>,
+        (): &'a (),
+        _: usize,
+    ) -> Result<(), ApiError> {
+        Ok(())
     }
 }
 
@@ -8909,6 +9002,48 @@ impl ObjectType for dom::TreeWalker {
 
     fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
         ObjectRef::TreeWalker(object)
+    }
+}
+
+impl ObjectType for dom::XPathEvaluator {
+    type Ref<'gc> = Gc<'gc, dom::XPathEvaluator>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::XPathEvaluator>(cx)
+            .expect("the front end's checks: `this` is an `XPathEvaluator`")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::XPathEvaluator(object)
+    }
+}
+
+impl ObjectType for dom::XPathExpression {
+    type Ref<'gc> = Gc<'gc, dom::XPathExpression>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::XPathExpression>(cx)
+            .expect("the front end's checks: `this` is an `XPathExpression`")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::XPathExpression(object)
+    }
+}
+
+impl ObjectType for dom::XPathResult {
+    type Ref<'gc> = Gc<'gc, dom::XPathResult>;
+
+    #[inline]
+    fn this<'gc, O: OpFront>(op: &mut O, cx: &ApiCx<'_, 'gc>, _: usize) -> Self::Ref<'gc> {
+        op.this_as::<dom::XPathResult>(cx)
+            .expect("the front end's checks: `this` is an `XPathResult`")
+    }
+
+    fn object<'gc>(object: Self::Ref<'gc>) -> ObjectRef<'gc> {
+        ObjectRef::XPathResult(object)
     }
 }
 
@@ -12241,6 +12376,11 @@ pub fn interface_of<'gc>(cx: &ApiCx<'_, 'gc>, object: ObjectRef<'gc>) -> usize {
         }
         ObjectRef::NodeIterator(_) => const { crate::declare::interface_index("NodeIterator") },
         ObjectRef::TreeWalker(_) => const { crate::declare::interface_index("TreeWalker") },
+        ObjectRef::XPathEvaluator(_) => const { crate::declare::interface_index("XPathEvaluator") },
+        ObjectRef::XPathExpression(_) => {
+            const { crate::declare::interface_index("XPathExpression") }
+        }
+        ObjectRef::XPathResult(_) => const { crate::declare::interface_index("XPathResult") },
         ObjectRef::Selection(_) => const { crate::declare::interface_index("Selection") },
         ObjectRef::CssStyleDeclaration(declaration) => {
             if let dom::DeclarationOwner::Rule(rule) = cx.style_declaration_owner(declaration)

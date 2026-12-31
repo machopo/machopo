@@ -50,6 +50,8 @@ url.workspace = true
 webcrypto.workspace = true
 # A WebGL context's data, apart from the DOM (`webgl.rs`).
 webgl.workspace = true
+# An `XPathExpression`'s expression, parsed (`xpath.rs`).
+xpath.workspace = true
 
 [build-dependencies]
 # Precomputes `css::selector::name_hash` (`LOWER_HASHES`) for every fixed name

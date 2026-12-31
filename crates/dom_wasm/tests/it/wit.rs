@@ -351,6 +351,9 @@ fn a_guest_gets_the_plain_members() {
             "Text",
             "NamedNodeMap",
             "DOMParser",
+            "XPathEvaluator",
+            "XPathExpression",
+            "XPathResult",
             "XMLSerializer",
             "AbstractRange",
             "StaticRange",
@@ -436,6 +439,10 @@ fn a_guest_gets_the_plain_members() {
                     "permissionsPolicy",
                     "createNodeIterator",
                     "createTreeWalker",
+                    // XPath: its resolver is a callback, its objects no
+                    // nodes.
+                    "createExpression",
+                    "evaluate",
                     "implementation",
                     "forms",
                     "createEvent",

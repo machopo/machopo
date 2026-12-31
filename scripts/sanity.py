@@ -311,7 +311,7 @@ RENDERER_SIDE = {
     "gfx", "text", "renderer", "compositor", "compositor_paint", "raster", "paint", "layout", "style_resolver", "style", "css",
     "html", "computed_style", "bindings",
     "dom", "dom_api", "dom_api_macros", "dom_js", "media", "media_ffmpeg", "media_platform",
-    "webcrypto", "webgl",
+    "webcrypto", "webgl", "xpath",
     "dom_wasm",
 }
 # What they must not depend on: the browser's side.
@@ -503,6 +503,7 @@ STATICS_ALLOWED = {
     ("crates/style/src/query.rs", "COMPOUND_ELEMENTS"): "tests' counters (thread-local)",
     ("crates/dom_api/src/frame.rs", "FRAME_TREE_WALKS"): "tests' counters (thread-local)",
     ("crates/dom_api/src/window.rs", "DOCUMENT_GETS"): "tests' counters (thread-local)",
+    ("crates/dom_api/src/xpath/evaluate.rs", "NODES_WALKED"): "tests' counters (thread-local)",
     ("crates/dom_api/src/activation.rs", "CLICKING"):
         "the elements a synthetic click is being dispatched at, as Blink's nodes_dispatching_simulated_clicks "
         "(thread-local, by id: each renderer's main thread has its own)",

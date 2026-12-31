@@ -1639,6 +1639,7 @@ impl<'gc> Cx<'_, 'gc> {
         next: Option<NodeRef<'gc>>,
     ) {
         self.tree_changed();
+        self.document_changed(parent);
         self.collections_children_changed();
         if self.dom_changes_wanted() {
             self.note_inserted(parent, node, previous);
@@ -1815,6 +1816,7 @@ impl<'gc> Cx<'_, 'gc> {
         user_action_parent: Option<NodeRef<'gc>>,
     ) {
         self.tree_changed();
+        self.document_changed(parent);
         self.collections_children_changed();
         if self.dom_changes_wanted() {
             self.note_removed(parent, node);
@@ -1979,6 +1981,7 @@ impl<'gc> Cx<'_, 'gc> {
             self.custom_element_attribute_changed(element, name, old, new);
         }
         self.tree_changed();
+        self.document_changed(element);
         self.collections_attribute_changed(name);
         if name == CLASS_ATTRIBUTE {
             self.class_changed(element);
@@ -2608,6 +2611,7 @@ impl<'gc> Cx<'_, 'gc> {
     /// new sheet, a textarea's may be a new value, an option's a new label.
     pub(crate) fn data_changed(&self, node: NodeRef<'gc>, emptiness_changed: bool) {
         self.tree_changed();
+        self.document_changed(node);
         if self.dom_changes_wanted() {
             self.note_character_data(node);
         }

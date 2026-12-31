@@ -293,6 +293,10 @@ html/webappapis/dynamic-markup-insertion/opening-the-input-stream/
 html/webappapis/dynamic-markup-insertion/closing-the-input-stream/
 html/semantics/scripting-1/the-template-element/
 
+# XPath (`document.evaluate()`): the whole directory.
+domxpath/
+dom/xpath-result-single-node-value-nullable.html
+
 # WebIDL's `DOMException`: the whole directory. What fails is the
 # proposal that `new DOMException()` has a `stack` (`Error.prototype.stack`
 # an accessor), which Chrome 152 doesn't have either, in a worker too.

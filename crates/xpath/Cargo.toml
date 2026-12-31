@@ -1,0 +1,15 @@
+[package]
+name = "xpath"
+description = "XPath 1.0's expressions: parsing, simplification, and its rules for numbers and strings (the DOM-free part of Blink's core/xml/xpath_*)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No doc examples: skip rustdoc's pass in `cargo test`.
+[lib]
+doctest = false
+
+[lints]
+workspace = true

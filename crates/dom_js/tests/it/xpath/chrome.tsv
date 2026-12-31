@@ -1,0 +1,902 @@
+document	/	nodes #document
+document	/node()	nodes html1
+document	/*	nodes html1
+document	//li	nodes li1 li2 li3 li4 li5
+document	//LI	nodes li1 li2 li3 li4 li5
+document	//Li[1]	nodes li1 li5
+document	//li[2]	nodes li2
+document	(//li)[2]	nodes li2
+document	(//li)[last()]	nodes li5
+document	//li[last()]	nodes li4 li5
+document	//li[position()=last()]	nodes li4 li5
+document	//li[position()<3]	nodes li1 li2 li5
+document	//li[position()>1][1]	nodes li2
+document	//li[2][1]	nodes li2
+document	//li[1][2]	nodes 
+document	//li[0]	nodes 
+document	//li[1.5]	nodes 
+document	//li[-1]	nodes 
+document	//li[0 div 0]	nodes 
+document	//li["a"]	nodes li1 li2 li3 li4 li5
+document	//li[""]	nodes 
+document	//li[true()]	nodes li1 li2 li3 li4 li5
+document	//li[false()]	nodes 
+document	//li[count(.)]	nodes li1 li5
+document	//li[string-length()]	nodes li1 li5
+document	//li[ul]	nodes li4
+document	//li[not(ul)]	nodes li1 li2 li3 li5
+document	//li[.='2']	nodes li2
+document	//li[.=2]	nodes li2
+document	//li[.>2]	nodes li3 li4 li5
+document	//li[.>=2 and .<10]	nodes li2 li3 li5
+document	//li[@class]	nodes li2
+document	//li[@class='m']	nodes li2
+document	//li[@CLASS='m']	nodes li2
+document	//li[@class!='m']	nodes 
+document	//li[not(@class='m')]	nodes li1 li3 li4 li5
+document	//li[contains(.,'1')]	nodes li1 li4
+document	//li[text()='10']	nodes li4
+document	//li[position() mod 2 = 1]	nodes li1 li3 li5
+document	//li[last()-1]	nodes li3
+document	//li[ul/li]	nodes li4
+document	//ul//li	nodes li1 li2 li3 li4 li5
+document	//ul/li[last()]/ul/li	nodes li5
+document	/html/body/ul/li	nodes li1 li2 li3 li4
+document	html/body/ul/li	nodes li1 li2 li3 li4
+document	body	nodes 
+document	//body//ul//li	nodes li1 li2 li3 li4 li5
+document	//div//span	nodes span1 span2
+document	//div/span	nodes span1 span2 | span2 span1
+document	//div//div	nodes div3
+document	//div[.//span='s1']	nodes div2 div3
+document	//div[span]	nodes div2 div3
+document	//div/..	nodes body1 section1 div2
+document	//li/..	nodes ul1 ul2
+document	//span/ancestor::div	nodes div2 div3 | div3 div2
+document	//span/ancestor::*	nodes html1 body1 section1 div2 div3 | div3 div2 section1 body1 html1
+document	//span/ancestor-or-self::*	nodes html1 body1 section1 div2 div3 span1 span2 span3 | span1 div3 div2 section1 body1 html1 span2 span3
+document	//span/ancestor::*[1]	nodes section1 div2 div3 | div3 div2 section1
+document	//span/ancestor::*[last()]	nodes html1
+document	(//span/ancestor::*)[1]	nodes html1
+document	//span[1]/ancestor::div[1]	nodes div2 div3
+document	//li/preceding-sibling::li	nodes li1 li2 li3
+document	//li/following-sibling::li	nodes li2 li3 li4
+document	//li[3]/preceding-sibling::li	nodes li1 li2 | li2 li1
+document	//li[3]/preceding-sibling::li[1]	nodes li2
+document	(//li[3]/preceding-sibling::li)[1]	nodes li1
+document	//li[1]/following-sibling::li[1]	nodes li2
+document	//li[1]/following-sibling::*[last()]	nodes li4
+document	//li[3]/preceding::li[1]	nodes li2
+document	//li[3]/preceding::*	nodes head1 title1 div1 b1 p1 svg1 path1 a1 text1 li1 li2 | li2 li1 text1 a1 path1 svg1 p1 b1 div1 title1 head1
+document	//span/preceding::div	nodes div1 div2 div3 | div1 div3 div2
+document	//li/preceding::node()[1]	nodes "link" "1" "2" "3" "10"
+document	//td/following::*	nodes td2 tr2 td3 mixed1 n:thing1
+document	//li/following::td[1]	nodes td1
+document	//b/following::text()[1]	nodes " three"
+document	//td[1]/following::node()	nodes td2 "6" tr2 td3 "x" ?php "tail" "end" mixed1 n:thing1
+document	//td/preceding::td	nodes td1 td2
+document	//*[self::div or self::p]	nodes div1 p1 div2 div3
+document	//*[self::div | self::p]	nodes div1 p1 div2 div3
+document	//div | //p	nodes div1 p1 div2 div3 | div1 div2 div3 p1
+document	//p | //div	nodes div1 p1 div2 div3 | p1 div1 div2 div3
+document	//p | //div | //p	nodes div1 p1 div2 div3 | p1 div1 div2 div3
+document	(//p | //div)[1]	nodes div1
+document	//li | //li[1]	nodes li1 li2 li3 li4 li5
+document	//ul/li | //ul	nodes ul1 li1 li2 li3 li4 ul2 li5 | li1 li2 li3 li4 li5 ul1 ul2
+document	//div/@*	nodes div1@id div1@class div1@data-q div1@lang
+document	//div/@class	nodes div1@class
+document	//div/@CLASS	nodes div1@class
+document	//@class	nodes div1@class li2@class
+document	//@id	nodes div1@id p1@id svg1@id path1@id ul1@id
+document	//@*	nodes div1@id div1@class div1@data-q div1@lang p1@id svg1@id svg1@viewBox path1@id path1@refX a1@xlink:href a1@xml:lang ul1@id li2@class span3@title n:thing1@n:at n:thing1@xmlns:n
+document	//@id | //div	nodes div1 div1@id p1@id svg1@id path1@id ul1@id div2 div3 | div1@id p1@id svg1@id path1@id ul1@id div1 div2 div3
+document	//@id/..	nodes div1 p1 svg1 path1 ul1
+document	//@id/parent::*	nodes div1 p1 svg1 path1 ul1
+document	//@id/parent::div	nodes div1
+document	//@id/ancestor::*	nodes html1 body1 div1 p1 svg1 path1 ul1 | div1 body1 html1 p1 svg1 path1 ul1
+document	//@id/ancestor-or-self::node()	nodes #document html1 body1 div1 div1@id p1 p1@id svg1 svg1@id path1 path1@id ul1 ul1@id | div1@id div1 body1 html1 #document p1@id p1 svg1@id svg1 path1@id path1 ul1@id ul1
+document	//@id/self::node()	nodes div1@id p1@id svg1@id path1@id ul1@id
+document	//@id/self::*	nodes 
+document	//@id/self::id	nodes 
+document	//@id/node()	nodes 
+document	//@id/descendant-or-self::node()	nodes div1@id p1@id svg1@id path1@id ul1@id
+document	//@id/following::li[1]	nodes li1
+document	//div/@id/following::node()	nodes "one" !c b1 "two" " three" p1 "dup" svg1 path1 a1 text1 "link" ul1 li1 "1" li2 "2" li3 "3" li4 "10" ul2 li5 "4" section1 div2 div3 span1 "s1" span2 "s2" span3 "  s \n 3 " i1 table1 tbody1 tr1 td1 "5" td2 "6" tr2 td3 "x" ?php "tail" "end" mixed1 n:thing1
+document	//ul/@id/preceding::*	nodes head1 title1 div1 b1 p1 svg1 path1 a1 text1 | text1 a1 path1 svg1 p1 b1 div1 title1 head1
+document	//@id/following-sibling::node()	nodes 
+document	//@id/preceding-sibling::node()	nodes 
+document	//@id/@id	nodes 
+document	//@node()	nodes div1@id div1@class div1@data-q div1@lang p1@id svg1@id svg1@viewBox path1@id path1@refX a1@xlink:href a1@xml:lang ul1@id li2@class span3@title n:thing1@n:at n:thing1@xmlns:n
+document	//@text()	nodes 
+document	//div/@*[1]	nodes div1@id
+document	//div/@*[last()]	nodes div1@lang
+document	//div/@*[name()='class']	nodes div1@class
+document	//*[@id='a']	nodes div1 p1
+document	//*[@id='a'][2]	nodes p1
+document	//*[@id="a"]/@id	nodes div1@id p1@id
+document	//path	nodes 
+document	//svg	nodes 
+document	//*[name()='path']	nodes path1
+document	//*[local-name()='path']	nodes path1
+document	//svg:path	nodes path1
+document	//svg:PATH	nodes 
+document	//svg:svg/svg:path	nodes path1
+document	//svg:*	nodes svg1 path1 a1 text1
+document	//svg:a/@href	nodes 
+document	//svg:a/@xlink:href	nodes a1@xlink:href
+document	//svg:path/@refX	nodes path1@refX
+document	//svg:path/@refx	nodes 
+document	//@refX	nodes path1@refX
+document	//@viewBox	nodes svg1@viewBox
+document	//@viewbox	nodes 
+document	//@xlink:*	nodes a1@xlink:href
+document	//h:div	nodes div1 div2 div3
+document	//h:DIV	nodes div1 div2 div3
+document	//h:*[1]	nodes html1 head1 title1 div1 b1 li1 ul2 li5 div2 div3 span1 tbody1 tr1 td1 td3
+document	//mixed	nodes mixed1
+document	//Mixed	nodes mixed1
+document	//thing	nodes 
+document	//n:thing	nodes n:thing1
+document	//n:Thing	nodes 
+document	//n:thing/@at	nodes 
+document	//n:thing/@n:at	nodes n:thing1@n:at
+document	//n:thing/@xmlns:n	nodes 
+document	//n:thing/@xmlns:*	nodes 
+document	//n:thing/@*	nodes n:thing1@n:at n:thing1@xmlns:n
+document	//n:thing/@node()	nodes n:thing1@n:at n:thing1@xmlns:n
+document	//empty:div	nodes 
+document	//empty:*	nodes html1 head1 title1 body1 div1 b1 p1 svg1 path1 a1 text1 ul1 li1 li2 li3 li4 ul2 li5 section1 div2 div3 span1 span2 span3 i1 table1 tbody1 tr1 td1 td2 tr2 td3 mixed1 n:thing1
+document	//@empty:class	nodes 
+document	//@empty:*	nodes div1@id div1@class div1@data-q div1@lang p1@id svg1@id svg1@viewBox path1@id path1@refX a1@xlink:href a1@xml:lang ul1@id li2@class span3@title n:thing1@n:at n:thing1@xmlns:n
+document	//none:div	NamespaceError
+document	//a:div	NamespaceError
+document	//text()	nodes "T" "one" "two" " three" "dup" "link" "1" "2" "3" "10" "4" "s1" "s2" "  s \n 3 " "5" "6" "x" "tail" "end"
+document	//text()[.='tail']	nodes "tail"
+document	//body/text()	nodes "tail" "end"
+document	//comment()	nodes !c
+document	//processing-instruction()	nodes ?php
+document	//processing-instruction('php')	nodes ?php
+document	//processing-instruction("js")	nodes 
+document	//processing-instruction('')	nodes ?php
+document	//node()[1]	nodes html1 head1 title1 "T" div1 "one" "two" "dup" path1 text1 "link" li1 "1" "2" "3" "10" li5 "4" div2 div3 span1 "s1" "s2" "  s \n 3 " tbody1 tr1 td1 "5" "6" td3 "x"
+document	//b/node()	nodes "two"
+document	//b/text()	nodes "two"
+document	//*[text()]	nodes title1 body1 div1 b1 p1 text1 li1 li2 li3 li4 li5 span1 span2 span3 td1 td2 td3
+document	//*[comment()]	nodes div1
+document	//*[not(node())]	nodes path1 i1 mixed1 n:thing1
+document	//*[not(*)]	nodes title1 b1 p1 path1 text1 li1 li2 li3 li5 span1 span2 span3 i1 td1 td2 td3 mixed1 n:thing1
+document	//namespace::*	nodes 
+document	//div/namespace::node()	nodes 
+document	.	nodes #document
+document	..	nodes 
+document	./html	nodes html1
+document	//.	nodes #document html1 head1 title1 "T" body1 div1 "one" !c b1 "two" " three" p1 "dup" svg1 path1 a1 text1 "link" ul1 li1 "1" li2 "2" li3 "3" li4 "10" ul2 li5 "4" section1 div2 div3 span1 "s1" span2 "s2" span3 "  s \n 3 " i1 table1 tbody1 tr1 td1 "5" td2 "6" tr2 td3 "x" ?php "tail" "end" mixed1 n:thing1
+document	//..	nodes #document html1 head1 title1 body1 div1 b1 p1 svg1 a1 text1 ul1 li1 li2 li3 li4 ul2 li5 section1 div2 div3 span1 span2 span3 table1 tbody1 tr1 td1 td2 tr2 td3
+document	.//li	nodes li1 li2 li3 li4 li5
+document	//li/.	nodes li1 li2 li3 li4 li5
+document	//li/./..	nodes ul1 ul2
+document	descendant::li	nodes li1 li2 li3 li4 li5
+document	descendant::li[2]	nodes li2
+document	descendant::li[position()>3]	nodes li4 li5
+document	/descendant::li[2]	nodes li2
+document	/descendant::*[@class][1]	nodes div1
+document	/descendant-or-self::node()/li[1]	nodes li1 li5
+document	child::html/child::body/child::ul/child::li[position()=2]	nodes li2
+document	id('a')	nodes div1
+document	id('a u')	nodes div1 ul1
+document	id('u a')	nodes div1 ul1 | ul1 div1
+document	id(' p  s zz ')	nodes svg1 path1 | path1 svg1
+document	id('a')/b	nodes b1
+document	id('u')/li[2]	nodes li2
+document	id(//span/@title)	nodes path1 ul1
+document	id(//li)	nodes 
+document	id(3)	nodes 
+document	id('u')[1]	nodes ul1
+document	id('zz')	nodes 
+document	(//li)[position()>1][2]	nodes li3
+document	(//li)[.>2]	nodes li3 li4 li5
+document	(//li)[1]/..	nodes ul1
+document	(//li)[2]/following::*[1]	nodes li3
+document	//tr[td='x']	nodes tr2
+document	//tr[td=5]	nodes tr1
+document	//tr[td!='x']	nodes tr1
+document	//tr[count(td)=2]	nodes tr1
+document	//table//td[1]	nodes td1 td3
+document	//table//tr[1]/td[2]	nodes td2
+document	//table[.//td='6']	nodes table1
+document	//*[count(*)=3]	nodes 
+document	//*[last()=1]	nodes html1 title1 b1 text1 ul2 li5 span1 tbody1 td3
+document	//*[position()=1]	nodes html1 head1 title1 div1 b1 path1 text1 li1 ul2 li5 div2 div3 span1 tbody1 tr1 td1 td3
+document	//*[starts-with(@id,'a')]	nodes div1 p1
+document	//*[@*[starts-with(name(),'data-')]]	nodes div1
+document	//*[@*[starts-with(name(),'xl')]]	nodes a1
+document	//*[count(@*)>2]	nodes div1
+document	//*[normalize-space(text())='s 3']	nodes span3
+document	//span[normalize-space()='s 3']	nodes span3
+document	//span[contains(concat(' ',@title,' '),' u ')]	nodes span3
+document	//*[lang('fr')]	nodes a1 text1
+document	//*[lang('fr-CA')]	nodes a1 text1
+document	//*[lang('fr-CA-x')]	nodes 
+document	//*[lang('en')]	nodes 
+document	//@*[lang('fr')]	nodes 
+document	//li[position()=1 or position()=3]	nodes li1 li3 li5
+document	//li[position()=1][position()=1]	nodes li1 li5
+document	//li[last()=1]	nodes li5
+document	//li[last()>1][last()]	nodes li4
+document	//ul[li[2]]	nodes ul1
+document	//ul[li[5]]	nodes 
+document	//ul[count(li)>1]/li[1]	nodes li1
+document	//li[.=//td]	nodes 
+document	//li[.!=//td]	nodes li1 li2 li3 li4 li5
+document	//li[//td]	nodes li1 li2 li3 li4 li5
+document	//li[/html]	nodes li1 li2 li3 li4 li5
+document	//li[ancestor::li]	nodes li5
+document	//li[ancestor::ul[2]]	nodes li5
+document	//li[count(ancestor::ul)=1]	nodes li1 li2 li3 li4
+document	//li[count(preceding-sibling::li)=1]	nodes li2
+document	//li[following-sibling::li[1]='3']	nodes li2
+document	//li[preceding::b]	nodes li1 li2 li3 li4 li5
+document	//li[string(position())=.]	nodes li1 li2 li3
+document	//*[self::li][2]	nodes li2
+document	//*[2][self::li]	nodes li2
+document	//li/text()	nodes "1" "2" "3" "10" "4"
+document	//li/node()[1]	nodes "1" "2" "3" "10" "4"
+document	//li/descendant-or-self::node()[1]	nodes li1 li2 li3 li4 li5
+document	//li/descendant::text()[last()]	nodes "1" "2" "3" "4"
+document	//div/descendant::*	nodes b1 div3 span1 span2
+document	//div/descendant::span[1]	nodes span1
+document	//div/descendant-or-self::div	nodes div1 div2 div3
+document	//ul/descendant::li[2]	nodes li2
+document	//ul//li[1]	nodes li1 li5
+document	//ul/descendant-or-self::*/li	nodes li1 li2 li3 li4 li5
+document	//section//*[1]	nodes div2 div3 span1
+document	//section//span[last()]	nodes span1 span2 span3 | span3 span2 span1
+document	//title | /	nodes #document title1 | title1 #document
+document	/ | //title	nodes #document title1
+document	/..	nodes 
+document	/.	nodes #document
+document	/self::node()	nodes #document
+document	/self::*	nodes 
+document	/parent::node()	nodes 
+document	/following::*	nodes 
+document	/preceding::*	nodes 
+document	/@id	nodes 
+document	count(//li)	number 5
+document	count(//li | //ul)	number 7
+document	count(//div//div | //div)	number 3
+document	count(//li/ancestor::*)	number 5
+document	count(//none)	number 0
+document	count(/)	number 1
+document	sum(//td)	number NaN
+document	sum(//td[number(.)=.])	number 11
+document	sum(//li)	number 114
+document	sum(//ul/li[1])	number 5
+document	sum(//none)	number 0
+document	sum(1)	number 0
+document	sum('a')	number 0
+document	string(//li)	string "1"
+document	string(//li[4])	string "104"
+document	string(//none)	string ""
+document	string(/)	string "Tonetwo threeduplink123104s1s2  s \n 3 56xtailend"
+document	string(//span[last()])	string "s1"
+document	string(//comment())	string "c"
+document	string(//processing-instruction())	string "echo 1"
+document	string(//@class)	string "x y"
+document	string(//li | //b)	string "two"
+document	string(//li/ancestor::ul)	string "123104"
+document	string(true())	string "true"
+document	string(1 = 2)	string "false"
+document	string(5)	string "5"
+document	string(-0)	string "0"
+document	string(5.50)	string "5.5"
+document	string(.5)	string "0.5"
+document	string(-.5)	string "-0.5"
+document	string(1 div 0)	string "Infinity"
+document	string(-1 div 0)	string "-Infinity"
+document	string(0 div 0)	string "NaN"
+document	string('x')	string "x"
+document	string()	string "Tonetwo threeduplink123104s1s2  s \n 3 56xtailend"
+document	number()	number NaN
+document	number('')	number NaN
+document	number('  12 ')	number 12
+document	number('-.5')	number -0.5
+document	number('5.')	number 5
+document	number('.')	number NaN
+document	number('-')	number NaN
+document	number('+1')	number NaN
+document	number('1e3')	number NaN
+document	number('- 1')	number NaN
+document	number('--1')	number NaN
+document	number('1 2')	number NaN
+document	number('0x10')	number NaN
+document	number('Infinity')	number NaN
+document	number('NaN')	number NaN
+document	number(true())	number 1
+document	number(false())	number 0
+document	number(//li[2])	number 2
+document	number(//none)	number NaN
+document	number('00012.500')	number 12.5
+document	number(' 7	SyntaxError
+document	boolean(0)	boolean false
+document	boolean(-0)	boolean false
+document	boolean(0 div 0)	boolean false
+document	boolean(1)	boolean true
+document	boolean('')	boolean false
+document	boolean('false')	boolean true
+document	boolean(//li)	boolean true
+document	boolean(//none)	boolean false
+document	not(//none)	boolean true
+document	not(1)	boolean false
+document	1 + 2 * 3	number 7
+document	(1 + 2) * 3	number 9
+document	7 mod 3	number 1
+document	-7 mod 3	number -1
+document	7 mod -3	number 1
+document	7.5 mod 2	number 1.5
+document	7 mod 0	number NaN
+document	1 div 4	number 0.25
+document	1 - -1	number 2
+document	1--1	number 2
+document	- - 1	number 1
+document	---1	number -1
+document	-'3'	number -3
+document	-//li[2]	number -2
+document	- -'x'	number NaN
+document	5 - 3 - 1	number 1
+document	8 div 2 div 2	number 2
+document	2 * 3 mod 4	number 2
+document	'3' + '4'	number 7
+document	'a' + 1	number NaN
+document	true() + true()	number 2
+document	//li + 1	number 2
+document	//li[2] * //li[3]	number 6
+document	0.1 + 0.7	number 0.7999999999999999
+document	1 = 1	boolean true
+document	1 = 1.0	boolean true
+document	1 = '1'	boolean true
+document	1 = '1.0'	boolean true
+document	'1' = '1.0'	boolean false
+document	'a' = 'a'	boolean true
+document	'a' = 'A'	boolean false
+document	1 != 1	boolean false
+document	1 != 'a'	boolean true
+document	0 div 0 = 0 div 0	boolean false
+document	0 div 0 != 0 div 0	boolean true
+document	true() = 'a'	boolean true
+document	true() = 1	boolean true
+document	true() = 2	boolean true
+document	false() = 0	boolean true
+document	false() = ''	boolean true
+document	true() != false()	boolean true
+document	1 < 2	boolean true
+document	2 <= 2	boolean true
+document	3 > 2 > 1	boolean false
+document	3 > 2 > 0	boolean true
+document	1 < 2 < 3	boolean true
+document	1 = 1 = 1	boolean true
+document	2 = 2 = 2	boolean true
+document	3 = 3 = 1	boolean true
+document	'2' < '10'	boolean true
+document	'a' < 'b'	boolean false
+document	true() > false()	boolean true
+document	0 div 0 < 1	boolean false
+document	//li = 2	boolean true
+document	//li != 2	boolean true
+document	//li = 7	boolean false
+document	//li = '10'	boolean false
+document	//li = '10.0'	boolean false
+document	//li < 2	boolean true
+document	//li > 9	boolean true
+document	//li > 200	boolean false
+document	//li >= 10	boolean true
+document	//li <= 1	boolean true
+document	2 = //li	boolean true
+document	2 != //li	boolean true
+document	2 > //li	boolean true
+document	2 < //li	boolean true
+document	9 < //td	boolean false
+document	'2' = //li	boolean true
+document	'zz' != //li	boolean true
+document	//li = //td	boolean false
+document	//li = //b	boolean false
+document	//li != //li	boolean true
+document	//b != //b	boolean false
+document	//b = //b	boolean true
+document	//none = //li	boolean false
+document	//none != //li	boolean false
+document	//none = ''	boolean false
+document	//none != ''	boolean false
+document	//li < //td	boolean true
+document	//li > //td	boolean true
+document	//td < //td	boolean true
+document	//td <= //td	boolean true
+document	//b < //li	boolean false
+document	//li = true()	boolean true
+document	//li = false()	boolean false
+document	//none = false()	boolean true
+document	//none = true()	boolean false
+document	//none != true()	boolean true
+document	//li > false()	boolean true
+document	true() = //li	boolean true
+document	//none < true()	boolean true
+document	true() and false()	boolean false
+document	true() or false()	boolean true
+document	1 and 0	boolean false
+document	0 or ''	boolean false
+document	//li and //none	boolean false
+document	//li or //none	boolean true
+document	true() or 1 = 2 and false()	boolean true
+document	false() and 1 = 1 or true()	boolean true
+document	concat('a','b')	string "ab"
+document	concat('a',1,true())	string "a1true"
+document	concat(//li,//li[2],'-',//none)	string "12-"
+document	concat('a')	SyntaxError
+document	starts-with('abc','ab')	boolean true
+document	starts-with('abc','bc')	boolean false
+document	starts-with('abc','')	boolean true
+document	starts-with('','a')	boolean false
+document	contains('abc','bc')	boolean true
+document	contains('abc','')	boolean true
+document	contains('abc','x')	boolean false
+document	contains(//li,'1')	boolean true
+document	substring-before('1999/04/01','/')	string "1999"
+document	substring-before('abc','x')	string ""
+document	substring-before('abc','')	string ""
+document	substring-after('1999/04/01','/')	string "04/01"
+document	substring-after('1999/04/01','19')	string "99/04/01"
+document	substring-after('abc','x')	string ""
+document	substring-after('abc','')	string "abc"
+document	substring('12345',2,3)	string "234"
+document	substring('12345',2)	string "2345"
+document	substring('12345',1.5,2.6)	string "234"
+document	substring('12345',0,3)	string "12"
+document	substring('12345',0 div 0,3)	string ""
+document	substring('12345',1,0 div 0)	string ""
+document	substring('12345',-42,1 div 0)	string "12345"
+document	substring('12345',-1 div 0,1 div 0)	string ""
+document	substring('12345',2,-1)	string ""
+document	substring('12345',-1,3)	string "1"
+document	substring('12345','2')	string "2345"
+document	substring('12345',7)	string ""
+document	string-length('abc')	number 3
+document	string-length('')	number 0
+document	string-length()	number 48
+document	string-length(//b)	number 3
+document	string-length(12.5)	number 4
+document	normalize-space('  a   b  ')	string "a b"
+document	normalize-space('a b')	string "a b"
+document	normalize-space('')	string ""
+document	normalize-space(//span[last()])	string "s1"
+document	translate('bar','abc','ABC')	string "BAr"
+document	translate('--aaa--','abc-','ABC')	string "AAA"
+document	translate('aaa','aa','bc')	string "bbb"
+document	translate('abc','','x')	string "abc"
+document	translate('abc','b','')	string "ac"
+document	translate('ABC','ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')	string "abc"
+document	floor(2.6)	number 2
+document	floor(-2.5)	number -3
+document	floor('x')	number NaN
+document	ceiling(2.2)	number 3
+document	ceiling(-2.5)	number -2
+document	ceiling(-0.5)	number -0
+document	round(2.5)	number 3
+document	round(2.4)	number 2
+document	round(-2.5)	number -2
+document	round(-2.6)	number -3
+document	round(-0.5)	number -0
+document	round(-0.2)	number -0
+document	round(1 div 0)	number Infinity
+document	round('x')	number NaN
+document	position()	number 1
+document	last()	number 1
+document	true()	boolean true
+document	false()	boolean false
+document	name()	string ""
+document	name(/*)	string "html"
+document	name(//svg:path)	string "path"
+document	name(//n:thing)	string "n:thing"
+document	name(//n:thing/@n:at)	string "n:at"
+document	name(//svg:a/@*)	string "xlink:href"
+document	name(//text())	string ""
+document	name(//comment())	string ""
+document	name(//processing-instruction())	string "php"
+document	name(//none)	string ""
+document	name(1)	string ""
+document	name('a')	string ""
+document	local-name(//n:thing)	string "thing"
+document	local-name(//n:thing/@n:at)	string "at"
+document	local-name(//processing-instruction())	string "php"
+document	local-name(//text())	string ""
+document	local-name()	string ""
+document	local-name(//div)	string "div"
+document	namespace-uri(//div)	string "http://www.w3.org/1999/xhtml"
+document	namespace-uri(//svg:path)	string "http://www.w3.org/2000/svg"
+document	namespace-uri(//@class)	string ""
+document	namespace-uri(//n:thing/@n:at)	string "urn:n"
+document	namespace-uri(//processing-instruction())	string ""
+document	namespace-uri()	string ""
+document	name(//mixed)	string "Mixed"
+document	name(//li/ancestor::*)	string "html"
+document	name(//p | //div)	string "div"
+document	lang('en')	boolean false
+document	$foo	string ""
+document	count($foo)	SyntaxError
+document	string($foo)	string ""
+document	$foo = ''	boolean true
+document	$h:foo	SyntaxError
+document	* * *	number NaN
+document	div div div	number NaN
+document	and and and	boolean false
+document	or or or	boolean false
+document	mod mod mod	number NaN
+document	//div[div]	nodes div2
+document	//div[@class and span]	nodes 
+document	a-b	nodes 
+document	a -b	number NaN
+document	a - b	number NaN
+document	3mod2	SyntaxError
+document	3 mod2	SyntaxError
+document	3 mod 2	number 1
+document	1div 1	number 1
+document	.[1]	SyntaxError
+document	..[1]	SyntaxError
+document	//li/string()	SyntaxError
+document	//	SyntaxError
+document	///	SyntaxError
+document		SyntaxError
+document	 	SyntaxError
+document	/ /	SyntaxError
+document	/html/	SyntaxError
+document	li[	SyntaxError
+document	li[]	SyntaxError
+document	li]	SyntaxError
+document	(li	SyntaxError
+document	li)	SyntaxError
+document	()	SyntaxError
+document	1 +	SyntaxError
+document	+ 1	SyntaxError
+document	* 1	SyntaxError
+document	1 2	SyntaxError
+document	'a	SyntaxError
+document	"a	SyntaxError
+document	"a'b"	string "a'b"
+document	'a"b'	string "a\"b"
+document	!	SyntaxError
+document	1 ! 2	SyntaxError
+document	#	SyntaxError
+document	a:b	NamespaceError
+document	h:	SyntaxError
+document	:a	SyntaxError
+document	h:b:c	SyntaxError
+document	h : div	nodes 
+document	//h :div	nodes div1 div2 div3
+document	*:div	SyntaxError
+document	@	SyntaxError
+document	@@id	SyntaxError
+document	foo()	SyntaxError
+document	foo(1)	SyntaxError
+document	h:foo()	SyntaxError
+document	count()	SyntaxError
+document	count(1)	SyntaxError
+document	count(//li, //li)	SyntaxError
+document	count('a')	SyntaxError
+document	position(1)	SyntaxError
+document	last(1)	SyntaxError
+document	true(1)	SyntaxError
+document	not()	SyntaxError
+document	not(1,2)	SyntaxError
+document	concat()	SyntaxError
+document	contains('a')	SyntaxError
+document	substring('a')	SyntaxError
+document	substring('a',1,2,3)	SyntaxError
+document	translate('a','b')	SyntaxError
+document	id()	SyntaxError
+document	lang()	SyntaxError
+document	string(1,2)	SyntaxError
+document	name(//li,1)	SyntaxError
+document	text(1)	SyntaxError
+document	node(1)	SyntaxError
+document	comment('a')	SyntaxError
+document	processing-instruction(a)	SyntaxError
+document	processing-instruction('a','b')	SyntaxError
+document	foo::li	SyntaxError
+document	child::	SyntaxError
+document	child:li	NamespaceError
+document	child ::li	nodes 
+document	child:: li	nodes 
+document	ancestor::li::a	SyntaxError
+document	self::	SyntaxError
+document	1|2	SyntaxError
+document	//li|1	SyntaxError
+document	1|//li	SyntaxError
+document	(1)[1]	SyntaxError
+document	'a'[1]	SyntaxError
+document	'a'/b	SyntaxError
+document	(//li)/..	nodes ul1 ul2
+document	(//li)//text()	nodes "1" "2" "3" "10" "4"
+document	(1)	number 1
+document	((1))	number 1
+document	(//li)	nodes li1 li2 li3 li4 li5
+document	((//li)[2])	nodes li2
+document	((//li)[2])/text()	nodes "2"
+document	//li[(2)]	nodes li2
+document	//li[(1)+1]	nodes li2
+document	//li[1+1]	nodes li2
+document	//li['2'+0]	nodes li2
+document	//li[number('2')]	nodes li2
+document	//li[position()]	nodes li1 li2 li3 li4 li5
+document	//li[last() - position()]	nodes li2
+document	//li[1=1]	nodes li1 li2 li3 li4 li5
+document	//li[1][1][1]	nodes li1 li5
+document	//li[.='1' or .='3'][2]	nodes li3
+document	//li[position()>1 and position()<4]	nodes li2 li3
+document	//li[position()>1][position()<3]	nodes li2 li3
+document	//li[position()<3][last()]	nodes li2 li5
+document	//li[last()][position()=1]	nodes li4 li5
+document	//li[count(//li[1])=.]	nodes li2
+document	//*[name()='li'][2]	nodes li2
+document	//*[name()='li' and position()=2]	nodes li2
+document	.5 + .5	number 1
+document	1.	number 1
+document	1.5.5	SyntaxError
+document	1..2	SyntaxError
+document	. = .	boolean true
+document	.//.	nodes #document html1 head1 title1 "T" body1 div1 "one" !c b1 "two" " three" p1 "dup" svg1 path1 a1 text1 "link" ul1 li1 "1" li2 "2" li3 "3" li4 "10" ul2 li5 "4" section1 div2 div3 span1 "s1" span2 "s2" span3 "  s \n 3 " i1 table1 tbody1 tr1 td1 "5" td2 "6" tr2 td3 "x" ?php "tail" "end" mixed1 n:thing1
+document	./.	nodes #document
+document	../..	nodes 
+document	.//..	nodes #document html1 head1 title1 body1 div1 b1 p1 svg1 a1 text1 ul1 li1 li2 li3 li4 ul2 li5 section1 div2 div3 span1 span2 span3 table1 tbody1 tr1 td1 td2 tr2 td3
+document	.=1	boolean false
+document	.and.	SyntaxError
+document	node()	nodes html1
+document	text()	nodes 
+document	comment()	nodes 
+document	/text()	nodes 
+document	text	nodes 
+document	node	nodes 
+document	comment	nodes 
+document	div/text	nodes 
+document	id	nodes 
+document	count	nodes 
+document	self::node()	nodes #document
+document	count(.)	number 1
+document	1 or $x	boolean true
+document	true() or count(1)	boolean true
+document	false() and count(1)	boolean false
+document	false() or count(1)	SyntaxError
+document	//none[count(1)]	nodes 
+document	//li[count(1)]	SyntaxError
+document	name(count(1))	SyntaxError
+document	string(count(1))	SyntaxError
+document	sum(count(1))	SyntaxError
+document	//none = count(1)	SyntaxError
+document	concat(1|2,'a')	SyntaxError
+document	//li[1|2]	SyntaxError
+document	(1|2)/a	SyntaxError
+document	id(1|2)	SyntaxError
+at('li3')	.	nodes li3
+at('li3')	..	nodes ul1
+at('li3')	/	nodes #document
+at('li3')	//li[1]	nodes li1 li5
+at('li3')	li	nodes 
+at('li3')	.//li	nodes 
+at('li3')	text()	nodes "3"
+at('li3')	./text()	nodes "3"
+at('li3')	preceding-sibling::*	nodes li1 li2 | li2 li1
+at('li3')	preceding-sibling::*[1]	nodes li2
+at('li3')	preceding-sibling::*[position()<3]	nodes li1 li2 | li2 li1
+at('li3')	preceding-sibling::*[last()]	nodes li1
+at('li3')	following-sibling::*	nodes li4
+at('li3')	preceding::*	nodes head1 title1 div1 b1 p1 svg1 path1 a1 text1 li1 li2 | li2 li1 text1 a1 path1 svg1 p1 b1 div1 title1 head1
+at('li3')	preceding::*[1]	nodes li2
+at('li3')	preceding::text()[1]	nodes "2"
+at('li3')	following::*[1]	nodes li4
+at('li3')	ancestor::*	nodes html1 body1 ul1 | ul1 body1 html1
+at('li3')	ancestor::*[2]	nodes body1
+at('li3')	ancestor-or-self::*[1]	nodes li3
+at('li3')	(ancestor-or-self::*)[1]	nodes html1
+at('li3')	ancestor::ul/@id	nodes ul1@id
+at('li3')	../li[1]	nodes li1
+at('li3')	../../ul	nodes ul1
+at('li3')	../following-sibling::*[1]	nodes section1
+at('li3')	string()	string "3"
+at('li3')	number()	number 3
+at('li3')	name()	string "li"
+at('li3')	position()	number 1
+at('li3')	last()	number 1
+at('li3')	string-length()	number 1
+at('li3')	.=3	boolean true
+at('li3')	self::li	nodes li3
+at('li3')	self::ul	nodes 
+at('li3')	.|..	nodes ul1 li3 | li3 ul1
+at('li3')	..|.	nodes ul1 li3
+at('li3')	id('a')	nodes div1
+at('li3')	.[1]	SyntaxError
+at('li4')	li	nodes 
+at('li4')	ul/li	nodes li5
+at('li4')	.//li/ancestor::*	nodes html1 body1 ul1 li4 ul2 | ul2 li4 ul1 body1 html1
+at('li4')	string()	string "104"
+at('li4')	number()	number 104
+at('li4')	.//text()	nodes "10" "4"
+at('li4')	descendant-or-self::*	nodes li4 ul2 li5
+at('div1')	@*	nodes div1@id div1@class div1@data-q div1@lang
+at('div1')	@class	nodes div1@class
+at('div1')	attribute::class	nodes div1@class
+at('div1')	@data-q + 1	number 2
+at('div1')	@lang = 'en'	boolean true
+at('div1')	node()	nodes "one" !c b1 " three"
+at('div1')	node()[2]	nodes !c
+at('div1')	text()	nodes "one" " three"
+at('div1')	text()[2]	nodes " three"
+at('div1')	*	nodes b1
+at('div1')	*[1]	nodes b1
+at('div1')	string()	string "onetwo three"
+at('div1')	normalize-space()	string "onetwo three"
+at('div1')	lang('en')	boolean false
+at('div1')	comment()/following-sibling::node()	nodes b1 " three"
+at('div1')	comment()/following-sibling::node()[1]	nodes b1
+at('div1')	b/preceding-sibling::node()	nodes "one" !c | !c "one"
+at('div1')	b/preceding-sibling::node()[1]	nodes !c
+at('div1').getAttributeNode('class')	.	nodes div1@class
+at('div1').getAttributeNode('class')	..	nodes div1
+at('div1').getAttributeNode('class')	/	nodes div1@class
+at('div1').getAttributeNode('class')	//li[1]	nodes 
+at('div1').getAttributeNode('class')	string()	string "x y"
+at('div1').getAttributeNode('class')	name()	string "class"
+at('div1').getAttributeNode('class')	../@*	nodes div1@id div1@class div1@data-q div1@lang
+at('div1').getAttributeNode('class')	following::*[1]	nodes b1
+at('div1').getAttributeNode('class')	preceding::*	nodes head1 title1 | title1 head1
+at('div1').getAttributeNode('class')	ancestor::*	nodes html1 body1 div1 | div1 body1 html1
+at('div1').getAttributeNode('class')	id('u')	nodes ul1
+at('div1').getAttributeNode('class')	../node()	nodes "one" !c b1 " three"
+at('div1').getAttributeNode('class')	descendant-or-self::node()	nodes div1@class
+at('div1').getAttributeNode('class')	self::class	nodes 
+at('div1').getAttributeNode('class')	.='x y'	boolean true
+document.createAttribute('q')	.	nodes @q
+document.createAttribute('q')	/	nodes @q
+document.createAttribute('q')	..	nodes 
+document.createAttribute('q')	//li	nodes 
+document.createAttribute('q')	name()	string "q"
+document.createAttribute('q')	string()	string ""
+document.createAttribute('q')	id('u')	nodes ul1
+at('div1').firstChild	.	nodes "one"
+at('div1').firstChild	..	nodes div1
+at('div1').firstChild	following-sibling::node()	nodes !c b1 " three"
+at('div1').firstChild	string()	string "one"
+at('div1').firstChild	*	nodes 
+at('div1').firstChild	@*	nodes 
+at('div1').firstChild	following::*[1]	nodes b1
+at('div1').childNodes[1]	.	nodes !c
+at('div1').childNodes[1]	string()	string "c"
+at('div1').childNodes[1]	name()	string ""
+at('path1')	name()	string "path"
+at('path1')	local-name()	string "path"
+at('path1')	..	nodes svg1
+at('path1')	@refX	nodes path1@refX
+at('path1')	@refx	nodes 
+at('path1')	../svg:a	nodes a1
+at('path1')	../a	nodes 
+at('path1')	following-sibling::*	nodes a1
+at('text1')	lang('fr')	boolean true
+at('text1').firstChild	lang('fr')	boolean true
+at('a1').getAttributeNodeNS('http://www.w3.org/1999/xlink', 'href')	name()	string "xlink:href"
+at('a1').getAttributeNodeNS('http://www.w3.org/1999/xlink', 'href')	local-name()	string "href"
+at('a1').getAttributeNodeNS('http://www.w3.org/1999/xlink', 'href')	namespace-uri()	string "http://www.w3.org/1999/xlink"
+at('a1').getAttributeNodeNS('http://www.w3.org/1999/xlink', 'href')	../@*	nodes a1@xlink:href a1@xml:lang
+document.body	*	nodes div1 p1 svg1 ul1 section1 i1 table1 mixed1 n:thing1
+document.body	div	nodes div1
+document.body	div | p | svg:svg	nodes div1 p1 svg1
+document.body	*[3]	nodes svg1
+document.body	.//*[3]	nodes svg1 li3
+document.body	./div/b	nodes b1
+document.body	text()	nodes "tail" "end"
+document.body	processing-instruction()/following-sibling::node()	nodes "tail" "end" mixed1 n:thing1
+document.body	processing-instruction()/preceding-sibling::*[1]	nodes table1
+document.body	count(node())	number 12
+document.body	(.//li)[3]	nodes li3
+document.body	.//li[3]	nodes li3
+document.createElement('div')	.	nodes 
+document.createElement('div')	/	nodes 
+document.createElement('div')	//li	nodes 
+document.createElement('div')	id('u')	nodes ul1
+document.createDocumentFragment()	.	NotSupportedError
+document.implementation.createDocumentType('a', '', '')	.	NotSupportedError
+document	string(1 div 3)	string "0.333333"
+document	string(1234567)	string "1.23457e+6"
+document	string(0.1 + 0.2)	string "0.3"
+document	string(0.0000001)	string "1.00000e-7"
+document	string(100000000000000000000000)	string "1.00000e+23"
+document	string(123456)	string "123456"
+document	string(1000000)	string "1.00000e+6"
+document	1234567 = '1234567'	boolean true
+document	string(1234567) = '1234567'	boolean false
+document	concat('id-', 1000000)	string "id-1.00000e+6"
+document	//li[string(1234567) = '1234567']	nodes 
+document	string-length('😀')	number 2
+document	translate('a😀b','😀','x')	string "axb"
+document	contains('café','é')	boolean true
+document	normalize-space(' a ')	string " a "
+document	string-length('   ')	number 3
+document	//section[2]	nodes 
+document	//*[@title and not(@id)]	nodes span3
+document	//ul[@id='u']/li[not(@class)][last()]/text()	nodes "10"
+document	//table//td[contains(text(),'6')]/..	nodes tr1
+document	//li[starts-with(.,'1')][2]	nodes li4
+document	//*[local-name()='svg']//*[local-name()='text']	nodes text1
+document	//a	nodes 
+document	//svg:a//text()	nodes "link"
+document	//div[@id='a']/following-sibling::ul/li[1]	nodes li1
+document	//li[@class='m']/preceding-sibling::li	nodes li1
+document	//li[@class='m']/following-sibling::li[last()]	nodes li4
+document	count(//li[number(.)>1])	number 4
+document	//li[not(.='1')][not(.='3')]	nodes li2 li4 li5
+document	//body/*[position()=last()]	nodes n:thing1
+document	//span[@title]/ancestor::section//span[1]	nodes span1 span2 span3 | span3 span2 span1
+document	boolean(//li | 1)	SyntaxError
+document	not(//li | 1)	SyntaxError
+document	name(//li | 1)	SyntaxError
+document	//li[. | 1]	SyntaxError
+document	//li[2][count(1)]	SyntaxError
+document	//li[9][count(1)]	nodes 
+document	//none | 1	SyntaxError
+document	//*/*/*	nodes title1 div1 b1 p1 svg1 path1 a1 text1 ul1 li1 li2 li3 li4 ul2 li5 section1 div2 div3 span1 span2 span3 i1 table1 tbody1 tr1 td1 td2 tr2 td3 mixed1 n:thing1 | title1 div1 p1 svg1 ul1 section1 i1 table1 mixed1 n:thing1 b1 path1 a1 li1 li2 li3 li4 div2 span3 tbody1 text1 ul2 li5 div3 span2 span1 tr1 tr2 td1 td2 td3
+document	//div/*/*	nodes span1
+document	//*/*/@*	nodes div1@id div1@class div1@data-q div1@lang p1@id svg1@id svg1@viewBox path1@id path1@refX a1@xlink:href a1@xml:lang ul1@id li2@class span3@title n:thing1@xmlns:n n:thing1@n:at | div1@id div1@class div1@data-q div1@lang p1@id svg1@id svg1@viewBox ul1@id n:thing1@n:at n:thing1@xmlns:n path1@id path1@refX a1@xlink:href a1@xml:lang li2@class span3@title
+document	//span/ancestor::*/@*	nodes 
+document	//li/preceding::*/@id	nodes div1@id p1@id svg1@id path1@id | path1@id svg1@id p1@id div1@id
+document	//li[3]/preceding-sibling::li/self::li	nodes li1 li2 | li2 li1
+document	//li[3]/preceding-sibling::*/self::*[1]	nodes li1 li2 | li2 li1
+document	//li[3]/preceding-sibling::li/@class	nodes li2@class
+document	//li[3]/preceding-sibling::li/text()	nodes "1" "2" | "2" "1"
+document	//li[3]/preceding-sibling::*/node()	nodes "1" "2" | "2" "1"
+document	(//li[3]/preceding-sibling::li)/text()	nodes "1" "2" | "2" "1"
+document	//li[3]/preceding::*/..	nodes html1 head1 body1 div1 svg1 a1 ul1 | ul1 a1 svg1 body1 div1 head1 html1
+document	//div/@lang | //div/@id	nodes div1@lang div1@id
+document	//div/@lang | //div/@id | //div	nodes div1 div1@id div1@lang div2 div3 | div1@lang div1@id div1 div2 div3
+document	//@lang | //@id | //@class	nodes div1@lang div1@id div1@class p1@id svg1@id path1@id ul1@id li2@class | div1@lang div1@id p1@id svg1@id path1@id ul1@id div1@class li2@class
+document	id('a a u a')	nodes div1 ul1
+document	count(id('a a'))	number 1
+document	//b/ancestor::*/node()[1]	nodes head1 div1 "one" | "one" div1 head1
+document	//span/ancestor::div/span	nodes span1 span2
+document	//span/ancestor::div/@*	nodes 
+document	//span/ancestor::div//span	nodes span1 span2
+document	//li/ancestor-or-self::li/ul	nodes ul2
+document	//li/ancestor-or-self::*/li[2]	nodes li2
+document	//span/following::*/ancestor::*	nodes html1 body1 section1 div2 table1 tbody1 tr1 tr2 | div2 section1 body1 html1 table1 tbody1 tr1 tr2
+document	//span/ancestor::*/following-sibling::*	nodes span2 span3 i1 table1 mixed1 n:thing1
+document	//td/ancestor::*/preceding-sibling::*	nodes head1 div1 p1 svg1 ul1 section1 i1 tr1 | i1 section1 ul1 svg1 p1 div1 head1 tr1
+document	(//td | //li)[3]	nodes li3
+document	(//li | //td | //span)[last()]	nodes td3
+document	(//li)[last()]/ancestor::*[2]	nodes li4
+document	//li[ancestor::*[2]/self::li]	nodes li5
+at('li5')	ancestor::li | ancestor::ul | .	nodes ul1 li4 ul2 li5 | li4 ul2 ul1 li5
+at('li5')	(ancestor::* | .)[last()]	nodes li5
+at('li5')	ancestor::*/li	nodes li1 li2 li3 li4 li5 | li5 li1 li2 li3 li4
+at('li5')	ancestor::*/@id	nodes ul1@id
+document.createElement('div')	. | id('u')	nodes ul1  |  ul1
+document.createElement('div')	id('u') | .	nodes ul1 
+document	//*/*//*	nodes title1 div1 b1 p1 svg1 path1 a1 text1 ul1 li1 li2 li3 li4 ul2 li5 section1 div2 div3 span1 span2 span3 i1 table1 tbody1 tr1 td1 td2 tr2 td3 mixed1 n:thing1
+document	count(//*/*//*)	number 31
+document	//*/*//b	nodes b1
+document	/html/body/*//*/*	nodes text1 ul2 li5 div3 span1 span2 tr1 td1 td2 tr2 td3 | text1 ul2 li5 div3 span2 span1 tr1 tr2 td1 td2 td3
+document	/html/body/*//*//*	nodes text1 ul2 li5 div3 span1 span2 tr1 td1 td2 tr2 td3
+document	count(/html/body/*//*//*)	number 11
+document	/html/body/*//*/@*	nodes path1@id path1@refX a1@xlink:href a1@xml:lang li2@class span3@title
+document	//li != //li[1]	boolean true
+document	//li != id('u')/li[1]	boolean true
+document	id('u')/li[1] != //li	boolean true
+document	id('u')/li[1] != id('u')/li[1]	boolean false
+document	//none = //li[count(1)]	SyntaxError
+document	//none != //li[count(1)]	SyntaxError
+document	//none < //li[count(1)]	SyntaxError
+document	//li[count(1)] = //none	SyntaxError
+document	//li[2 = position()]	nodes li2
+document	//li[last() = 4]	nodes li1 li2 li3 li4
+document	//li[last() = 4][2]	nodes li2
+document	string-length(concat('😀', 'a'))	number 3
+document	string-length(substring('a😀b', 2, 1))	number 1
+Object.assign(document.createElement('div'), {textContent: 'x😀y'})	string-length()	number 4
+Object.assign(document.createElement('div'), {textContent: 'x😀y'})	string-length(.)	number 4
+Object.assign(document.createElement('div'), {innerHTML: '<b>.1</b><b>.2</b><b>.3</b>'})	sum(b)	number 0.6000000000000001
+Object.assign(document.createElement('div'), {innerHTML: '<b>.1</b><b>.2</b><b>.3</b><i></i>'})	sum(i/preceding-sibling::b)	number 0.6
+document	sum(//li[count(1)])	SyntaxError
+document	sum('x' + (1 | 2))	SyntaxError
