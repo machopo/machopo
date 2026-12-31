@@ -394,7 +394,11 @@ pub(crate) trait FieldsetCompute: LayoutDriver + Sized {
         let legend = self.width(parts.legend.into(), space, None);
         let content = self.width(parts.content.into(), space, None);
         // Its padding is the fieldset's, which counts it.
-        let inset = content_box_inset(&self.tree().boxes[parts.content].taffy_style, None);
+        let inset = content_box_inset(
+            &self.tree().boxes[parts.content].taffy_style,
+            None,
+            &self.tree().calcs,
+        );
         legend.max(content - inset.left - inset.right)
     }
 

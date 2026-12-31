@@ -1793,6 +1793,23 @@ svg/painting/svg-child-will-change-transform-invalidation.html
 # 800x526 headless viewport height on `10vh`.
 css/css-properties-values-api/
 
+# Percentages, in a `calc()` or not, in the sizes and padding of boxes whose
+# width or height their content makes.
+css/CSS2/normal-flow/margin-collapse-through-for-various-height-values.tentative.html
+css/css-flexbox/dynamic-isize-change-002.html
+css/css-flexbox/dynamic-isize-change-003.html
+css/css-flexbox/dynamic-isize-change-004.html
+css/css-sizing/box-sizing-content-box-002.xht
+css/css-sizing/intrinsic-percent-non-replaced-001.html
+css/css-sizing/intrinsic-percent-non-replaced-002.html
+css/css-sizing/intrinsic-percent-non-replaced-003.html
+css/css-sizing/intrinsic-percent-non-replaced-004.html
+css/css-sizing/intrinsic-percent-non-replaced-005.html
+css/css-sizing/intrinsic-percent-non-replaced-006.html
+css/css-values/calc-max-width-block-1.html
+css/css-values/calc-min-height-block-1.html
+css/css-values/calc-min-width-block-intrinsic-1.html
+
 # Math functions, font-relative units and viewport units: the tests of
 # `css/css-values/` about `calc()`, `min()`, `max()`, `clamp()`, the other math
 # functions, lengths, font-relative units (`ex`, `cap`, `ch`, `ic`, `lh` and

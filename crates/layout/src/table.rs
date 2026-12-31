@@ -1482,7 +1482,7 @@ pub(crate) trait TableCompute: LayoutDriver + Sized {
         if let Some(border) = table_border {
             leaf_style.border = border_rect(border);
         }
-        let inset = content_box_inset(&leaf_style, inputs.parent_size.width);
+        let inset = content_box_inset(&leaf_style, inputs.parent_size.width, &self.tree().calcs);
         let (inset_x, inset_y) = (inset.left + inset.right, inset.top + inset.bottom);
         let spacing = if borders.is_some() {
             computed_style::BorderSpacing::ZERO
@@ -1631,11 +1631,11 @@ pub(crate) trait TableCompute: LayoutDriver + Sized {
         // Its border box as its content has it, which a size it is given
         // (an out-of-flow table's `width`, a flex item's) can't shrink.
         let mut measured = taffy::Size::ZERO;
-        let mut output = compute_leaf_layout(
-            inputs,
-            &leaf_style,
-            |_, _| 0.0,
-            |_, available| {
+        let calcs = &self.tree().calcs;
+        let resolved = calcs.resolved_for_leaf(&leaf_style, inputs.parent_size);
+        let sized = resolved.as_deref().unwrap_or(&leaf_style);
+        let mut output =
+            compute_leaf_layout(inputs, sized, crate::calc::none_left, |_, available| {
                 // The border box's width: the one it is given, or its own, or
                 // as wide as its content in the room it has; never narrower
                 // than its content's minimum.
@@ -1753,8 +1753,7 @@ pub(crate) trait TableCompute: LayoutDriver + Sized {
                     width: content_width,
                     height: (y - inset_y).max(0.0),
                 }
-            },
-        );
+            });
         output.size = output.size.f32_max(measured);
         // A table's margins don't collapse through it, empty or not.
         output.margins_can_collapse_through = false;
@@ -1823,7 +1822,9 @@ pub(crate) trait TableCompute: LayoutDriver + Sized {
         // the containing block of against.
         let border = leaf_style
             .border
-            .resolve_or_zero(inputs.parent_size.width, |_, _| 0.0);
+            .resolve_or_zero(inputs.parent_size.width, |handle, basis| {
+                self.resolve_calc_value(handle, basis)
+            });
         output.oof_positioning_area = Some(OofPositioningArea {
             size: taffy::Size {
                 width: (output.size.width - border.left - border.right).max(0.0),

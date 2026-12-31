@@ -2515,7 +2515,7 @@ trait LayoutOps: LayoutDriver + Sized {
         // taffy's leaf gives a measure function the sizes known of the
         // border box (measuring), and the content box's available space:
         // what it measures is the content box.
-        let inset = content_box_inset(&style, inputs.parent_size.width);
+        let inset = content_box_inset(&style, inputs.parent_size.width, &self.tree().calcs);
         inline.set_height(self.tree().boxes[index].percentage_height);
         let bands = block_ctx
             .as_deref()
@@ -2532,11 +2532,11 @@ trait LayoutOps: LayoutDriver + Sized {
                 || fit_content)
             && style.aspect_ratio.is_none();
         let given_width = inputs.known_dimensions.width.is_some();
-        let mut output = compute_leaf_layout(
-            inputs,
-            &style,
-            |_, _| 0.0,
-            |known, available| {
+        let calcs = &self.tree().calcs;
+        let resolved = calcs.resolved_for_leaf(&style, inputs.parent_size);
+        let leaf_style = resolved.as_deref().unwrap_or(&style);
+        let mut output =
+            compute_leaf_layout(inputs, leaf_style, calc::none_left, |known, available| {
                 let known = content_box_size(known, inset);
                 let floats = inline.floats().next().is_some();
                 let fit = match (known.width, available.width) {
@@ -2589,8 +2589,7 @@ trait LayoutOps: LayoutDriver + Sized {
                     width: size.width,
                     height: known.height.unwrap_or(size.height),
                 }
-            },
-        );
+            });
         if inputs.run_mode == RunMode::PerformLayout {
             output.baselines.first = inline
                 .first_baseline()
@@ -2601,7 +2600,9 @@ trait LayoutOps: LayoutDriver + Sized {
                 .map(|baseline| inset.top + baseline);
             let border = style
                 .border
-                .resolve_or_zero(inputs.parent_size.width, |_, _| 0.0);
+                .resolve_or_zero(inputs.parent_size.width, |handle, basis| {
+                    self.resolve_calc_value(handle, basis)
+                });
             output.oof_positioning_area = Some(OofPositioningArea {
                 size: taffy::Size {
                     width: (output.size.width - border.left - border.right).max(0.0),
@@ -2730,7 +2731,7 @@ trait LayoutOps: LayoutDriver + Sized {
                 ts.min_size.height,
                 ts.max_size.height,
                 ts.box_sizing,
-                content_box_inset(ts, parent_w),
+                content_box_inset(ts, parent_w, &self.tree().calcs),
                 sb_x,
                 sb_y,
                 b.style.rare.aspect_ratio.layout_ratio(),
@@ -2884,6 +2885,7 @@ trait LayoutOps: LayoutDriver + Sized {
                 let inset = content_box_inset(
                     &self.tree().boxes[index].taffy_style,
                     inputs.parent_size.width,
+                    &self.tree().calcs,
                 );
                 self.tree_mut().center_content(index, inset, &output, safe);
             }
@@ -2907,7 +2909,7 @@ trait LayoutOps: LayoutDriver + Sized {
                     style.min_size.height,
                     style.max_size.height,
                     style.box_sizing,
-                    content_box_inset(style, parent_w),
+                    content_box_inset(style, parent_w, &self.tree().calcs),
                 )
             };
             let calc = |handle, basis| self.resolve_calc_value(handle, basis);
@@ -2987,7 +2989,7 @@ trait LayoutOps: LayoutDriver + Sized {
                     style.min_size.width,
                     style.max_size.width,
                     style.box_sizing,
-                    content_box_inset(style, parent),
+                    content_box_inset(style, parent, &self.tree().calcs),
                 )
             };
             let calc = |handle, basis| self.resolve_calc_value(handle, basis);
@@ -3032,7 +3034,7 @@ trait LayoutOps: LayoutDriver + Sized {
                     style.min_size.height,
                     style.max_size.height,
                     style.box_sizing,
-                    content_box_inset(style, parent_w),
+                    content_box_inset(style, parent_w, &self.tree().calcs),
                 )
             };
             let calc = |handle, basis| self.resolve_calc_value(handle, basis);
@@ -3128,7 +3130,7 @@ trait LayoutOps: LayoutDriver + Sized {
             && let Some((element, is_size, pre_inline, pre_block)) = pre_container_size
         {
             let ts = &self.tree().boxes[index].taffy_style;
-            let inset = content_box_inset(ts, inputs.parent_size.width);
+            let inset = content_box_inset(ts, inputs.parent_size.width, &self.tree().calcs);
             let sw = ts.scrollbar_width;
             let sb_x = if ts.overflow.y == taffy::Overflow::Scroll {
                 sw
@@ -3196,7 +3198,6 @@ trait LayoutOps: LayoutDriver + Sized {
         marker_height: f32,
     ) -> LayoutOutput {
         let index = usize::from(id);
-        let calc = |_, _| 0.0;
         if let Some((rows, empty_row)) = self.tree().boxes[index]
             .control
             .as_ref()
@@ -3206,17 +3207,20 @@ trait LayoutOps: LayoutDriver + Sized {
                 .taffy_style
                 .size
                 .height
-                .maybe_resolve(inputs.parent_size.height, calc)
+                .maybe_resolve(inputs.parent_size.height, |handle, basis| {
+                    self.resolve_calc_value(handle, basis)
+                })
                 .is_none()
         {
             let style = &self.tree().boxes[index].taffy_style;
-            let inset = content_box_inset(style, inputs.parent_size.width);
+            let inset = content_box_inset(style, inputs.parent_size.width, &self.tree().calcs);
             let extra = if style.box_sizing == taffy::BoxSizing::ContentBox {
                 inset.top + inset.bottom
             } else {
                 0.0
             };
             let parent = inputs.parent_size.height;
+            let calc = |handle, basis| self.resolve_calc_value(handle, basis);
             let min = style
                 .min_size
                 .height
@@ -3264,7 +3268,9 @@ trait LayoutOps: LayoutDriver + Sized {
                 .taffy_style
                 .size
                 .height
-                .maybe_resolve(inputs.parent_size.height, calc)
+                .maybe_resolve(inputs.parent_size.height, |handle, basis| {
+                    self.resolve_calc_value(handle, basis)
+                })
                 .is_none()
         {
             // Lay out once with the caller's actual `inputs` and `block_ctx`.
@@ -3276,7 +3282,7 @@ trait LayoutOps: LayoutDriver + Sized {
                 .map(|ctx| ctx.floated_content_height_contribution());
             let measured = compute_block_layout(self, id, inputs, block_ctx.as_deref_mut());
             let style = &self.tree().boxes[index].taffy_style;
-            let inset = content_box_inset(style, inputs.parent_size.width);
+            let inset = content_box_inset(style, inputs.parent_size.width, &self.tree().calcs);
             let content_height = measured.size.height - inset.top - inset.bottom;
             let needs_empty_line = if self.tree().boxes[index].is_inner_editor {
                 content_height < line
@@ -3292,6 +3298,7 @@ trait LayoutOps: LayoutDriver + Sized {
                 0.0
             };
             let parent = inputs.parent_size.height;
+            let calc = |handle, basis| self.resolve_calc_value(handle, basis);
             let min = style
                 .min_size
                 .height
@@ -3333,6 +3340,7 @@ trait LayoutOps: LayoutDriver + Sized {
         if self.tree().boxes[index].sizes_itself {
             inputs.known_dimensions = self.tree().own_size(index, &inputs).map(Some);
         }
+        let BoxTree { boxes, calcs, .. } = self.tree_mut();
         let LayoutBox {
             taffy_style,
             children,
@@ -3340,31 +3348,27 @@ trait LayoutOps: LayoutDriver + Sized {
             control,
             style,
             ..
-        } = &mut self.tree_mut().boxes[index];
-        let inset = content_box_inset(taffy_style, inputs.parent_size.width);
+        } = &mut boxes[index];
+        let calc = |handle, basis| calcs.resolve(handle, basis);
+        let inset = content_box_inset(taffy_style, inputs.parent_size.width, calcs);
         if let Some(control) = control.as_ref()
             && let Some(sizing) = &control.sizing
         {
             let known = inputs.known_dimensions;
-            let mut output = compute_leaf_layout(
-                inputs,
-                &*taffy_style,
-                |_, _| 0.0,
-                |_, _| {
-                    let known = content_box_size(known, inset);
-                    let size = sizing.measure(
-                        style,
-                        known.width,
-                        known.height,
-                        inset.left + inset.right,
-                        inset.top + inset.bottom,
-                    );
-                    taffy::Size {
-                        width: size.width,
-                        height: size.height,
-                    }
-                },
-            );
+            let mut output = compute_leaf_layout(inputs, &*taffy_style, calc, |_, _| {
+                let known = content_box_size(known, inset);
+                let size = sizing.measure(
+                    style,
+                    known.width,
+                    known.height,
+                    inset.left + inset.right,
+                    inset.top + inset.bottom,
+                );
+                taffy::Size {
+                    width: size.width,
+                    height: size.height,
+                }
+            });
             let edge = Edge::of(style, inputs.parent_size.width.unwrap_or(0.0));
             output.baselines.first =
                 control.baseline(SizeF::new(output.size.width, output.size.height), &edge);
@@ -3391,40 +3395,30 @@ trait LayoutOps: LayoutDriver + Sized {
             }
             let known = inputs.known_dimensions;
             let has_controls = !children.is_empty();
-            let output = compute_leaf_layout(
-                inputs,
-                &*taffy_style,
-                |_, _| 0.0,
-                |_, _| {
-                    let known = content_box_size(known, inset);
-                    let size = replaced.measure(
-                        style,
-                        known.width,
-                        known.height,
-                        inset.left + inset.right,
-                        inset.top + inset.bottom,
-                    );
-                    taffy::Size {
-                        width: size.width,
-                        height: size.height,
-                    }
-                },
-            );
+            let output = compute_leaf_layout(inputs, &*taffy_style, calc, |_, _| {
+                let known = content_box_size(known, inset);
+                let size = replaced.measure(
+                    style,
+                    known.width,
+                    known.height,
+                    inset.left + inset.right,
+                    inset.top + inset.bottom,
+                );
+                taffy::Size {
+                    width: size.width,
+                    height: size.height,
+                }
+            });
             if has_controls && inputs.run_mode == RunMode::PerformLayout {
                 self.lay_out_in_replaced(id, output.size);
             }
             output
         } else if children.is_empty() && taffy_style.display != taffy::Display::Grid {
             // An empty grid container still is as large as its tracks.
-            compute_leaf_layout(
-                inputs,
-                &*taffy_style,
-                |_, _| 0.0,
-                |_, _| taffy::Size {
-                    width: 0.0,
-                    height: marker_height,
-                },
-            )
+            compute_leaf_layout(inputs, &*taffy_style, calc, |_, _| taffy::Size {
+                width: 0.0,
+                height: marker_height,
+            })
         } else if taffy_style.display == taffy::Display::Flex {
             match self.fit_content_width(id, inputs) {
                 Some(output) => output,
@@ -3458,7 +3452,8 @@ trait LayoutOps: LayoutDriver + Sized {
             // in it are of its parent's (CSS 2 § 9.2.1.1).
             self.tree().containing_height(index, inputs)
         } else {
-            let inset = content_box_inset(&b.taffy_style, inputs.parent_size.width);
+            let inset =
+                content_box_inset(&b.taffy_style, inputs.parent_size.width, &self.tree().calcs);
             definite_height(&b.taffy_style, inputs, inset, |handle, basis| {
                 self.resolve_calc_value(handle, basis)
             })
@@ -3925,7 +3920,11 @@ impl BoxTree {
         let style = &self.boxes[index].taffy_style;
         let writing_direction = self.boxes[index].style.writing_direction();
         let inset = BoxStrut::from_physical(
-            physical_sides(content_box_inset(style, inputs.parent_size.width)),
+            physical_sides(content_box_inset(
+                style,
+                inputs.parent_size.width,
+                &self.calcs,
+            )),
             writing_direction,
         );
         let mut find = ClampFind {
@@ -4012,7 +4011,7 @@ impl BoxTree {
         let horizontal = writing_direction.is_horizontal();
         let style = &self.boxes[index].taffy_style;
         let parent = block_axis(horizontal, inputs.parent_size);
-        let calc = |_, _| 0.0;
+        let calc = |handle, basis| self.calcs.resolve(handle, basis);
         if block_axis(horizontal, inputs.known_dimensions).is_some()
             || block_axis(horizontal, style.size)
                 .maybe_resolve(parent, calc)
@@ -4154,7 +4153,11 @@ impl BoxTree {
     fn place_slider_thumbs(&mut self, index: usize, width: Option<f32>, output: &LayoutOutput) {
         let writing_direction = self.boxes[index].style.writing_direction();
         let inset = BoxStrut::from_physical(
-            physical_sides(content_box_inset(&self.boxes[index].taffy_style, width)),
+            physical_sides(content_box_inset(
+                &self.boxes[index].taffy_style,
+                width,
+                &self.calcs,
+            )),
             writing_direction,
         );
         let size = LogicalSize::from_physical(physical_size(output.size), writing_direction);
@@ -4435,11 +4438,16 @@ fn content_box_size(
     }
 }
 
-/// A box's padding and border, which taffy resolves (percentages too)
-/// against its parent's width.
-fn content_box_inset(style: &taffy::Style, parent_width: Option<f32>) -> taffy::Rect<f32> {
-    let padding = style.padding.resolve_or_zero(parent_width, |_, _| 0.0);
-    let border = style.border.resolve_or_zero(parent_width, |_, _| 0.0);
+/// The padding and border of a box in `style`, whose `calc()`s are `calcs`',
+/// which taffy resolves (percentages too) against its parent's width.
+fn content_box_inset(
+    style: &taffy::Style,
+    parent_width: Option<f32>,
+    calcs: &CalcValues,
+) -> taffy::Rect<f32> {
+    let calc = |handle, basis| calcs.resolve(handle, basis);
+    let padding = style.padding.resolve_or_zero(parent_width, calc);
+    let border = style.border.resolve_or_zero(parent_width, calc);
     taffy::Rect {
         left: padding.left + border.left,
         right: padding.right + border.right,

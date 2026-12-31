@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use computed_style::CalcExpression;
+use taffy::{MaybeResolve, ResolveOrZero};
 
 /// The `calc()` values of a box tree's taffy styles.
 #[derive(Debug, Default)]
@@ -100,6 +101,56 @@ impl CalcValues {
             CalcEntry::Expr(expr) => expr.evaluate(basis),
         }
     }
+
+    /// `style`, for taffy's leaf in a containing block `parent` big, if a
+    /// length that a leaf goes by is a `calc()`: with those resolved, as taffy
+    /// would. For one whose content is measured with the whole box tree, which
+    /// taffy can't ask for their values meanwhile ([`none_left`]).
+    pub(crate) fn resolved_for_leaf(
+        &self,
+        style: &taffy::Style,
+        parent: taffy::Size<Option<f32>>,
+    ) -> Option<Box<taffy::Style>> {
+        let taffy::Style {
+            padding,
+            size,
+            min_size,
+            max_size,
+            ..
+        } = style;
+        let paddings = [padding.left, padding.right, padding.top, padding.bottom];
+        let sizes = [size, min_size, max_size];
+        if !paddings.iter().any(|p| p.into_raw().is_plain_calc())
+            && !sizes.iter().any(|size| {
+                size.width.into_raw().is_plain_calc() || size.height.into_raw().is_plain_calc()
+            })
+        {
+            return None;
+        }
+        let calc = |handle, basis| self.resolve(handle, basis);
+        let length = |size: taffy::Dimension, basis| match size.maybe_resolve(basis, calc) {
+            Some(length) if size.into_raw().is_plain_calc() => taffy::Dimension::length(length),
+            // One of a basis that isn't known stays, as a percentage does:
+            // taffy doesn't ask for it.
+            _ => size,
+        };
+        let lengths = |size: &taffy::Size<taffy::Dimension>| taffy::Size {
+            width: length(size.width, parent.width),
+            height: length(size.height, parent.height),
+        };
+        let mut resolved = Box::new(style.clone());
+        resolved.padding = padding
+            .resolve_or_zero(parent.width, calc)
+            .map(taffy::LengthPercentage::length);
+        [resolved.size, resolved.min_size, resolved.max_size] = sizes.map(lengths);
+        Some(resolved)
+    }
+}
+
+/// What taffy asks for the values of the `calc()`s of a style with, where
+/// [`CalcValues::resolved_for_leaf`] has left none it asks for.
+pub(crate) fn none_left(_: taffy::CalcHandle, _: f32) -> f32 {
+    unreachable!("a leaf's calc()s are resolved before")
 }
 
 #[cfg(test)]
