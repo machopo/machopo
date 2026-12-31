@@ -1,0 +1,199 @@
+# RFC 0290 的細節：用 GPU 畫 2D 的 canvas
+
+這份是 `README.md` 的補充，放支撐它的細節。`README.md` 裡的結論和決定以那邊為準，這裡不重複。
+
+## 量到的
+
+2026-12-31，`4cbb82908`（`perf` profile），一台 Linux 筆電（Ryzen AI 9 HX 370，內建的 Radeon 890M），不開視窗，1280×800 的視窗。RFC 0284 做完之後在 `34ab480f6` 重量過一次（scale 2），六種都差不到 0.3 ms。
+
+### 每一格要多久
+
+一個蓋滿視窗的畫布，每個 `requestAnimationFrame()` 重畫一次：
+
+| 名稱 | 每一格畫什麼 |
+| --- | --- |
+| blank | 清掉整張，一個 80×80 的方塊 |
+| chart | 清掉整張，8 條 400 個點的折線，40 個字串 |
+| shapes | 清掉整張，1,500 個半徑 16 的圓 |
+| sprites | 清掉整張，800 張 64×64 的 `ImageBitmap` |
+| fills | 不清，30 個佔四分之一畫面的漸層 |
+| lighter | 塗黑，500 個半徑 40、`lighter` 的圓 |
+
+每一格的 CPU 時間（ms，所有 process、所有 thread 加起來），量 3 秒取平均。Chrome 的視窗扣掉工具列，畫布矮一成。
+
+scale 2，我們的畫布 2560×1452，Chrome 的 2560×1314：
+
+| | 我們 | fps | `CanvasRaster` | GPU process 的 main thread（上傳） | compositor（重畫 tile） | Chrome 用 GPU | fps |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| blank | 11.7 | 60 | 5.8 | 2.7 | 1.8 | 2.5 | 60 |
+| chart | 13.5 | 60 | 7.5 | 2.3 | 1.8 | 3.2 | 60 |
+| shapes | 18.1 | 60 | 10.5 | 2.8 | 1.9 | 4.0 | 60 |
+| sprites | 22.3 | 57 | 15.4 | 3.7 | 1.8 | 4.5 | 60 |
+| fills | 31.6 | 39 | 22.3 | 4.6 | 2.8 | 1.9 | 60 |
+| lighter | 12.4 | 60 | 5.6 | 2.8 | 1.9 | 2.7 | 60 |
+
+scale 3，我們的 3840×2178，Chrome 的 3840×1971：
+
+| | 我們 | fps | Chrome 用 GPU | fps |
+| --- | --- | --- | --- | --- |
+| blank | 31.4 | 47 | 3.8 | 60 |
+| chart | 33.7 | 42 | 3.1 | 60 |
+| shapes | 38.5 | 35 | 3.9 | 60 |
+
+GPU 自己忙的時間（驅動報的）：scale 2 我們 2.9 到 4.4 ms，Chrome 1.6 到 5.2 ms；scale 3 我們約 7.3 ms，Chrome 2.7 到 4.4 ms。所以改成 GPU 畫之後，GPU 不一定更忙。
+
+**Chrome 不開視窗時預設不用 GPU**，要加 `--enable-gpu --use-angle=vulkan --enable-features=Vulkan --ignore-gpu-blocklist`，並且用 `SystemInfo.getInfo` 確認。沒加的時候它也是 CPU 畫，這六種每格是 5.5 到 26.8 ms，不能當成「Chrome 用 GPU」的數字。
+
+### 自己一層的畫布要多少
+
+WebGL 的 canvas 已經是自己的 layer，所以拿它看「怎麼顯示」這一段本身多貴。`34ab480f6`，畫布 2560×1452，每一格只清成另一個顏色，上面有一行白色的標題；「混色」是標題有 `mix-blend-mode: difference`：
+
+| | CPU，全部加起來 | GPU | GPU 的記憶體 |
+| --- | --- | --- | --- |
+| WebGL，自己一層 | 1.6 ms | 3.0 ms | 285 MiB |
+| 同上，標題混色 | 2.0 ms | 3.8 ms | 334 MiB |
+| 2D（blank），畫進 tile | 11.9 ms | 4.5 ms | 223 MiB |
+| 同上，標題混色 | 12.0 ms | 4.9 ms | 232 MiB |
+
+- 自己一層時，除了畫布本身要畫的，每一格不到 2 ms。
+- 跨 layer 的混色每一格多 0.4 ms 的 CPU、0.8 ms 的 GPU 和約 50 MiB；畫進 tile 時多 0.1 ms、0.4 ms 和約 10 MiB。差別比省下的小很多。
+- WebGL 的記憶體有一部分是 ANGLE 自己的，2D 的畫布用不到。
+
+### 很多小畫布要多少
+
+`34ab480f6`，2027-01-01，畫面 scale 2，64×64 的畫布，每張每一格都重畫（底色加一條折線）。CPU 是全部的 process 加起來，每一格，量兩輪：
+
+| | 1 張 | 100 張 | 100 張的 GPU |
+| --- | --- | --- | --- |
+| machopo，用 CPU 畫、畫進 tile | 1.9 ms | 5.9、6.2 ms | 2.3、3.1 ms |
+| Chrome，用 GPU 畫、各自一層（預設） | 2.1、2.2 ms | 7.8、7.3 ms | 3.2、2.8 ms |
+| Chrome，小的用 CPU 畫（關掉 `AcceleratedSmallCanvases`） | 2.7、2.1 ms | 9.0、9.1 ms | 2.4、2.2 ms |
+
+小的畫布搬到 GPU，Chrome 省了約 1.5 ms，但我們現在用 CPU 畫的已經比它少。
+
+### 畫布的 thread 在做什麼
+
+`perf` 照函式的名稱粗分（2560×1452）：
+
+| | 上色 | 複製和清除 | 算形狀 |
+| --- | --- | --- | --- |
+| blank | 77% | 22% | 0% |
+| chart | 61% | 21% | 15% |
+| shapes | 47% | 14% | 30% |
+| sprites | 78% | 16% | 4% |
+| fills | 86% | 12% | 0% |
+| lighter | 39% | 24% | 30% |
+
+`raster::draw_into` 每一格都把整張舊的當成圖片畫進場景（混色要看得到底色），再整張重新算一次；Viz 還拿著舊的快照，所以又先複製一份。這就是 blank 也要 5.8 ms 的原因。
+
+### `vello_gpu` 畫一格要多久
+
+一個獨立的程式，用 fork 的 `cf63c046` 直接畫在一張 texture 上，不經過 process。中位數，ms，2560×1452：
+
+| | 記錄（算形狀） | 交給驅動 | GPU | GPU，先貼舊的那張 |
+| --- | --- | --- | --- | --- |
+| blank | 0.0 | 0.1 | 0.0 | 1.0 |
+| chart，沒有字 | 1.9 | 0.1 | 0.3 | 1.4 |
+| shapes | 3.4 | 0.3 | 0.8 | 1.7 |
+| sprites | 0.2 | 0.2 | 0.9 | 1.6 |
+| fills | 0.0 | 0.2 | 2.8 | 3.4 |
+| lighter，50 個圓 | 0.4 | 1.8 | 2.1 | 2.8 |
+| lighter，500 個圓 | 2.4 | 24.6 | 7.7 | 8.1 |
+| `destination-out`，500 個圓 | 2.1 | 20.1 | 7.9 | 8.1 |
+| `multiply`，500 個圓 | 2.2 | 20.4 | 7.8 | 5.9 |
+
+- 不是預設的混色，每一筆約 40 µs，因為 `Scene::with_optional_blend_layer` 每一筆開一個圖層。
+- **這些圖層併不起來**。排程把混色排在「底已經畫好」的下一輪，而底就是前一筆混完的結果，所以每一筆自己一輪（`schedule/mod.rs` 的 `compose_layer`）。500 個 `lighter` 的圓，2560×1452，「交給驅動」的時間：
+
+  | | 暫存的圖至少 512×512（預設） | 4096×2048 |
+  | --- | --- | --- |
+  | 隨機擺，有的重疊 | 24.6 ms | 20.9 ms |
+  | 排成格子，完全不重疊 | 16.0 ms | 15.9 ms |
+  | 500 個先照平常疊好，整層混一次（結果不一樣，只拿來比） | 0.35 ms | 0.39 ms |
+
+  RFC 0284 的遮罩併得起來，因為每一個遮罩的底是它自己那一組，彼此獨立。
+- 3840×2178 上，blank、chart、shapes 的記錄和交給驅動都差不多，先貼舊的那張時 GPU 是 1.6 到 2.4 ms。
+
+### 估計做完之後
+
+現在的時間，扣掉 `CanvasRaster`、上傳和重畫 tile，加上「記錄」和「交給驅動」。**沒有算**送過 process、檢查和 compositor 剩下的工作，原型要量的就是這些。
+
+| | 現在 | 估計 | 比例 |
+| --- | --- | --- | --- |
+| blank | 11.7 | 1.5 | 0.13 |
+| chart | 13.5 | 3.9 | 0.29 |
+| shapes | 18.1 | 6.6 | 0.36 |
+| sprites | 22.3 | 1.8 | 0.08 |
+| fills | 31.6 | 2.1 | 0.07 |
+| lighter，不改 fork | 12.4 | 29 | 2.4 |
+| lighter，用內建的混色，當成和 shapes 一樣快 | 12.4 | 4.8 | 0.39 |
+
+## 怎麼顯示
+
+| | A. 用 GPU 的有自己的 layer，小的畫進 tile | B. 都畫進頁面的 tile | C. 都有自己的 layer |
+| --- | --- | --- | --- |
+| 每改一次要做的事 | Viz 換一張圖 | 它蓋到的 tile 整塊重畫 | 和 A 一樣 |
+| 額外的 GPU 時間，2560×1452 | 沒有 | 多貼一次，約 1 ms | 沒有 |
+| renderer 的 CPU | 不用重畫 tile | 每一格都要記錄那幾個 tile | 和 A 一樣 |
+| 很多小畫布的頁面 | 不多出 layer | 不多出 layer | 每個一層，蓋在上面的東西也要分出去 |
+| 遮罩、混色蓋到它 | 走跨 layer 的那條路（RFC 0284 做完了），和影片、WebGL 一樣；有混色的頁面每個 frame 多約 0.8 ms 的 GPU | 在 tile 裡就能做，但畫布每改一次都要重混 | 和 A 一樣 |
+| 要新做的 | WebGL 的 layer 幾乎現成 | tile 的命令指到畫布的 texture，並且要等畫布先畫好 | 和 A 一樣 |
+| 誰這樣做 | WebKitGTK（面積 128×129 起）；Android 的 WebView | Mac 和 iPhone 的 Safari；Firefox 接近：當成一張圖，由 WebRender 貼 | 桌面版的 Chromium，用 GPU 的沒有面積下限 |
+
+2027-01-01 重讀 `main`，之前這一列把 Chromium 和 WebKit 都寫錯了：
+
+- **Chromium**：用 GPU 的都有自己的 layer（`IsComposited`），桌面版不管大小（「什麼時候用 GPU」）。用 CPU 畫的（常讀的）在 Linux 和 Windows 畫進頁面，在 macOS 也有自己的 layer：`CreateSharedImagePool` 在 CPU 和 GPU 能共用同一塊記憶體時，才替它建 shared image，macOS 的 IOSurface 可以。
+- **WebKit**：看 `canvasCompositingStrategy`。用 Skia 的平台，用 GPU 的都有自己的 layer（`delegatesDisplay`），CPU 的畫進頁面。Mac 和 iPhone 上平常的 2D 畫布雖然用 GPU 畫，還是畫進它所在的那一層（`CanvasPaintedToEnclosingLayer`），註解說之後想改成都自己一層。只讀了程式，沒有在 Mac 上確認。
+- A 和 C 是同一種架構，只差面積的下限訂多少。
+
+### 頁面被切成很多層
+
+`layerize` 只把內容接到最後一層，所以自己一層的畫布後面的內容都要另開一層，就算沒有疊到畫布。Blink 會往回找不重疊的層合進去（`PaintArtifactCompositor` 的 `Layerizer`）。`34ab480f6`，scale 2，14 張 150×120 的 WebGL canvas，每一格都重畫：
+
+| | CPU | GPU 的記憶體 |
+| --- | --- | --- |
+| 畫布接在一起，中間沒有字 | 3.2 ms | 178 MiB |
+| 每張上下各有一行字 | 3.8 ms | 243 MiB |
+
+多出來約 65 MiB，一張畫布約 4.6 MiB，和一塊 2048×512 的 tile（4 MiB）差不多。A 和 C 都會碰到：一頁 20 張圖表就多約 90 MiB。
+
+## 三家的做法
+
+2026-12-31 讀的，都是各自的 `main`。Chromium 是 `f7fea509a2b8`，其他兩家沒有記 commit。
+
+### 什麼時候用 GPU
+
+| | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| 最小 | 桌面版沒有：`AcceleratedSmallCanvases` 預設打開，跳過面積 128×129 的檢查（`kMinimumAccelerated2dCanvasSize`）。照註解，檢查是為了 Android 的 WebView 留的，那裡用 GPU 畫小畫布會當掉 | 面積 128×128（`gfx.canvas.accelerated.min-size`），每邊至少 16 | Apple 的平台 0，用 Skia 的 128×129（`MinimumAccelerated2DContextArea`） |
+| 最大 | 面積 32,768×8,192，邊長 65,535（用不用 GPU 都一樣） | 邊長 8,192（`max-size`） | 沒有查 |
+| 常讀 | 第 2 次 `getImageData()` 就搬回 CPU（`kFallbackToCPUAfterReadbacks`）；設了 `willReadFrequently` 的一開始就是 | 前 10 格裡超過三成退回 CPU 或重新上傳太多，就改用 CPU（`UsageProfile`） | 只看 `willReadFrequently` |
+| 很多畫布 | 搬回 CPU 的超過 100 個、佔 95% 時，新的都用 CPU | 沒有查 | 沒有查 |
+| 從 CPU 搬到 GPU | 畫了 GPU 上的東西時 | 沒有查 | 沒有查 |
+
+2027-01-01 在 Chrome 160（Linux，打開 GPU）上確認過：16×16 的畫布也有自己的 layer；加上 `--disable-blink-features=AcceleratedSmallCanvases` 之後 128×128 的沒有，128×129 的有。
+
+### 誰畫、怎麼排隊
+
+- **Chromium**：main thread 記錄 `PaintOp`，GPU process 用 Skia 畫。圖還有人在用時換一張，需要時先複製舊的（`EnsureResourceReadyForDraw`），一格一開始就整張蓋掉的不複製。最多留 3 張用過的，最多落後 2 格。
+- **Firefox**：content process 記錄，GPU process 的 `CanvasTranslator` 播放到 `DrawTargetWebgl`，也就是用 WebGL 畫。路徑先在 CPU 上切成三角形（WGR），留在快取裡。`lighter`、`destination-out`、`multiply`、`screen` 等九種模式用 GPU 畫，會清掉形狀外面的四種另外處理，其他的退回 CPU。
+- **WebKit**：`RemoteRenderingBackend` 把繪圖指令送到 GPU process 畫。
+
+### 內容不見的時候
+
+- **Chromium**：清空，發出 `contextlost`，再試最多 4 次拿回來，成功就發 `contextrestored`。
+- **Firefox**：一樣清空並發兩個事件（`OnRemoteCanvasLost`、`OnRemoteCanvasRestored`）。
+- **WebKit**：GPU process 換掉時重新建立每一張。網頁那邊自己拿得到的畫面（`createBackingStoreHandleForGPUProcess()`）還在，就接著用同一張；其他的重建一張空的。不會告訴網頁：2D 的 canvas 沒有這兩個事件，`EventNames.json` 裡只有 WebGL 的（`webglcontextlost`、`webglcontextrestored`）。
+
+### worker 和影片
+
+2026-12-31 讀 `main`：
+
+- **worker 的 `OffscreenCanvas`**：三家都用 GPU 畫。Chromium 的 `OffscreenCanvas::ShouldAccelerate2dContext` 只看 GPU 能不能用，沒有面積的下限；Firefox 是 `gfx.canvas.remote.allow-offscreen`，預設打開；WebKit 和頁面的畫布共用 `CanvasBase::shouldAccelerate`。
+- **影片畫進畫布**：三家都有留在 GPU 上的路。Chromium 是 `HTMLVideoElement::CreateStaticBitmapImage` 的 `CreateAcceleratedImageFromVideoFrame`；Firefox 把解碼的 process 裡那張畫面的編號直接交給 `CanvasTranslator`（`MaybeGetSurfaceDescriptorForRemoteCanvas`）；WebKit 是 `GraphicsContext::drawVideoFrame`。
+
+## 參考資料
+
+- Chromium：`third_party/blink/renderer/core/html/canvas/html_canvas_element.cc`、`modules/canvas/canvas2d/base_rendering_context_2d.{h,cc}`、`modules/canvas/canvas2d/canvas_rendering_context_2d.cc`。
+- Firefox：`dom/canvas/DrawTargetWebgl.cpp`、`dom/canvas/CanvasRenderingContext2D.cpp`、`gfx/layers/ipc/CanvasTranslator.cpp`、`layout/generic/nsHTMLCanvasFrame.cpp`、`modules/libpref/init/StaticPrefList.yaml`。
+- WebKit：`Source/WebCore/html/CanvasBase.cpp`、`Source/WebCore/rendering/RenderLayerCompositor.cpp`、`Source/WebCore/page/Settings.yaml`、`Source/WebKit/WebProcess/GPU/graphics/RemoteRenderingBackendProxy.cpp`。
