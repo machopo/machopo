@@ -2,7 +2,7 @@
 
 RFC 本身在 `README.md`。這裡放盤點、量到的東西和逐項的比較。
 
-## 現在有哪些字
+## 開始時有哪些字
 
 2026-12-30，`main` 的 `39c07877d`，`about:demo`、`--help`、log 不算。
 
@@ -21,7 +21,7 @@ RFC 本身在 `README.md`。這裡放盤點、量到的東西和逐項的比較�
 
 RFC 0276（同一天 merge）另外有十幾句：`… says`、`An embedded page at …`、`OK`、`Cancel`、`Open …?`、`Always allow … to open links of this type in the associated app` 等。
 
-cookie 的氣泡把網站和 `wants to use cookies on …` 分兩行畫，等於一句話拆成兩段。中文的「example.com 想在 news.example 使用 cookie」剛好也能這樣拆，日文也可以。韓文的網站後面要接助詞（`example.com에서`），拆成兩行可能不通順；第 1 段起草時看過，不行就改成一句，網站的部分用粗體。
+cookie 的氣泡把網站和 `wants to use cookies on …` 分兩行畫，等於一句話拆成兩段。中文的「example.com 想在 news.example 使用 cookie」剛好也能這樣拆，日文也可以。韓文的網站後面要接助詞，拆成兩行時第一行只有網站的名稱，沒有助詞。四種都照兩行寫；韓文讀起來順不順，要讀韓文的人看。
 
 ## 語言，量到的
 
@@ -49,7 +49,7 @@ cookie 的氣泡把網站和 `wants to use cookies on …` 分兩行畫，等於
 - `--lang` 一次換掉介面和告訴網頁的語言。
 - `--accept-lang` 只換清單，`Intl` 和提示照介面的語言，所以 Chrome 分開設時也會各說各話。
 
-machopo 不畫表單的提示：送出時欄位不合格，只把焦點移過去、捲進畫面。那 16 句現在只有讀 `validationMessage` 的網頁看得到。
+machopo 不畫表單的提示：送出時欄位不合格，只把焦點移過去、捲進畫面。那 16 句只有讀 `validationMessage` 的網頁看得到。
 
 ## 錯誤頁，三家怎麼寫
 
@@ -216,7 +216,7 @@ Fluent 的文件自己寫的比較（和 ICU MessageFormat 1 比，2019 年）�
 
 ## 原型
 
-2026-12-30，Windows 11，Rust 1.99，`message-format` 0.2.0（`std`、`icu`，不要日期、貨幣和百分比）。在 repo 外面的一個小程式，把「現在有哪些字」的每一句（錯誤頁除外）和 RFC 0276 的，共 57 句，寫成英文和繁體中文兩份 TOML。原型沒有留下來。
+2026-12-30，Windows 11，Rust 1.99，`message-format` 0.2.0（`std`、`icu`，不要日期、貨幣和百分比）。在 repo 外面的一個小程式，把「開始時有哪些字」的每一句（錯誤頁除外）和 RFC 0276 的，共 57 句，寫成英文和繁體中文兩份 TOML。原型沒有留下來。
 
 | 問題 | 結果 |
 | --- | --- |
@@ -226,7 +226,7 @@ Fluent 的文件自己寫的比較（和 ICU MessageFormat 1 比，2019 年）�
 | 速度（release） | 載入 0.08 到 0.13 毫秒，準備好一個語言 0.03 到 0.06 毫秒，第一句 0.01 到 0.02 毫秒；之後一般的一句 0.2 到 0.5 微秒，兩個數字的 0.9 到 1.3 微秒 |
 | 少翻一句 | 那一句是英文 |
 | `en-XA` | build script 裡 30 行左右，從 `en-US` 換字產生，變數和標記不動 |
-| 網站 | machopo.org 已經有的 `smol-toml` 讀得懂同樣的檔案；用 npm 的 `messageformat` 排句子還沒試 |
+| 網站 | machopo.org 已經有的 `smol-toml` 讀得懂同樣的檔案；用 npm 的 `messageformat` 排句子到第 4 段才試，也可以 |
 
 故意寫錯，看建置說什麼：
 
@@ -318,11 +318,11 @@ Fluent 的文件自己寫的比較（和 ICU MessageFormat 1 比，2019 年）�
 
 ## machopo.org
 
-2026-12-30 的樣子：Astro 7.5，`output: "static"`，GitHub Actions 部署到 GitHub Pages。版面和首頁、下載頁的字在 `src/`（`.astro` 和 `src/data/architecture.ts`），約 1100 字和 400 字；WPT 和 Benchmarks 的頁面只有外框，內容由 `public/assets/` 的 script 填。`app.js` 的數字寫死用 `en-US` 的格式。
+開始翻譯之前（2026-12-30）的樣子：Astro 7.5，`output: "static"`，GitHub Actions 部署到 GitHub Pages。版面和首頁、下載頁的字在 `src/`（`.astro` 和 `src/data/architecture.ts`），約 1100 字和 400 字；WPT 和 Benchmarks 的頁面只有外框，內容由 `public/assets/` 的 script 填。`app.js` 的數字寫死用 `en-US` 的格式。
 
 - **連結都是相對路徑**（`basePrefix`），多一層資料夾之後每一頁都要多一個 `../`；`data/` 和 `assets/` 不分語言，還是在最上層。`metrics.py serve` 在本機開的是同一份。
 - **下載頁沒有 JS 也能看**，要維持，所以翻譯寫進 HTML；`download.js` 填的幾句由頁面放在 `data-*` 屬性給它。
-- **RSS** 只有英文的一份。
+- **RSS** 只有英文的一份，翻譯之後也是。
 - **MessageFormat 2 也能用**：npm 的 `messageformat` 4.1.0（2026-10-12，沒有依賴，照 2026-03 的 LDML 48.2），MessageFormat 工作組的人在維護。Astro 的 `file()` 本來就讀 TOML，所以可以和瀏覽器用同一種檔案。只在建置時跑，瀏覽器端不載入。瀏覽器內建的 `Intl.MessageFormat` 還在 TC39 的第 1 階段，不能指望。
 - 考慮過在網頁上切換（一頁帶所有語言，用 script 換）：網址不變，但是搜尋引擎只看得到英文，沒有 JS 時不能換，每一頁也要帶所有的語言。
 
