@@ -78,7 +78,7 @@
 
 ### `<details>` 和 `<summary>`
 
-- **shadow tree**（`dom` 的 `ua_shadow.rs`，多一種 `Tree`；分配在 `details.rs`）：兩個 slot。第一個 `<summary>` 子元素進第一個，其他的進第二個，照它是什麼分，`slot` 屬性不算（WebKit 的 `DetailsSlotAssignment`）。規範和 Blink 是手動分配，每次子節點進出都要整份重設；照種類分可以用一般的具名 slot 那一套，只重算有變的，結果一樣。沒有 `<summary>` 時，第一個 slot 顯示預設的標題「Details」；字從 [RFC 0286](../0286-localization/README.md) 的翻譯拿，那一份還沒做到之前是英文。第二個 slot 的 shadow pseudo id 是 `details-content`，網頁用 `::details-content` 寫它的樣式。
+- **shadow tree**（`dom` 的 `ua_shadow.rs`，多一種 `Tree`；分配在 `details.rs`）：兩個 slot。第一個 `<summary>` 子元素進第一個，其他的進第二個，照它是什麼分，`slot` 屬性不算（WebKit 的 `DetailsSlotAssignment`）。規範和 Blink 是手動分配，每次子節點進出都要整份重設；照種類分可以用一般的具名 slot 那一套，只重算有變的，結果一樣。沒有 `<summary>` 時，第一個 slot 顯示預設的標題「Details」；字從 [RFC 0286](../0286-localization/README.md) 的翻譯拿（`l10n` 的 `page`），用告訴網頁的語言，用詞和 Chrome 的一樣。第二個 slot 的 shadow pseudo id 是 `details-content`，網頁用 `::details-content` 寫它的樣式。
 - **箭頭**：UA 樣式把第一個 `<summary>` 變成 `list-item`，標記是 `disclosure-closed` 或 `disclosure-open`。這兩個標記原本就有，但畫的是 fallback 字型的字，這份改成圖形（「已決定的事項」的 3）：符號是一個自己的盒子，走 `list-style-image` 的圖那條路，和一行文字一樣高，裡面的形狀照字型的大小算；`content` 的 `counter()` 是這兩個三角形時也一樣，圓點和方塊在那裡維持是字，照 Blink。UA 樣式認它用內部的 pseudo-class（`:-internal-details-summary`），不照三家寫 `summary:first-of-type`：那一條會讓每一頁的兄弟節點進出都多重算 style。
 - **`HTMLDetailsElement`**：`open`、`name`。`open` 改變時排一個 `toggle` 的 task；已經有一個在等就改它的新狀態，舊狀態留第一個的。
 - **`name`**：打開一個時，同一棵樹裡同名的另一個打開的就關掉（規範保證最多一個）。插入文件或改 `name` 時，如果已經有同名的開著，關掉的是自己。

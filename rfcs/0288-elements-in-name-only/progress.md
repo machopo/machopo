@@ -90,7 +90,7 @@
 
 ### 效能
 
-做完之後和做之前（`origin/main` 的 `ab106af1c`）比，Fedora 45，`perf` profile，兩個版本輪流跑。
+做完之後和做之前（`origin/main` 的 `ab106af1c`）比，Fedora 45，`perf` profile，兩個版本輪流跑，都在移到有 RFC 0286 和 0287 的 `main` 之前。
 
 第一次量到變慢，原因有三個，都改了：
 
@@ -126,7 +126,11 @@
 
 ### 整個 workspace
 
-2026-12-31，移到有 RFC 0282 的 `main` 之後，Fedora 45：`cargo test --workspace` 通過（12,308 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。machopo 的 reftest 由 GPU process 畫也都過（`--gpu-raster`，172 個），情境 `broken-image`、`progress`、`details`、`fieldset`、`demo-forms` 都過。上面那些 WPT 目錄加上 `intersection-observer`（1323 個檔案）有 6 個檔案和預期不同，在 `main` 上就是這樣，和這幾個元素無關。改效能之後再跑 `html/rendering`、`html/semantics/forms`、`css/css-pseudo`、`css/css-values`、`css/css-flexbox` 等（2147 個檔案），多出來的 3 個也是。
+2026-12-31，移到有 RFC 0286 和 0287 的 `main` 之後，Fedora 45：`cargo test --workspace` 通過（12,465 個，13 個 ignored），`cargo fmt --check`、clippy（`--workspace --all-targets`）、八項 `sanity.py`、`protocol_overview.py --check` 通過。machopo 的 reftest 由 GPU process 畫也都過（`--gpu-raster`，172 個），情境 `broken-image`、`progress`、`details`、`fieldset`、`demo-forms` 都過。
+
+WPT 跑了 `css-contain/content-visibility`、`css-lists`、`css-pseudo`、`html/rendering`、`the-img-element`、`html/semantics/forms`、`interactive-elements`、`intersection-observer`（1755 個檔案）：7 個和預期不同，在 `main` 上就是這樣。移之前還跑過 `css-values` 和 `css-flexbox`，多一個 `random-in-animations`，用這份之前的版本跑也一樣。`the-label-element/clicking-interactive-content.html` 因為這份全過了（`<label>` 裡的 `<img usemap>` 自己收點擊），預期失敗的那一項拿掉。
+
+`<details>` 沒有 `<summary>` 時的「Details」移過來之後改從 `l10n` 拿，五種語言的字和 Chrome 160 的語言檔一樣。
 
 - **其他平台**：沒有在 macOS 和 Windows 上跑。這份只動 HTML、CSS、排版和繪圖共用的程式，沒有哪一段是某個平台才編的。
 - **不穩定的測試**（和這份無關，沒有改），原因都找到了：`devtools_lifecycle::a_subresource_on_its_way_keeps_the_network_busy` 等主 frame 的 `networkIdle` 時沒有看是哪一次載入的，機器忙時會拿到 `about:blank` 的；`eventsource::cross_origin_credentials_without_preflight_and_fatal_status_and_mime_errors` 的伺服器說回應有 31 個 byte、實際 30 個，第一個連線算錯誤，要等 3 秒以上重連。
