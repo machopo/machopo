@@ -36,7 +36,6 @@ use canvas::{
     PredefinedColorSpace, TextMetricsValues, parse_non_negative_integer,
 };
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent, WeakMember};
-use webgl::{Presented, WebGlContextId};
 
 use crate::{
     Blob, BlobData, Cx, EventTargetImpl, ExecutionContext, Node, NodeId, NodeRef,
@@ -88,17 +87,48 @@ pub struct PlaceholderFrame {
     pub image: Option<(gfx::ImageData, bool)>,
     /// Whether the committed bitmap is origin-clean.
     pub origin_clean: bool,
-    /// What draws on it by WebGL, if anything does: whatever that presents is on the canvas,
-    /// with no other frame of these, and there is no bitmap.
-    pub presented: Option<Arc<dyn Presented>>,
+    /// What draws on it past the page, if anything does: whatever is presented there is on the
+    /// canvas, with no other frame of these, and there is no bitmap.
+    pub presented: Option<PresentedBy>,
+}
+
+/// What is shown on a placeholder's canvas past its page.
+#[derive(Debug, Clone)]
+pub enum PresentedBy {
+    /// What a WebGL context draws.
+    WebGl(Arc<dyn webgl::Presented>),
+    /// What the GPU draws for a 2D context.
+    Context2d {
+        canvas: Arc<dyn canvas::PresentedCanvas>,
+        /// Whether it has no alpha.
+        opaque: bool,
+    },
+}
+
+impl PresentedBy {
+    fn is_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::WebGl(one), Self::WebGl(other)) => one.context() == other.context(),
+            (
+                Self::Context2d { canvas, opaque },
+                Self::Context2d {
+                    canvas: other,
+                    opaque: its,
+                },
+            ) => canvas.id() == other.id() && opaque == its,
+            _ => false,
+        }
+    }
 }
 
 impl PlaceholderFrame {
     /// Whether it shows the page nothing that `other` doesn't.
     fn is_as(&self, other: &Self) -> bool {
-        let context = |frame: &Self| frame.presented.as_ref().map(|by| by.context());
-        let its = context(self);
-        its.is_some() && its == context(other) && self.size == other.size
+        let is_by_the_same = match (&self.presented, &other.presented) {
+            (Some(one), Some(other)) => one.is_as(other),
+            _ => false,
+        };
+        is_by_the_same && (self.size, self.origin_clean) == (other.size, other.origin_clean)
     }
 }
 
@@ -177,6 +207,15 @@ pub struct PlaceholderSink {
 }
 
 impl PlaceholderSink {
+    fn presented(&self) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+        let state = self.shared.state.lock();
+        let state = state.unwrap_or_else(PoisonError::into_inner);
+        match state.latest.as_ref()?.presented.as_ref()? {
+            PresentedBy::Context2d { canvas, .. } => Some(Arc::clone(canvas)),
+            PresentedBy::WebGl(_) => None,
+        }
+    }
+
     fn commit(&self, frame: PlaceholderFrame) {
         {
             let mut state = self
@@ -784,6 +823,19 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
+    /// What `canvas`'s linked placeholder `<canvas>` was told last to show of its 2D context,
+    /// if that is drawn past the page: the next goes there too.
+    pub fn offscreen_presented(
+        &self,
+        canvas: Gc<'gc, EventTargetImpl>,
+    ) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+        let cell = &self.offscreen_canvas_data(canvas).placeholder;
+        let sink = cell.take()?;
+        let presented = sink.presented();
+        cell.set(Some(sink));
+        presented
+    }
+
     /// Sets `canvas`'s `width` (no-op if detached) and resets any attached 2D
     /// context and `origin_clean` flag even when the value is unchanged.
     pub fn set_offscreen_canvas_width(&self, canvas: Gc<'gc, EventTargetImpl>, width: u64) {
@@ -1015,13 +1067,10 @@ impl<'gc> Cx<'_, 'gc> {
         self.with_canvas_placeholder_applied(canvas, |applied| applied.frame.clone())
     }
 
-    /// The WebGL context that draws on a placeholder `<canvas>`, if one does.
-    pub fn canvas_presented(&self, canvas: NodeRef<'gc>) -> Option<WebGlContextId> {
-        self.with_canvas_placeholder_applied(canvas, |applied| {
-            let presented = applied.frame.presented.as_ref();
-            presented.map(|by| by.context())
-        })
-        .flatten()
+    /// What is shown on a placeholder `<canvas>` past the page, if anything is.
+    pub fn canvas_presented(&self, canvas: NodeRef<'gc>) -> Option<PresentedBy> {
+        self.with_canvas_placeholder_applied(canvas, |applied| applied.frame.presented.clone())
+            .flatten()
     }
 
     /// Transitions `canvas` (caller verified mode is `none`) into placeholder
@@ -2175,5 +2224,71 @@ impl<'gc> Cx<'_, 'gc> {
             .take()
             .map(|data| self.create_image_bitmap_object(*data));
         Some((promise, bitmap))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page needn't hear of a frame that only its canvas shows more of.
+    #[test]
+    fn a_frame_is_as_the_last_if_the_same_is_shown_by_the_same() {
+        #[derive(Debug)]
+        struct Shown(u64);
+        impl canvas::PresentedCanvas for Shown {
+            fn id(&self) -> u64 {
+                self.0
+            }
+            fn image(&self) -> Option<gfx::ImageData> {
+                None
+            }
+        }
+        #[derive(Debug)]
+        struct Drawn(webgl::WebGlContextId);
+        impl webgl::Presented for Drawn {
+            fn context(&self) -> webgl::WebGlContextId {
+                self.0
+            }
+            fn read(&self, _: u32) -> Option<webgl::PresentedRows> {
+                None
+            }
+        }
+        let frame = |by| PlaceholderFrame {
+            size: (3, 2),
+            image: None,
+            origin_clean: true,
+            presented: by,
+        };
+        let by_2d = |id, opaque| {
+            let canvas = Arc::new(Shown(id));
+            frame(Some(PresentedBy::Context2d { canvas, opaque }))
+        };
+        let by_webgl = |id| {
+            let context = Arc::new(Drawn(webgl::WebGlContextId(id)));
+            frame(Some(PresentedBy::WebGl(context)))
+        };
+        assert!(by_2d(1, true).is_as(&by_2d(1, true)));
+        assert!(by_webgl(1).is_as(&by_webgl(1)));
+        let tainted = PlaceholderFrame {
+            origin_clean: false,
+            ..by_2d(1, true)
+        };
+        let larger = PlaceholderFrame {
+            size: (3, 3),
+            ..by_2d(1, true)
+        };
+        for other in [
+            by_2d(2, true),
+            by_2d(1, false),
+            by_webgl(1),
+            tainted,
+            larger,
+            frame(None),
+        ] {
+            assert!(!by_2d(1, true).is_as(&other) && !other.is_as(&by_2d(1, true)));
+        }
+        assert!(!by_webgl(1).is_as(&by_webgl(2)));
+        assert!(!frame(None).is_as(&frame(None)), "it is another image");
     }
 }

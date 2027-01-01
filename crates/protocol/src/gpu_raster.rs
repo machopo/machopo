@@ -145,6 +145,12 @@ pub enum GpuRasterMsg {
     /// If it isn't there, or the context is gone by now, there is nothing to do.
     /// @boundary size=fixed; retain=webgl-context; auth=renderer->gpu
     ForWebGl(PictureForWebGl),
+    /// A canvas that is shown past its page ([`Presenter::Canvas`](crate::viz::Presenter))
+    /// shows this picture from now on, in whatever frames have the canvas: till it shows
+    /// another, or the picture is let go of. If the picture isn't there, there is nothing to
+    /// do.
+    /// @boundary size=fixed; retain=viz-surface; auth=renderer->gpu
+    Present(PresentedPicture),
     /// A canvas's picture is let go of (as `CompositorFrameSinkMsg::DestroySharedImage`):
     /// nothing is drawn with it from now on, and no frame sent after shows it.
     DestroyPicture(Mailbox),
@@ -173,6 +179,18 @@ pub struct PictureOfWebGl {
 pub struct PictureForWebGl {
     pub mailbox: Mailbox,
     pub picture: CanvasForWebGl,
+}
+
+/// A canvas that is shown past its page, as its process calls it, and never another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct PresentedCanvasId(pub u64);
+
+/// A canvas's picture, which is on no other that is shown past its page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct PresentedPicture {
+    pub canvas: PresentedCanvasId,
+    pub mailbox: Mailbox,
+    pub size: gfx::Size,
 }
 
 /// Rows of a canvas's picture: from `from` on, counted from the uppermost, as many as go
@@ -357,12 +375,10 @@ impl ToGpuRaster {
             GpuRasterMsg::Begin | GpuRasterMsg::LetGoOfImages(_) | GpuRasterMsg::LetGo => Ok(()),
             GpuRasterMsg::Images(images) => images.check(),
             GpuRasterMsg::Draw(batch) => batch.check(self.recorder),
-            GpuRasterMsg::WebGl(PictureOfWebGl { size, .. }) => {
-                let sides = [size.width, size.height];
-                let is_one = sides
-                    .iter()
-                    .all(|side| (1..=MAX_TEXTURE_SIZE).contains(side));
-                let is_right = self.recorder == RasterRecorder::Canvases && is_one;
+            // Tiles are shown by frames alone.
+            GpuRasterMsg::WebGl(PictureOfWebGl { size, .. })
+            | GpuRasterMsg::Present(PresentedPicture { size, .. }) => {
+                let is_right = self.recorder == RasterRecorder::Canvases && is_texture(*size);
                 is_right.then_some(()).ok_or(InvalidGpuRasterMsg)
             }
             // Tiles aren't read, no texture is made of one, and they are let go of by their
@@ -648,25 +664,40 @@ mod tests {
         }
     }
 
-    /// What WebGL drew is a canvas's picture, as large as one may be, and never a tile.
+    /// What WebGL drew is a canvas's picture, as large as one may be, and never a tile; and so
+    /// is what is shown past a page.
     #[test]
-    fn what_webgl_drew_is_a_canvas() {
-        let of = |width, height| {
+    fn what_webgl_drew_or_is_presented_is_a_canvas() {
+        let messages = |width, height| {
+            let (mailbox, size) = (Mailbox(3), Size::new(width, height));
             let context = crate::webgl::WebGlContextId(1);
-            GpuRasterMsg::WebGl(PictureOfWebGl {
-                mailbox: Mailbox(3),
-                picture: WebGlPictureId { context, number: 2 },
-                size: Size::new(width, height),
-            })
+            [
+                GpuRasterMsg::WebGl(PictureOfWebGl {
+                    mailbox,
+                    picture: WebGlPictureId { context, number: 2 },
+                    size,
+                }),
+                GpuRasterMsg::Present(PresentedPicture {
+                    canvas: PresentedCanvasId(1),
+                    mailbox,
+                    size,
+                }),
+            ]
         };
         let most = MAX_TEXTURE_SIZE;
         for (width, height) in [(1, 1), (most, most)] {
-            assert_eq!(of(width, height).check_as(RasterRecorder::Canvases), Ok(()));
-            assert_eq!(of(width, height).check(), Err(InvalidGpuRasterMsg));
+            for msg in messages(width, height) {
+                assert_eq!(msg.check_as(RasterRecorder::Canvases), Ok(()));
+            }
+            for msg in messages(width, height) {
+                assert_eq!(msg.check(), Err(InvalidGpuRasterMsg));
+            }
         }
         for (width, height) in [(0, 1), (1, 0), (most + 1, 1), (1, most + 1)] {
-            let checked = of(width, height).check_as(RasterRecorder::Canvases);
-            assert_eq!(checked, Err(InvalidGpuRasterMsg), "{width} by {height}");
+            for msg in messages(width, height) {
+                let checked = msg.check_as(RasterRecorder::Canvases);
+                assert_eq!(checked, Err(InvalidGpuRasterMsg), "{width} by {height}");
+            }
         }
     }
 

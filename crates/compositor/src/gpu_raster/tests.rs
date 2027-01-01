@@ -162,15 +162,20 @@ impl Gpu {
         self.refused.store(1, Ordering::Relaxed);
     }
 
-    /// What was sent since last asked, but for which canvases' pictures were let go of:
-    /// nothing was drawn with one after that.
-    pub(crate) fn take(&self) -> Vec<GpuRasterMsg> {
+    /// All that was sent since last asked.
+    pub(crate) fn take_all(&self) -> Vec<GpuRasterMsg> {
         let to_sink = ToSink {
             frame_sink_id: SINK,
             msg: CompositorFrameSinkMsg::DidNotProduceFrame,
         };
         self.viz.send_sink(to_sink).unwrap();
         let next = || self.received.recv_timeout(TIMEOUT).unwrap();
+        std::iter::from_fn(next).collect()
+    }
+
+    /// What was sent since last asked, but for which canvases' pictures were let go of:
+    /// nothing was drawn with one after that.
+    pub(crate) fn take(&self) -> Vec<GpuRasterMsg> {
         let mut destroyed = self.destroyed.lock().unwrap();
         let keep = |msg: &GpuRasterMsg| {
             match msg {
@@ -191,7 +196,7 @@ impl Gpu {
             }
             true
         };
-        std::iter::from_fn(next).filter(keep).collect()
+        self.take_all().into_iter().filter(keep).collect()
     }
 
     /// The pictures of canvases that were let go of since last asked.
@@ -442,6 +447,7 @@ impl Kept {
                 msg @ (GpuRasterMsg::Read(_)
                 | GpuRasterMsg::DestroyPicture(_)
                 | GpuRasterMsg::WebGl(_)
+                | GpuRasterMsg::Present(_)
                 | GpuRasterMsg::ForWebGl(_)
                 | GpuRasterMsg::DestroyPictures(_)) => panic!("{msg:?} of tiles"),
             }

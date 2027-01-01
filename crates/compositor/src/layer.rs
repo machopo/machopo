@@ -1,11 +1,11 @@
+use std::any::Any;
 use std::sync::Arc;
 
 use base::AtomicSequenceNumber;
 use compositor_paint::DisplayItemList;
 
 use gfx::{Color, PointF, RectF, Size, SizeF, VideoRotation};
-use protocol::viz::{SurfaceRange, VideoStreamId};
-use protocol::webgl::WebGlContextId;
+use protocol::viz::{Presenter, SurfaceRange, VideoStreamId};
 
 use crate::{ClientSharedImage, ClipNodeId, EffectNodeId, TransformNodeId};
 
@@ -199,9 +199,31 @@ pub enum Texture {
         image: ClientSharedImage,
         size: Size,
     },
-    /// Whatever this context of the process's presented last, as Viz draws: another picture
-    /// takes no commit and no frame, as a video's doesn't.
-    Presented(WebGlContextId),
+    /// Whatever was presented there last, as Viz draws: another picture takes no commit and
+    /// no frame, as a video's doesn't.
+    Presented(PresentedTexture),
+}
+
+/// A canvas that is shown past its page.
+#[derive(Clone)]
+pub struct PresentedTexture {
+    /// What a frame names it by.
+    pub by: Presenter,
+    /// What is presented stays while anybody has this: till a frame is drawn that doesn't
+    /// show it.
+    pub held: Arc<dyn Any + Send + Sync>,
+}
+
+impl PartialEq for PresentedTexture {
+    fn eq(&self, other: &Self) -> bool {
+        self.by == other.by
+    }
+}
+
+impl std::fmt::Debug for PresentedTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PresentedTexture").field(&self.by).finish()
+    }
 }
 
 /// A video's place on the page (cc's `VideoLayer`, before Chromium's videos

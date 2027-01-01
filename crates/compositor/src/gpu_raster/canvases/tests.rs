@@ -1381,6 +1381,117 @@ fn a_snapshot_has_room_of_its_own() {
     assert_eq!(kept.len(), all);
 }
 
+/// Viz hears that a canvas that is shown past its page has another picture once that is sent,
+/// and lets go of the one before only then. The same isn't told of twice, and another canvas
+/// has a number of its own.
+#[test]
+fn what_is_presented_is_there_till_the_next_is() {
+    let page = Page::new();
+    let mut canvas = page.canvas(LEAST);
+    let presents = |canvas: &Canvas, on| {
+        let on = canvas.gpu.present(canvas.picture(), on);
+        let msg = PresentedPicture {
+            canvas: on.id(),
+            mailbox: canvas.picture().mailbox(),
+            size: LEAST,
+        };
+        (on, msg)
+    };
+    let first = canvas.drawn(square(1));
+    let (on, msg) = presents(&canvas, None);
+    assert!(page.sent.take_all().is_empty());
+    page.draw(vec![first]);
+    match &page.sent.take_all()[..] {
+        [
+            GpuRasterMsg::Begin,
+            GpuRasterMsg::Draw(_),
+            GpuRasterMsg::Present(it),
+        ] => assert_eq!(*it, msg),
+        sent => panic!("{sent:?}"),
+    }
+    let (on, _) = presents(&canvas, Some(on));
+    assert!(page.sent.take_all().is_empty());
+
+    let second = canvas.drawn(square(2));
+    let (on, next) = presents(&canvas, Some(on));
+    assert_eq!(next.canvas, msg.canvas);
+    assert!(page.sent.take_all().is_empty());
+    page.draw(vec![second]);
+    match &page.sent.take_all()[..] {
+        [
+            GpuRasterMsg::Draw(_),
+            GpuRasterMsg::Present(it),
+            GpuRasterMsg::DestroyPicture(gone),
+        ] => assert_eq!((*it, *gone), (next, msg.mailbox)),
+        sent => panic!("{sent:?}"),
+    }
+
+    // One of another size, once it was sent: the canvas that it takes the place of may go.
+    let larger = Size::new(200, 128);
+    let mut another = page.canvas(larger);
+    page.draw(vec![another.drawn(square(3))]);
+    page.sent.take_all();
+    drop(canvas);
+    let on = another.gpu.present(another.picture(), Some(on));
+    match &page.sent.take_all()[..] {
+        [
+            GpuRasterMsg::Present(it),
+            GpuRasterMsg::DestroyPicture(gone),
+        ] => {
+            assert_eq!((it.canvas, it.size), (msg.canvas, larger));
+            assert_eq!(it.mailbox, another.picture().mailbox());
+            assert_eq!(*gone, next.mailbox);
+        }
+        sent => panic!("{sent:?}"),
+    }
+    assert_ne!(another.gpu.present(another.picture(), None).id(), on.id());
+    page.sent.take_all();
+    // It goes with the last that has it.
+    let last = another.picture().mailbox();
+    drop(another);
+    assert!(page.sent.take_all().is_empty());
+    drop(on);
+    match &page.sent.take_all()[..] {
+        [GpuRasterMsg::DestroyPicture(gone), GpuRasterMsg::LetGo] => assert_eq!(*gone, last),
+        sent => panic!("{sent:?}"),
+    }
+}
+
+/// Another thread draws what a canvas shows with what the GPU process has of it; where there is
+/// no room to keep that, it is read, once it is sent. There is nothing once it is lost.
+#[test]
+fn what_is_presented_is_an_image_to_draw() {
+    let bytes = LEAST.checked_byte_size().unwrap() as u64;
+    let (told, read) = std::sync::mpsc::channel();
+    let on = GpuRasterClientMsg::On {
+        image_bytes: 0,
+        canvas_bytes: bytes * (CANVAS_PICTURES as u64 + 1),
+    };
+    let page = Page::that_reads(on, move |read, size| {
+        told.send(read.picture).unwrap();
+        Some(vec![7; size.checked_byte_size().unwrap()])
+    });
+    let mut canvas = page.canvas(LEAST);
+    let to_draw = canvas.drawn(square(1));
+    let presented = canvas.gpu.present(canvas.picture(), None);
+    let image = presented.image().unwrap();
+    assert!(image.is_on_gpu() && read.try_recv().is_err());
+    std::thread::scope(|threads| {
+        let reader = threads.spawn(|| presented.image().unwrap());
+        while canvas.picture().waiting() < 2 {
+            assert!(!reader.is_finished(), "it is read before it is sent");
+            std::thread::yield_now();
+        }
+        page.draw(vec![to_draw]);
+        let image = reader.join().unwrap();
+        assert!(!image.is_on_gpu());
+        assert_eq!(image.as_bytes(), [7; 128 * 128 * 4]);
+    });
+    assert_eq!(read.try_iter().count(), 1);
+    page.canvases.lost_context();
+    assert!(presented.image().is_none() && read.try_recv().is_err());
+}
+
 const fn of_webgl(number: u64) -> WebGlPictureId {
     let context = WebGlContextId(4);
     WebGlPictureId { context, number }

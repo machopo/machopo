@@ -67,6 +67,7 @@ pub mod hit_test;
 #[cfg(windows)]
 mod media_foundation_video_decoder;
 mod picture_reader;
+mod presented;
 mod raster_images;
 mod rounded_corner;
 mod sink_auth;

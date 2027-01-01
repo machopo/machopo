@@ -3,8 +3,12 @@
 
 use std::sync::Weak;
 
-use protocol::gpu_raster::{PictureForWebGl, PictureOfWebGl};
-use protocol::viz::{ResourceFormat, ResourceId, SharedImage, SharedImageOf, TransferableResource};
+use gfx::RectF;
+use protocol::gpu_raster::{PictureForWebGl, PictureOfWebGl, PresentedCanvasId, PresentedPicture};
+use protocol::viz::{
+    DrawQuad, Material, Presenter, ResourceFormat, ResourceId, SharedImage, SharedImageOf,
+    TransferableResource,
+};
 use protocol::webgl::{CanvasForWebGl, WebGlContextId, WebGlPictureId};
 
 use super::*;
@@ -267,6 +271,133 @@ fn canvases_wait_for_what_webgl_draws_and_nothing_else_does() {
     // It doesn't wait any more.
     viz.pictures(ONE, &[(6, 60)], &[]);
     viz.drew_pictures(ONE, &[60], &[]);
+    viz.end();
+}
+
+/// A canvas that is shown past its page.
+const PRESENTED: PresentedCanvasId = PresentedCanvasId(4);
+
+impl Viz {
+    /// The browser's canvas shows this picture.
+    fn presents(&self, mailbox: u64) {
+        let picture = PresentedPicture {
+            canvas: PRESENTED,
+            mailbox: Mailbox(mailbox),
+            size: Size::new(1, 1),
+        };
+        let of = canvases_of(ChildProcessId::BROWSER);
+        self.says_as(of, GpuRasterMsg::Present(picture));
+    }
+
+    /// `of` has a frame with that canvas.
+    fn submits_presented(&self, of: FrameSinkId) {
+        let mut frame = solid_frame(1, Color::BLACK);
+        let area = RectF::new(0.0, 0.0, 1.0, 1.0);
+        frame.render_pass_list[0].quad_list.push(DrawQuad {
+            rect: area,
+            shared_quad_state: 0,
+            material: Material::Presented {
+                by: Presenter::Canvas(PRESENTED),
+                uv_rect: area,
+                nearest_neighbor: false,
+            },
+        });
+        let submit = CompositorFrameSinkMsg::SubmitCompositorFrame {
+            local_surface_id: LocalSurfaceId::default(),
+            frame,
+        };
+        self.send(VizMsg::FrameSink(of, submit));
+    }
+
+    /// The browser's frame is drawn with that canvas on it, or begun to be.
+    fn draws_presented(&self) {
+        let before = self.drawn.lock().unwrap().len();
+        self.submits_presented(sink(0, 1));
+        let deadline = Instant::now() + BUSY;
+        while self.drawn.lock().unwrap().len() == before {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// What a canvas presents is on the screen with no new frame of the page's, once what it waits
+/// for is drawn: till then the one before is, though its process let go of that.
+#[test]
+fn a_canvas_is_shown_past_its_page_once_it_is_drawn() {
+    const PAGE: ChildProcessId = ChildProcessId::BROWSER;
+    let viz = Viz::new(true, SharedImageLimits::default(), []);
+    viz.connect(PAGE);
+    viz.draws_presented();
+    drawn_is(&viz.drawn, &[]);
+    viz.pictures(PAGE, &[(1, 10)], &[]);
+    viz.drew_pictures(PAGE, &[10], &[]);
+    viz.presents(1);
+    drawn_is(&viz.drawn, &[10]);
+
+    let promise = viz.promise(PAGE, 1);
+    viz.of_webgl(PAGE, 2, 1, 20);
+    viz.pictures(PAGE, &[(3, 30)], &[(7, 2)]);
+    viz.presents(3);
+    viz.says_as(canvases_of(PAGE), GpuRasterMsg::DestroyPicture(Mailbox(1)));
+    viz.draws_presented();
+    drawn_is(&viz.drawn, &[10]);
+    assert!(viz.did.is_empty(), "nothing is drawn, nor gone");
+    drew(promise, 100);
+    drawn_is(&viz.drawn, &[30]);
+    viz.end();
+}
+
+/// Nobody is asked for more while what a canvas presented waits for the GPU to be done with
+/// the frame before: it comes with no frame of its own that would be in the way.
+#[test]
+fn what_is_presented_is_drawn_before_the_next_is_asked_for() {
+    const PAGE: ChildProcessId = ChildProcessId::BROWSER;
+    // Longer than the test takes: one who wasn't asked at once may be for all of it.
+    let interval = BUSY * 4;
+    let (vsync, ticks, _) = FakeVSync::new(interval);
+    let viz = Viz::refreshed_by(Box::new(vsync), true, SharedImageLimits::default(), []);
+    viz.connect(PAGE);
+    let tick = || {
+        ticks
+            .send(VSyncTick::new(Instant::now(), interval))
+            .unwrap();
+        let deadline = Instant::now() + BUSY;
+        while !ticks.is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+    let asked = |of| assert_eq!(viz.told.recv_timeout(BUSY), Ok(Told::BeginFrame(of)));
+    viz.pictures(PAGE, &[(1, 10), (2, 20)], &[]);
+    viz.drew_pictures(PAGE, &[10, 20], &[]);
+    viz.presents(1);
+    let (goes_on, hold) = bounded(0);
+    viz.holds.send(hold).unwrap();
+    viz.draws_presented();
+    drawn_is(&viz.drawn, &[10]);
+
+    let wants = CompositorFrameSinkMsg::SetNeedsBeginFrame(true);
+    viz.send(VizMsg::FrameSink(TAB, wants));
+    tick();
+    asked(TAB);
+    viz.presents(2);
+    viz.send(VizMsg::FrameSink(
+        TAB,
+        CompositorFrameSinkMsg::DidNotProduceFrame,
+    ));
+    assert_eq!(viz.shown.recv_timeout(BUSY), Ok(sink(0, 1)));
+    // Viz has done as it was told once it has shown another's first frame.
+    for other in [SUBFRAME, OTHERS] {
+        tick();
+        viz.submits_presented(other);
+        assert_eq!(viz.shown.recv_timeout(BUSY), Ok(other));
+    }
+    assert!(viz.told.is_empty());
+
+    drop(goes_on);
+    asked(TAB);
+    drawn_is(&viz.drawn, &[20]);
     viz.end();
 }
 

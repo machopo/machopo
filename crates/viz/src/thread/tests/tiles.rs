@@ -33,6 +33,10 @@ struct Tiling {
     did: Sender<Did>,
     /// How wide each tile that is read is, for the test to do so.
     reads: Sender<(u32, CanvasReading)>,
+    /// How wide each tile or picture of each frame was that was drawn.
+    drawn: Arc<Mutex<Vec<Vec<u32>>>>,
+    /// The next frame takes till this is hung up, if there is one.
+    holds: Receiver<Receiver<Infallible>>,
     lost: bool,
     new: bool,
 }
@@ -94,7 +98,13 @@ impl Drop for Tile {
 
 impl DirectRenderer for Tiling {
     fn resize(&mut self, _: Size, _: f32) {}
-    fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {
+    fn draw_frame(&mut self, frame: &AggregatedFrame<'_>) {
+        let images = frame.images.values();
+        let widths = images.filter_map(|it| Some(it.downcast_ref::<Tile>()?.0));
+        self.drawn.lock().unwrap().push(widths.collect());
+        if let Ok(hold) = self.holds.try_recv() {
+            hold.recv().unwrap_err();
+        }
         if std::mem::take(&mut self.lost) {
             self.shaders.pop_front();
             self.compiling = true;
@@ -204,6 +214,7 @@ enum Told {
     GpuRaster(ChildProcessId, GpuRasterClientMsg),
     Rows(ChildProcessId, CanvasRows),
     ContextLost(FrameSinkId),
+    BeginFrame(FrameSinkId),
     BadMessage(ChildProcessId, FrameSinkBadMessage),
 }
 
@@ -229,6 +240,8 @@ struct Viz {
     told: Receiver<Told>,
     /// Whose first frame is shown.
     shown: Receiver<FrameSinkId>,
+    drawn: Arc<Mutex<Vec<Vec<u32>>>>,
+    holds: Sender<Receiver<Infallible>>,
     thread: JoinHandle<()>,
 }
 
@@ -239,7 +252,18 @@ impl Viz {
         limits: SharedImageLimits,
         results: impl Into<VecDeque<Result<(), TilesNotDrawn>>>,
     ) -> Self {
+        let vsync = Box::new(SoftwareVSyncSource::default_60hz());
+        Self::refreshed_by(vsync, compiles, limits, results)
+    }
+
+    fn refreshed_by(
+        vsync: Box<dyn VSyncSource>,
+        compiles: bool,
+        limits: SharedImageLimits,
+        results: impl Into<VecDeque<Result<(), TilesNotDrawn>>>,
+    ) -> Self {
         let (tx, rx) = bounded(MOST);
+        let (holds, to_hold) = bounded(1);
         let (did_tx, did) = bounded(MOST);
         let (reads_tx, reads) = bounded(MOST);
         let (tell, told) = bounded(MOST);
@@ -252,9 +276,12 @@ impl Viz {
             results: results.into(),
             did: did_tx,
             reads: reads_tx,
+            drawn: Arc::default(),
+            holds: to_hold,
             lost: false,
             new: false,
         };
+        let drawn = Arc::clone(&renderer.drawn);
         let bad = tell.clone();
         let host: FrameSinkManagerClient = Arc::new(move |msg| match msg {
             VizHostMsg::BadMessage(process, why) => {
@@ -273,7 +300,7 @@ impl Viz {
             rx,
             init,
             host,
-            Box::new(SoftwareVSyncSource::default_60hz()),
+            vsync,
             VizThreadsWatched::default(),
             Arc::clone(&webgl),
             move || Ok(renderer),
@@ -287,6 +314,8 @@ impl Viz {
             tell,
             told,
             shown,
+            drawn,
+            holds,
             thread: thread.unwrap(),
         };
         viz.send(VizMsg::RegisterFrameSinkId(
@@ -296,10 +325,14 @@ impl Viz {
         ));
         for (sink, process) in [(TAB, ONE), (SUBFRAME, ONE), (OTHERS, OTHER)] {
             let told = viz.tell.clone();
-            let client = FrameSinkClient::new(move |msg| {
-                if msg == CompositorFrameSinkClientMsg::ContextLost {
+            let client = FrameSinkClient::new(move |msg| match msg {
+                CompositorFrameSinkClientMsg::ContextLost => {
                     told.send(Told::ContextLost(sink)).unwrap();
                 }
+                CompositorFrameSinkClientMsg::OnBeginFrame(_) => {
+                    told.send(Told::BeginFrame(sink)).unwrap();
+                }
+                _ => {}
             });
             viz.send(VizMsg::RegisterFrameSinkId(sink, process, client));
             viz.send(VizMsg::Grant(process, SinkGrant::Own(sink)));

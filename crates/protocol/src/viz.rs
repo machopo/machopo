@@ -716,16 +716,27 @@ pub enum Material {
         stream: VideoStreamId,
         uv_rect: RectF,
     },
-    /// What `context`, one of the client process's, has [presented] last as Viz draws the
+    /// What the client process has presented last for one of its canvases as Viz draws the
     /// frame, or nothing while there is none: a part of it as a video's is, for the same
     /// reason. Viz's aggregator replaces it with a `Texture` of that picture, so a
     /// `DirectRenderer` never sees one.
-    ///
-    /// [presented]: crate::webgl::WebGlMsg::Present
-    WebGl {
-        context: crate::webgl::WebGlContextId,
+    Presented {
+        by: Presenter,
         uv_rect: RectF,
+        /// As a `Texture`'s.
+        nearest_neighbor: bool,
     },
+}
+
+/// What a canvas of a process's that is shown past its page is drawn by: whoever draws it
+/// presents its pictures, and no frame of the page's comes with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub enum Presenter {
+    /// A WebGL context ([`WebGlMsg::Present`](crate::webgl::WebGlMsg::Present)).
+    WebGl(crate::webgl::WebGlContextId),
+    /// What canvases' pictures are made by
+    /// ([`GpuRasterMsg::Present`](crate::gpu_raster::GpuRasterMsg::Present)).
+    Canvas(crate::gpu_raster::PresentedCanvasId),
 }
 
 /// `viz::DrawQuad`. `rect` is in its layer's content space, which its
@@ -1391,10 +1402,10 @@ impl CompositorFrame {
                             return Err(InvalidFrameSinkMsg::InvalidSurfaceRange);
                         }
                     }
-                    // One of a context that presented nothing, or that there isn't,
-                    // draws nothing. There may be more of them than contexts: those
-                    // of canvases whose contexts went.
-                    Material::WebGl { .. } => {}
+                    // One that presented nothing, or that there isn't, draws nothing.
+                    // There may be more of them than contexts: those of canvases whose
+                    // contexts went.
+                    Material::Presented { .. } => {}
                     // One of a stream Viz has no picture of draws nothing,
                     // as one whose player has sent none yet.
                     Material::Video { .. } => {

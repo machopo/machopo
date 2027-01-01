@@ -18,6 +18,7 @@
 //! layout reads). Its child frames' views are its `children`, laid out at
 //! their iframes' content boxes and painted with it.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -27,11 +28,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use compositor::{
-    CompositorScrollDelta, DocumentId, ElementId, Layer, LayerId, ScrollKey, ScrollNode,
-    SharedImages, SmoothScrollCommand, SmoothScrollOp, SmoothScrollTarget, Texture,
+    CompositorScrollDelta, DocumentId, ElementId, Layer, LayerId, PresentedTexture, ScrollKey,
+    ScrollNode, SharedImages, SmoothScrollCommand, SmoothScrollOp, SmoothScrollTarget, Texture,
 };
 use computed_style::ImageUrl;
-use dom::{Cx, Dom, LocalToken, NodeId, NodeRef, NodeRoot};
+use dom::{Cx, Dom, LocalToken, NodeId, NodeRef, NodeRoot, PresentedBy};
 use gfx::{
     ElementBox, PointF, RectF, ScrollBehaviorOption, SizeF, SvgGeometry, SvgTextChar, Viewport,
 };
@@ -39,6 +40,8 @@ use layout::svg_dom::SvgElement;
 use layout::{BoxFragment, BoxTree, TextContext};
 use paint::PrePaint;
 use protocol::LocalFrameToken;
+use protocol::gpu_raster::PresentedCanvasId;
+use protocol::viz::Presenter;
 
 use crate::canvas_raster::CanvasOf;
 use crate::compositing::{self, ShownVideo};
@@ -439,6 +442,17 @@ pub(crate) enum ShownCanvas {
     InTiles(Option<gfx::ImageData>),
     /// A layer of its own, with the picture that the GPU process draws.
     OnLayer(Texture),
+}
+
+/// What a canvas's layer shows that is drawn past the page.
+fn presented_texture(presented: PresentedBy) -> Texture {
+    let (by, held): (_, Arc<dyn Any + Send + Sync>) = match presented {
+        PresentedBy::WebGl(context) => (Presenter::WebGl(context.context()), context),
+        PresentedBy::Context2d { canvas, .. } => {
+            (Presenter::Canvas(PresentedCanvasId(canvas.id())), canvas)
+        }
+    };
+    Texture::Presented(PresentedTexture { by, held })
 }
 
 /// What paint reads of the document besides the fragments: the SVG images
@@ -3193,7 +3207,7 @@ impl FrameView {
                 dom.read(|cx| {
                     let canvas = cx.node_by_id(canvas)?;
                     if cx.is_canvas_placeholder(canvas) {
-                        *shown = cx.canvas_presented(canvas).map(Texture::Presented);
+                        *shown = cx.canvas_presented(canvas).map(presented_texture);
                     } else if let Some(picture) = cx.show_webgl(canvas) {
                         *shown = picture.map(|(picture, size)| {
                             let image = images.create_webgl(picture);
@@ -4758,7 +4772,7 @@ impl Frame {
             }
             let mut kept = Vec::new();
             let mut drawn = Vec::new();
-            let is_webgl = |canvas| {
+            let is_on_gpu = |canvas| {
                 let canvas = cx.node_by_id(canvas);
                 canvas.is_some_and(|canvas| {
                     cx.webgl_context(canvas).is_some() || cx.canvas_presented(canvas).is_some()
@@ -4776,7 +4790,7 @@ impl Frame {
                 });
                 if !shown {
                     kept.push(canvas);
-                } else if is_webgl(canvas) {
+                } else if is_on_gpu(canvas) {
                     self.view.add_canvas_layer(canvas);
                 } else {
                     drawn.push((canvas, self.draw_shown_canvas(cx, canvas, &mut items)));
@@ -5564,6 +5578,16 @@ impl dom_api::FrameLayout for Frame {
         let of = CanvasOf::Offscreen;
         crate::canvas::flush_data(data, settings, flush, of, raster, &mut items);
         self.canvas_raster.send(items, false);
+    }
+
+    fn present_canvas_data(
+        &mut self,
+        data: &mut canvas::CanvasData,
+        settings: canvas::CanvasSettings,
+        on: Option<&dyn canvas::PresentedCanvas>,
+    ) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+        self.flush_canvas_data(data, settings, canvas::CanvasFlush::Draw);
+        self.canvas_raster.present(data.resource.as_ref()?.id(), on)
     }
 
     fn shape_canvas_text(
@@ -8824,6 +8848,52 @@ mod tests {
         use protocol::viz::CompositorFrameSinkMsg::{CreateWebGlImage, DestroySharedImage};
         assert_eq!(count(|msg| matches!(msg, CreateWebGlImage { .. })), 3);
         assert_eq!(count(|msg| matches!(msg, DestroySharedImage { .. })), 3);
+    }
+
+    /// What is presented on a canvas that an `OffscreenCanvas` draws on is its layer's, which
+    /// has it kept.
+    #[test]
+    fn what_is_presented_past_the_page_is_on_a_layer() {
+        #[derive(Debug)]
+        struct Presents;
+        impl canvas::PresentedCanvas for Presents {
+            fn id(&self) -> u64 {
+                6
+            }
+            fn image(&self) -> Option<gfx::ImageData> {
+                unreachable!("nobody draws it")
+            }
+        }
+        let mut page = Page::new("<canvas id=c width=20 height=10></canvas>");
+        let images = SharedImages::new(|_| Ok(()));
+        let presents = Arc::new(Presents);
+        let canvas = page.dom.mutate(|cx| {
+            let document = page.view.document.get(cx.gc);
+            let canvas = cx.element_by_id(document, "c").unwrap();
+            let window = cx.create_window(document);
+            let offscreen = cx.transfer_control_to_offscreen(canvas, cx.window_context(window));
+            let frame = dom::PlaceholderFrame {
+                size: (20, 10),
+                image: None,
+                origin_clean: true,
+                presented: Some(PresentedBy::Context2d {
+                    canvas: presents.clone(),
+                    opaque: false,
+                }),
+            };
+            cx.commit_offscreen_placeholder(offscreen, frame);
+            assert!(cx.apply_placeholder_frames());
+            cx.node_id(canvas)
+        });
+        page.view.add_canvas_layer(canvas);
+        page.update(SIZE, 1.0);
+        let held = Arc::strong_count(&presents);
+        let shown: Vec<_> = page.view.show_canvas_layers(&page.dom, &images).collect();
+        let [(_, Some(Texture::Presented(PresentedTexture { by, .. })))] = shown[..] else {
+            panic!("{shown:?}");
+        };
+        assert_eq!(*by, Presenter::Canvas(PresentedCanvasId(6)));
+        assert_eq!(Arc::strong_count(&presents), held + 1);
     }
 
     /// Nor is a 2D one painted again that the GPU process draws, as long as it does: it is

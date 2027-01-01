@@ -239,7 +239,7 @@ pub enum WebGlMsg {
     /// @boundary size=fixed; reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
     Copy(u64),
     /// What it drew till now is on its canvas from now on, wherever a page's frame has that
-    /// ([`Material::WebGl`](crate::viz::Material::WebGl)), till the next is: no frame of the
+    /// ([`Presenter::WebGl`](crate::viz::Presenter::WebGl)), till the next is: no frame of the
     /// page's says so. For a canvas that another thread draws on than the page's. It goes
     /// on with another picture. As much is on the way as with `Show`, till the GPU has drawn
     /// it: no frame waits for it, and so nothing else holds back who draws.

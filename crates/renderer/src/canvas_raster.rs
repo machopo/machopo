@@ -12,6 +12,7 @@
 //! layer of the canvas's own. To read one it waits for the GPU process, which the IO
 //! thread hears from.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -201,6 +202,8 @@ pub(crate) struct CanvasRaster {
     resources: HashMap<u64, Resource>,
     /// The process's that the GPU process draws.
     gpu: Option<Arc<GpuCanvases>>,
+    /// Whether one was presented that no frame sent has.
+    is_frame_due: bool,
     /// How many batches were sent (or dropped, with no thread), for tests.
     batches_sent: usize,
 }
@@ -254,6 +257,22 @@ impl OnGpu {
     }
 }
 
+/// What the DOM has a canvas as that is shown past its page.
+#[derive(Debug)]
+struct Presented(Arc<compositor::PresentedCanvas>);
+
+impl canvas::PresentedCanvas for Presented {
+    fn id(&self) -> u64 {
+        let Self(canvas) = self;
+        canvas.id().0
+    }
+
+    fn image(&self) -> Option<ImageData> {
+        let Self(canvas) = self;
+        canvas.image()
+    }
+}
+
 impl Default for CanvasRaster {
     fn default() -> Self {
         Self::new(None)
@@ -279,6 +298,7 @@ impl CanvasRaster {
             ids: SequenceNumber::starting_at(1),
             resources: HashMap::new(),
             gpu,
+            is_frame_due: false,
             batches_sent: 0,
         }
     }
@@ -425,6 +445,34 @@ impl CanvasRaster {
         })
     }
 
+    /// Has what the GPU process last drew the bitmap `id` as, if it has that, be shown past
+    /// the page from now on: on the canvas that `on` is, or a new one. It is of the next frame
+    /// sent, so that not too many of them wait to be drawn.
+    pub(crate) fn present(
+        &mut self,
+        id: u64,
+        on: Option<&dyn canvas::PresentedCanvas>,
+    ) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+        let OnGpu {
+            canvas, picture, ..
+        } = self.resources.get(&id)?.on_gpu.as_ref()?;
+        if canvas.is_lost() {
+            return None;
+        }
+        let on = on.and_then(|on| (on as &dyn Any).downcast_ref::<Presented>());
+        let on = on.map(|Presented(canvas)| Arc::clone(canvas));
+        let presented = canvas.present(picture.as_ref()?, on);
+        self.is_frame_due = true;
+        Some(Arc::new(Presented(presented)))
+    }
+
+    /// At the end of a worker's task, which may have been a frame of its canvases: lets go of
+    /// the bitmaps that no context has any more.
+    pub(crate) fn end_task(&mut self) {
+        let items = self.releases();
+        self.send(items, self.is_frame_due);
+    }
+
     /// `Release`s for the bitmaps whose contexts let go of them.
     pub(crate) fn releases(&mut self) -> Vec<Item> {
         let mut released = Vec::new();
@@ -439,10 +487,11 @@ impl CanvasRaster {
     }
 
     /// Sends `items` (a frame's if `frame`), once the thread is far enough
-    /// along. Nothing for none. If the thread is gone, they are dropped:
-    /// the snapshots in them say their pixels never come.
+    /// along. Nothing for none, unless a frame was presented. If the thread is
+    /// gone, they are dropped: the snapshots in them say their pixels never come.
     pub(crate) fn send(&mut self, items: Vec<Item>, frame: bool) {
-        if items.is_empty() {
+        let is_due = frame && std::mem::take(&mut self.is_frame_due);
+        if items.is_empty() && !is_due {
             return;
         }
         let ops = items
@@ -1036,6 +1085,50 @@ pub(crate) mod tests {
         let another = raster.snapshot(id, INFO, &mut items);
         assert!(!another.is_on_gpu());
         assert!(matches!(items[1..], [Item::SnapshotOfGpu { .. }]));
+    }
+
+    /// What the GPU process drew last is presented, on the same canvas each time, if there is
+    /// any that isn't lost. What was presented is one frame, whoever sends it, though nothing
+    /// else is to be sent with it: nobody goes on for long with more of them to be drawn.
+    #[test]
+    fn a_bitmap_is_presented_past_its_page() {
+        let (mut raster, canvases, _) = on_gpu();
+        let there = raster.new_resource_on_gpu(WANTED, ON_GPU).unwrap();
+        let id = there.id();
+        assert!(raster.present(id, None).is_none(), "nothing is drawn");
+        let on_thread = raster.new_resource();
+        assert!(raster.present(on_thread.id(), None).is_none());
+        let resume = pause(&mut raster);
+        let frames = |raster: &CanvasRaster| raster.backlog_for_testing().1;
+        raster.end_task();
+        raster.send(Vec::new(), true);
+        assert_eq!(frames(&raster), 0);
+
+        let draw = |raster: &mut CanvasRaster| {
+            let mut items = Vec::new();
+            raster.draw(id, fill(Color::BLACK), INFO, WANTED, &mut items);
+            raster.send(items, false);
+        };
+        draw(&mut raster);
+        let on = raster.present(id, None).unwrap();
+        assert!(on.image().unwrap().is_on_gpu());
+        raster.send(Vec::new(), false);
+        assert_eq!(frames(&raster), 0);
+        raster.end_task();
+        assert_eq!(frames(&raster), 1);
+        raster.end_task();
+        assert_eq!(frames(&raster), 1, "it was presented once");
+        draw(&mut raster);
+        let again = raster.present(id, Some(&*on)).unwrap();
+        assert_eq!(again.id(), on.id());
+        assert_ne!(raster.present(id, None).unwrap().id(), on.id());
+        raster.send(Vec::new(), true);
+        assert_eq!(frames(&raster), 2);
+        drop(resume);
+
+        canvases.told(GpuRasterClientMsg::Off);
+        assert!(raster.present(id, Some(&*on)).is_none());
+        assert!(on.image().is_none());
     }
 
     /// What the GPU process has of a bitmap is read there, after it was sent what that is

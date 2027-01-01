@@ -51,7 +51,7 @@ impl Machopo {
     fn start(name: &str, switches: &[&str]) -> Self {
         let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("shell-raster-{name}.log"));
         let stderr = Stdio::from(std::fs::File::create(&log).unwrap());
-        let said = "viz=info,compositor=debug,renderer=debug";
+        let said = "viz=info,viz::display=debug,compositor=debug,renderer=debug";
         let env = [("RUST_LOG", said.as_ref()), ("NO_COLOR", "1".as_ref())];
         let args = [&[GPU_PROCESS, "--test-fonts"], switches].concat();
         let browser = Browser::start_in(&args, &env, stderr);
@@ -913,5 +913,107 @@ fn canvases_are_lost_with_the_gpu_process() {
     let after = machopo.browser.capture().1;
     let off = farthest(&after, &before);
     assert!(off <= 8, "{off}");
+    assert!(machopo.browser.end().success());
+}
+
+/// A worker that draws on the page's canvas, which the page shows with its next frame; and then
+/// 40 frames of a color each once it is told to, `at` the one that it has come to.
+const WORKER: &str = "onmessage = ({ data: [canvas, shared] }) => {\
+        const at = new Int32Array(shared), its = canvas.getContext('2d');\
+        its.fillRect(0, 0, 300, 200);\
+        const draw = () => {\
+            const n = Atomics.add(at, 0, 1) + 1;\
+            its.fillStyle = `rgb(${n * 4}, 200, ${255 - n * 4})`;\
+            its.fillRect(0, 0, 300, 200);\
+            if (n < 40) requestAnimationFrame(draw);\
+            else postMessage('');\
+        };\
+        requestAnimationFrame(() => requestAnimationFrame(() => {\
+            postMessage('');\
+            Atomics.wait(at, 1, 0);\
+            draw();\
+        }));\
+    };";
+
+const BUSY: &str = "<!DOCTYPE html><style>body { margin: 0 } canvas { display: block }</style>\
+    <canvas id=c width=300 height=200></canvas>\
+    <canvas id=its width=300 height=200></canvas><p>Sphinx of black quartz</p><script>\
+    const at = new Int32Array(new SharedArrayBuffer(8)), worker = new Worker('worker.js');\
+    const hears = () => new Promise(done => { worker.onmessage = done; });\
+    const frames = async count => {\
+        while (count--) await new Promise(requestAnimationFrame);\
+    };\
+    let drawn;\
+    const start = async () => {\
+        const canvas = c.transferControlToOffscreen(), begins = hears();\
+        worker.postMessage([canvas, at.buffer], [canvas]);\
+        await begins;\
+        await frames(3);\
+    };\
+    const wait = () => {\
+        drawn = hears();\
+        const begun = performance.now();\
+        Atomics.store(at, 1, 1);\
+        Atomics.notify(at, 1);\
+        while (Atomics.load(at, 0) < 40)\
+            if (performance.now() - begun > 60000) throw Error(`at ${at[0]}`);\
+    };\
+    const end = async () => { await drawn; await frames(3); };\
+    const own = async () => {\
+        const context = its.transferControlToOffscreen().getContext('2d');\
+        for (let n = 1; n <= 40; n++) {\
+            context.fillStyle = `rgb(${n * 4}, 100, ${255 - n * 4})`;\
+            context.fillRect(0, 0, 300, 200);\
+            await frames(1);\
+        }\
+        await frames(3);\
+    };\
+    </script>";
+
+/// What a worker draws on a page's canvas is on the screen though the page does something
+/// else all the while. What the page itself draws so takes no frames of its own.
+#[test]
+fn a_workers_canvas_is_shown_past_its_page() {
+    let isolated = |content_type, body: &str| {
+        Route::ok(content_type, body)
+            .with_header("Cross-Origin-Opener-Policy", "same-origin")
+            .with_header("Cross-Origin-Embedder-Policy", "require-corp")
+    };
+    let server = server(&[
+        ("/", isolated("text/html", BUSY)),
+        ("/worker.js", isolated("text/javascript", WORKER)),
+    ]);
+    let mut machopo = Machopo::start("canvas-worker", &["--gpu-raster=any", "--gpu-canvas"]);
+    let session = machopo.browser.attach();
+    machopo.browser.navigate(&session, &server.url("/"));
+    machopo.capture_after(0);
+    machopo.change(&session, "start()");
+    machopo.browser.capture();
+    let drawn = |machopo: &Machopo| machopo.logged("viz: frame drawn client_id=0");
+    let before = drawn(&machopo);
+    machopo.change(&session, "wait()");
+    let meanwhile = drawn(&machopo) - before;
+    assert!(meanwhile >= 10, "{meanwhile} frames of 40");
+    assert!(machopo.logged("canvases_on_gpu=") > 0);
+    machopo.change(&session, "end()");
+    let shows = |machopo: &mut Machopo, last: [u8; 4]| {
+        let (_, pixels) = machopo.browser.capture();
+        let (pixels, _) = pixels.as_chunks::<4>();
+        let is_it = |it: &&[u8; 4]| it.iter().zip(last).all(|(a, b)| a.abs_diff(b) <= 2);
+        let count = pixels.iter().filter(is_it).count();
+        assert!(count >= 300 * 200, "{count} of {last:?}");
+    };
+    shows(&mut machopo, [160, 200, 95, 255]);
+
+    let submitted = |machopo: &Machopo| {
+        machopo.logged("Compositor compositor::layer_tree_host_impl: frame submitted frame_token=")
+    };
+    let (before, drawn_before) = (submitted(&machopo), drawn(&machopo));
+    machopo.change(&session, "own()");
+    let drawn = drawn(&machopo) - drawn_before;
+    assert!(drawn >= 10, "{drawn} frames of 40");
+    let submitted = submitted(&machopo) - before;
+    assert!(submitted <= 5, "{submitted} of the page's frames");
+    shows(&mut machopo, [160, 100, 95, 255]);
     assert!(machopo.browser.end().success());
 }

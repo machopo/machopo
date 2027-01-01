@@ -15,6 +15,10 @@
 //! that a decoder left there are named too ([`VideoOnGpu`]), and what WebGL drew is such a
 //! picture once it is asked for ([`GpuCanvases::of_webgl`]). What a WebGL context makes a
 //! texture of is such a picture too ([`GpuCanvases::for_webgl`]).
+//!
+//! What a worker draws is shown past its page ([`GpuCanvas::present`]): the thread that has
+//! it drawn tells Viz that it is what the canvas shows, and the page's thread, which may be
+//! busy, has no part in it.
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
@@ -25,7 +29,8 @@ use compositor_paint::PaintOp;
 use gfx::{ImageData, Size, TextureBacking};
 use protocol::gpu_raster::{
     BatchTile, CanvasRead, DrawnOver, GpuRasterClientMsg, GpuRasterMsg, LentPicture,
-    MAX_BATCH_TILES, MAX_CANVAS_PIXELS, PictureForWebGl, PictureOfWebGl, RasterRecorder,
+    MAX_BATCH_TILES, MAX_CANVAS_PIXELS, PictureForWebGl, PictureOfWebGl, PresentedCanvasId,
+    PresentedPicture, RasterRecorder,
 };
 use protocol::viz::{
     CANVAS_IMAGES_PER_PROCESS, CANVAS_PICTURES, DecodedPictureId, MAX_TEXTURE_SIZE, Mailbox,
@@ -71,6 +76,8 @@ pub struct GpuCanvases {
     mailboxes: AtomicSequenceNumber<u64>,
     /// What those are called that WebGL's textures are made of, each time.
     for_webgl: AtomicSequenceNumber<u64>,
+    /// What those are called that are shown past their pages.
+    presented: AtomicSequenceNumber<u64>,
     state: Mutex<State>,
     /// Once [`State::to_give`] is none again.
     all_given: Condvar,
@@ -132,6 +139,7 @@ impl GpuCanvases {
             on_lost: Box::new(on_lost),
             mailboxes: AtomicSequenceNumber::<u64>::starting_at(1),
             for_webgl: AtomicSequenceNumber::<u64>::starting_at(1),
+            presented: AtomicSequenceNumber::<u64>::starting_at(1),
             state: Mutex::default(),
             all_given: Condvar::default(),
             there: Mutex::default(),
@@ -740,6 +748,7 @@ impl Job {
 }
 
 /// A 2D canvas that the GPU process draws: what its next pictures are made by.
+#[derive(Clone)]
 pub struct GpuCanvas {
     size: Size,
     /// [`State::lost`] as it began.
@@ -780,6 +789,91 @@ impl GpuCanvas {
             };
             ImageData::on_gpu(self.size, picture)
         })
+    }
+
+    /// Has `on` show `picture`, one of its own, from now on, or a new one if it is none yet:
+    /// Viz hears of it once the picture is sent, from the thread that has it drawn. What
+    /// `on` showed is there till then.
+    pub fn present(
+        &self,
+        picture: &ClientSharedImage,
+        on: Option<Arc<PresentedCanvas>>,
+    ) -> Arc<PresentedCanvas> {
+        let canvases = &self.room.canvases;
+        let on = on.unwrap_or_else(|| {
+            Arc::new(PresentedCanvas {
+                id: PresentedCanvasId(canvases.presented.get_next()),
+                shown: Mutex::default(),
+            })
+        });
+        let mut shown = on.shown();
+        if shown.as_ref().is_some_and(|it| it.picture == *picture) {
+            drop(shown);
+            return on;
+        }
+        let before = shown.replace(Shown {
+            canvas: self.clone(),
+            picture: picture.clone(),
+        });
+        drop(shown);
+        let msg = GpuRasterMsg::Present(PresentedPicture {
+            canvas: on.id,
+            mailbox: picture.mailbox(),
+            size: self.size,
+        });
+        let canvases = Arc::clone(canvases);
+        picture.once_sent(move || {
+            canvases.send_or_gone(msg);
+            drop(before);
+        });
+        on
+    }
+}
+
+/// A canvas that is shown past its page, for whoever shows it: in Viz it shows whatever was
+/// presented on it last ([`GpuCanvas::present`]; in Chromium it is a frame sink of its own,
+/// by its `CanvasResourceDispatcher`), for as long as anybody has this. The thread that
+/// draws it and the one of its page each have it, so a lock.
+pub struct PresentedCanvas {
+    id: PresentedCanvasId,
+    shown: Mutex<Option<Shown>>,
+}
+
+struct Shown {
+    canvas: GpuCanvas,
+    picture: ClientSharedImage,
+}
+
+impl PresentedCanvas {
+    /// The one that a frame names it by.
+    pub fn id(&self) -> PresentedCanvasId {
+        self.id
+    }
+
+    fn shown(&self) -> MutexGuard<'_, Option<Shown>> {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What it shows, as an image to draw (Blink's `OffscreenCanvasPlaceholder`'s): `None` if
+    /// that is lost. Waits for the GPU if there is no room to keep it there.
+    pub fn image(&self) -> Option<ImageData> {
+        let (canvas, picture) = {
+            let shown = self.shown();
+            let Shown { canvas, picture } = shown.as_ref()?;
+            (canvas.clone(), picture.clone())
+        };
+        canvas.snapshot(&picture).or_else(|| {
+            picture.wait_until_sent();
+            let canvases = &canvas.room.canvases;
+            let pixels = (!canvas.is_lost()).then(|| canvases.read(&picture, canvas.size))??;
+            Some(ImageData::decoded(canvas.size, pixels))
+        })
+    }
+}
+
+impl std::fmt::Debug for PresentedCanvas {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PresentedCanvas").field(&self.id).finish()
     }
 }
 

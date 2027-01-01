@@ -34,8 +34,8 @@ use ipc::TimeTicks;
 use protocol::SharedBuffer;
 use protocol::gpu_raster::{
     BatchImage, BatchTile, CanvasRead, DrawnOver, GpuRasterClient, GpuRasterClientMsg,
-    GpuRasterMsg, ImagePixels, LentPicture, LentVideo, PictureOfWebGl, RasterRecorder, TileBatch,
-    TilePart, ToGpuRaster,
+    GpuRasterMsg, ImagePixels, LentPicture, LentVideo, PictureOfWebGl, PresentedPicture,
+    RasterRecorder, TileBatch, TilePart, ToGpuRaster,
 };
 use protocol::message_name::Named;
 use protocol::viz::{
@@ -497,6 +497,7 @@ enum RasterTask {
     Read(CanvasRead),
     WebGl(PictureOfWebGl),
     ForWebGl(Mailbox),
+    Present(PresentedPicture),
     DestroyPicture(Mailbox),
     DestroyPictures(Mailbox),
 }
@@ -518,6 +519,7 @@ impl From<GpuRasterMsg> for RasterTask {
             GpuRasterMsg::DestroyPicture(picture) => return Self::DestroyPicture(picture),
             GpuRasterMsg::WebGl(picture) => return Self::WebGl(picture),
             GpuRasterMsg::ForWebGl(picture) => return Self::ForWebGl(picture.mailbox),
+            GpuRasterMsg::Present(picture) => return Self::Present(picture),
             GpuRasterMsg::DestroyPictures(before) => return Self::DestroyPictures(before),
         })
     }
@@ -1599,6 +1601,10 @@ where
                                     }
                                 }
                             },
+                            // Seen once it is drawn, if that waits here yet.
+                            RasterTask::Present(picture) => {
+                                core.present_canvas(process, picture);
+                            }
                             RasterTask::DestroyPicture(picture) => {
                                 core.destroy_shared_image(ImageOwner::Canvases(process), picture);
                             }
@@ -1807,7 +1813,7 @@ where
                         notify_activated(&mut core, told);
                     }
                     let allow_begin_frame = scheduler
-                        .should_issue_begin_frame(core.needs_draw(), core.has_pending_surfaces());
+                        .should_issue_begin_frame(core.is_behind(), core.has_pending_surfaces());
                     let mut asked = 0;
                     if allow_begin_frame && begin_frames.wants_begin_frame() {
                         asked = begin_frames.issue_seen_at(
@@ -1822,7 +1828,7 @@ where
                     let changed = core.pick_pictures(seen);
                     scheduler.pictures_changed(tick, changed, asked > 0);
                 } else if scheduler
-                    .should_issue_begin_frame(core.needs_draw(), core.has_pending_surfaces())
+                    .should_issue_begin_frame(core.is_behind(), core.has_pending_surfaces())
                     && begin_frames.wants_begin_frame()
                     && let Some(missed) = missed_vsync.take()
                     && now < after(missed.timestamp, missed.interval)
@@ -3896,7 +3902,7 @@ mod tests {
     /// What a client's context presents is drawn as it comes, with no new frame.
     #[test]
     fn what_a_context_presents_is_drawn_with_no_new_frame() {
-        use protocol::viz::{DrawQuad, Material};
+        use protocol::viz::{DrawQuad, Material, Presenter};
         use protocol::webgl::WebGlContextId;
         const CONTEXT: WebGlContextId = WebGlContextId(3);
 
@@ -3933,9 +3939,10 @@ mod tests {
         frame.render_pass_list[0].quad_list.push(DrawQuad {
             rect: area,
             shared_quad_state: 0,
-            material: Material::WebGl {
-                context: CONTEXT,
+            material: Material::Presented {
+                by: Presenter::WebGl(CONTEXT),
                 uv_rect: area,
+                nearest_neighbor: false,
             },
         });
         let local_surface_id = LocalSurfaceId::default();
