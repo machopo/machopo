@@ -31,6 +31,11 @@
 | 3c　worker 裡的來源也不讀回來：WebGL、`ImageBitmap`；`bitmaprenderer` 直接顯示 | ✅ | 2027-01-01 |
 | 3d　收尾：`bench.py canvas`、整個階段的檢查 | ✅ | 2027-01-01 |
 | 4 記憶體和三個平台 | | |
+| 4a　一個網頁的上限照電腦的記憶體；所有的合計用完時不會一直重畫 | ✅ | 2027-01-01 |
+| 4b　看不到的分頁放掉備用的 texture；備用的留多少 | | |
+| 4c　畫布周圍的內容自己一層時，範圍對齊到 64 像素 | | |
+| 4d　用電池時的耗電，macOS 和 Windows | | |
+| 4e　預設打開，拿掉 `--gpu-canvas` | | |
 
 ## 驗收
 
@@ -96,7 +101,7 @@
 
 - 一個 renderer process 有兩個記錄的人：`RasterRecorder::Tiles` 和 `Canvases`，每則訊息帶著是哪一個（`ToGpuRaster`）。各有自己的字、圖片和中間的 texture（第 6 條），各自開始、各自放掉；其中一個送了壞的，兩個都不再畫。
 - `BatchTile::over` 說畫在什麼上面：什麼都沒有、tile 的一塊（只有 tile 可以），或畫布的上一張（只有畫布可以）。上一張在那一批裡是一張有編號的圖片，畫完編號就作廢；已經不在的當成空的。
-- 畫布的圖和 tile、影片分開算：一個 process 在 Viz 最多 1 GiB，renderer 自己守一半，張數最多是全部的八分之一。這些數字先用著，第 4 段之前再定。
+- 畫布的圖和 tile、影片分開算：一個 process 在 Viz 最多 1 GiB，renderer 自己守一半，張數最多是全部的八分之一。這些數字先用著，第 4 段再定（4a 改成電腦記憶體的四分之一）。
 - 放掉的畫布的 texture 留給下一張用，另外放，不和 tile 的混在一起；留著的不超過正在用的那些的大小。
 - `viz` 523 個測試在 Radeon 上過，`gpu_raster` 的 23 個在 lavapipe 上也過；`protocol`、`compositor`、`browser`、`renderer`，和 `shell` 的 `--lib` 都過。clippy 和八項 `sanity.py` 都過。`test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗。
 - mutation test 38 個都抓到（`mutants-viz.toml`、`mutants-protocol.toml`）。第一輪 39 個漏掉 3 個：兩個補了測試；一個是「畫布的上一張和同一批的圖片用了同一個編號」，那個檢查併進「和留著的圖片用了同一個編號」，不再是分開的程式。
@@ -248,3 +253,12 @@
 - `test.py boundary` 84 個情境和 20 個新的 seed 都和預期一樣。`test.py browser fuzz` 五個目標各 3 分鐘，沒有找到問題。
 - 沒有打開開關的 reftest 和 WPT、把下限改成 1 由 GPU 畫的 WPT，是 3c 跑的（3c 的紀錄），之後瀏覽器的程式沒有再改。
 - 準備第 4 段時發現草稿寫的 Chromium 不對：把看不到的分頁的畫布壓縮起來的那個功能預設關著。「待決定」改了。
+
+### 第 4 段
+
+**4a，一個網頁的上限**（2027-01-01）：
+
+- `browser::shared_image_limits` 給每個 process 的畫布電腦記憶體的四分之一，不知道有多少記憶體時 1 GiB。WebGL 拿著的畫布的圖不在合計裡，所以最多還是 1 GiB。12 個 4K 的畫布從 12 變成 60 fps（`details.md` 的「超過上限時」）。
+- 順便查了合計用完時會怎樣，發現網頁會一直重畫、一直不見，改成每次把那個 process 的畫布上限減半（`viz` 的 `GpuRasterClients::no_memory`）。tile 放不下時也減，因為占著的可能就是畫布。GPU 真的做不出畫布的 texture 時，那個 process 本來就整個換回 CPU，不會重複。
+- 要在有獨立顯示卡的電腦上看的：畫布把顯示卡的記憶體用完時會怎樣（Windows 那台）。
+- mutation test 14 個都抓到（`mutants-limit.toml`）。第一輪漏掉 3 個（減半之後可能比原本多、每張放不下的都減、WebGL 也跟著變大），補了測試；第二個補了還是漏掉，因為測試裡前後兩次剛好減成一樣多，換了數字才抓到。

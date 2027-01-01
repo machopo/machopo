@@ -119,10 +119,13 @@ impl DirectRenderer for Tiling {
     }
     fn create_shared_image(
         &mut self,
-        _: Size,
+        size: Size,
         _: Pixels<'_>,
     ) -> Result<SharedImageHandle, SharedImageFailure> {
         self.did.send(Did::Make).unwrap();
+        if size.width == NOT_MADE {
+            return Err(SharedImageFailure::OutOfMemory);
+        }
         Ok(Arc::new(()))
     }
     fn draw_tiles(
@@ -621,6 +624,14 @@ const ON: GpuRasterClientMsg = GpuRasterClientMsg::On {
     canvas_bytes: 1 << 30,
 };
 const OFF: GpuRasterClientMsg = GpuRasterClientMsg::Off;
+
+/// Its canvases' pictures may have only so many bytes.
+const fn on_with(canvas_bytes: u64) -> GpuRasterClientMsg {
+    GpuRasterClientMsg::On {
+        image_bytes: 256 << 20,
+        canvas_bytes,
+    }
+}
 
 /// Processes hear that the GPU draws tiles once the shaders are compiled, or as
 /// they come if they are; what they send goes to the renderer, and is a shared
@@ -1284,9 +1295,122 @@ fn a_process_whose_images_have_no_room_draws_its_tiles_itself() {
         viz.tiles(OTHER, OTHERS, &[(2, 1)]);
         viz.drew(OTHER, &[1]);
         viz.did(Did::Drop(1));
+        viz.told(Told::GpuRaster(OTHER, on_with(0)));
         viz.told_of_lost([OTHERS]);
         viz.end();
     }
+}
+
+/// Once there is no memory for an image of a process's, be it a canvas's picture or not,
+/// its canvases may have half of what they had then, which it hears before it hears that
+/// they are lost: once, till it has let go of them. So its page, which draws them again at
+/// once, gets to where there is room for them.
+#[test]
+fn a_process_that_had_no_memory_may_have_less_for_its_canvases() {
+    let limits = SharedImageLimits {
+        bytes: 50 * 4,
+        ..SharedImageLimits::default()
+    };
+    let mut viz = Viz::new(true, limits, []);
+    viz.connect(ONE);
+    viz.compile();
+    viz.told(Told::GpuRaster(ONE, ON));
+    viz.connect(OTHER);
+    viz.told(Told::GpuRaster(OTHER, ON));
+    let draws = |mailbox, width| {
+        viz.pictures(ONE, &[(mailbox, width)], &[]);
+        viz.drew_pictures(ONE, &[width], &[]);
+    };
+    let lets_go_before = |mailbox| {
+        let destroy = GpuRasterMsg::DestroyPictures(Mailbox(mailbox));
+        viz.says_as(canvases_of(ONE), destroy);
+    };
+    viz.tiles(OTHER, OTHERS, &[(1, 10)]);
+    viz.drew(OTHER, &[10]);
+
+    draws(0, 12);
+    draws(1, 12);
+    draws(2, 20);
+    viz.did(Did::Drop(20));
+    viz.told(Told::GpuRaster(ONE, on_with(24 * 4 / 2)));
+    viz.told_of_lost([TAB, SUBFRAME]);
+    // On its way still, as it has let go of some: it may have no less for it.
+    lets_go_before(1);
+    viz.did(Did::Drop(12));
+    draws(3, 30);
+    viz.did(Did::Drop(30));
+    lets_go_before(4);
+    viz.did(Did::Drop(12));
+
+    // The GPU has none, for one that came with its pixels.
+    draws(4, 10);
+    let create = CompositorFrameSinkMsg::CreateSharedImage {
+        mailbox: Mailbox(1),
+        size: Size::new(NOT_MADE, 1),
+        format: protocol::viz::SharedImageFormat::Rgba8Premul,
+        pixels: bytes::Bytes::from_static(&[0; NOT_MADE as usize * 4]).into(),
+    };
+    viz.send(VizMsg::FrameSink(TAB, create));
+    viz.did(Did::Make);
+    viz.told(Told::GpuRaster(ONE, on_with(10 * 4 / 2)));
+    viz.told_of_lost([TAB, SUBFRAME]);
+    lets_go_before(5);
+    viz.did(Did::Drop(10));
+
+    // A tile has no room, for what others have since.
+    draws(5, 5);
+    viz.tiles(OTHER, OTHERS, &[(2, 35)]);
+    viz.drew(OTHER, &[35]);
+    viz.tiles(ONE, TAB, &[(1, 1)]);
+    viz.drew(ONE, &[1]);
+    viz.did(Did::Drop(1));
+    viz.told(Told::GpuRaster(ONE, on_with(5 * 4 / 2)));
+    viz.told_of_lost([TAB, SUBFRAME]);
+    lets_go_before(6);
+    viz.did(Did::Drop(5));
+
+    // Nothing of it is drawn after this, whatever it is told.
+    viz.begins(ONE);
+    viz.sends(ONE, &[(1, 12, 1)]);
+    viz.did(Did::NoMore(ONE, NoMoreTiles::Refused));
+    viz.told(Told::GpuRaster(ONE, OFF));
+    viz.told_of_lost([TAB, SUBFRAME]);
+    draws(6, 1);
+    lets_go_before(7);
+    viz.did(Did::Drop(1));
+    draws(7, 20);
+    viz.did(Did::Drop(20));
+    viz.told_of_lost([TAB, SUBFRAME]);
+    viz.end();
+}
+
+/// What there is no memory for while the GPU draws no tiles yet is heard as it does. Nor
+/// may a process have more for having had more than it was told.
+#[test]
+fn a_process_hears_how_much_its_canvases_may_have_once_the_gpu_draws() {
+    let limits = SharedImageLimits {
+        bytes: 50 * 4,
+        ..SharedImageLimits::default()
+    };
+    let mut viz = Viz::new(true, limits, []);
+    viz.connect(ONE);
+    for (mailbox, width) in [(1, 40), (2, 11)] {
+        viz.pictures(ONE, &[(mailbox, width)], &[]);
+        viz.drew_pictures(ONE, &[width], &[]);
+    }
+    viz.did(Did::Drop(11));
+    viz.told_of_lost([TAB, SUBFRAME]);
+    viz.compile();
+    viz.told(Told::GpuRaster(ONE, on_with(40 * 4 / 2)));
+    viz.says_as(canvases_of(ONE), GpuRasterMsg::DestroyPictures(Mailbox(3)));
+    viz.did(Did::Drop(40));
+    for (mailbox, width) in [(3, 44), (4, 10)] {
+        viz.pictures(ONE, &[(mailbox, width)], &[]);
+        viz.drew_pictures(ONE, &[width], &[]);
+    }
+    viz.did(Did::Drop(10));
+    viz.told_of_lost([TAB, SUBFRAME]);
+    viz.end();
 }
 
 /// Has the renderer draw a frame.

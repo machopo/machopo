@@ -636,3 +636,29 @@ fn contexts_have_so_much_of_a_processs_canvases() {
     drop(second);
     viz.end();
 }
+
+/// However much its canvases may have, its contexts have no more of it than 1 GiB, which is
+/// on no other count.
+#[test]
+fn contexts_have_a_gigabyte_of_a_processs_canvases_at_most() {
+    let limits = SharedImageLimits {
+        canvas_bytes_per_client: 4 << 30,
+        ..SharedImageLimits::default()
+    };
+    let viz = Viz::new(true, limits, []);
+    viz.connect(ONE);
+    let side = 8192;
+    let quarter = BatchTile {
+        mailbox: Mailbox(1),
+        size: Size::new(side, side),
+        over: DrawnOver::Nothing,
+    };
+    viz.batch_of(canvases_of(ONE), None, vec![quarter], &[], &[]);
+    viz.drew_pictures(ONE, &[side], &[]);
+    viz.pictures(ONE, &[(2, 1)], &[]);
+    viz.drew_pictures(ONE, &[1], &[]);
+    let four = [(); 4].map(|()| viz.given(ONE, 1));
+    assert!(four.iter().all(|(width, _)| *width == Some(side)));
+    assert_eq!(viz.given(ONE, 2).0, None);
+    viz.end();
+}

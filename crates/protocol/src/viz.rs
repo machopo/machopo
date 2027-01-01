@@ -1118,7 +1118,8 @@ pub const VIDEO_MEMORY_PER_PROCESS: u64 = VIDEO_MEMORY_PER_CLIENT / 2;
 pub const VIDEO_IMAGES_PER_PROCESS: usize = SHARED_IMAGES_PER_CLIENT / 4;
 
 /// The bytes of its 2D canvases' pictures, those that the GPU draws, that Viz
-/// takes of a client process.
+/// takes of a client process, on a machine whose memory isn't known; and, on any,
+/// of those of them that its WebGL contexts have.
 pub const CANVAS_MEMORY_PER_CLIENT: u64 = 1 << 30;
 
 /// How many pictures of a canvas there are in Viz at once, at most: the one that is
