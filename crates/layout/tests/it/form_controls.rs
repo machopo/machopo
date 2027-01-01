@@ -593,6 +593,85 @@ fn a_flex_container_aligns_a_text_field_by_its_baseline() {
     assert_eq!(r["tall"].y - r["x"].y, 16.0 - 28.0);
 }
 
+/// A text area's default width and a list box have room for a scrollbar as
+/// thick as `scrollbar-width` has it (Chrome 159's 15, 10 and 0 px).
+#[test]
+fn controls_keep_room_for_a_scrollbar_of_their_width() {
+    let r = lay_out(
+        "<textarea id=t></textarea><textarea id=thin style='scrollbar-width: thin'></textarea>
+         <textarea id=none style='scrollbar-width: none'></textarea>
+         <div><select id=s size=4><option>One</option></select></div>
+         <div><select id=s-thin size=4 style='scrollbar-width: thin'><option>One</option></select></div>
+         <div><select id=s-none size=4 style='scrollbar-width: none'><option id=o>One</option></select></div>",
+    );
+    for (auto, thin, none) in [("t", "thin", "none"), ("s", "s-thin", "s-none")] {
+        for (id, narrower) in [(thin, 5.0), (none, 15.0)] {
+            let by = r[auto].width - r[id].width;
+            assert!((by - narrower).abs() < 0.01, "{id}: {by}");
+        }
+    }
+    // Its rows have all of it but its border.
+    assert_eq!(r["o"].width, r["s-none"].width - 2.0);
+}
+
+/// Neither has any where its `overflow-y` lets it not scroll (Chrome 159).
+#[test]
+fn controls_that_dont_scroll_keep_no_room_for_a_scrollbar() {
+    let width = |tag: &str, style: &str| {
+        let r = lay_out(&format!(
+            "<div><{tag} id=c size=4 style='{style}'></{tag}></div>"
+        ));
+        r["c"].width
+    };
+    for (overflow, text_area, list_box) in [
+        ("auto", 15.0, 15.0),
+        ("scroll", 15.0, 15.0),
+        ("visible", 15.0, 0.0),
+        ("hidden", 0.0, 0.0),
+        ("clip", 0.0, 0.0),
+        ("hidden auto", 15.0, 15.0),
+        ("auto hidden", 0.0, 0.0),
+    ] {
+        for (tag, room) in [("textarea", text_area), ("select", list_box)] {
+            let wider = width(tag, &format!("overflow: {overflow}"))
+                - width(tag, "overflow: auto; scrollbar-width: none");
+            assert!((wider - room).abs() < 0.01, "{tag} {overflow}: {wider}");
+        }
+    }
+}
+
+/// A list box has room for the bar its `::-webkit-scrollbar` rules make, as
+/// wide as they say; a text area's room is not theirs to say (Chrome 159).
+#[test]
+fn a_list_box_keeps_room_for_the_pages_own_scrollbar() {
+    let width = |tag: &str, css: &str| {
+        let r = lay_out(&format!(
+            "<style>{css}</style><div><{tag} id=c class=c size=4></{tag}></div>"
+        ));
+        r["c"].width
+    };
+    for (css, room) in [
+        (".c::-webkit-scrollbar { width: 8px }", 8.0),
+        (".c::-webkit-scrollbar { width: 30px }", 30.0),
+        (".c::-webkit-scrollbar { display: none }", 0.0),
+        (".c::-webkit-scrollbar { height: 8px }", 15.0),
+        (".c::-webkit-scrollbar-thumb { width: 8px }", 15.0),
+        (
+            ".c { scrollbar-width: thin } .c::-webkit-scrollbar { width: 8px }",
+            10.0,
+        ),
+        (
+            ".c { scrollbar-color: red blue } .c::-webkit-scrollbar { width: 8px }",
+            15.0,
+        ),
+    ] {
+        let wider = width("select", css) - width("select", ".c::-webkit-scrollbar { width: 0 }");
+        assert!((wider - room).abs() < 0.01, "{css}: {wider}");
+    }
+    let rules = ".c::-webkit-scrollbar { width: 8px }";
+    assert_eq!(width("textarea", rules), width("textarea", ""));
+}
+
 /// A text area's value that ends in a newline has a line after it, where
 /// the caret goes (Chrome 152's `scrollHeight`: Blink adds a placeholder
 /// `<br>`), though a forced break ending other content makes none.

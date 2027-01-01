@@ -12,8 +12,8 @@
 | 1b 捲到哪裡：`scroll-margin`、`scroll-padding` | ✅ | 2027-01-01 |
 | 1c 傳不傳出去：`overscroll-behavior` | ✅ | 2027-01-01 |
 | 1d WPT、情境、`about:demo` | ✅ | 2027-01-01 |
-| 2a `scrollbar-width`、`scrollbar-color`、`scrollbar-gutter` | | |
-| 2b `::-webkit-scrollbar` | | |
+| 2a `scrollbar-width`、`scrollbar-color`、`scrollbar-gutter` | ✅ | 2027-01-01 |
+| 2b `::-webkit-scrollbar` | ✅ | 2027-01-01 |
 | 3 `overflow-clip-margin` | | |
 
 ## 驗收
@@ -30,7 +30,15 @@
 | 只改這幾個 property、排版沒變時，捲動那邊也更新 | `cargo test -p renderer --lib a_change_of_overscroll` |
 | 頁面捲動過之後，固定在視窗上的捲動區照它看得到的位置收滾輪 | `cargo test -p compositor a_wheel_picks_a_fixed` |
 | 在視窗裡：連結停在頁首下面，`contain` 的側邊欄和 iframe 不帶動頁面，`about:demo` 的章節 | `python3 scripts/test.py scenarios scroll-boundaries` |
-| WPT | `python3 scripts/test.py wpt css/css-overscroll-behavior/ css/css-scroll-snap/ css/css-scroll-anchoring/ css/cssom-view/` |
+| 三個標準屬性的解析、讀回來、繼承、動畫 | `cargo test -p style --test it`（`computed::scrollbar_properties`、`interpolation::scrollbar_color`）；`cargo test -p style_resolver --test it cssom::scrollbar_properties` |
+| 捲軸多粗、什麼顏色、圓角、藏起來的不畫也點不到 | `cargo test -p compositor --lib scrollbar` |
+| `::-webkit-scrollbar` 哪些選擇器收、哪些不收 | `cargo test -p style_resolver --test it stylesheet::scrollbar_selectors` |
+| 規則換成什麼、哪些元素有、標準的贏、怎麼 cascade、什麼改變時重算、worker 算的一樣 | `cargo test -p style --test it scrollbars` |
+| 根元素和 `<body>` 誰說了算 | `cargo test -p computed_style --lib scrollbar` |
+| 整頁的捲軸照誰的；只改捲軸、排版沒變時也更新；`<fieldset>` | `cargo test -p renderer --lib scrollbars` |
+| `<textarea>` 和多行的 `<select>` 留多寬 | `cargo test -p layout --test it scrollbar` |
+| 在視窗裡：五種捲軸、點軌道和點內容、滑鼠在把手上換色、整頁的捲軸拿掉再換成頁面的 | `python3 scripts/test.py scenarios scrollbar-styles` |
+| WPT | `python3 scripts/test.py wpt css/css-overscroll-behavior/ css/css-scroll-snap/ css/css-scroll-anchoring/ css/cssom-view/`、`css/css-scrollbars/`、`css/css-overflow/`、`html/rendering/` |
 
 ## 做過的檢查
 
@@ -59,3 +67,23 @@
 | `dom/events/scrolling/`、`css/cssom/`、`css/css-cascade/`、`css/css-logical/`、`intersection-observer/`、`uievents/` | 沒有變 |
 
 **整段的檢查**（2027-01-01，Windows）：`cargo test --workspace`（12,603 個通過）、clippy、`cargo fmt --check`、`sanity.py` 八項都過。情境跑了和捲動、iframe、焦點有關的 31 項，都過。macOS 和 Linux 上還沒跑。
+
+### 第 2 段
+
+**和 Chrome 159 比**：同一頁放 28 種寫法（27 種 `::-webkit-scrollbar` 和一種 `scrollbar-color`），每種看五個地方的像素：滑鼠在把手上時的把手和軌道、按住時的把手、滑鼠在軌道上時的把手和軌道。27 種的顏色和寬度完全一樣；`scrollbar-color` 的軌道和沒碰到的把手顏色一樣，其他不同：Chrome 這時畫的是自己 15px 的傳統捲軸，滑鼠在把手上或按住時還會把它的顏色調淡。細節的表在 `details.md` 的「`::-webkit-scrollbar` 的細節」。
+
+照原始碼推錯、量了才改的：只寫 `::-webkit-scrollbar:not(:vertical)` 時，推的是會換成頁面的捲軸，Chrome 沒有。
+
+**做的時候發現的**：`<textarea>` 和多行的 `<select>` 不管 `overflow` 是什麼都留了捲軸的寬度，Chrome 在捲不動時不留；`main` 上就有，這一段修好。
+
+**弄壞程式**（`mutants-2.toml`）：71 條，最後都抓到。第一輪（68 條）漏了 10 條，都是測試不夠，補上了；補的時候找到一個真的問題：捲軸的寬度用 `vw` 這類單位時，worker 重算過的元素每次都算成樣式變了，layout 白做一次。原因是捲軸用的單位併進元素自己的 `unit_flags`，而 worker 比較新舊時還不知道捲軸；改成另外放。另外照 Chrome 量到的，把 `:is()` 裡不能用的 pseudo-class 從「整條規則無效」改成忽略。
+
+**WPT**（2027-01-01，Windows）：
+
+| 目錄 | 結果 |
+| --- | --- |
+| `css/css-scrollbars/`（新加 25 份，共 57 份）、`css/css-overflow/parsing/scrollbar-gutter-*` | 全過的 22 份，和 `scrollbar-color-003`、`scrollbar-width-015`、`-016`（各有一項要捲軸佔空間，標成預期失敗）。沒加的 32 份都要捲軸佔空間，或要把捲軸畫進截圖；WPT 跑的時候不畫捲軸 |
+| `html/rendering/widgets/textarea-scrollbar-sizing-001`、`-002` | 各一項從通過變成過不了，標成預期失敗：它假設捲軸在 `<div>` 裡不佔空間時，在 `<textarea>` 也不佔；machopo 的 `<textarea>` 照 Chrome 的寬度。`textarea-scrollbar-width-none` 因此通過 |
+| `css/css-overflow/`、`css/css-pseudo/`、`css/css-ui/`、`css/css-nesting/`、`css/selectors/`、`html/rendering/` 的其他 | 和這一段無關的差異照舊（預期結果過時的七份） |
+
+**整段的檢查**（2027-01-01，Windows）：`cargo test --workspace`（12,638 個通過）、clippy、`cargo fmt --check`、`sanity.py` 八項、`protocol_overview.py --check` 都過。情境跑了和捲動、列表框、選取有關的 15 項，都過。macOS 和 Linux 上還沒跑。

@@ -40,6 +40,7 @@ mod color_space;
 mod mask;
 mod path_data;
 mod scroll_insets;
+mod scrollbar;
 mod style_image;
 mod variables;
 
@@ -63,6 +64,7 @@ pub use crate::color_space::{
 };
 pub use crate::mask::{CompositingOperator, CoordBox, MaskClip, MaskLayer, MaskMode, Masks};
 pub use crate::scroll_insets::{OverscrollBehavior, ScrollInsets};
+pub use crate::scrollbar::{ScrollbarColor, ScrollbarGutter, ScrollbarWidth};
 pub use crate::style_image::{ImageUrl, ImageUrlData, StyleImage};
 pub use crate::variables::{
     ComputedCustomValue, CustomTransformOp, StyleVariables, TransformFunctionKind,
@@ -4129,6 +4131,15 @@ pub struct RareNonInherited {
     pub overscroll_behavior_y: OverscrollBehavior,
     /// `scroll-margin` and `scroll-padding`, the initial ones shared.
     pub scroll_insets: Arc<ScrollInsets>,
+    pub scrollbar_width: ScrollbarWidth,
+    pub scrollbar_gutter: ScrollbarGutter,
+    /// What its `::-webkit-scrollbar` rules come to, for a container the user
+    /// can scroll, the root element and `<body>`: `None` while none of them
+    /// matches it.
+    pub webkit_scrollbars: Option<Arc<gfx::ScrollbarStyle>>,
+    /// The units those rules use: not in `ComputedStyle::unit_flags`, which
+    /// an element styled by a worker has before its scrollbars are known.
+    pub webkit_scrollbar_units: UnitFlags,
     pub border_image: BorderImage,
     /// The `mask-*` longhands, the initial ones shared.
     pub masks: Arc<Masks>,
@@ -4241,6 +4252,8 @@ pub struct RareInherited {
     pub text_size_adjust: TextSizeAdjust,
     pub cursor: Cursor,
     pub caret_color: CaretColor,
+    /// `None` is `auto`.
+    pub scrollbar_color: Option<Arc<ScrollbarColor>>,
     /// Its `::selection`'s style ([`HighlightStyle`]): `None` while no
     /// `::selection` rule matches it or an ancestor.
     pub highlight: Option<Arc<HighlightStyle>>,
@@ -4751,6 +4764,7 @@ impl ComputedStyle {
                 text_size_adjust: TextSizeAdjust::Auto,
                 cursor: Cursor::initial(),
                 caret_color: CaretColor::Auto,
+                scrollbar_color: None,
                 highlight: None,
             }),
             svg: Arc::new(SvgInherited::initial()),
@@ -4824,6 +4838,10 @@ impl ComputedStyle {
                 overscroll_behavior_x: OverscrollBehavior::Auto,
                 overscroll_behavior_y: OverscrollBehavior::Auto,
                 scroll_insets: Arc::new(ScrollInsets::initial()),
+                scrollbar_width: ScrollbarWidth::Auto,
+                scrollbar_gutter: ScrollbarGutter::Auto,
+                webkit_scrollbars: None,
+                webkit_scrollbar_units: UnitFlags::NONE,
                 border_image: BorderImage::initial(),
                 masks: Arc::new(Masks::initial()),
                 outline_width: 3.0,
@@ -5120,6 +5138,10 @@ impl ComputedStyle {
                         overscroll_behavior_x: OverscrollBehavior::Auto,
                         overscroll_behavior_y: OverscrollBehavior::Auto,
                         scroll_insets: Arc::clone(&r.scroll_insets),
+                        scrollbar_width: ScrollbarWidth::Auto,
+                        scrollbar_gutter: ScrollbarGutter::Auto,
+                        webkit_scrollbars: None,
+                        webkit_scrollbar_units: UnitFlags::NONE,
                         border_image: BorderImage::initial(),
                         masks: Arc::clone(&r.masks),
                         outline_width: 3.0,

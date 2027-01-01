@@ -440,21 +440,121 @@ fn selection_selectors_are_chromes() {
             valid,
             "{selector}"
         );
-        // `@supports` takes no `::-webkit-scrollbar` at all: Blink's
-        // scrollbar parts aren't among the UA parts machopo knows.
-        if !selector.contains("scrollbar") {
-            assert_eq!(
-                css::selector::supports_selector(selector),
-                valid,
-                "{selector}"
-            );
-        }
+        assert_eq!(
+            css::selector::supports_selector(selector),
+            valid,
+            "{selector}"
+        );
         let contents = StyleSheetContents::parse(&format!("{selector} {{ }}"), None);
         assert_eq!(contents.rules().len(), usize::from(valid), "{selector}");
     }
     // Read back in lowercase.
     let contents = StyleSheetContents::parse("::SELECTION { }", None);
     assert_eq!(selector_texts(contents.rules()), ["::selection"]);
+}
+
+/// Which selectors with a scrollbar's part, or a pseudo-class only one can
+/// be, are valid, as Chrome 159 takes them (`CSS.supports('selector(…)')`,
+/// `querySelector` and a style rule agree): what a scrollbar can be after a
+/// part, and neither focus; those pseudo-classes on any element too, and not
+/// after another pseudo-element; a part last, not after `::slotted()`.
+#[test]
+fn scrollbar_selectors_are_chromes() {
+    let states = [
+        "horizontal",
+        "vertical",
+        "start",
+        "end",
+        "increment",
+        "decrement",
+        "double-button",
+        "single-button",
+        "no-button",
+        "corner-present",
+    ];
+    let mut cases = Vec::new();
+    for part in [
+        "::-webkit-resizer",
+        "::-webkit-scrollbar",
+        "::-webkit-scrollbar-button",
+        "::-webkit-scrollbar-corner",
+        "::-webkit-scrollbar-thumb",
+        "::-webkit-scrollbar-track",
+        "::-webkit-scrollbar-track-piece",
+    ] {
+        cases.push((part.to_owned(), true));
+        cases.push((format!("div > .a{part}"), true));
+        cases.push((format!(":host{part}"), true));
+        cases.push((format!("::slotted(a){part}"), false));
+        for state in
+            states
+                .into_iter()
+                .chain(["hover", "active", "enabled", "disabled", "window-inactive"])
+        {
+            cases.push((format!("{part}:{state}"), true));
+            cases.push((format!("{part}:not(:{state})"), true));
+        }
+        for state in ["focus", "focus-within", "focus-visible", "checked", "link"] {
+            cases.push((format!("{part}:{state}"), false));
+            cases.push((format!("{part}:not(:{state})"), false));
+            cases.push((format!("{part}:not(:hover, :{state})"), false));
+        }
+        for state in ["hover", "vertical, :active", "not(:hover)"] {
+            cases.push((format!("{part}:is(:{state})"), true));
+            cases.push((format!("{part}:where(:{state})"), true));
+        }
+        for after in [
+            ":first-child",
+            ":nth-child(1)",
+            ".a",
+            "::before",
+            "::-webkit-scrollbar",
+            " .a",
+        ] {
+            cases.push((format!("{part}{after}"), false));
+        }
+    }
+    cases.push((
+        "::-webkit-scrollbar-button:vertical:start:no-button:hover".to_owned(),
+        true,
+    ));
+    for state in states {
+        cases.push((format!(":{state}"), true));
+        cases.push((format!("div:{state} a"), true));
+        for pseudo in ["::-webkit-slider-thumb", "::selection", "::before"] {
+            cases.push((format!("{pseudo}:{state}"), false));
+        }
+    }
+    cases.push(("::-webkit-slider-thumb:disabled".to_owned(), false));
+    cases.push(("::details-content:disabled".to_owned(), false));
+    for (selector, valid) in cases {
+        let taken = [
+            css::selector::parse_selector_list(&selector).is_some(),
+            css::selector::supports_selector(&selector),
+            !StyleSheetContents::parse(&format!("{selector} {{ }}"), None)
+                .rules()
+                .is_empty(),
+        ];
+        assert_eq!(taken, [valid; 3], "{selector}");
+    }
+    // What one can't be is forgiven in these.
+    for forgiven in [":is(:focus)", ":where(:hover, :focus)", ":not(:is(:focus))"] {
+        let selector = format!("::-webkit-scrollbar-thumb{forgiven}");
+        assert!(
+            css::selector::parse_selector_list(&selector).is_some(),
+            "{selector}"
+        );
+    }
+    // One Chrome doesn't know is a rule of its own, and matches nothing.
+    let unknown = "::-webkit-scrollbar-foo:hover";
+    assert!(css::selector::parse_selector_list(unknown).is_some());
+    assert!(!css::selector::supports_selector(unknown));
+    // Read back in lowercase.
+    let contents = StyleSheetContents::parse("::-WEBKIT-Scrollbar-Thumb:HOVER:No-Button { }", None);
+    assert_eq!(
+        selector_texts(contents.rules()),
+        ["::-webkit-scrollbar-thumb:hover:no-button"]
+    );
 }
 
 #[test]

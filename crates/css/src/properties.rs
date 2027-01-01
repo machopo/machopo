@@ -282,6 +282,9 @@ pub enum LonghandId {
     ScrollPaddingLeft,
     OverscrollBehaviorX,
     OverscrollBehaviorY,
+    ScrollbarWidth,
+    ScrollbarColor,
+    ScrollbarGutter,
     WillChange,
     TouchAction,
     PrintColorAdjust,
@@ -624,7 +627,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 307] = [
+    pub const ALL: [Self; 310] = [
         Display,
         BoxSizing,
         Position,
@@ -852,6 +855,9 @@ impl LonghandId {
         ScrollPaddingLeft,
         OverscrollBehaviorX,
         OverscrollBehaviorY,
+        ScrollbarWidth,
+        ScrollbarColor,
+        ScrollbarGutter,
         WillChange,
         TouchAction,
         PrintColorAdjust,
@@ -1187,6 +1193,9 @@ impl LonghandId {
             "scroll-padding-left" => ScrollPaddingLeft,
             "overscroll-behavior-x" => OverscrollBehaviorX,
             "overscroll-behavior-y" => OverscrollBehaviorY,
+            "scrollbar-width" => ScrollbarWidth,
+            "scrollbar-color" => ScrollbarColor,
+            "scrollbar-gutter" => ScrollbarGutter,
             "will-change" => WillChange,
             "touch-action" => TouchAction,
             "print-color-adjust" | "-webkit-print-color-adjust" => PrintColorAdjust,
@@ -1501,6 +1510,9 @@ impl LonghandId {
             ScrollPaddingLeft => "scroll-padding-left",
             OverscrollBehaviorX => "overscroll-behavior-x",
             OverscrollBehaviorY => "overscroll-behavior-y",
+            ScrollbarWidth => "scrollbar-width",
+            ScrollbarColor => "scrollbar-color",
+            ScrollbarGutter => "scrollbar-gutter",
             WillChange => "will-change",
             TouchAction => "touch-action",
             PrintColorAdjust => "print-color-adjust",
@@ -2053,6 +2065,7 @@ impl LonghandId {
                 | ColorScheme
                 | WebkitTapHighlightColor
                 | CaretColor
+                | ScrollbarColor
                 | TextSizeAdjust
                 | TextRendering
                 | WebkitFontSmoothing
@@ -2826,6 +2839,44 @@ impl LonghandId {
                         _ => return Option::None,
                     })
                 })?)
+            }
+            ScrollbarWidth => Value::ScrollbarWidth(parse_keyword(input, |k| {
+                use computed_style::ScrollbarWidth::*;
+                Some(match_ignore_ascii_case! { k,
+                    "auto" => Auto,
+                    "thin" => Thin,
+                    "none" => None,
+                    _ => return Option::None,
+                })
+            })?),
+            // `auto | <color>{2}`: the thumb's, then the track's.
+            ScrollbarColor => Value::ScrollbarColor(
+                if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+                    None
+                } else {
+                    Some(Box::new([
+                        parse_style_color(input)?,
+                        parse_style_color(input)?,
+                    ]))
+                },
+            ),
+            // `auto | stable && both-edges?`.
+            ScrollbarGutter => {
+                use computed_style::ScrollbarGutter::*;
+                let keyword = |i: &mut Parser<'i, '_>, k: &str| {
+                    i.try_parse(|i| i.expect_ident_matching(k)).is_ok()
+                };
+                Value::ScrollbarGutter(if keyword(input, "auto") {
+                    Auto
+                } else {
+                    let first = keyword(input, "both-edges");
+                    input.expect_ident_matching("stable")?;
+                    if first || keyword(input, "both-edges") {
+                        StableBothEdges
+                    } else {
+                        Stable
+                    }
+                })
             }
             WillChange => Value::WillChange(crate::will_change::parse(input)?),
             TouchAction => Value::TouchAction(parse_touch_action(input)?),
@@ -3908,6 +3959,10 @@ pub enum Value {
     ScrollBehavior(computed_style::ScrollBehavior),
     OverflowAnchor(computed_style::OverflowAnchor),
     OverscrollBehavior(computed_style::OverscrollBehavior),
+    ScrollbarWidth(computed_style::ScrollbarWidth),
+    /// `scrollbar-color`: the thumb's and the track's; `None` is `auto`.
+    ScrollbarColor(Option<Box<[SpecifiedColor; 2]>>),
+    ScrollbarGutter(computed_style::ScrollbarGutter),
     /// `will-change`: `None` is `auto`.
     WillChange(Option<Arc<computed_style::WillChange>>),
     TouchAction(computed_style::TouchAction),
@@ -3976,6 +4031,9 @@ impl Value {
             Self::BoxShadows(shadows) => shadows.iter().any(|s| s.any_unit(pred)),
             Self::Color(color) => color.any_unit(pred),
             Self::CaretColor(color) => color.as_ref().is_some_and(|c| c.any_unit(pred)),
+            Self::ScrollbarColor(colors) => {
+                colors.iter().any(|c| c.iter().any(|c| c.any_unit(pred)))
+            }
             Self::CornerRadius(pair) => {
                 pair.0.any_unit(pred) || pair.1.as_ref().is_some_and(|v| v.any_unit(pred))
             }
@@ -4132,6 +4190,8 @@ impl Value {
             | Self::ScrollBehavior(_)
             | Self::OverflowAnchor(_)
             | Self::OverscrollBehavior(_)
+            | Self::ScrollbarWidth(_)
+            | Self::ScrollbarGutter(_)
             | Self::WillChange(_)
             | Self::TouchAction(_)
             | Self::PrintColorAdjust(_)
@@ -6676,6 +6736,19 @@ pub fn apply(
         (OverscrollBehaviorY, Value::OverscrollBehavior(v)) => {
             set_rare!(style, overscroll_behavior_y, v)
         }
+        (ScrollbarWidth, Value::ScrollbarWidth(v)) => set_rare!(style, scrollbar_width, v),
+        (ScrollbarGutter, Value::ScrollbarGutter(v)) => set_rare!(style, scrollbar_gutter, v),
+        (ScrollbarColor, Value::ScrollbarColor(v)) => {
+            let color = v.as_deref().map(|[thumb, track]| {
+                Arc::new(computed_style::ScrollbarColor {
+                    thumb: thumb.compute(cx),
+                    track: track.compute(cx),
+                })
+            });
+            if style.rare_inherited.scrollbar_color != color {
+                style.rare_inherited_mut().scrollbar_color = color;
+            }
+        }
         (TouchAction, Value::TouchAction(v)) => style.rare_mut().touch_action = v.computed(),
         (PrintColorAdjust, Value::PrintColorAdjust(v)) => {
             style.rare_inherited_mut().print_color_adjust = v
@@ -7228,6 +7301,11 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         OverscrollBehaviorY => {
             set_rare!(to, overscroll_behavior_y, from.rare.overscroll_behavior_y)
+        }
+        ScrollbarWidth => set_rare!(to, scrollbar_width, from.rare.scrollbar_width),
+        ScrollbarGutter => set_rare!(to, scrollbar_gutter, from.rare.scrollbar_gutter),
+        ScrollbarColor => {
+            to.rare_inherited_mut().scrollbar_color = from.rare_inherited.scrollbar_color.clone();
         }
         TouchAction => to.rare_mut().touch_action = from.rare.touch_action,
         PrintColorAdjust => {

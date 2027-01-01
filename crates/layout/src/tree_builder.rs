@@ -1761,6 +1761,14 @@ impl BoxTree {
             {
                 StyleDifference::Layout
             }
+            // The room a list box and a text area keep for their scrollbar.
+            StyleDifference::Paint
+                if self.boxes[index].control.is_some()
+                    && (old.rare.scrollbar_width != style.rare.scrollbar_width
+                        || control::scrollbar_room(&old) != control::scrollbar_room(&style)) =>
+            {
+                StyleDifference::Layout
+            }
             difference => difference,
         };
         match difference {
@@ -2132,7 +2140,7 @@ impl BoxTree {
         // `scroll`): taffy's, which machopo draws nothing in.
         if own.as_ref().and_then(control::Control::list_box).is_some() {
             layout_box.taffy_style.overflow.y = taffy::Overflow::Scroll;
-            layout_box.taffy_style.scrollbar_width = control::SCROLLBAR_THICKNESS;
+            layout_box.taffy_style.scrollbar_width = control::scrollbar_room(&style);
         }
         layout_box.control = own;
         layout_box.button = control::is_button(control(dom, element));

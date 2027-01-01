@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<!-- Scrollbars as a page has them, for scrollbar-styles.txt: a column of
+     boxes, each with its bar at its right edge, 190 to 200px from the left,
+     where its content asks for a crosshair and counts the clicks. #says has
+     each box's clicks and how far it is scrolled; "No bar" takes the page's
+     own away, "A bar" gives it one of the page's. -->
+<title>scrollbar styles</title>
+<style>
+  body { margin: 0; height: 2000px; cursor: crosshair }
+  .box { position: fixed; left: 0; width: 200px; height: 80px; overflow: auto }
+  .box div { height: 400px; cursor: crosshair; background-color: #f1f3f4 }
+  #own { top: 0 }
+  #thin { top: 90px; scrollbar-width: thin; scrollbar-color: #188038 #ceead6 }
+  #none { top: 180px; scrollbar-width: none }
+  #styled { top: 270px }
+  #styled::-webkit-scrollbar { width: 10px }
+  #styled::-webkit-scrollbar-track { background: #e8f0fe }
+  #styled::-webkit-scrollbar-thumb { background: #1a73e8; border-radius: 2px; border: 2px solid #e8f0fe }
+  #styled::-webkit-scrollbar-thumb:hover { background: #d93025 }
+  #styled::-webkit-scrollbar-thumb:active { background: #202124 }
+  #gone { top: 360px }
+  #gone::-webkit-scrollbar { display: none }
+  #controls { position: fixed; left: 220px; top: 0 }
+  .ours::-webkit-scrollbar { width: 8px }
+  .ours::-webkit-scrollbar-thumb { background: #9334e6 }
+</style>
+<div class="box" id="own"><div>The browser's own</div></div>
+<div class="box" id="thin"><div>Thin and green</div></div>
+<div class="box" id="none"><div>None (the property)</div></div>
+<div class="box" id="styled"><div>Blue, red under the pointer</div></div>
+<div class="box" id="gone"><div>None (the pseudo-element)</div></div>
+<div id="controls">
+  <button id="no-bar">No bar</button>
+  <button id="a-bar">A bar</button>
+  <span id="says"></span>
+</div>
+<script>
+  const boxes = [...document.querySelectorAll(".box")];
+  const clicks = new Map(boxes.map(box => [box, 0]));
+  const root = document.documentElement;
+  const say = text => { document.getElementById("says").textContent = text };
+  const where = () =>
+    say(boxes.map(box => `${box.id} ${clicks.get(box)}/${Math.round(box.scrollTop)}`).join(", "));
+  for (const box of boxes) {
+    box.firstChild.addEventListener("click", () => {
+      clicks.set(box, clicks.get(box) + 1);
+      where();
+    });
+    box.addEventListener("scroll", where);
+  }
+  document.getElementById("no-bar").onclick = () => {
+    root.style.scrollbarWidth = "none";
+    say("no bar");
+  };
+  document.getElementById("a-bar").onclick = () => {
+    root.style.scrollbarWidth = "";
+    root.className = "ours";
+    say("a bar");
+  };
+</script>

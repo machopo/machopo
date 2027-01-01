@@ -68,6 +68,13 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::Color(v) => v.to_css(dest),
         Value::CaretColor(None) => keyword(dest, "auto"),
         Value::CaretColor(Some(v)) => v.to_css(dest),
+        Value::ScrollbarColor(None) => keyword(dest, "auto"),
+        Value::ScrollbarColor(Some(colors)) => {
+            let [thumb, track] = &**colors;
+            thumb.to_css(dest);
+            dest.push(' ');
+            track.to_css(dest);
+        }
         Value::CornerRadius(radii) => {
             let (x, y) = &**radii;
             x.to_css(dest);
@@ -234,6 +241,8 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::ScrollBehavior(v) => keyword(dest, scroll_behavior_name(*v)),
         Value::OverflowAnchor(v) => keyword(dest, overflow_anchor_name(*v)),
         Value::OverscrollBehavior(v) => keyword(dest, overscroll_behavior_name(*v)),
+        Value::ScrollbarWidth(v) => keyword(dest, scrollbar_width_name(*v)),
+        Value::ScrollbarGutter(v) => keyword(dest, scrollbar_gutter_name(*v)),
         Value::WillChange(v) => crate::will_change::to_css(v.as_deref(), dest),
         Value::TouchAction(v) => touch_action_to_css(*v, dest),
         Value::PrintColorAdjust(v) => keyword(dest, print_color_adjust_name(*v)),
@@ -1667,6 +1676,22 @@ pub(crate) fn overflow_anchor_name(value: computed_style::OverflowAnchor) -> &'s
     match value {
         computed_style::OverflowAnchor::Auto => "auto",
         computed_style::OverflowAnchor::None => "none",
+    }
+}
+
+pub(crate) fn scrollbar_width_name(value: computed_style::ScrollbarWidth) -> &'static str {
+    match value {
+        computed_style::ScrollbarWidth::Auto => "auto",
+        computed_style::ScrollbarWidth::Thin => "thin",
+        computed_style::ScrollbarWidth::None => "none",
+    }
+}
+
+pub(crate) fn scrollbar_gutter_name(value: computed_style::ScrollbarGutter) -> &'static str {
+    match value {
+        computed_style::ScrollbarGutter::Auto => "auto",
+        computed_style::ScrollbarGutter::Stable => "stable",
+        computed_style::ScrollbarGutter::StableBothEdges => "stable both-edges",
     }
 }
 

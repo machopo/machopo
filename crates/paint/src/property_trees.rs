@@ -239,6 +239,8 @@ pub struct ScrollNode {
     /// Whether this scroll container's inline direction is right-to-left
     /// (`direction: rtl`), placing vertical overlay scrollbars on the left edge.
     pub is_rtl: bool,
+    /// What the page says of its scrollbars.
+    pub scrollbars: Option<Arc<gfx::ScrollbarStyle>>,
 }
 
 impl ScrollNode {

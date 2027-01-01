@@ -102,6 +102,14 @@ pub(crate) fn content_style(style: &ComputedStyle) -> Arc<ComputedStyle> {
     if style.rare.scroll_behavior != ScrollBehavior::Auto {
         content.rare_mut().scroll_behavior = style.rare.scroll_behavior;
     }
+    // Its scrollbars are the fieldset's, whose `scrollbar-color` it inherits.
+    if style.rare.scrollbar_width != content.rare.scrollbar_width
+        || style.rare.webkit_scrollbars.is_some()
+    {
+        let rare = content.rare_mut();
+        rare.scrollbar_width = style.rare.scrollbar_width;
+        rare.webkit_scrollbars = style.rare.webkit_scrollbars.clone();
+    }
     let flex = content.flex_mut();
     flex.align_content = style.flex.align_content;
     flex.align_items = style.flex.align_items;

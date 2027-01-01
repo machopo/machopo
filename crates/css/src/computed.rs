@@ -38,11 +38,11 @@ use crate::serialize::{
     image_rendering_name, item_alignment_to_css, list_style_position_name, list_style_type,
     outline_style_name, overflow_anchor_name, overflow_wrap_name, overscroll_behavior_name,
     percent_to_css, pointer_events_name, position_name, print_color_adjust_name, resize_name,
-    scroll_behavior_name, stroke_linecap_name, stroke_linejoin_name, table_layout_name,
-    text_align_name, text_decoration_line_to_css, text_overflow_name, text_rendering_name,
-    text_transform_name, text_wrap_mode_name, touch_action_to_css, unicode_bidi_name,
-    user_modify_name, user_select_name, vertical_align_name, visibility_name,
-    white_space_collapse_name, word_break_name,
+    scroll_behavior_name, scrollbar_gutter_name, scrollbar_width_name, stroke_linecap_name,
+    stroke_linejoin_name, table_layout_name, text_align_name, text_decoration_line_to_css,
+    text_overflow_name, text_rendering_name, text_transform_name, text_wrap_mode_name,
+    touch_action_to_css, unicode_bidi_name, user_modify_name, user_select_name,
+    vertical_align_name, visibility_name, white_space_collapse_name, word_break_name,
 };
 use crate::svg::{d_to_css, url_to_css};
 use crate::values::write_number;
@@ -1112,6 +1112,16 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         OverscrollBehaviorY => {
             dest.push_str(overscroll_behavior_name(style.rare.overscroll_behavior_y))
         }
+        ScrollbarWidth => dest.push_str(scrollbar_width_name(style.rare.scrollbar_width)),
+        ScrollbarGutter => dest.push_str(scrollbar_gutter_name(style.rare.scrollbar_gutter)),
+        ScrollbarColor => match style.rare_inherited.scrollbar_color.as_deref() {
+            None => dest.push_str("auto"),
+            Some(colors) => {
+                style_color_to_css(style, &colors.thumb, dest);
+                dest.push(' ');
+                style_color_to_css(style, &colors.track, dest);
+            }
+        },
         WillChange => crate::will_change::to_css(style.rare.will_change.as_deref(), dest),
         TouchAction => touch_action_to_css(style.rare.touch_action, dest),
         PrintColorAdjust => dest.push_str(print_color_adjust_name(

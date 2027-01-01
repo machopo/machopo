@@ -951,6 +951,7 @@ fn rare_inherited_layout_equal(
         tap_highlight_color: _,
         text_size_adjust: _,
         caret_color: _,
+        scrollbar_color: _,
         highlight: _,
     } = old;
     *list_style_type == new.list_style_type
@@ -1029,6 +1030,13 @@ fn rare_layout_equal(
         overscroll_behavior_x: _,
         overscroll_behavior_y: _,
         scroll_insets: _,
+        // How the scrollbars look, which lie over the content: the property
+        // trees'. (`BoxTree::restyle` looks at the room a text area and a
+        // list box keep for theirs.)
+        scrollbar_width: _,
+        scrollbar_gutter: _,
+        webkit_scrollbars: _,
+        webkit_scrollbar_units: _,
         border_image: _,
         outline_width: _,
         outline_style: _,
@@ -4914,6 +4922,18 @@ fn rtl_document(layout_view: &BoxFragment) -> bool {
 pub fn root_element(layout_view: &BoxFragment) -> Option<&BoxFragment> {
     let root = &*layout_view.children.first()?.fragment;
     (root.role == BoxRole::RootElement).then_some(root)
+}
+
+/// What the document of `layout_view` says of its viewport's scrollbars, on
+/// its root element and its `<body>`.
+pub fn viewport_scrollbars(layout_view: &BoxFragment) -> Option<Arc<gfx::ScrollbarStyle>> {
+    let root = root_element(layout_view)?;
+    let body = root
+        .children
+        .iter()
+        .find(|child| child.fragment.role == BoxRole::Body)
+        .map(|child| &*child.fragment.style);
+    ComputedStyle::viewport_scrollbars(&root.style, body)
 }
 
 /// The document's rect, from the viewport's origin (`document_size`).

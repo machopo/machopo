@@ -1,0 +1,69 @@
+# Scrollbars as a page has them: thin and in its colors, drawn as its
+# `::-webkit-scrollbar` rules say, or none at all, by either. Where a bar is,
+# the pointer is an arrow and a click scrolls; where there is none, both are
+# the content's. All of them scroll by the wheel.
+window size=800x600
+navigate pages/scrollbar-styles.html
+wait-loaded
+hover #own
+screenshot all
+# A box's right edge, in its lower half: the track, or the content. (The page
+# is 74px below the window's top.)
+hover #thin
+capture not-on-a-bar
+hover-at 195 229
+wait-cursor default
+expect-differs not-on-a-bar
+screenshot on-the-thin-bar
+click-at 195 229
+wait-text #says "own 0/0, thin 0/70, none 0/0, styled 0/0, gone 0/0"
+hover-at 195 319
+wait-cursor crosshair
+click-at 195 319
+wait-text #says "own 0/0, thin 0/70, none 1/0, styled 0/0, gone 0/0"
+hover-at 195 409
+wait-cursor default
+capture on-the-track
+screenshot on-the-styled-bar
+click-at 195 409
+wait-text #says "own 0/0, thin 0/70, none 1/0, styled 0/70, gone 0/0"
+hover-at 195 499
+wait-cursor crosshair
+click-at 195 499
+wait-text #says "own 0/0, thin 0/70, none 1/0, styled 0/70, gone 1/0"
+wheel #none 0 40
+wait-text #says "own 0/0, thin 0/70, none 1/40, styled 0/70, gone 1/0"
+wheel #gone 0 50
+wait-text #says "own 0/0, thin 0/70, none 1/40, styled 0/70, gone 1/50"
+# The thumb in another color under the pointer: back at the top of its track.
+wheel #styled 0 -200
+wait-text #says "own 0/0, thin 0/70, none 1/40, styled 0/0, gone 1/50"
+hover-at 195 409
+wait-cursor default
+capture beside-the-thumb
+hover-at 195 356
+expect-differs beside-the-thumb #styled
+screenshot on-the-styled-thumb
+# The page's own bar goes, and comes back as the page has it.
+hover-at 795 400
+wait-cursor default
+click #no-bar
+wait-text #says "no bar"
+hover-at 795 400
+wait-cursor crosshair
+click #a-bar
+wait-text #says "a bar"
+hover-at 795 400
+wait-cursor default
+screenshot the-pages-bar
+# The demo's four.
+navigate about:demo
+wait-loaded
+scroll-to #scrollbar-styles-demo
+capture not-scrolled
+wheel #sc-colors 0 30
+expect-differs not-scrolled #sc-colors
+wheel #sc-none 0 30
+wheel #sc-own 0 30
+wheel #sc-webkit 0 30
+screenshot demo

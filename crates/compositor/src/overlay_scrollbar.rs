@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use gfx::{Color, PointF, RRectF, RectF};
+use gfx::{Color, PointF, RRectF, RectF, ScrollbarBarStyle, ScrollbarStyle, ScrollbarThickness};
 
 use crate::{ElementId, ScrollNode};
 
@@ -19,6 +19,15 @@ pub const SCROLLBAR_IDLE_THICKNESS: f32 = 6.0;
 
 /// Expanded thumb and track thickness when hovered or actively dragged (CSS px).
 pub const SCROLLBAR_EXPANDED_THICKNESS: f32 = 10.0;
+
+/// The two of a `scrollbar-width: thin` bar.
+pub const SCROLLBAR_THIN_IDLE_THICKNESS: f32 = 4.0;
+pub const SCROLLBAR_THIN_EXPANDED_THICKNESS: f32 = 6.0;
+
+/// How thick Chrome's bars beside the content are (Windows and Linux), which
+/// a page's thumb is inset in where it doesn't say how thick its bar is.
+const CLASSIC_THICKNESS: f32 = 15.0;
+const CLASSIC_THIN_THICKNESS: f32 = 10.0;
 
 /// Inset from the container's padding-box edges (CSS px).
 pub const SCROLLBAR_MARGIN: f32 = 2.0;
@@ -68,6 +77,152 @@ pub(crate) enum ScrollbarAxis {
     Horizontal,
 }
 
+/// What of a scroller's scrollbars the pointer is on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PointerOn {
+    #[default]
+    Nothing,
+    /// A bar, but not its thumb.
+    Track(ScrollbarAxis),
+    Thumb(ScrollbarAxis),
+    /// It drags this bar's thumb, wherever it is by now.
+    HeldThumb(ScrollbarAxis),
+}
+
+impl PointerOn {
+    /// What it is on where it hits `part` of the bar along `axis`.
+    pub(crate) fn part(axis: ScrollbarAxis, part: ScrollbarPart) -> Self {
+        match part {
+            ScrollbarPart::Thumb => Self::Thumb(axis),
+            ScrollbarPart::TrackBeforeThumb | ScrollbarPart::TrackAfterThumb => Self::Track(axis),
+        }
+    }
+
+    /// The bar it is on, which shows expanded.
+    pub(crate) fn axis(self) -> Option<ScrollbarAxis> {
+        match self {
+            Self::Nothing => None,
+            Self::Track(axis) | Self::Thumb(axis) | Self::HeldThumb(axis) => Some(axis),
+        }
+    }
+}
+
+/// What one bar is filled with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BarColors {
+    pub(crate) thumb: Color,
+    /// The contrast around the browser's own thumb: a page's has none.
+    pub(crate) halo: Option<Color>,
+    /// Only under the pointer, as desktop Chrome's and Firefox's.
+    pub(crate) track: Option<Color>,
+}
+
+impl BarColors {
+    fn of(style: &ScrollbarBarStyle, axis: ScrollbarAxis, pointer: PointerOn) -> Self {
+        let expanded = pointer.axis() == Some(axis);
+        let (thumb, halo) = match &style.thumb {
+            None => {
+                let own = if expanded {
+                    SCROLLBAR_THUMB_CORE_ACTIVE_COLOR
+                } else {
+                    SCROLLBAR_THUMB_CORE_IDLE_COLOR
+                };
+                (own, Some(SCROLLBAR_THUMB_HALO_COLOR))
+            }
+            Some(thumb) => {
+                let color = match pointer {
+                    PointerOn::HeldThumb(on) if on == axis => thumb.active,
+                    PointerOn::Thumb(on) if on == axis => thumb.hovered,
+                    _ => thumb.color,
+                };
+                (color, None)
+            }
+        };
+        Self {
+            thumb,
+            halo,
+            track: expanded.then(|| style.track.unwrap_or(SCROLLBAR_TRACK_COLOR)),
+        }
+    }
+}
+
+/// How thick one bar is, in CSS px, across it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BarThickness {
+    track: f32,
+    /// As thick, or thinner by the page's inset: 0 where that leaves none.
+    thumb: f32,
+}
+
+impl BarThickness {
+    /// `None` for a bar the page has hidden.
+    fn of(style: &ScrollbarBarStyle, expanded: bool) -> Option<Self> {
+        // How thick it shows, and how thick it would be beside the content.
+        let (track, whole) = match style.thickness {
+            ScrollbarThickness::Auto if expanded => {
+                (SCROLLBAR_EXPANDED_THICKNESS, CLASSIC_THICKNESS)
+            }
+            ScrollbarThickness::Auto => (SCROLLBAR_IDLE_THICKNESS, CLASSIC_THICKNESS),
+            ScrollbarThickness::Thin if expanded => {
+                (SCROLLBAR_THIN_EXPANDED_THICKNESS, CLASSIC_THIN_THICKNESS)
+            }
+            ScrollbarThickness::Thin => (SCROLLBAR_THIN_IDLE_THICKNESS, CLASSIC_THIN_THICKNESS),
+            ScrollbarThickness::None => return None,
+            // It lies over the content: no thicker than the browser's own.
+            ScrollbarThickness::Px(px) if px > 0.0 => (px.min(SCROLLBAR_EXPANDED_THICKNESS), px),
+            ScrollbarThickness::Px(_) => return None,
+        };
+        let inset = style.thumb.map_or(0.0, |thumb| thumb.inset);
+        Some(Self {
+            track,
+            thumb: (whole - inset).clamp(0.0, track),
+        })
+    }
+
+    /// In a container `room` across.
+    fn within(self, room: f32) -> Self {
+        let most = (room - 2.0 * SCROLLBAR_MARGIN).max(1.0);
+        Self {
+            track: self.track.min(most),
+            thumb: self.thumb.min(most),
+        }
+    }
+}
+
+/// Whether `style` shows neither bar.
+pub(crate) fn hides_both_bars(style: &ScrollbarStyle) -> bool {
+    [style.vertical, style.horizontal]
+        .iter()
+        .all(|bar| BarThickness::of(bar, false).is_none())
+}
+
+/// How far one bar's corners are rounded, in CSS px.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BarRadii {
+    track: f32,
+    thumb: f32,
+}
+
+impl BarRadii {
+    /// A page's thumb's, which its track has too; or as far as they go.
+    fn of(style: &ScrollbarBarStyle, thickness: BarThickness) -> Self {
+        let said = style
+            .thumb
+            .and_then(|thumb| thumb.radius)
+            .unwrap_or(f32::INFINITY);
+        Self {
+            track: said.clamp(0.0, thickness.track * 0.5),
+            thumb: said.clamp(0.0, thickness.thumb * 0.5),
+        }
+    }
+}
+
+/// The part of a bar `track` across it from `at` that one `thumb` thick is in
+/// the middle of: where that starts.
+fn centered(at: f32, track: f32, thumb: f32) -> f32 {
+    at + (track - thumb) * 0.5
+}
+
 /// Which region of an overlay scrollbar was hit by a pointer coordinate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScrollbarPart {
@@ -89,10 +244,13 @@ pub(crate) struct AxisGeometry {
     pub(crate) thumb_rect: RectF,
     /// Outer contrast halo capsule rect behind the thumb core.
     pub(crate) halo_rect: RectF,
-    /// Corner radius for `track_rect` and `thumb_rect` (`thickness / 2`).
+    /// The corner radius of a bar that says none is half its thickness: for
+    /// `track_rect`, `thumb_rect`, and `halo_rect` around it
+    /// (`+ SCROLLBAR_HALO_INSET`).
+    pub(crate) track_radius: f32,
     pub(crate) radius: f32,
-    /// Corner radius for `halo_rect` (`radius + SCROLLBAR_HALO_INSET`).
     pub(crate) halo_radius: f32,
+    pub(crate) colors: BarColors,
     /// Available travel distance of the thumb along the track (`track_len - thumb_len`).
     pub(crate) movable_length: f32,
     /// Maximum scroll offset along this axis (`bounds - container_bounds`).
@@ -104,7 +262,7 @@ pub(crate) struct AxisGeometry {
 impl AxisGeometry {
     /// Rounded rect of the visual track capsule.
     pub(crate) fn track_rrect(&self) -> RRectF {
-        RRectF::uniform(self.track_rect, self.radius)
+        RRectF::uniform(self.track_rect, self.track_radius)
     }
 
     /// Rounded rect of the thumb core capsule.
@@ -153,14 +311,15 @@ pub(crate) struct ScrollerGeometry {
 
 impl ScrollerGeometry {
     /// Computes vertical and/or horizontal overlay scrollbar geometry inside
-    /// `container` (padding box in CSS px). Leaves a corner gap when both axes
-    /// are scrollable so the two bars never overlap.
+    /// `container` (padding box in CSS px), as the page's `style` has them.
+    /// Leaves a corner gap when both axes have a bar so the two never overlap.
     pub(crate) fn compute(
         container: RectF,
         scroller: ScrollNode,
         scroll_offset: PointF,
         is_rtl: bool,
-        expanded_axis: Option<ScrollbarAxis>,
+        pointer: PointerOn,
+        style: Option<&ScrollbarStyle>,
     ) -> Self {
         if container.width <= 2.0 * SCROLLBAR_MARGIN
             || container.height <= 2.0 * SCROLLBAR_MARGIN
@@ -169,26 +328,31 @@ impl ScrollerGeometry {
         {
             return Self::default();
         }
+        let style = style
+            .copied()
+            .unwrap_or(ScrollbarStyle::uniform(ScrollbarBarStyle::default()));
+        let expanded = pointer.axis();
         let max = scroller.max_scroll_offset();
-        let has_v = scroller.user_scrollable_vertical && max.height > MIN_OVERFLOW_PX;
-        let has_h = scroller.user_scrollable_horizontal && max.width > MIN_OVERFLOW_PX;
-        if !has_v && !has_h {
-            return Self::default();
-        }
-        let corner_gap = if has_v && has_h {
+        // How thick each bar is that it has.
+        let vertical = (scroller.user_scrollable_vertical && max.height > MIN_OVERFLOW_PX)
+            .then(|| BarThickness::of(&style.vertical, expanded == Some(ScrollbarAxis::Vertical)))
+            .flatten();
+        let horizontal = (scroller.user_scrollable_horizontal && max.width > MIN_OVERFLOW_PX)
+            .then(|| {
+                BarThickness::of(
+                    &style.horizontal,
+                    expanded == Some(ScrollbarAxis::Horizontal),
+                )
+            })
+            .flatten();
+        let corner_gap = if vertical.is_some() && horizontal.is_some() {
             SCROLLBAR_HOT_ZONE_THICKNESS
         } else {
             0.0
         };
 
-        let vertical = if has_v {
-            let expanded = expanded_axis == Some(ScrollbarAxis::Vertical);
-            let thickness = if expanded {
-                SCROLLBAR_EXPANDED_THICKNESS
-            } else {
-                SCROLLBAR_IDLE_THICKNESS
-            }
-            .min((container.width - 2.0 * SCROLLBAR_MARGIN).max(1.0));
+        let vertical = if let Some(thickness) = vertical {
+            let thickness = thickness.within(container.width);
             let track_top = container.y + SCROLLBAR_MARGIN;
             let track_bottom = container.bottom() - SCROLLBAR_MARGIN - corner_gap;
             let track_len = track_bottom - track_top;
@@ -203,7 +367,7 @@ impl ScrollerGeometry {
                 let x = if is_rtl {
                     container.x + SCROLLBAR_MARGIN
                 } else {
-                    container.right() - SCROLLBAR_MARGIN - thickness
+                    container.right() - SCROLLBAR_MARGIN - thickness.track
                 };
                 let hot_w = SCROLLBAR_HOT_ZONE_THICKNESS.min(container.width);
                 let hot_x = if is_rtl {
@@ -211,23 +375,30 @@ impl ScrollerGeometry {
                 } else {
                     container.right() - hot_w
                 };
-                let track_rect = RectF::new(x, track_top, thickness, track_len);
-                let thumb_rect = RectF::new(x, thumb_y, thickness, thumb_len);
+                let track_rect = RectF::new(x, track_top, thickness.track, track_len);
+                let thumb_rect = RectF::new(
+                    centered(x, thickness.track, thickness.thumb),
+                    thumb_y,
+                    thickness.thumb,
+                    thumb_len,
+                );
                 let halo_rect = RectF::new(
                     thumb_rect.x - SCROLLBAR_HALO_INSET,
                     thumb_rect.y - SCROLLBAR_HALO_INSET,
                     thumb_rect.width + 2.0 * SCROLLBAR_HALO_INSET,
                     thumb_rect.height + 2.0 * SCROLLBAR_HALO_INSET,
                 );
-                let radius = thickness * 0.5;
+                let radii = BarRadii::of(&style.vertical, thickness);
                 Some(AxisGeometry {
                     axis: ScrollbarAxis::Vertical,
                     hot_zone: RectF::new(hot_x, container.y, hot_w, track_bottom - container.y),
                     track_rect,
                     thumb_rect,
                     halo_rect,
-                    radius,
-                    halo_radius: radius + SCROLLBAR_HALO_INSET,
+                    track_radius: radii.track,
+                    radius: radii.thumb,
+                    halo_radius: radii.thumb + SCROLLBAR_HALO_INSET,
+                    colors: BarColors::of(&style.vertical, ScrollbarAxis::Vertical, pointer),
                     movable_length: movable,
                     max_scroll: max.height,
                     visible_length: scroller.container_bounds.height,
@@ -239,14 +410,8 @@ impl ScrollerGeometry {
             None
         };
 
-        let horizontal = if has_h {
-            let expanded = expanded_axis == Some(ScrollbarAxis::Horizontal);
-            let thickness = if expanded {
-                SCROLLBAR_EXPANDED_THICKNESS
-            } else {
-                SCROLLBAR_IDLE_THICKNESS
-            }
-            .min((container.height - 2.0 * SCROLLBAR_MARGIN).max(1.0));
+        let horizontal = if let Some(thickness) = horizontal {
+            let thickness = thickness.within(container.height);
             let track_left = container.x + SCROLLBAR_MARGIN + if is_rtl { corner_gap } else { 0.0 };
             let track_right =
                 container.right() - SCROLLBAR_MARGIN - if is_rtl { 0.0 } else { corner_gap };
@@ -259,26 +424,33 @@ impl ScrollerGeometry {
                 let movable = (track_len - thumb_len).max(0.0);
                 let ratio = (scroll_offset.x / max.width).clamp(0.0, 1.0);
                 let thumb_x = track_left + movable * ratio;
-                let y = container.bottom() - SCROLLBAR_MARGIN - thickness;
+                let y = container.bottom() - SCROLLBAR_MARGIN - thickness.track;
                 let hot_h = SCROLLBAR_HOT_ZONE_THICKNESS.min(container.height);
                 let hot_y = container.bottom() - hot_h;
-                let track_rect = RectF::new(track_left, y, track_len, thickness);
-                let thumb_rect = RectF::new(thumb_x, y, thumb_len, thickness);
+                let track_rect = RectF::new(track_left, y, track_len, thickness.track);
+                let thumb_rect = RectF::new(
+                    thumb_x,
+                    centered(y, thickness.track, thickness.thumb),
+                    thumb_len,
+                    thickness.thumb,
+                );
                 let halo_rect = RectF::new(
                     thumb_rect.x - SCROLLBAR_HALO_INSET,
                     thumb_rect.y - SCROLLBAR_HALO_INSET,
                     thumb_rect.width + 2.0 * SCROLLBAR_HALO_INSET,
                     thumb_rect.height + 2.0 * SCROLLBAR_HALO_INSET,
                 );
-                let radius = thickness * 0.5;
+                let radii = BarRadii::of(&style.horizontal, thickness);
                 Some(AxisGeometry {
                     axis: ScrollbarAxis::Horizontal,
                     hot_zone: RectF::new(track_left, hot_y, track_len, hot_h),
                     track_rect,
                     thumb_rect,
                     halo_rect,
-                    radius,
-                    halo_radius: radius + SCROLLBAR_HALO_INSET,
+                    track_radius: radii.track,
+                    radius: radii.thumb,
+                    halo_radius: radii.thumb + SCROLLBAR_HALO_INSET,
+                    colors: BarColors::of(&style.horizontal, ScrollbarAxis::Horizontal, pointer),
                     movable_length: movable,
                     max_scroll: max.width,
                     visible_length: scroller.container_bounds.width,
@@ -347,8 +519,11 @@ pub(crate) struct ActiveScrollbarDrag {
 #[derive(Debug, Default)]
 pub(crate) struct OverlayScrollbarController {
     bars: HashMap<ElementId, ScrollerBarState>,
-    hovered: Option<(ElementId, ScrollbarAxis)>,
+    hovered: Option<(ElementId, PointerOn)>,
     active_drag: Option<ActiveScrollbarDrag>,
+    /// The scrollers whose bars the page has hidden, all of them: scrolling
+    /// one shows nothing, so nothing of it fades.
+    hidden: HashSet<ElementId>,
 }
 
 impl OverlayScrollbarController {
@@ -363,16 +538,16 @@ impl OverlayScrollbarController {
         self.bars.get(&element).map_or(0.0, |s| s.opacity)
     }
 
-    /// Which axis of `element` is currently expanded (hovered or dragged), if any.
-    pub(crate) fn expanded_axis(&self, element: ElementId) -> Option<ScrollbarAxis> {
+    /// What of `element`'s scrollbars the pointer is on, or drags.
+    pub(crate) fn pointer_on(&self, element: ElementId) -> PointerOn {
         if let Some(drag) = self.active_drag
             && drag.element == element
         {
-            return Some(drag.axis);
+            return PointerOn::HeldThumb(drag.axis);
         }
         self.hovered
             .filter(|(id, _)| *id == element)
-            .map(|(_, axis)| axis)
+            .map_or(PointerOn::Nothing, |(_, on)| on)
     }
 
     /// Whether the pointer is currently hovering or dragging any overlay
@@ -409,6 +584,9 @@ impl OverlayScrollbarController {
     /// Reveals `element`'s overlay scrollbars after scrolling at `now`. Returns
     /// `true` if visual appearance changed (requiring redraw/damage).
     pub(crate) fn on_scroll(&mut self, element: ElementId, now: Instant) -> bool {
+        if self.hidden.contains(&element) {
+            return false;
+        }
         let pinned = self.is_pinned(element);
         let fade_start = if pinned {
             None
@@ -426,13 +604,10 @@ impl OverlayScrollbarController {
         (prev_opacity - 1.0).abs() > f32::EPSILON
     }
 
-    /// Updates which `(element, axis)` the pointer hovers at `now`. Returns
-    /// `true` if visual appearance changed (reveal/expand/collapse).
-    pub(crate) fn on_hover(
-        &mut self,
-        next: Option<(ElementId, ScrollbarAxis)>,
-        now: Instant,
-    ) -> bool {
+    /// Updates what of which scroller's bars the pointer hovers at `now`.
+    /// Returns `true` if visual appearance changed (reveal/expand/collapse, a
+    /// page's `:hover` color).
+    pub(crate) fn on_hover(&mut self, next: Option<(ElementId, PointerOn)>, now: Instant) -> bool {
         if self.hovered == next {
             return false;
         }
@@ -470,7 +645,7 @@ impl OverlayScrollbarController {
         movable_length: f32,
     ) -> bool {
         let prev_opacity = self.opacity(element);
-        let prev_expanded = self.expanded_axis(element);
+        let prev = self.pointer_on(element);
         self.active_drag = Some(ActiveScrollbarDrag {
             element,
             axis,
@@ -487,7 +662,7 @@ impl OverlayScrollbarController {
                 fade: FadeState::Visible { fade_start: None },
             },
         );
-        (prev_opacity - 1.0).abs() > f32::EPSILON || prev_expanded != Some(axis)
+        (prev_opacity - 1.0).abs() > f32::EPSILON || prev != PointerOn::HeldThumb(axis)
     }
 
     /// Computes the target scroll coordinate along the dragged axis for a new
@@ -567,20 +742,28 @@ impl OverlayScrollbarController {
         changed
     }
 
-    /// Drops visual state for containers that left the scroll tree on commit.
-    /// Returns `true` if any visible, hovered, or dragged state was removed.
+    /// Takes which scrollers' bars a commit hides.
+    pub(crate) fn set_hidden(&mut self, hidden: HashSet<ElementId>) {
+        self.hidden = hidden;
+    }
+
+    /// Drops visual state for containers that left the scroll tree on commit,
+    /// or whose bars it hid. Returns `true` if any visible, hovered, or dragged
+    /// state was removed.
     pub(crate) fn reconcile(&mut self, live: &HashSet<ElementId>) -> bool {
+        let hidden = &self.hidden;
+        let live = |id: &ElementId| live.contains(id) && !hidden.contains(id);
         let prev_len = self.bars.len();
-        self.bars.retain(|id, _| live.contains(id));
+        self.bars.retain(|id, _| live(id));
         let mut changed = self.bars.len() != prev_len;
         if let Some((id, _)) = self.hovered
-            && !live.contains(&id)
+            && !live(&id)
         {
             self.hovered = None;
             changed = true;
         }
         if let Some(drag) = self.active_drag
-            && !live.contains(&drag.element)
+            && !live(&drag.element)
         {
             self.active_drag = None;
             changed = true;
@@ -603,7 +786,7 @@ impl OverlayScrollbarController {
 
 #[cfg(test)]
 mod tests {
-    use gfx::SizeF;
+    use gfx::{ScrollbarThumbStyle, SizeF};
 
     use super::*;
 
@@ -626,6 +809,7 @@ mod tests {
             vertical_scroller(400.0),
             PointF::new(0.0, 150.0),
             false,
+            PointerOn::Nothing,
             None,
         );
         let v = geom.vertical.expect("vertical bar");
@@ -641,7 +825,8 @@ mod tests {
             vertical_scroller(50_000.0),
             PointF::new(0.0, 25_000.0),
             false,
-            Some(ScrollbarAxis::Vertical),
+            PointerOn::Track(ScrollbarAxis::Vertical),
+            None,
         );
         let lv = long_geom.vertical.expect("long vertical bar");
         assert_eq!(lv.thumb_rect.width, SCROLLBAR_EXPANDED_THICKNESS);
@@ -664,6 +849,7 @@ mod tests {
             },
             PointF::new(0.0, 0.0),
             true,
+            PointerOn::Nothing,
             None,
         );
         let rv = both_rtl.vertical.expect("rtl vertical");
@@ -692,6 +878,7 @@ mod tests {
             },
             PointF::new(0.0, 0.0),
             false,
+            PointerOn::Nothing,
             None,
         );
         assert!(geom.vertical.is_none());
@@ -730,11 +917,17 @@ mod tests {
     fn hover_and_drag_pin_visibility_and_compute_clamped_scroll_targets() {
         let mut ctrl = OverlayScrollbarController::default();
         let t0 = Instant::now();
-        assert!(ctrl.on_hover(Some((ElementId::VIEWPORT, ScrollbarAxis::Vertical)), t0));
+        assert!(ctrl.on_hover(
+            Some((
+                ElementId::VIEWPORT,
+                PointerOn::Track(ScrollbarAxis::Vertical)
+            )),
+            t0
+        ));
         assert_eq!(ctrl.opacity(ElementId::VIEWPORT), 1.0);
         assert_eq!(
-            ctrl.expanded_axis(ElementId::VIEWPORT),
-            Some(ScrollbarAxis::Vertical)
+            ctrl.pointer_on(ElementId::VIEWPORT),
+            PointerOn::Track(ScrollbarAxis::Vertical)
         );
         assert!(
             ctrl.next_fade_deadline().is_none(),
@@ -771,5 +964,297 @@ mod tests {
             ctrl.next_fade_deadline(),
             Some(t0 + Duration::from_millis(40) + SCROLLBAR_FADE_DELAY)
         );
+    }
+
+    const RED: Color = Color::rgb(255, 0, 0);
+    const GREEN: Color = Color::rgb(0, 128, 0);
+    const BLUE: Color = Color::rgb(0, 0, 255);
+    const BOTH: RectF = RectF::new(0.0, 0.0, 200.0, 100.0);
+
+    /// A scroller with both bars, as `style` has them.
+    fn styled(style: ScrollbarStyle, pointer: PointerOn) -> ScrollerGeometry {
+        ScrollerGeometry::compute(
+            BOTH,
+            ScrollNode {
+                container_bounds: SizeF::new(200.0, 100.0),
+                bounds: SizeF::new(600.0, 400.0),
+                user_scrollable_horizontal: true,
+                user_scrollable_vertical: true,
+                overscroll_behavior: crate::OverscrollBehavior::AUTO,
+            },
+            PointF::new(0.0, 0.0),
+            false,
+            pointer,
+            Some(&style),
+        )
+    }
+
+    fn of_thickness(thickness: ScrollbarThickness) -> ScrollbarBarStyle {
+        ScrollbarBarStyle {
+            thickness,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_bar_is_as_thick_as_the_page_says() {
+        let on = PointerOn::Track(ScrollbarAxis::Vertical);
+        // (the style, idle, under the pointer)
+        for (thickness, idle, expanded) in [
+            (ScrollbarThickness::Auto, 6.0, 10.0),
+            (ScrollbarThickness::Thin, 4.0, 6.0),
+            (ScrollbarThickness::Px(3.0), 3.0, 3.0),
+            (ScrollbarThickness::Px(8.0), 8.0, 8.0),
+            (ScrollbarThickness::Px(30.0), 10.0, 10.0),
+        ] {
+            let style = ScrollbarStyle::uniform(of_thickness(thickness));
+            for (pointer, thick) in [(PointerOn::Nothing, idle), (on, expanded)] {
+                let bar = styled(style, pointer).vertical.expect("a bar");
+                assert_eq!(bar.track_rect.width, thick, "{thickness:?} {pointer:?}");
+                assert_eq!(bar.thumb_rect.width, thick, "{thickness:?} {pointer:?}");
+                assert_eq!(bar.track_rect.right(), 198.0, "{thickness:?} {pointer:?}");
+                assert_eq!(bar.radius, thick / 2.0, "{thickness:?} {pointer:?}");
+            }
+            // Only the one under the pointer.
+            let other = styled(style, on).horizontal.expect("a bar");
+            assert_eq!(other.track_rect.height, idle, "{thickness:?}");
+            assert_eq!(other.track_rect.bottom(), 98.0, "{thickness:?}");
+        }
+    }
+
+    #[test]
+    fn a_bar_fits_in_its_container() {
+        let bar = |width: f32, thickness| {
+            ScrollerGeometry::compute(
+                RectF::new(0.0, 0.0, width, 100.0),
+                ScrollNode {
+                    container_bounds: SizeF::new(width, 100.0),
+                    bounds: SizeF::new(width, 400.0),
+                    user_scrollable_horizontal: false,
+                    user_scrollable_vertical: true,
+                    overscroll_behavior: crate::OverscrollBehavior::AUTO,
+                },
+                PointF::new(0.0, 0.0),
+                false,
+                PointerOn::Nothing,
+                Some(&ScrollbarStyle::uniform(of_thickness(thickness))),
+            )
+            .vertical
+            .expect("a bar")
+        };
+        for (width, thickness, thick) in [
+            (20.0, ScrollbarThickness::Px(9.0), 9.0),
+            (12.0, ScrollbarThickness::Px(9.0), 8.0),
+            (7.0, ScrollbarThickness::Auto, 3.0),
+            (4.5, ScrollbarThickness::Thin, 1.0),
+        ] {
+            let bar = bar(width, thickness);
+            assert_eq!(bar.track_rect.width, thick, "{width} {thickness:?}");
+            assert_eq!(bar.thumb_rect.width, thick, "{width} {thickness:?}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_bar_is_neither_drawn_nor_hit() {
+        let edge = PointF::new(195.0, 20.0);
+        let bar = of_thickness(ScrollbarThickness::Auto);
+        for thickness in [ScrollbarThickness::None, ScrollbarThickness::Px(0.0)] {
+            let hidden = of_thickness(thickness);
+            let none = styled(ScrollbarStyle::uniform(hidden), PointerOn::Nothing);
+            assert!(none.vertical.is_none() && none.horizontal.is_none());
+            assert!(none.hit_test(edge).is_none());
+            assert!(hides_both_bars(&ScrollbarStyle::uniform(hidden)));
+
+            // The other bar has the corner too, then.
+            let one = ScrollbarStyle {
+                vertical: hidden,
+                horizontal: bar,
+            };
+            let one_bar = styled(one, PointerOn::Nothing);
+            assert!(one_bar.vertical.is_none());
+            assert_eq!(
+                one_bar.horizontal.expect("a bar").track_rect.width,
+                200.0 - 2.0 * SCROLLBAR_MARGIN
+            );
+            assert!(one_bar.hit_test(edge).is_none());
+            assert!(!hides_both_bars(&one));
+        }
+        let both = styled(ScrollbarStyle::uniform(bar), PointerOn::Nothing);
+        assert!(both.hit_test(edge).is_some());
+        assert_eq!(
+            both.horizontal.expect("a bar").track_rect.width,
+            200.0 - 2.0 * SCROLLBAR_MARGIN - SCROLLBAR_HOT_ZONE_THICKNESS
+        );
+    }
+
+    #[test]
+    fn a_pages_thumb_is_rounded_and_inset_as_it_says() {
+        let on = PointerOn::Track(ScrollbarAxis::Vertical);
+        let bar = |thickness, radius, inset, pointer| {
+            let style = ScrollbarBarStyle {
+                thickness,
+                thumb: Some(ScrollbarThumbStyle {
+                    radius,
+                    inset,
+                    ..ScrollbarThumbStyle::of_color(RED)
+                }),
+                track: None,
+            };
+            let bar = styled(ScrollbarStyle::uniform(style), pointer)
+                .vertical
+                .expect("a bar");
+            (
+                (bar.track_rect.x, bar.track_rect.width, bar.track_radius),
+                (bar.thumb_rect.x, bar.thumb_rect.width, bar.radius),
+            )
+        };
+        let px = ScrollbarThickness::Px;
+        // As far as they go where it says none, or more.
+        for radius in [None, Some(100.0)] {
+            assert_eq!(
+                bar(px(8.0), radius, 0.0, PointerOn::Nothing),
+                ((190.0, 8.0, 4.0), (190.0, 8.0, 4.0))
+            );
+        }
+        assert_eq!(
+            bar(px(8.0), Some(0.0), 0.0, PointerOn::Nothing),
+            ((190.0, 8.0, 0.0), (190.0, 8.0, 0.0))
+        );
+        // In the middle of its bar, once what is around it is taken from how
+        // thick the page has the bar: no thicker than the bar that shows.
+        assert_eq!(
+            bar(px(14.0), Some(3.0), 8.0, PointerOn::Nothing),
+            ((188.0, 10.0, 3.0), (190.0, 6.0, 3.0))
+        );
+        assert_eq!(
+            bar(px(20.0), None, 8.0, PointerOn::Nothing),
+            ((188.0, 10.0, 5.0), (188.0, 10.0, 5.0))
+        );
+        assert_eq!(bar(px(8.0), None, 9.0, PointerOn::Nothing).1.1, 0.0);
+        // A page that doesn't say how thick its bar is has had Chrome's.
+        for (thickness, pointer, track, thumb) in [
+            (ScrollbarThickness::Auto, PointerOn::Nothing, 6.0, 6.0),
+            (ScrollbarThickness::Auto, on, 10.0, 7.0),
+            (ScrollbarThickness::Thin, PointerOn::Nothing, 4.0, 2.0),
+            (ScrollbarThickness::Thin, on, 6.0, 2.0),
+        ] {
+            let (bar, its) = bar(thickness, None, 8.0, pointer);
+            assert_eq!((bar.1, its.1), (track, thumb), "{thickness:?} {pointer:?}");
+        }
+    }
+
+    #[test]
+    fn a_bar_is_in_the_pages_colors() {
+        let vertical = ScrollbarAxis::Vertical;
+        let colors = |style: ScrollbarBarStyle, pointer| {
+            let bar = styled(ScrollbarStyle::uniform(style), pointer).vertical;
+            let BarColors { thumb, halo, track } = bar.expect("a bar").colors;
+            (thumb, halo, track)
+        };
+        let own = ScrollbarBarStyle::default();
+        let halo = Some(SCROLLBAR_THUMB_HALO_COLOR);
+        assert_eq!(
+            colors(own, PointerOn::Nothing),
+            (SCROLLBAR_THUMB_CORE_IDLE_COLOR, halo, None)
+        );
+        // On the other bar.
+        assert_eq!(
+            colors(own, PointerOn::Thumb(ScrollbarAxis::Horizontal)),
+            (SCROLLBAR_THUMB_CORE_IDLE_COLOR, halo, None)
+        );
+        for pointer in [
+            PointerOn::Track(vertical),
+            PointerOn::Thumb(vertical),
+            PointerOn::HeldThumb(vertical),
+        ] {
+            assert_eq!(
+                colors(own, pointer),
+                (
+                    SCROLLBAR_THUMB_CORE_ACTIVE_COLOR,
+                    halo,
+                    Some(SCROLLBAR_TRACK_COLOR)
+                )
+            );
+        }
+
+        // A page's thumb has no halo; its track shows under the pointer.
+        let page = ScrollbarBarStyle {
+            thumb: Some(ScrollbarThumbStyle {
+                hovered: GREEN,
+                active: BLUE,
+                ..ScrollbarThumbStyle::of_color(RED)
+            }),
+            track: Some(Color::WHITE),
+            ..Default::default()
+        };
+        let white = Some(Color::WHITE);
+        for (pointer, seen) in [
+            (PointerOn::Nothing, (RED, None, None)),
+            (PointerOn::Track(vertical), (RED, None, white)),
+            (PointerOn::Thumb(vertical), (GREEN, None, white)),
+            (PointerOn::HeldThumb(vertical), (BLUE, None, white)),
+            (
+                PointerOn::Thumb(ScrollbarAxis::Horizontal),
+                (RED, None, None),
+            ),
+            (
+                PointerOn::HeldThumb(ScrollbarAxis::Horizontal),
+                (RED, None, None),
+            ),
+        ] {
+            assert_eq!(colors(page, pointer), seen, "{pointer:?}");
+        }
+
+        // One of the two alone leaves the other the browser's.
+        let only_thumb = ScrollbarBarStyle {
+            track: None,
+            ..page
+        };
+        let on = PointerOn::Track(vertical);
+        assert_eq!(
+            colors(only_thumb, on),
+            (RED, None, Some(SCROLLBAR_TRACK_COLOR))
+        );
+        let only_track = ScrollbarBarStyle {
+            thumb: None,
+            ..page
+        };
+        assert_eq!(
+            colors(only_track, on),
+            (SCROLLBAR_THUMB_CORE_ACTIVE_COLOR, halo, white)
+        );
+    }
+
+    #[test]
+    fn a_scroller_whose_bars_are_hidden_shows_and_keeps_none() {
+        let hidden = ElementId(7);
+        let other = ElementId(8);
+        let live = HashSet::from([hidden, other]);
+        let t0 = Instant::now();
+        let mut ctrl = OverlayScrollbarController::default();
+        ctrl.on_scroll(other, t0);
+        ctrl.on_scroll(hidden, t0);
+        let thumb = PointerOn::Thumb(ScrollbarAxis::Vertical);
+        ctrl.on_hover(Some((hidden, thumb)), t0);
+        ctrl.begin_drag(hidden, ScrollbarAxis::Vertical, 0.0, 0.0, 100.0, 50.0);
+        assert_eq!(
+            ctrl.pointer_on(hidden),
+            PointerOn::HeldThumb(ScrollbarAxis::Vertical)
+        );
+
+        // The page hides them while one is dragged.
+        ctrl.set_hidden(HashSet::from([hidden]));
+        assert!(ctrl.reconcile(&live));
+        assert!(!ctrl.reconcile(&live));
+        assert_eq!(ctrl.opacity(hidden), 0.0);
+        assert_eq!(ctrl.pointer_on(hidden), PointerOn::Nothing);
+        assert!(ctrl.active_drag().is_none());
+        assert_eq!(ctrl.opacity(other), 1.0);
+
+        assert!(!ctrl.on_scroll(hidden, t0));
+        assert_eq!(ctrl.opacity(hidden), 0.0);
+        ctrl.set_hidden(HashSet::new());
+        assert!(ctrl.on_scroll(hidden, t0));
+        assert_eq!(ctrl.opacity(hidden), 1.0);
     }
 }

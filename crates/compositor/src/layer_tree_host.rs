@@ -193,6 +193,7 @@ pub struct LayerTreeHost<P> {
     viewport_scroll_node: Option<ScrollNode>,
     /// Whether the main frame's root element is `direction: rtl`.
     viewport_is_rtl: bool,
+    viewport_scrollbars: Option<Arc<gfx::ScrollbarStyle>>,
     /// Next-frame prefetch hints (`(image_id, next_frame_index)`) for visible,
     /// active animated images so the compositor can speculatively predecode one
     /// frame ahead at low priority after activation.
@@ -223,6 +224,7 @@ impl<P> LayerTreeHost<P> {
             root_scroll_origin: PointF::new(0.0, 0.0),
             viewport_scroll_node: None,
             viewport_is_rtl: false,
+            viewport_scrollbars: None,
             animated_next_frames: Vec::new(),
             pending_smooth_scrolls: Vec::new(),
             needs_commit: false,
@@ -338,6 +340,14 @@ impl<P> LayerTreeHost<P> {
         }
     }
 
+    /// Sets what the page says of its viewport's scrollbars.
+    pub fn set_viewport_scrollbars(&mut self, style: Option<Arc<gfx::ScrollbarStyle>>) {
+        if style != self.viewport_scrollbars {
+            self.viewport_scrollbars = style;
+            self.set_needs_commit();
+        }
+    }
+
     /// Which document the layers show from now on.
     pub fn set_document_id(&mut self, document_id: DocumentId) {
         if document_id != self.document_id {
@@ -419,6 +429,7 @@ impl<P> LayerTreeHost<P> {
             root_scroll_origin: self.root_scroll_origin,
             viewport_scroll_node: self.viewport_scroll_node,
             viewport_is_rtl: self.viewport_is_rtl,
+            viewport_scrollbars: self.viewport_scrollbars.clone(),
             animated_next_frames: self.animated_next_frames.clone(),
             smooth_scrolls: std::mem::take(&mut self.pending_smooth_scrolls),
             source_frame_number: self.source_frame_number,

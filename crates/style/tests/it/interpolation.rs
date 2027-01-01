@@ -101,6 +101,32 @@ fn caret_color() {
     );
 }
 
+/// `scrollbar-color`: its two colors each as a color, `auto` steps
+/// (css-scrollbars 1).
+#[test]
+fn scrollbar_color() {
+    assert_at(
+        "scrollbar-color",
+        "rgb(0, 0, 0) rgb(200, 0, 0)",
+        "rgb(200, 100, 0) rgb(0, 0, 100)",
+        &[
+            (0.25, "rgb(50, 25, 0) rgb(150, 0, 25)"),
+            (0.5, "rgb(100, 50, 0) rgb(100, 0, 50)"),
+        ],
+    );
+    assert!(!interpolates("scrollbar-color", "auto", "red blue"));
+    assert!(!interpolates("scrollbar-color", "red blue", "auto"));
+    assert!(!interpolates("scrollbar-width", "auto", "none"));
+    assert!(!interpolates("scrollbar-gutter", "auto", "stable"));
+    for (property, from, to) in [
+        ("scrollbar-width", "thin", "none"),
+        ("scrollbar-gutter", "auto", "stable both-edges"),
+    ] {
+        assert_eq!(at(property, from, to, 0.4), from);
+        assert_eq!(at(property, from, to, 0.6), to);
+    }
+}
+
 /// `text-size-adjust`'s percentages interpolate, never below 0 (WPT's
 /// `text-size-adjust-interpolation.html`), `auto` steps;
 /// `-webkit-tap-highlight-color` as a color; the properties machopo only

@@ -87,6 +87,7 @@ pub(crate) enum SimplePseudoClass {
     PopoverOpen,
     Fullscreen,
     WindowInactive,
+    Scrollbar(css::selector::ScrollbarState),
     InternalListBox,
     InternalMultiSelectFocus,
     InternalDetailsSummary,
@@ -132,6 +133,7 @@ impl SimplePseudoClass {
             Self::PopoverOpen => PseudoClass::PopoverOpen,
             Self::Fullscreen => PseudoClass::Fullscreen,
             Self::WindowInactive => PseudoClass::WindowInactive,
+            Self::Scrollbar(state) => PseudoClass::Scrollbar(state),
             Self::InternalListBox => PseudoClass::InternalListBox,
             Self::InternalMultiSelectFocus => PseudoClass::InternalMultiSelectFocus,
             Self::InternalDetailsSummary => PseudoClass::InternalDetailsSummary,
@@ -908,6 +910,7 @@ impl BytecodeStore {
                         PseudoClass::PopoverOpen => SimplePseudoClass::PopoverOpen,
                         PseudoClass::Fullscreen => SimplePseudoClass::Fullscreen,
                         PseudoClass::WindowInactive => SimplePseudoClass::WindowInactive,
+                        PseudoClass::Scrollbar(state) => SimplePseudoClass::Scrollbar(*state),
                         PseudoClass::InternalListBox => SimplePseudoClass::InternalListBox,
                         PseudoClass::InternalMultiSelectFocus => {
                             SimplePseudoClass::InternalMultiSelectFocus

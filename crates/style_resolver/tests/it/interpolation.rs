@@ -43,6 +43,9 @@ fn animation_types() {
             AnimationType::ByComputedValue,
         ),
         ("caret-color", AnimationType::ByComputedValue),
+        ("scrollbar-color", AnimationType::ByComputedValue),
+        ("scrollbar-width", AnimationType::Discrete),
+        ("scrollbar-gutter", AnimationType::Discrete),
         ("user-select", AnimationType::Discrete),
         ("resize", AnimationType::Discrete),
         // A flow-relative longhand is its physical one's.

@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use css::CssRule;
 use css::media::MediaEnvironment;
-use css::selector::{Impl, PseudoElement};
+use css::selector::{Impl, PseudoElement, element_components};
 use css::{ImportLayer, ImportPrelude, ImportRule, ImportedSheet};
 use dom::{Cx, NameId, NodeRef, names};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -387,8 +387,7 @@ impl RuleSetInvalidation {
         // A host's or what is assigned to a slot (`:host(.a)`,
         // `slot::slotted(p)`): in the tree around the shadow tree (the
         // document's sheets' match neither).
-        let subject: Vec<&Component<Impl>> = selector
-            .iter_raw_match_order()
+        let subject: Vec<&Component<Impl>> = element_components(selector)
             .take_while(|component| {
                 !matches!(component, Component::Combinator(c) if *c != Combinator::PseudoElement)
             })
@@ -417,7 +416,7 @@ impl RuleSetInvalidation {
         // with its element's), and the combinator right of each other.
         let mut compounds: Vec<Vec<&Component<Impl>>> = vec![Vec::new()];
         let mut combinators = Vec::new();
-        for component in selector.iter_raw_match_order() {
+        for component in element_components(selector) {
             match component {
                 Component::Combinator(Combinator::PseudoElement) => {}
                 Component::Combinator(combinator) => {
@@ -566,8 +565,10 @@ impl RuleSetInvalidation {
                 MatchingForInvalidation::No,
             );
             context.current_host = host;
+            // A scrollbar's part is its element's.
+            let part = css::selector::scrollbar_part(selector).map_or(0, |(_, part)| part);
             assert!(
-                !matches_selector(selector, 0, None, element, &mut context),
+                !matches_selector(selector, part, None, element, &mut context),
                 "a changed rule matches what its sets passed over: {selector:?}",
             );
         }

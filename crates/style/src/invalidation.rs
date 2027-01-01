@@ -16,7 +16,7 @@
 //! of S)`, siblings nested in `:is()`) falls back to what `style` did
 //! before: the whole subtree, or every later sibling.
 
-use css::selector::{Impl, PseudoClass, PseudoElement};
+use css::selector::{Impl, PseudoClass, PseudoElement, element_components};
 use dom::{AttributeChanges, Cx, NameId, NodeRef, names};
 use rustc_hash::{FxHashMap, FxHashSet};
 use selectors::parser::{Combinator, Component, Selector};
@@ -369,7 +369,7 @@ impl AncestorFeatures {
     /// for other elements itself (`others`).
     fn add_selector(&mut self, selector: &Selector<Impl>, others: bool) {
         let mut subject = !others;
-        for component in selector.iter_raw_match_order() {
+        for component in element_components(selector) {
             match component {
                 // `::before`'s compound is its element's.
                 Component::Combinator(Combinator::PseudoElement) => {}
@@ -690,7 +690,7 @@ impl PlaceInvalidations {
         // The run's last compound, once past the subject's run.
         let mut compound = Vec::new();
         let (mut above, mut last, mut asked) = (false, true, false);
-        for component in selector.iter_raw_match_order() {
+        for component in element_components(selector) {
             match component {
                 Component::Combinator(Combinator::PseudoElement) => {}
                 Component::Combinator(combinator) if combinator.is_sibling() => {
@@ -843,7 +843,7 @@ impl FeatureSets {
         // with its element's), and the combinator right of each other.
         let mut compounds: Vec<Vec<&Component<Impl>>> = vec![Vec::new()];
         let mut combinators = Vec::new();
-        for component in selector.iter_raw_match_order() {
+        for component in element_components(selector) {
             match component {
                 Component::Combinator(Combinator::PseudoElement) => {}
                 Component::Combinator(combinator) => {

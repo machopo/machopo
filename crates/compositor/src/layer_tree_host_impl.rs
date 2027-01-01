@@ -6,7 +6,7 @@ use std::time::Instant;
 use base::SequenceNumber;
 use base::numerics::{clamp_ceil, clamp_floor};
 use compositor_paint::{ImageFilter, MAX_BLUR_SIGMA};
-use gfx::{Color, PointF, RRectF, Rect, RectF, Size, SizeF, Transform, Vector2dF};
+use gfx::{Color, PointF, RRectF, Rect, RectF, ScrollbarStyle, Size, SizeF, Transform, Vector2dF};
 use protocol::gpu_raster::TilePart;
 use protocol::input::{InputEvent, MouseButton};
 use protocol::viz::{
@@ -22,9 +22,8 @@ use crate::DocumentId;
 use crate::gpu_raster::GpuRaster;
 use crate::input_handler::{EventDisposition, InputOutcome};
 use crate::overlay_scrollbar::{
-    AxisGeometry, OverlayScrollbarController, SCROLLBAR_PAGE_RATIO,
-    SCROLLBAR_THUMB_CORE_ACTIVE_COLOR, SCROLLBAR_THUMB_CORE_IDLE_COLOR, SCROLLBAR_THUMB_HALO_COLOR,
-    SCROLLBAR_TRACK_COLOR, ScrollbarAxis, ScrollbarPart, ScrollerGeometry,
+    AxisGeometry, OverlayScrollbarController, PointerOn, SCROLLBAR_PAGE_RATIO, ScrollbarAxis,
+    ScrollbarPart, ScrollerGeometry, hides_both_bars,
 };
 use crate::property_trees::{ClipSpace, DrawClips, ScrollHitTest};
 use crate::proxy_impl::CompositorScrollDelta;
@@ -59,6 +58,12 @@ struct ScrollbarHit {
     local_axis_pos: f32,
 }
 
+impl ScrollbarHit {
+    fn pointer_on(&self) -> PointerOn {
+        PointerOn::part(self.geometry.axis, self.part)
+    }
+}
+
 /// Everything the main thread hands over at commit
 /// (`LayerTreeHost::FinishCommitOnImplThread`'s input).
 pub(crate) struct CommitState {
@@ -88,6 +93,8 @@ pub(crate) struct CommitState {
     /// Whether the document root's inline direction is RTL (placing the
     /// viewport vertical overlay scrollbar on the left edge).
     pub viewport_is_rtl: bool,
+    /// What the page says of its viewport's scrollbars.
+    pub viewport_scrollbars: Option<Arc<ScrollbarStyle>>,
     /// Low-priority 1-frame lookahead hints (`(image_id, next_frame_index)`)
     /// for visible active animated images.
     pub animated_next_frames: Vec<(u64, u32)>,
@@ -679,6 +686,7 @@ struct LayerTreeImpl {
     document_id: DocumentId,
     viewport_scroll_node: Option<ScrollNode>,
     viewport_is_rtl: bool,
+    viewport_scrollbars: Option<Arc<ScrollbarStyle>>,
     root_scroll_origin: PointF,
     source_frame_number: u64,
 }
@@ -1212,6 +1220,10 @@ impl LayerTreeHostImpl {
             }
         };
         self.damage = self.damage.add(damage);
+        if self.settings.overlay_scrollbars {
+            self.overlay_scrollbars
+                .set_hidden(scrollers_without_bars(&state));
+        }
         // What was scrolled here belongs to the document it was scrolled
         // in: another's starts where its main thread put it.
         if previous_document.is_some_and(|document| document != state.document_id) {
@@ -1292,6 +1304,7 @@ impl LayerTreeHostImpl {
             document_id: state.document_id,
             viewport_scroll_node: state.viewport_scroll_node,
             viewport_is_rtl: state.viewport_is_rtl,
+            viewport_scrollbars: state.viewport_scrollbars,
             root_scroll_origin: state.root_scroll_origin,
             source_frame_number: state.source_frame_number,
         });
@@ -1338,6 +1351,7 @@ impl LayerTreeHostImpl {
             && previous.gutter_color == state.gutter_color
             && previous.embed_epoch == state.embed_epoch
             && previous.viewport_is_rtl == state.viewport_is_rtl
+            && previous.viewport_scrollbars == state.viewport_scrollbars
             && previous.property_trees == state.property_trees
             && previous.layers.len() == layers.len()
             && previous.layers.iter().zip(layers).all(|(was, is)| {
@@ -2039,13 +2053,13 @@ impl LayerTreeHostImpl {
         let vp_px = tree.viewport_size.to_f32();
         let viewport_css = RectF::new(0.0, 0.0, vp_px.width / scale, vp_px.height / scale);
         let container = RectF::from_size(scroller.container_bounds).intersect(&viewport_css);
-        let expanded = self.overlay_scrollbars.expanded_axis(ElementId::VIEWPORT);
         let geom = ScrollerGeometry::compute(
             container,
             scroller,
             self.scroll.current(),
             tree.viewport_is_rtl,
-            expanded,
+            self.overlay_scrollbars.pointer_on(ElementId::VIEWPORT),
+            tree.viewport_scrollbars.as_deref(),
         );
         (geom.vertical.is_some() || geom.horizontal.is_some()).then_some(geom)
     }
@@ -2057,9 +2071,14 @@ impl LayerTreeHostImpl {
             .container_scrolls
             .get(&node.element)
             .map_or(PointF::default(), SyncedScrollOffset::current);
-        let expanded = self.overlay_scrollbars.expanded_axis(node.element);
-        let geom =
-            ScrollerGeometry::compute(node.container, node.scroller, offset, node.is_rtl, expanded);
+        let geom = ScrollerGeometry::compute(
+            node.container,
+            node.scroller,
+            offset,
+            node.is_rtl,
+            self.overlay_scrollbars.pointer_on(node.element),
+            node.scrollbars.as_deref(),
+        );
         (geom.vertical.is_some() || geom.horizontal.is_some()).then_some(geom)
     }
 
@@ -2376,7 +2395,7 @@ impl LayerTreeHostImpl {
                     y,
                     ..
                 } => {
-                    let prev_expanded = self.overlay_scrollbars.expanded_axis(drag.element);
+                    let prev = self.overlay_scrollbars.pointer_on(drag.element);
                     if let Some((el, moved)) = self.overlay_scrollbars.end_drag(now)
                         && moved
                     {
@@ -2384,9 +2403,9 @@ impl LayerTreeHostImpl {
                     }
                     let next_hover = self
                         .scrollbar_hit_test(PointF::new(x, y))
-                        .map(|h| (h.element, h.geometry.axis));
+                        .map(|h| (h.element, h.pointer_on()));
                     let mut visual_changed = self.overlay_scrollbars.on_hover(next_hover, now);
-                    if self.overlay_scrollbars.expanded_axis(drag.element) != prev_expanded {
+                    if self.overlay_scrollbars.pointer_on(drag.element) != prev {
                         visual_changed = true;
                     }
                     if visual_changed {
@@ -2422,7 +2441,7 @@ impl LayerTreeHostImpl {
         match *event {
             InputEvent::MouseMove { x, y, .. } => {
                 let hit = self.scrollbar_hit_test(PointF::new(x, y));
-                let next_hover = hit.map(|h| (h.element, h.geometry.axis));
+                let next_hover = hit.map(|h| (h.element, h.pointer_on()));
                 let visual_changed = self.overlay_scrollbars.on_hover(next_hover, now);
                 if visual_changed {
                     self.damage = Damage::Full;
@@ -2487,7 +2506,7 @@ impl LayerTreeHostImpl {
                         );
                         visual_changed |= self
                             .overlay_scrollbars
-                            .on_hover(Some((hit.element, hit.geometry.axis)), now);
+                            .on_hover(Some((hit.element, hit.pointer_on())), now);
                         if visual_changed {
                             self.damage = Damage::Full;
                         }
@@ -3824,12 +3843,10 @@ impl LayerTreeHostImpl {
                 && let Some(geom) = self.viewport_scrollbar_geometry(tree)
             {
                 let to_target = Transform::scale(f64::from(scale), f64::from(scale));
-                let expanded = self.overlay_scrollbars.expanded_axis(ElementId::VIEWPORT);
                 for axis in geom.axes() {
                     emit_axis_scrollbar_quads(
                         axis,
                         vp_opacity,
-                        expanded == Some(axis.axis),
                         to_target,
                         Some(viewport),
                         None,
@@ -4152,11 +4169,24 @@ impl LayerTreeHostImpl {
                 scroll_index,
                 geometry,
                 opacity,
-                expanded_axis: self.overlay_scrollbars.expanded_axis(node.element),
             });
         }
         scheduled
     }
+}
+
+/// The scrollers whose scrollbars the page has hidden.
+fn scrollers_without_bars(state: &CommitState) -> HashSet<ElementId> {
+    let viewport = (ElementId::VIEWPORT, &state.viewport_scrollbars);
+    state
+        .property_trees
+        .scroll
+        .iter()
+        .map(|node| (node.element, &node.scrollbars))
+        .chain([viewport])
+        .filter(|(_, style)| style.as_deref().is_some_and(hides_both_bars))
+        .map(|(element, _)| element)
+        .collect()
 }
 
 /// One visible composited container's overlay scrollbar scheduled into a
@@ -4169,7 +4199,6 @@ struct ContainerScrollbarDraw {
     scroll_index: usize,
     geometry: ScrollerGeometry,
     opacity: f32,
-    expanded_axis: Option<ScrollbarAxis>,
 }
 
 fn is_transform_descendant(
@@ -4308,14 +4337,9 @@ fn emit_capsule_quad(
 
 /// Emits one axis's high-contrast overlay scrollbar quads in Viz's
 /// front-to-back order: thumb core → outer halo → optional hover track.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "forwards geometry, visual state, transform, clips, and pass output"
-)]
 fn emit_axis_scrollbar_quads(
     axis: AxisGeometry,
     opacity: f32,
-    expanded: bool,
     to_target: Transform,
     clip_rect: Option<RectF>,
     outer_rounded_clip: Option<RRectF>,
@@ -4328,43 +4352,25 @@ fn emit_axis_scrollbar_quads(
             covered = Some(covered.map_or(r, |c| c.union(&r)));
         }
     };
-    let core_color = if expanded {
-        SCROLLBAR_THUMB_CORE_ACTIVE_COLOR
-    } else {
-        SCROLLBAR_THUMB_CORE_IDLE_COLOR
-    };
     // Front-to-back: thumb core on top of outer contrast halo on top of hover track.
-    merge(emit_capsule_quad(
-        axis.thumb_rrect(),
-        core_color,
-        opacity,
-        to_target,
-        clip_rect,
-        outer_rounded_clip,
-        sorting_context_id,
-        out,
-    ));
-    merge(emit_capsule_quad(
-        axis.halo_rrect(),
-        SCROLLBAR_THUMB_HALO_COLOR,
-        opacity,
-        to_target,
-        clip_rect,
-        outer_rounded_clip,
-        sorting_context_id,
-        out,
-    ));
-    if expanded {
-        merge(emit_capsule_quad(
-            axis.track_rrect(),
-            SCROLLBAR_TRACK_COLOR,
-            opacity,
-            to_target,
-            clip_rect,
-            outer_rounded_clip,
-            sorting_context_id,
-            out,
-        ));
+    let colors = axis.colors;
+    for (rrect, color) in [
+        (axis.thumb_rrect(), Some(colors.thumb)),
+        (axis.halo_rrect(), colors.halo),
+        (axis.track_rrect(), colors.track),
+    ] {
+        if let Some(color) = color.filter(|color| color.a > 0) {
+            merge(emit_capsule_quad(
+                rrect,
+                color,
+                opacity,
+                to_target,
+                clip_rect,
+                outer_rounded_clip,
+                sorting_context_id,
+                out,
+            ));
+        }
     }
     covered
 }
@@ -5242,7 +5248,6 @@ impl Drawing<'_> {
                 if let Some(drawn) = emit_axis_scrollbar_quads(
                     axis,
                     opacity,
-                    bar.expanded_axis == Some(axis.axis),
                     to_target,
                     clip_rect,
                     outer_rounded,
@@ -7383,6 +7388,7 @@ mod tests {
             overflow_clip: ClipNodeId(1),
             effect: crate::EffectNodeId(0),
             is_rtl: false,
+            scrollbars: None,
             scroll_translation: TransformNodeId(1),
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),
@@ -10079,6 +10085,7 @@ mod tests {
             overflow_clip: ClipNodeId(1),
             effect: crate::EffectNodeId(0),
             is_rtl: false,
+            scrollbars: None,
             scroll_translation: TransformNodeId(2),
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),
@@ -11727,6 +11734,7 @@ mod tests {
             overflow_clip: clip_id,
             effect: crate::EffectNodeId(0),
             is_rtl: false,
+            scrollbars: None,
             scroll_translation: scroll_tx,
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),

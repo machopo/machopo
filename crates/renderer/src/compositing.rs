@@ -643,6 +643,7 @@ impl<'a> PropertyTreeManager<'a> {
                 overflow_clip: self.clip(node.overflow_clip),
                 effect: EffectNodeId::default(),
                 is_rtl: node.is_rtl,
+                scrollbars: node.scrollbars.clone(),
                 scroll_translation: self.transform(node.scroll_translation),
                 main_thread_scroll_hit_test_region: region.scrollers[index].as_slice().into(),
                 wheel_event_handler_region: Arc::from([]),
@@ -1317,6 +1318,71 @@ mod tests {
         }
         let visible = nodes("overscroll-behavior: contain");
         assert_eq!(visible, (layers, plain), "not a scroll container");
+    }
+
+    /// What a container's scrollbars look like goes along with it, whose
+    /// they are: a fieldset's are on the box in it, which scrolls.
+    #[test]
+    fn the_scroll_tree_has_what_the_page_says_of_the_scrollbars() {
+        use gfx::{Color, ScrollbarBarStyle, ScrollbarThickness, ScrollbarThumbStyle};
+        for tag in ["div", "fieldset"] {
+            let scrollbars_of = |class: &str, style: &str| {
+                let (_, trees) = compose(
+                    &mut PaintArtifactCompositor::default(),
+                    &format!(
+                        "<style>.ours::-webkit-scrollbar {{ width: 7px; height: 7px }}</style>
+                         <{tag} class='{class}' style='overflow: auto; height: 50px; {style}'>
+                           <div style='height: 300px'></div></{tag}>"
+                    ),
+                );
+                let [node] = &trees.scroll[..] else {
+                    panic!("one container: {:?}", trees.scroll);
+                };
+                let style = node.scrollbars.as_deref()?;
+                assert_eq!(style.vertical, style.horizontal);
+                Some(style.vertical)
+            };
+            let scrollbars = |style: &str| scrollbars_of("", style);
+            let thickness = |thickness| ScrollbarBarStyle {
+                thickness,
+                ..Default::default()
+            };
+            assert_eq!(scrollbars(""), None, "{tag}");
+            assert_eq!(scrollbars("scrollbar-gutter: stable"), None, "{tag}");
+            assert_eq!(
+                scrollbars("scrollbar-width: none"),
+                Some(thickness(ScrollbarThickness::None)),
+                "{tag}"
+            );
+            assert_eq!(
+                scrollbars("scrollbar-width: thin"),
+                Some(thickness(ScrollbarThickness::Thin)),
+                "{tag}"
+            );
+            assert_eq!(
+                scrollbars("color: #010203; scrollbar-color: currentcolor lime"),
+                Some(ScrollbarBarStyle {
+                    thickness: ScrollbarThickness::Auto,
+                    thumb: Some(ScrollbarThumbStyle::of_color(Color::rgb(1, 2, 3))),
+                    track: Some(Color::rgb(0, 255, 0)),
+                }),
+                "{tag}"
+            );
+            assert_eq!(
+                scrollbars_of("ours", ""),
+                Some(ScrollbarBarStyle {
+                    thickness: ScrollbarThickness::Px(7.0),
+                    thumb: Some(ScrollbarThumbStyle::of_color(Color::TRANSPARENT)),
+                    track: Some(Color::TRANSPARENT),
+                }),
+                "{tag}"
+            );
+            assert_eq!(
+                scrollbars_of("ours", "scrollbar-width: thin"),
+                Some(thickness(ScrollbarThickness::Thin)),
+                "{tag}"
+            );
+        }
     }
 
     /// A page with a canvas, `style` around it, between two boxes.

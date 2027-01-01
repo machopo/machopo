@@ -778,6 +778,8 @@ impl MatchElement for DomMatchElement<'_, '_> {
                 .cx
                 .window_of(self.cx.document_of(self.node))
                 .is_some_and(|window| self.cx.page_focused(window)),
+            // No element is a part of a scrollbar.
+            SimplePseudoClass::Scrollbar(_) => false,
             SimplePseudoClass::InternalListBox => {
                 self.is_html(names::local::SELECT) && !self.cx.select_uses_menu_list(self.node)
             }

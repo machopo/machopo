@@ -2302,6 +2302,7 @@ pub(crate) mod tests {
             overflow_clip: ClipNodeId(1),
             effect: crate::EffectNodeId(0),
             is_rtl: false,
+            scrollbars: None,
             scroll_translation: TransformNodeId(1),
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),
@@ -2976,6 +2977,7 @@ pub(crate) mod tests {
             overflow_clip: ClipNodeId(2),
             effect: crate::EffectNodeId(0),
             is_rtl: false,
+            scrollbars: None,
             scroll_translation: TransformNodeId(2),
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),
@@ -5817,6 +5819,157 @@ pub(crate) mod tests {
         assert_eq!(offset(&s), 200.0);
     }
 
+    /// The page's own colors and thickness, its thumb under the pointer and
+    /// held, and a page that hides its bars while they show.
+    #[test]
+    fn overlay_scrollbars_are_as_the_page_says() {
+        use crate::overlay_scrollbar::SCROLLBAR_FADE_DELAY;
+        use gfx::{ScrollbarBarStyle, ScrollbarStyle, ScrollbarThickness, ScrollbarThumbStyle};
+        use protocol::input::MouseButton;
+        use protocol::viz::Material;
+
+        const THUMB: Color = Color::rgb(1, 2, 3);
+        const HOVERED: Color = Color::rgb(4, 5, 6);
+        const ACTIVE: Color = Color::rgb(7, 8, 9);
+        const TRACK: Color = Color::rgb(10, 11, 12);
+        let page = |thickness| {
+            Some(Arc::new(ScrollbarStyle::uniform(ScrollbarBarStyle {
+                thickness,
+                thumb: Some(ScrollbarThumbStyle {
+                    color: THUMB,
+                    hovered: HOVERED,
+                    active: ACTIVE,
+                    radius: Some(1.0),
+                    inset: 2.0,
+                }),
+                track: Some(TRACK),
+            })))
+        };
+        // The small quads at the right edge, front to back, with how thick.
+        let bars = |s: &Setup| -> Vec<(Color, f32)> {
+            let frame = s.viz.last_frame().unwrap();
+            let pass = frame.root_pass().expect("root pass");
+            pass.quad_list
+                .iter()
+                .filter(|quad| quad.rect.x > 80.0 && quad.rect.width < 20.0)
+                .filter_map(|quad| match quad.material {
+                    Material::SolidColor { color } => Some((color, quad.rect.width)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mouse_move = |x: f32, y: f32, buttons: u16| InputEvent::MouseMove {
+            x,
+            y,
+            buttons,
+            modifiers: protocol::input::Modifiers::default(),
+        };
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+
+        let mut s = drawn_with_settings(
+            LayerTreeSettings {
+                wait_for_all_pipeline_stages_before_draw: false,
+                overlay_scrollbars: true,
+                smooth_scroll_gestures: false,
+                ..LayerTreeSettings::default()
+            },
+            500.0,
+        );
+        let restyle = |s: &mut Setup, style, frame, ms| {
+            s.host.set_viewport_scrollbars(style);
+            s.proxy.set_needs_begin_main_frame(true);
+            s.proxy.begin_frame_at(args(frame), at(ms));
+            s.proxy.set_needs_begin_main_frame(false);
+            s.proxy.commit_at(commit(&mut s.host, Vec::new()), at(ms));
+            s.proxy.begin_frame_at(args(frame + 1), at(ms + 1));
+        };
+        restyle(&mut s, page(ScrollbarThickness::Px(8.0)), 2, 0);
+        assert_eq!(bars(&s), []);
+
+        // Over its track, over its thumb, holding that, and off it again.
+        s.proxy
+            .handle_input_event_at(mouse_move(95.0, 80.0, 0), at(10));
+        s.proxy.begin_frame_at(args(4), at(11));
+        assert_eq!(bars(&s), [(THUMB, 6.0), (TRACK, 8.0)]);
+        s.proxy
+            .handle_input_event_at(mouse_move(95.0, 10.0, 0), at(20));
+        s.proxy.begin_frame_at(args(5), at(21));
+        assert_eq!(bars(&s), [(HOVERED, 6.0), (TRACK, 8.0)]);
+        s.proxy.handle_input_event_at(
+            InputEvent::MouseDown {
+                x: 95.0,
+                y: 10.0,
+                button: MouseButton::Left,
+                buttons: 1,
+                click_count: 1,
+                modifiers: protocol::input::Modifiers::default(),
+            },
+            at(30),
+        );
+        s.proxy.begin_frame_at(args(6), at(31));
+        assert_eq!(bars(&s), [(ACTIVE, 6.0), (TRACK, 8.0)]);
+        s.proxy
+            .handle_input_event_at(mouse_move(10.0, 10.0, 1), at(40));
+        s.proxy.begin_frame_at(args(7), at(41));
+        assert_eq!(bars(&s), [(ACTIVE, 6.0), (TRACK, 8.0)]);
+        s.proxy.handle_input_event_at(
+            InputEvent::MouseUp {
+                x: 10.0,
+                y: 10.0,
+                button: MouseButton::Left,
+                buttons: 0,
+                click_count: 1,
+                modifiers: protocol::input::Modifiers::default(),
+            },
+            at(50),
+        );
+        s.proxy.begin_frame_at(args(8), at(51));
+        assert_eq!(bars(&s), [(THUMB, 6.0)]);
+
+        // Another style is drawn though nothing else changed.
+        restyle(&mut s, page(ScrollbarThickness::Px(5.0)), 9, 60);
+        assert_eq!(bars(&s), [(THUMB, 3.0)]);
+        let damage = s.viz.last_frame().unwrap().root_pass().unwrap().damage_rect;
+        assert_eq!(damage.width, 100.0, "where the bar was, too");
+        // None is, and the edge is the page's.
+        restyle(&mut s, page(ScrollbarThickness::None), 11, 70);
+        assert_eq!(bars(&s), []);
+        assert!(s.proxy.scrollbar_deadline().is_none());
+        s.to_main.lock().unwrap().clear();
+        s.proxy
+            .handle_input_event_at(mouse_move(95.0, 10.0, 0), at(80));
+        assert!(matches!(last_to_main(&s), ToMainThread::Input { .. }));
+        // It scrolls all the same, with nothing to fade.
+        let before = s.proxy.host_impl.scroll_offset();
+        s.proxy.handle_input_event_at(
+            InputEvent::wheel(
+                10.0,
+                10.0,
+                protocol::input::ScrollDelta::Pixels { x: 0.0, y: 50.0 },
+            ),
+            at(90),
+        );
+        s.proxy.begin_frame_at(args(13), at(91));
+        assert_ne!(s.proxy.host_impl.scroll_offset(), before);
+        assert_eq!(bars(&s), []);
+        assert!(s.proxy.scrollbar_deadline().is_none());
+        // A page that takes that back shows them at the next scroll.
+        restyle(&mut s, None, 14, 100);
+        s.proxy.handle_input_event_at(
+            InputEvent::wheel(
+                10.0,
+                10.0,
+                protocol::input::ScrollDelta::Pixels { x: 0.0, y: 50.0 },
+            ),
+            at(110),
+        );
+        assert_eq!(
+            s.proxy.scrollbar_deadline(),
+            Some(at(110) + SCROLLBAR_FADE_DELAY)
+        );
+    }
+
     #[test]
     fn overlay_scrollbar_container_draws_with_clip_rtl_and_occlusion_yield() {
         use crate::overlay_scrollbar::{
@@ -5877,6 +6030,7 @@ pub(crate) mod tests {
                 overflow_clip: ClipNodeId(1),
                 effect: crate::EffectNodeId(0),
                 is_rtl: true,
+                scrollbars: None,
                 scroll_translation: TransformNodeId(1),
                 main_thread_scroll_hit_test_region: Arc::from([]),
                 wheel_event_handler_region: Arc::from([]),
@@ -6030,6 +6184,37 @@ pub(crate) mod tests {
             matches!(last_to_main(&s), ToMainThread::Input { .. }),
             "occluded container scrollbar must yield to main thread"
         );
+
+        // As the page says the container's look.
+        const THUMB: Color = Color::rgb(1, 2, 3);
+        let mut trees = build_trees(false);
+        trees.scroll[0].scrollbars = Some(Arc::new(gfx::ScrollbarStyle::uniform(
+            gfx::ScrollbarBarStyle {
+                thickness: gfx::ScrollbarThickness::Px(7.0),
+                thumb: Some(gfx::ScrollbarThumbStyle::of_color(THUMB)),
+                track: None,
+            },
+        )));
+        s.host.set_layers(make_layers(), trees);
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy
+            .begin_frame_at(args(6), t0 + Duration::from_millis(130));
+        s.proxy.set_needs_begin_main_frame(false);
+        s.proxy.commit_at(
+            commit(&mut s.host, Vec::new()),
+            t0 + Duration::from_millis(130),
+        );
+        s.proxy
+            .handle_input_event_at(mouse_move(5.0, 35.0, 0), t0 + Duration::from_millis(140));
+        s.proxy
+            .begin_frame_at(args(7), t0 + Duration::from_millis(150));
+        let frame = s.viz.last_frame().unwrap();
+        let quads = &frame.root_pass().unwrap().quad_list;
+        let thumb = quads
+            .iter()
+            .find(|quad| quad.material == Material::SolidColor { color: THUMB })
+            .expect("the page's thumb");
+        assert_eq!(thumb.rect.width, 7.0);
     }
 
     #[test]

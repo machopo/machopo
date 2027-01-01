@@ -4178,6 +4178,11 @@ impl FrameView {
             })
     }
 
+    /// What the page says of its viewport's scrollbars.
+    pub(crate) fn viewport_scrollbars(&self) -> Option<Arc<gfx::ScrollbarStyle>> {
+        layout::viewport_scrollbars(self.fragment.as_deref()?)
+    }
+
     /// The viewport's scroll origin (`layout::document_origin`), for the
     /// compositor: its position is the offset and this.
     pub(crate) fn viewport_scroll_origin(&self) -> gfx::PointF {
@@ -8931,6 +8936,92 @@ mod tests {
         ] {
             assert_eq!(key_in(sheet, "", ArrowUp), (done, still), "{sheet}");
             assert_eq!(key_in(sheet, "", ArrowDown), (true, down), "{sheet}");
+        }
+    }
+
+    /// A style that changes only what the scrollbars look like moves no box,
+    /// and is seen all the same. The viewport's are the root element's alone.
+    #[test]
+    fn a_change_of_the_scrollbars_alone_is_seen() {
+        use gfx::{Color, ScrollbarThickness};
+        let mut page = Page::new(
+            "<!doctype html><style>
+               .thin { scrollbar-width: thin }
+               .none { scrollbar-width: none }
+               .red { scrollbar-color: red white }
+               .black { color: red; scrollbar-color: black white }
+               .ours::-webkit-scrollbar { width: 8px }
+               .ours.wide::-webkit-scrollbar { width: 9px }
+               .ours::-webkit-scrollbar-thumb { background: red }
+               #box { overflow: auto; height: 50px }</style>\
+             <body><div id=box><div style='height: 300px'></div></div>\
+             <div style='height: 300px'></div>",
+        );
+        // How thick, and the thumb's color.
+        let of = |style: Option<&gfx::ScrollbarStyle>| {
+            style.map(|style| {
+                let bar = style.vertical;
+                (bar.thickness, bar.thumb.map(|thumb| thumb.color))
+            })
+        };
+        let seen = |page: &Page| {
+            let (_, pre) = page.view.pre.as_ref().expect("pre-painted");
+            let (_, node) = pre.trees.scroll_nodes().next().expect("the box's");
+            (
+                of(page.view.viewport_scrollbars().as_deref()),
+                of(node.scrollbars.as_deref()),
+            )
+        };
+        page.update(SIZE, 1.0);
+        assert_eq!(seen(&page), (None, None));
+        let document = page.view.document.clone();
+        let (auto, thin, none) = (
+            ScrollbarThickness::Auto,
+            ScrollbarThickness::Thin,
+            ScrollbarThickness::None,
+        );
+        let (red, black) = (Color::rgb(255, 0, 0), Color::BLACK);
+        let ours = |px| Some((ScrollbarThickness::Px(px), Some(red)));
+        // (the root element's class, `<body>`'s, the box's), and what each
+        // has: `scrollbar-color` inherits, `scrollbar-width` doesn't.
+        for (classes, expected) in [
+            (["", "none", "thin"], (None, Some((thin, None)))),
+            (
+                ["thin", "", "none"],
+                (Some((thin, None)), Some((none, None))),
+            ),
+            (["", "red", ""], (None, Some((auto, Some(red))))),
+            (
+                ["red", "", "black"],
+                (Some((auto, Some(red))), Some((auto, Some(black)))),
+            ),
+            (["", "", ""], (None, None)),
+            // Of `::-webkit-scrollbar` rules, `<body>`'s come first. The
+            // standard properties win over them where they are, which for
+            // the viewport is the root element alone.
+            (["", "", "ours"], (None, ours(8.0))),
+            (["ours", "", "ours wide"], (ours(8.0), ours(9.0))),
+            (["ours", "ours wide", ""], (ours(9.0), None)),
+            (["", "ours", ""], (ours(8.0), None)),
+            (["ours", "ours wide thin", ""], (ours(8.0), None)),
+            (
+                ["ours thin", "ours", "ours none"],
+                (Some((thin, None)), Some((none, None))),
+            ),
+            (["", "", ""], (None, None)),
+        ] {
+            page.dom.mutate(|cx| {
+                let root = cx
+                    .last_child(document.get(cx.gc))
+                    .expect("the root element");
+                let body = cx.last_child(root).expect("the body");
+                let container = cx.element_by_id(document.get(cx.gc), "box").expect("there");
+                for (element, class) in [root, body, container].into_iter().zip(classes) {
+                    cx.set_attribute(element, "class", class);
+                }
+            });
+            page.update(SIZE, 1.0);
+            assert_eq!(seen(&page), expected, "{classes:?}");
         }
     }
 

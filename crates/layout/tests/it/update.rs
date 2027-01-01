@@ -3805,6 +3805,36 @@ fn list_boxes_follow_their_size_and_options() {
     assert!(height(&page) > four);
 }
 
+/// A text area and a list box follow their `scrollbar-width` as built anew;
+/// another scroll container, whose scrollbar lies over its content, isn't
+/// laid out again for it.
+#[test]
+fn controls_follow_their_scrollbar_width() {
+    let mut page = Page::without_shadow_trees(
+        "<textarea id=t></textarea><select id=s size=4><option>A</option></select>\
+         <div id=d style='overflow: auto; height: 20px'><p>text</p></div>",
+    );
+    page.change(ensure_shadow_trees);
+    let width = |page: &Page, id: &str| {
+        let view = page.view();
+        fragments(&view, page)[id].size.width
+    };
+    for id in ["t", "s"] {
+        let auto = width(&page, id);
+        set_style(&mut page, id, "scrollbar-width: none");
+        assert_eq!(width(&page, id), auto - 15.0, "{id}");
+        set_style(&mut page, id, "scrollbar-width: thin");
+        assert_eq!(width(&page, id), auto - 10.0 + 5.0, "{id}");
+    }
+    let update = set_style(
+        &mut page,
+        "d",
+        "overflow: auto; height: 20px; scrollbar-width: none",
+    );
+    assert_eq!(update.restyled, 1);
+    assert_eq!(page.laid_out().0, 0);
+}
+
 /// The border box of the element whose `id` is `id`, laid out.
 fn border_box(page: &mut Page, id: &str) -> gfx::RectF {
     let element = page.id(id);

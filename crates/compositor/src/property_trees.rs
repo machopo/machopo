@@ -263,6 +263,8 @@ pub struct ScrollTreeNode {
     /// Whether this scroll container's inline direction is RTL (placing
     /// vertical overlay scrollbars on the left edge).
     pub is_rtl: bool,
+    /// What the page says of its scrollbars.
+    pub scrollbars: Option<Arc<gfx::ScrollbarStyle>>,
     /// The space its content is in, which its offset moves.
     pub scroll_translation: TransformNodeId,
     /// Where over its content a wheel needs the main thread, in
@@ -1194,6 +1196,7 @@ mod tests {
             overflow_clip: ClipNodeId(2),
             effect: EffectNodeId::default(),
             is_rtl: false,
+            scrollbars: None,
             scroll_translation: TransformNodeId(2),
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),
@@ -1937,6 +1940,7 @@ mod tests {
             overflow_clip: ClipNodeId(1),
             effect: EffectNodeId::default(),
             is_rtl: false,
+            scrollbars: None,
             scroll_translation: TransformNodeId(2),
             main_thread_scroll_hit_test_region: Arc::from([RectF::new(0.0, 0.0, 100.0, 10.0)]),
             wheel_event_handler_region: Arc::from([]),
@@ -2077,6 +2081,7 @@ mod tests {
             overflow_clip: ClipNodeId(0),
             effect: EffectNodeId::default(),
             is_rtl: false,
+            scrollbars: None,
             scroll_translation: TransformNodeId(4),
             main_thread_scroll_hit_test_region: Arc::from([]),
             wheel_event_handler_region: Arc::from([]),

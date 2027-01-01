@@ -17,9 +17,11 @@
 //!
 //! What it reads of the DOM is a `ControlElement`'s.
 
-use computed_style::{ComputedStyle, EffectiveAppearance, ItemPosition, LineHeight};
+use computed_style::{
+    ComputedStyle, EffectiveAppearance, ItemPosition, LineHeight, Overflow, ScrollbarWidth,
+};
 use dom::{Cx, NameId, NodeRef, ShadowRootMode, names};
-use gfx::SizeF;
+use gfx::{ScrollbarThickness, SizeF};
 
 /// What a form control's element is to its box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,10 +124,36 @@ use crate::text::{self, TextContext};
 /// A slider's size, Chrome's: its track's default length and thickness.
 const SLIDER_SIZE: SizeF = SizeF::new(129.0, 16.0);
 
-/// The room a text area and a list box keep for their vertical scrollbar,
-/// Chrome's (Windows and Linux): machopo draws no scrollbars, but sizes for
-/// one.
-pub(crate) const SCROLLBAR_THICKNESS: f32 = 15.0;
+/// The room a list box of `style` keeps for its vertical scrollbar, Chrome's
+/// (Windows and Linux): machopo's lies over the content, but the box is as
+/// wide as with one beside it. None where the page has it not scroll.
+pub(crate) fn scrollbar_room(style: &ComputedStyle) -> f32 {
+    if !style.overflow_y.user_scrollable() {
+        return 0.0;
+    }
+    let thickness = style
+        .scrollbars()
+        .map_or(ScrollbarThickness::Auto, |bars| bars.vertical.thickness);
+    match thickness {
+        ScrollbarThickness::Auto => 15.0,
+        ScrollbarThickness::Thin => 10.0,
+        ScrollbarThickness::None => 0.0,
+        ScrollbarThickness::Px(px) => px,
+    }
+}
+
+/// A text area's default width has room for one too, by `scrollbar-width`
+/// alone: not by its `::-webkit-scrollbar` rules, as in Chrome.
+fn text_area_scrollbar_room(style: &ComputedStyle) -> f32 {
+    if matches!(style.overflow_y, Overflow::Hidden | Overflow::Clip) {
+        return 0.0;
+    }
+    match style.rare.scrollbar_width {
+        ScrollbarWidth::Auto => 15.0,
+        ScrollbarWidth::Thin => 10.0,
+        ScrollbarWidth::None => 0.0,
+    }
+}
 
 /// A list box's rows without `size` (Blink's `kDefaultListBoxSize`).
 const DEFAULT_LIST_BOX_SIZE: u32 = 4;
@@ -276,7 +304,8 @@ impl Control {
             let metrics = text::control_font_metrics(cx, style);
             let cols = attribute_number(element, names::local::COLS).unwrap_or(DEFAULT_COLS);
             let rows = attribute_number(element, names::local::ROWS).unwrap_or(DEFAULT_ROWS);
-            let width = (cols as f32 * metrics.avg_char_width + SCROLLBAR_THICKNESS).ceil();
+            let width =
+                (cols as f32 * metrics.avg_char_width + text_area_scrollbar_room(style)).ceil();
             (
                 ControlKind::TextArea,
                 SizeF::new(width, rows as f32 * line_height(style, &metrics)),

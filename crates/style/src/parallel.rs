@@ -802,6 +802,8 @@ impl MatchElement for FlatMatchElement<'_> {
             P::PopoverOpen => PSEUDO_POPOVER_OPEN,
             P::Fullscreen => PSEUDO_FULLSCREEN,
             P::WindowInactive => return self.tree.window_inactive,
+            // No element is a part of a scrollbar.
+            P::Scrollbar(_) => return false,
             P::InternalListBox => PSEUDO_INTERNAL_LIST_BOX,
             P::InternalMultiSelectFocus => PSEUDO_INTERNAL_MULTI_SELECT_FOCUS,
             // A `<details>` is a shadow host: its summary is styled with it on
@@ -3038,6 +3040,17 @@ fn style_single_node<'s>(
             PseudoId::Backdrop => &mut pseudo_styles.backdrop,
         };
         *slot = Some(pseudo_style);
+    }
+
+    // What its `::-webkit-scrollbar` rules come to is worked out on the main
+    // thread, with this style (`Walk::webkit_scrollbars`): until then what it
+    // was, or each scroller that has some would count as changed.
+    if let Some(old) = old
+        && let Some(scrollbars) = &old.rare.webkit_scrollbars
+    {
+        let rare = Arc::make_mut(&mut style).rare_mut();
+        rare.webkit_scrollbars = Some(scrollbars.clone());
+        rare.webkit_scrollbar_units = old.rare.webkit_scrollbar_units;
     }
 
     // Keep old `Arc` when computed style is unchanged (exact match with `Walk::restyle`).

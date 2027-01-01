@@ -44,6 +44,7 @@ mod query;
 mod recalc;
 mod revert;
 mod scope;
+mod scrollbars;
 mod shadow;
 mod sheets;
 mod style_groups;

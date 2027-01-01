@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use css::rule_set::RuleSet;
-use css::selector::{CssIdent, Impl, PseudoClass, PseudoElement, name_hash};
+use css::selector::{CssIdent, Impl, PseudoClass, PseudoElement, element_components, name_hash};
 use dom::{DomString, NameId, names};
 use rustc_hash::FxHashMap;
 use selectors::attr::NamespaceConstraint;
@@ -31,6 +31,7 @@ use crate::has_arguments;
 use crate::invalidation::nests;
 use crate::matcher::{BucketKeyHint, BytecodeStore, SkipKey};
 use crate::scope::CompiledScope;
+use crate::scrollbar_parts::ScrollbarRule;
 
 /// Sentinel `ColdEntry::target` for a selector that cannot match in its
 /// bucket (e.g. a shadow part pseudo-element placed on `:host` or `::slotted`,
@@ -484,6 +485,10 @@ pub(crate) struct RuleIndex {
     /// pseudo-element: by the id, as a part has few and there are many
     /// (Blink's `RuleSet::ua_shadow_pseudo_element_rules_`).
     pub(crate) parts: FxHashMap<Box<str>, Vec<HotEntry>>,
+    /// Those for a part of an element's scrollbars
+    /// (`::-webkit-scrollbar-thumb:hover`), `:host`'s too: matched against
+    /// the elements that have some, apart from their other rules.
+    pub(crate) scrollbars: Vec<ScrollbarRule>,
     /// Whether ANY selector in this index has a subject-level attribute test
     /// (allowing `collect_rule_blocks` to skip hashing non-UA attributes when
     /// author stylesheets contain no attribute selectors).
@@ -590,7 +595,7 @@ impl Features {
     ) {
         let mut left = outer;
         let mut descended = outer_descended;
-        for component in selector.iter_raw_match_order() {
+        for component in element_components(selector) {
             match component {
                 Component::Combinator(combinator) => {
                     match combinator {
@@ -704,7 +709,7 @@ fn add_names(names: &mut dom::StyleNames, selector: &Selector<Impl>) {
             names::intern(&name.to_ascii_lowercase()),
         ]
     };
-    for component in selector.iter_raw_match_order() {
+    for component in element_components(selector) {
         match component {
             Component::Class(class) => {
                 names
@@ -753,7 +758,7 @@ fn record_scope_subject_targets(
     scope_targets: &mut [crate::invalidation::InvalidationFeatures],
 ) {
     let mut subject: smallvec::SmallVec<[&Component<Impl>; 8]> = smallvec::SmallVec::new();
-    for component in selector.iter_raw_match_order() {
+    for component in element_components(selector) {
         match component {
             Component::Combinator(Combinator::PseudoElement) => {}
             Component::Combinator(_) => break,
@@ -773,7 +778,8 @@ fn record_scope_subject_targets(
 }
 
 /// Maps a selector's pseudo-element to `TARGETS`' index (`0..=5`), or
-/// `TARGET_SKIP` for shadow-part pseudo-elements matched outside `Which::Part`.
+/// `TARGET_SKIP` for shadow-part pseudo-elements matched outside `Which::Part`
+/// and for a scrollbar's parts (`RuleIndex::scrollbars`).
 fn selector_target(selector: &Selector<Impl>, is_part_bucket: bool) -> u8 {
     match selector.pseudo_element() {
         None => 0,
@@ -885,6 +891,7 @@ impl RuleIndex {
             host: Vec::new(),
             slotted: Vec::new(),
             parts: FxHashMap::default(),
+            scrollbars: Vec::new(),
             has_attr_selectors: false,
             has_fallback_selectors: false,
             features: Features::default(),
@@ -1003,6 +1010,9 @@ impl RuleIndex {
                 analyzed.push(info);
             }
             for (at, selector) in selectors.iter().enumerate() {
+                index
+                    .scrollbars
+                    .extend(ScrollbarRule::of(selector, rule as u32, at as u32));
                 let info = &analyzed[at];
                 if info.target == TARGET_SKIP {
                     continue;

@@ -87,6 +87,39 @@ B 做出來的捲軸和 Chrome 看得出來的差別：不動時會淡出、內�
 
 根元素：`html` 或 `body` 的 `::-webkit-scrollbar { width: 8px }` 都管整頁；`html { scrollbar-width: none }` 有用，`body` 的沒有；`html` 的 `scrollbar-color` 蓋過 `::-webkit-scrollbar`，`body` 的不會。
 
+### `::-webkit-scrollbar` 的細節
+
+200×100 的捲動容器，看它讓出多少，或直接讀捲軸那幾個像素的顏色：
+
+| 寫的 | Chrome 159 |
+| --- | --- |
+| 只有帶了 pseudo-class 的 `::-webkit-scrollbar:vertical { width: 8px }`；`:horizontal`、`:enabled`、`:hover`、`:not(:vertical)`、`:not(:hover)` 也一樣 | 瀏覽器自己的（15 和 15） |
+| `::-webkit-scrollbar { height: 8px }` | 直的 15，橫的 8 |
+| `width: 4px; min-width: 9px` | 9 |
+| `width: 20px; max-width: 0` | 0 |
+| `width: calc(6px + 10%)`、`calc(6px - 10px)`、`fit-content` | 6、0、15 |
+| `width: 8px; display: none` | 0 |
+| `visibility: hidden` 或 `opacity: 0` 寫在 `::-webkit-scrollbar` 上 | 寬度照舊，自己的背景不畫，把手照畫 |
+| 只有 `::-webkit-scrollbar { width }`，沒有 `-thumb` | 讓出寬度，什麼都不畫 |
+| `-thumb` 寫 `display: none` 或 `visibility: hidden` | 沒有把手 |
+| `-thumb` 的透明邊框 | 背景鋪到邊框底下，不變細；加 `background-clip: padding-box` 或 `content-box` 才變細 |
+| `-thumb` 寫 `color: inherit`、用 `var()` | 繼承元素的，不是 `::-webkit-scrollbar` 的 |
+| `-thumb:horizontal`、`:start`、`:end`、`:no-button`、`:disabled` | 直的把手不算 |
+| `-track-piece:end`、`:increment`、`:single-button` | 把手後面那一截 |
+| `-thumb:not(:focus)`、`-thumb:not(.a)` | 整條規則無效 |
+| `-thumb:is(:hover, :focus)` | 收，讀回 `-thumb:is(:hover)`；`CSS.supports()` 說不支援 |
+| `getComputedStyle(el, '::-webkit-scrollbar')` | 讀得到 |
+
+四行的 `<select>`：什麼都沒寫時 46 寬，`::-webkit-scrollbar { width: 8px }` 39，`display: none` 或 0 是 31，`30px` 是 61，加 `scrollbar-color` 又回到 46。`<textarea>` 不理 `::-webkit-scrollbar`。
+
+`overflow` 和控制項的寬度（`<textarea cols=10>`、四行的 `<select>`）：
+
+| `overflow` | `<textarea>` | `<select>` |
+| --- | --- | --- |
+| `auto`、`scroll`、`hidden auto` | 95 | 46 |
+| `visible` | 95 | 31 |
+| `hidden`、`clip`、`auto hidden` | 80 | 31 |
+
 ### 浮動捲軸的顏色
 
 `scrollbar-color: red blue`，捲一下之後截圖，再把滑鼠移到捲軸上截圖（Windows 的浮動捲軸）：
@@ -204,7 +237,7 @@ UA stylesheet：`<img>`、`<canvas>`、`<video>`、`<iframe>`、`<embed>`、`<ob
 | 解析、寫回來、UA stylesheet 的 `content-box` | `css` |
 | 放在哪一組 | `computed_style`：`scrollbar-color` 進 `RareInherited`，其他進 `RareNonInherited`，沒寫的是空指標；`ComputedStyle` 照舊 176 bytes 以內 |
 | 改了要重做什麼 | `layout` 的 `StyleDifference`：`scroll-margin`、`scroll-padding` 什麼都不用；`overscroll-behavior` 和捲軸的樣式只更新 property tree；`overflow-clip-margin` 要重畫和重算伸到哪裡；`<textarea>` 和列表框的捲軸寬度要重排 |
-| 替捲動容器比對 `::-webkit-scrollbar` | `style` 的規則 target 和 invalidation，`style_resolver` |
+| 替捲動容器比對 `::-webkit-scrollbar` | `css` 的 `selector`（哪一段是部件的、收什麼），`style` 的 `scrollbar_parts`、規則的 index 和 invalidation |
 | 捲動容器帶的東西 | `paint` 的 `ScrollNode`、`renderer` 的 `compositing`、`compositor` 的 `ScrollNode` 和 layer 的捲軸樣式 |
 | 捲到哪裡、傳不傳出去 | `renderer` 的 `scroll.rs`、`compositor` 的 `layer_tree_host_impl.rs` 和 `scroll_utils.rs` |
 | 畫捲軸 | `compositor` 的 `overlay_scrollbar.rs` 和 `layer_tree_host_impl.rs` |

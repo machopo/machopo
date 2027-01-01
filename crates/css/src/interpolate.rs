@@ -179,6 +179,7 @@ impl LonghandId {
             | WebkitBorderVerticalSpacing
             | WebkitTapHighlightColor
             | CaretColor
+            | ScrollbarColor
             | TextSizeAdjust
             | FontStretch
             | FontVariationSettings
@@ -466,6 +467,8 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | ScrollPaddingLeft
         | OverscrollBehaviorX
         | OverscrollBehaviorY
+        | ScrollbarWidth
+        | ScrollbarGutter
         | BorderImageSource
         | BorderImageSlice
         | MaskImage
@@ -512,6 +515,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | ColorScheme
         | WebkitTapHighlightColor
         | CaretColor
+        | ScrollbarColor
         | TextSizeAdjust
         | Cursor => StyleGroupMask::RARE_INHERITED,
 
@@ -966,6 +970,8 @@ discrete!(
     computed_style::ScrollBehavior,
     computed_style::OverflowAnchor,
     computed_style::OverscrollBehavior,
+    computed_style::ScrollbarWidth,
+    computed_style::ScrollbarGutter,
     Option<Arc<computed_style::WillChange>>,
     computed_style::FontVariantLigatures,
     computed_style::FontVariantNumeric,
@@ -1506,6 +1512,20 @@ impl Animate for computed_style::CaretColor {
             (Self::Color(a), Self::Color(b)) => Some(Self::Color(a.animate(b, progress, cx)?)),
             _ => None,
         }
+    }
+}
+
+/// `scrollbar-color`: each of two colors as a color; `auto` steps
+/// (css-scrollbars 1).
+impl Animate for Option<Arc<computed_style::ScrollbarColor>> {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
+        let (Some(a), Some(b)) = (self, other) else {
+            return None;
+        };
+        Some(Some(Arc::new(computed_style::ScrollbarColor {
+            thumb: a.thumb.animate(&b.thumb, progress, cx)?,
+            track: a.track.animate(&b.track, progress, cx)?,
+        })))
     }
 }
 
@@ -2962,6 +2982,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         ColorScheme => field!(rare_inherited.color_scheme),
         WebkitTapHighlightColor => field!(rare_inherited.tap_highlight_color),
         CaretColor => field!(rare_inherited.caret_color),
+        ScrollbarColor => field!(rare_inherited.scrollbar_color),
         TextSizeAdjust => field!(rare_inherited.text_size_adjust),
         TextRendering => field!(font.text_rendering),
         WebkitFontSmoothing => field!(font.smoothing),
@@ -2994,6 +3015,8 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         }
         OverscrollBehaviorX => field!(rare.overscroll_behavior_x),
         OverscrollBehaviorY => field!(rare.overscroll_behavior_y),
+        ScrollbarWidth => field!(rare.scrollbar_width),
+        ScrollbarGutter => field!(rare.scrollbar_gutter),
         WillChange => field!(rare.will_change),
         TouchAction => field!(rare.touch_action),
         Cursor => field!(rare_inherited.cursor),

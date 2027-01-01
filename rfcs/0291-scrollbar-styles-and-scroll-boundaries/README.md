@@ -112,7 +112,7 @@ html      { scroll-padding-top: 64px }           /* 連結跳到的標題停在�
 - **`none`**：不畫、滑鼠也點不到，照樣捲得動。
 - **`thin`**：閒置 4px，滑鼠移上去 6px（預設是 6 和 10）。
 - **顏色**：第一個給把手，第二個給軌道。頁面指定了把手的顏色，就不再加外圍的白邊。軌道照現在的做法，只在滑鼠移到捲軸上或拖著把手時才畫（「已決定的事項」第 2 條）；`::-webkit-scrollbar-track` 的顏色也一樣。
-- **`<textarea>` 和多行的 `<select>`** 現在替捲軸留 15px。`thin` 留 10px，`none` 不留（Chrome 傳統捲軸的數字）。
+- **`<textarea>` 和多行的 `<select>`** 現在替捲軸留 15px。`thin` 留 10px，`none` 不留（Chrome 傳統捲軸的數字）；`overflow-y` 讓它捲不動時也不留。多行的 `<select>` 還照 `::-webkit-scrollbar` 的寬度，`<textarea>` 不照，和 Chrome 一樣。
 - `scrollbar-color` 會繼承、可以做動畫；`scrollbar-width` 不會繼承。
 
 這些只在捲軸的樣子改變時送一份新的給 compositor，不用重新排版；只有上面兩種控制項的寬度變了才要。
@@ -126,13 +126,16 @@ html      { scroll-padding-top: 64px }           /* 連結跳到的標題停在�
 | `::-webkit-scrollbar` 的 `display: none`，或寬度（橫的看高度）是 0 | 不畫 |
 | `::-webkit-scrollbar` 的 `width`、`height` | 捲軸的粗細，不再展開；最粗 10px，因為它蓋在內容上 |
 | `-thumb` 的背景色、`border-radius` | 把手的顏色和圓角 |
-| `-thumb` 的透明 `border` 加 `background-clip` | 把手往內縮（常見的寫法，讓把手看起來比較細） |
+| `-thumb` 的 `border`：透明的加 `background-clip`，或和軌道同色的 | 把手往內縮（常見的寫法，讓把手看起來比較細）；邊框自己不畫。透明而沒有 `background-clip` 的不縮，背景本來就鋪到邊框底下 |
 | `-thumb:hover`、`-thumb:active` | 滑鼠移上去、按住時的顏色；和平常的一起送給 compositor，不用回 main thread |
-| `-track`、`-track-piece` 的背景色；沒有就用 `::-webkit-scrollbar` 自己的 | 軌道的顏色 |
+| `-track-piece` 的背景色；沒有就用 `-track` 的，再沒有用 `::-webkit-scrollbar` 自己的 | 軌道的顏色。前後兩截不同色時，用把手後面那一截的 |
 | 其他部分（按鈕、角落）和其他 property（陰影、漸層、margin） | 不管 |
 
+- **要有一條給整條捲軸的規則**（`::-webkit-scrollbar` 本身，後面什麼 pseudo-class 都不帶，連 `:not()` 也沒有），才換成頁面的；只寫 `-thumb` 或 `::-webkit-scrollbar:vertical` 的規則，照舊是瀏覽器自己的（Chrome 量到的）。
+- **換成頁面的之後，沒寫的部分就看不到**：沒有 `-thumb` 規則，或把手是透明的，就沒有把手。Chrome 也這樣。例外是只用漸層、圖片或陰影填滿的把手：這份不讀它們，照樣不畫的話頁面會少一個把手，所以改畫瀏覽器自己的。
 - **只在頁面有這種規則時才算**：樣式表裡沒有 `::-webkit-scrollbar` 的頁面，一個元素也不多算。
-- 捲軸不是 DOM 裡的元素，所以照 `::selection` 的路走：替捲動容器另外比對一次「當作那個 pseudo-element 的元素」。
+- **規則和元素的其他規則分開比對**。原本打算照 `::selection` 的路走（當作元素的一種，和它的規則一起比對），但是 `-thumb:hover` 的 `:hover` 是把手的，不是元素的：一起比對的話，滑鼠移到元素上就會重算它。改成每條規則先算好配哪些情形（直的或橫的、滑鼠在不在上面、按著沒有），元素算完自己的樣式之後，只有使用者捲得動的容器、根元素和 `<body>` 再比對一次，結果換成上一節那份樣式。這一步在 main thread 做，worker 算的元素在寫回時才補。
+- **部件後面收哪些 pseudo-class** 照 Chrome：`:hover`、`:active`、`:enabled`、`:disabled`、`:window-inactive` 和捲軸專用的十個（`:vertical`、`:start`、`:no-button`……）；這十個寫在元素上也收，什麼都比對不到。其他的（`:focus`）讓整條規則無效，寫在 `:not()` 裡也是；寫在 `:is()`、`:where()` 裡的只有它自己不算。
 
 ### `scrollbar-gutter`
 

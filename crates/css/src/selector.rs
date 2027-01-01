@@ -20,7 +20,9 @@ use selectors::SelectorImpl;
 /// for as it changes.
 pub use selectors::attr::{AttrSelectorOperator, CaseSensitivity};
 pub use selectors::matching::ElementSelectorFlags;
-use selectors::parser::{Component, ParseRelative, SelectorList, SelectorParseErrorKind};
+use selectors::parser::{
+    Combinator, Component, ParseRelative, Selector, SelectorList, SelectorParseErrorKind,
+};
 
 #[derive(Debug, Clone)]
 pub struct Impl;
@@ -196,6 +198,9 @@ pub enum PseudoClass {
     /// `:window-inactive`: the page doesn't have the focus. Chrome's, on
     /// any element and after `::selection` (Blink's `kPseudoWindowInactive`).
     WindowInactive,
+    /// What only a part of a scrollbar is (`:vertical`, `:no-button`): any
+    /// element takes it and is none of them.
+    Scrollbar(ScrollbarState),
     /// `:lang()`'s language ranges, as written.
     Lang(Box<[LangRange]>),
     /// `:dir()`'s identifier, as written: `ltr` or `rtl` (ASCII
@@ -228,7 +233,7 @@ pub enum PseudoClass {
 }
 
 impl PseudoClass {
-    const ALL: [(Self, &'static str); 31] = [
+    const ALL: [(Self, &'static str); 41] = [
         (Self::Link, "link"),
         (Self::AnyLink, "any-link"),
         (Self::Visited, "visited"),
@@ -260,6 +265,25 @@ impl PseudoClass {
         (Self::PopoverOpen, "popover-open"),
         (Self::Fullscreen, "fullscreen"),
         (Self::WindowInactive, "window-inactive"),
+        (Self::Scrollbar(ScrollbarState::Horizontal), "horizontal"),
+        (Self::Scrollbar(ScrollbarState::Vertical), "vertical"),
+        (Self::Scrollbar(ScrollbarState::Start), "start"),
+        (Self::Scrollbar(ScrollbarState::End), "end"),
+        (Self::Scrollbar(ScrollbarState::Increment), "increment"),
+        (Self::Scrollbar(ScrollbarState::Decrement), "decrement"),
+        (
+            Self::Scrollbar(ScrollbarState::DoubleButton),
+            "double-button",
+        ),
+        (
+            Self::Scrollbar(ScrollbarState::SingleButton),
+            "single-button",
+        ),
+        (Self::Scrollbar(ScrollbarState::NoButton), "no-button"),
+        (
+            Self::Scrollbar(ScrollbarState::CornerPresent),
+            "corner-present",
+        ),
     ];
 }
 
@@ -298,6 +322,40 @@ impl ToCss for PseudoClass {
         let name = Self::ALL.iter().find(|(pc, _)| pc == self).unwrap().1;
         write!(dest, ":{name}")
     }
+}
+
+/// A pseudo-class only a part of a scrollbar can be (Blink's
+/// `SelectorChecker::CheckScrollbarPseudoClass`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbarState {
+    Horizontal,
+    Vertical,
+    /// Before the thumb, and after it.
+    Start,
+    End,
+    /// What a click on scrolls on, and back.
+    Increment,
+    Decrement,
+    /// How many buttons are at its end of the bar.
+    DoubleButton,
+    SingleButton,
+    NoButton,
+    /// The bar leaves the corner to the one across it.
+    CornerPresent,
+}
+
+/// What of a scrollbar a `::-webkit-scrollbar` pseudo-element is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbarPart {
+    /// `::-webkit-scrollbar`: all of it.
+    Bar,
+    Button,
+    Corner,
+    Resizer,
+    Thumb,
+    Track,
+    /// The track on one side of the thumb.
+    TrackPiece,
 }
 
 /// One of `:lang()`'s language ranges (selectors-4): an identifier or a
@@ -371,11 +429,10 @@ impl selectors::parser::NonTSPseudoClass for PseudoClass {
         matches!(self, Self::Active | Self::Hover)
     }
 
-    /// What may follow a pseudo-element that takes state pseudo-classes:
-    /// the user action ones, `:window-inactive` (Chrome takes it after
-    /// `::selection` and a UA part such as `::-webkit-scrollbar`; after
-    /// `::selection`, nothing else, [`check_list`]), and the UA stylesheet's
-    /// one of a part.
+    /// What may follow one pseudo-element or another that takes state
+    /// pseudo-classes: the user action ones, `:window-inactive`, a
+    /// scrollbar part's, and the UA stylesheet's of a part. Which of them
+    /// may follow which, [`may_follow`] says.
     fn is_user_action_state(&self) -> bool {
         matches!(
             self,
@@ -385,6 +442,9 @@ impl selectors::parser::NonTSPseudoClass for PseudoClass {
                 | Self::FocusVisible
                 | Self::FocusWithin
                 | Self::WindowInactive
+                | Self::Scrollbar(_)
+                | Self::Enabled
+                | Self::Disabled
                 | Self::InternalHostHasNativeLook
                 | Self::InternalImageIsSized
                 | Self::InternalImageIsBroken
@@ -395,6 +455,8 @@ impl selectors::parser::NonTSPseudoClass for PseudoClass {
 /// Pseudo-elements: those whose style is computed with their element's
 /// (`computed_style::PseudoId`), `::selection` (a highlight: its style is
 /// the element's `HighlightStyle`, with nothing of its own to lay out), and
+/// the parts of its scrollbars (`::-webkit-scrollbar-thumb`:
+/// [`PseudoElement::scrollbar_part`]), and
 /// those that are an element of the element's UA shadow tree (Blink's shadow
 /// pseudo id): `::placeholder`, `::details-content` (which may have
 /// `::before` and `::after` of its own: css-pseudo-4's element-backed
@@ -430,12 +492,31 @@ impl PseudoElement {
         }
     }
 
+    /// What of its element's scrollbars it is, if it is: no element, and
+    /// nothing with a box of its own.
+    pub fn scrollbar_part(&self) -> Option<ScrollbarPart> {
+        let Self::Webkit(name) = self else {
+            return None;
+        };
+        Some(match &**name {
+            "-webkit-resizer" => ScrollbarPart::Resizer,
+            "-webkit-scrollbar" => ScrollbarPart::Bar,
+            "-webkit-scrollbar-button" => ScrollbarPart::Button,
+            "-webkit-scrollbar-corner" => ScrollbarPart::Corner,
+            "-webkit-scrollbar-thumb" => ScrollbarPart::Thumb,
+            "-webkit-scrollbar-track" => ScrollbarPart::Track,
+            "-webkit-scrollbar-track-piece" => ScrollbarPart::TrackPiece,
+            _ => return None,
+        })
+    }
+
     /// The shadow pseudo id of the UA shadow tree's element it is (Blink's
     /// `ShadowPseudoId`), which that element has as its `pseudo` attribute.
     pub fn shadow_pseudo_id(&self) -> Option<&str> {
         match self {
             Self::Placeholder => Some(PLACEHOLDER_PSEUDO_ID),
             Self::DetailsContent => Some(DETAILS_CONTENT_PSEUDO_ID),
+            Self::Webkit(_) if self.scrollbar_part().is_some() => None,
             Self::Webkit(name) => Some(name),
             Self::Before | Self::After | Self::Marker | Self::Backdrop | Self::Selection => None,
         }
@@ -453,7 +534,7 @@ pub const DETAILS_CONTENT_PSEUDO_ID: &str = "details-content";
 /// The `::-webkit-` pseudo-elements Chrome knows (Blink's
 /// `FeatureForWebKitCustomPseudoElement`), in order: `@supports
 /// selector()` takes only these, though a style rule takes any.
-const KNOWN_WEBKIT_PSEUDO_ELEMENTS: [&str; 52] = [
+const KNOWN_WEBKIT_PSEUDO_ELEMENTS: [&str; 59] = [
     "-webkit-calendar-picker-indicator",
     "-webkit-color-swatch",
     "-webkit-color-swatch-wrapper",
@@ -501,6 +582,13 @@ const KNOWN_WEBKIT_PSEUDO_ELEMENTS: [&str; 52] = [
     "-webkit-progress-bar",
     "-webkit-progress-inner-element",
     "-webkit-progress-value",
+    "-webkit-resizer",
+    "-webkit-scrollbar",
+    "-webkit-scrollbar-button",
+    "-webkit-scrollbar-corner",
+    "-webkit-scrollbar-thumb",
+    "-webkit-scrollbar-track",
+    "-webkit-scrollbar-track-piece",
     "-webkit-search-cancel-button",
     "-webkit-slider-container",
     "-webkit-slider-runnable-track",
@@ -530,9 +618,9 @@ impl selectors::parser::PseudoElement for PseudoElement {
         matches!(self, Self::Before | Self::After)
     }
 
-    /// A UA part (`::-webkit-inner-spin-button:hover`), as Chrome, and
-    /// `::selection` (`:window-inactive` only, [`check_list`]); not
-    /// `::placeholder`.
+    /// A UA part (`::-webkit-inner-spin-button:hover`) and a scrollbar's,
+    /// as Chrome, and `::selection`; not `::placeholder`. Which,
+    /// [`may_follow`] says.
     fn accepts_state_pseudo_classes(&self) -> bool {
         matches!(
             self,
@@ -544,11 +632,11 @@ impl selectors::parser::PseudoElement for PseudoElement {
         matches!(self, Self::DetailsContent)
     }
 
-    /// Each of them but `::selection`, as Chrome (css-scoping 1:
-    /// `::slotted()` takes the tree-abiding pseudo-elements; Chrome takes
-    /// `::placeholder` too).
+    /// Each of them but `::selection` and a scrollbar's parts, as Chrome
+    /// (css-scoping 1: `::slotted()` takes the tree-abiding
+    /// pseudo-elements; Chrome takes `::placeholder` too).
     fn valid_after_slotted(&self) -> bool {
-        !matches!(self, Self::Selection)
+        !matches!(self, Self::Selection) && self.scrollbar_part().is_none()
     }
 }
 
@@ -837,22 +925,61 @@ fn selector_has_pseudo_element(selector: &selectors::parser::Selector<Impl>) -> 
         })
 }
 
-/// What `selectors` takes but Chrome doesn't: a pseudo-class after
-/// `::selection` other than `:window-inactive` (`::selection:hover`;
-/// `selectors` lets any user action state follow a pseudo-element that
-/// takes states).
+/// The part of its element's scrollbars `selector` is for, if it is for
+/// one, and how many of its components, in match order, say so: the part's
+/// own compound and the combinator left of it. The rest is the element's.
+pub fn scrollbar_part(selector: &Selector<Impl>) -> Option<(ScrollbarPart, usize)> {
+    let part = selector.pseudo_element()?.scrollbar_part()?;
+    let combinator = selector.iter_raw_match_order().position(|component| {
+        matches!(component, Component::Combinator(Combinator::PseudoElement))
+    })?;
+    Some((part, combinator.saturating_add(1)))
+}
+
+/// `selector`'s components in match order, but for what it says of a part
+/// of its element's scrollbars (the `:hover` of `a::-webkit-scrollbar:hover`
+/// is the bar's): what a change of an element can change.
+pub fn element_components(selector: &Selector<Impl>) -> std::slice::Iter<'_, Component<Impl>> {
+    let mut components = selector.iter_raw_match_order();
+    if let Some((_, part)) = scrollbar_part(selector) {
+        components.by_ref().take(part).for_each(drop);
+    }
+    components
+}
+
+/// Whether a pseudo-class `selectors` takes after any pseudo-element that
+/// takes states may follow `pseudo`, as Chrome has it (Blink's
+/// `IsPseudoClassValidAfterPseudoElement`): after `::selection`,
+/// `:window-inactive` alone; after a scrollbar's part, what a scrollbar can
+/// be and neither focus; after another, the user action ones.
+fn may_follow(pseudo: &PseudoElement, class: &PseudoClass) -> bool {
+    use PseudoClass::{Active, Disabled, Enabled, Hover, Scrollbar, WindowInactive};
+    if *pseudo == PseudoElement::Selection {
+        return *class == WindowInactive;
+    }
+    if pseudo.scrollbar_part().is_some() {
+        return matches!(
+            class,
+            Active | Hover | WindowInactive | Enabled | Disabled | Scrollbar(_)
+        );
+    }
+    !matches!(class, Enabled | Disabled | Scrollbar(_))
+}
+
+/// What `selectors` takes but Chrome doesn't: a pseudo-class after a
+/// pseudo-element that it may not follow ([`may_follow`]), in a `:not()`
+/// too, and a pseudo-element after a scrollbar's part.
 fn check_list(list: &SelectorList<Impl>) -> bool {
     list.slice().iter().all(|selector| {
         let mut iter = selector.iter();
         loop {
             let compound: Vec<&Component<Impl>> = iter.by_ref().collect();
-            let selection = compound
-                .iter()
-                .any(|c| matches!(c, Component::PseudoElement(PseudoElement::Selection)));
-            if selection
-                && compound.iter().any(|c| {
-                    matches!(c, Component::NonTSPseudoClass(class) if *class != PseudoClass::WindowInactive)
-                })
+            let mut pseudos = compound.iter().filter_map(|component| match component {
+                Component::PseudoElement(pseudo) => Some(pseudo),
+                _ => None,
+            });
+            if let Some(pseudo) = pseudos.next()
+                && !compound.iter().all(|component| follows(component, pseudo))
             {
                 return false;
             }
@@ -861,6 +988,20 @@ fn check_list(list: &SelectorList<Impl>) -> bool {
             }
         }
     })
+}
+
+/// Whether `component`, of `pseudo`'s compound, may be there. `:is()` and
+/// `:where()` forgive what may not: it stays in them and matches nothing.
+fn follows(component: &Component<Impl>, pseudo: &PseudoElement) -> bool {
+    match component {
+        Component::NonTSPseudoClass(class) => may_follow(pseudo, class),
+        Component::Negation(list) => list.slice().iter().all(|selector| {
+            selector
+                .iter_raw_match_order()
+                .all(|component| follows(component, pseudo))
+        }),
+        _ => true,
+    }
 }
 
 #[cfg(test)]

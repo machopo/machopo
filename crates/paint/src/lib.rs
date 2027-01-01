@@ -2034,6 +2034,7 @@ impl PrePaint {
                                 .height,
                             is_rtl: style.rare_inherited.direction
                                 == computed_style::Direction::Rtl,
+                            scrollbars: style.scrollbars(),
                         },
                     ),
                 );
@@ -2378,6 +2379,7 @@ impl PrePaint {
                 is_rtl: root.is_some_and(|root| {
                     root.rare_inherited.direction == computed_style::Direction::Rtl
                 }),
+                scrollbars: layout::viewport_scrollbars(&frame.layout_view),
             },
         );
         self.child_frames.insert(

@@ -3509,6 +3509,39 @@
         }
       })();
     </script>
+    <div class="script" id="scrollbar-styles-demo">
+      <style>
+        #sc-colors { scrollbar-width: thin; scrollbar-color: #188038 #ceead6 }
+        #sc-none { scrollbar-width: none }
+        #sc-webkit::-webkit-scrollbar { width: 10px }
+        #sc-webkit::-webkit-scrollbar-track { background: #e8f0fe }
+        #sc-webkit::-webkit-scrollbar-thumb { background: #1a73e8; border-radius: 5px;
+          border: 2px solid transparent; background-clip: padding-box }
+        #sc-webkit::-webkit-scrollbar-thumb:hover { background-color: #d93025 }
+      </style>
+      <p>Scrollbars as the page has them, one after the other: the browser's own; thin and green
+         (<code>scrollbar-width</code>, <code>scrollbar-color</code>); none, though it scrolls; and
+         blue, red under the pointer (<code>::-webkit-scrollbar</code>). Move the pointer to each
+         box's right edge: the track shows, in the page's color.</p>
+      <div style="display: flex; gap: 12px">
+        <div id="sc-own" class="scroller" style="width: 120px">
+          <div class="a">Own 1</div><div class="b">Own 2</div><div class="a">Own 3</div>
+          <div class="b">Own 4</div><div class="a">Own 5</div>
+        </div>
+        <div id="sc-colors" class="scroller" style="width: 120px">
+          <div class="a">Thin 1</div><div class="b">Thin 2</div><div class="a">Thin 3</div>
+          <div class="b">Thin 4</div><div class="a">Thin 5</div>
+        </div>
+        <div id="sc-none" class="scroller" style="width: 120px">
+          <div class="a">None 1</div><div class="b">None 2</div><div class="a">None 3</div>
+          <div class="b">None 4</div><div class="a">None 5</div>
+        </div>
+        <div id="sc-webkit" class="scroller" style="width: 120px">
+          <div class="a">Blue 1</div><div class="b">Blue 2</div><div class="a">Blue 3</div>
+          <div class="b">Blue 4</div><div class="a">Blue 5</div>
+        </div>
+      </div>
+    </div>
     <div class="script" id="at-property-demo">
       <p>CSS Properties and Values API (<code>@property</code> &amp; <code>CSS.registerProperty()</code>):
          typed <code>&lt;angle&gt;</code> and <code>&lt;color&gt;</code> custom properties animate a

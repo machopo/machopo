@@ -104,6 +104,48 @@ fn scroll_margins_paddings_and_overscroll_behavior() {
     }
 }
 
+/// `scrollbar-width`, `scrollbar-color` and `scrollbar-gutter` as Chrome 159
+/// writes them back: `both-edges` after `stable`, whichever came first, and
+/// exactly two colors.
+#[test]
+fn scrollbar_properties() {
+    assert_values(&[
+        ("scrollbar-width", "AUTO", "auto"),
+        ("scrollbar-width", "Thin", "thin"),
+        ("scrollbar-width", "none", "none"),
+        ("scrollbar-color", "AUTO", "auto"),
+        ("scrollbar-color", "red blue", "red blue"),
+        (
+            "scrollbar-color",
+            "currentColor transparent",
+            "currentcolor transparent",
+        ),
+        (
+            "scrollbar-color",
+            "#fff #0008",
+            "rgb(255, 255, 255) rgba(0, 0, 0, 0.533)",
+        ),
+        ("scrollbar-gutter", "auto", "auto"),
+        ("scrollbar-gutter", "Stable", "stable"),
+        ("scrollbar-gutter", "stable both-edges", "stable both-edges"),
+        ("scrollbar-gutter", "both-edges stable", "stable both-edges"),
+    ]);
+    for (property, value) in [
+        ("scrollbar-width", "3px"),
+        ("scrollbar-width", "thin none"),
+        ("scrollbar-color", "red"),
+        ("scrollbar-color", "red blue green"),
+        ("scrollbar-color", "auto red"),
+        ("scrollbar-color", "red auto"),
+        ("scrollbar-gutter", "both-edges"),
+        ("scrollbar-gutter", "auto stable"),
+        ("scrollbar-gutter", "stable stable"),
+        ("scrollbar-gutter", "both-edges stable both-edges"),
+    ] {
+        assert_eq!(read_back(property, value), None, "{property}: {value}");
+    }
+}
+
 /// `cursor` as Chrome writes it back: a `-webkit-` alias as written, the
 /// hot spot's numbers whole (toward 0, within an `i32`), math functions
 /// done.

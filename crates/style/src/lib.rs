@@ -75,6 +75,7 @@ mod query;
 mod rule_index;
 mod rule_set_invalidation;
 mod scope;
+mod scrollbar_parts;
 mod selector;
 mod shadow_sheets;
 mod sheets;
@@ -5182,12 +5183,15 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
                     w = w.saturating_add(size.max(1));
                 }
                 parallel::StyleOutput::Styled {
-                    style,
+                    mut style,
                     mut pseudo,
                     presentation,
                     out_flags,
                 } => {
                     styled_count = styled_count.saturating_add(1);
+                    if self.sets_webkit_scrollbars(node, &mut style, token) {
+                        cx.set_style_changed(node);
+                    }
                     #[cfg(debug_assertions)]
                     self.restyled.push(cx.node_id(node));
 
@@ -6490,15 +6494,17 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         Some(restyle)
     }
 
-    /// Union of environment-dependent unit flags across `element`'s style and
-    /// its pseudo-elements' styles.
+    /// Union of environment-dependent unit flags across `element`'s style,
+    /// its scrollbars' parts' and its pseudo-elements' styles.
     fn element_unit_flags(
         &self,
         element: NodeRef<'gc>,
         style: Option<&Arc<ComputedStyle>>,
         token: &LocalToken,
     ) -> UnitFlags {
-        let mut flags = style.map_or(UnitFlags::NONE, |style| style.unit_flags);
+        let mut flags = style.map_or(UnitFlags::NONE, |style| {
+            style.unit_flags.union(style.rare.webkit_scrollbar_units)
+        });
         if let Some(pseudo) = self
             .cx
             .element_style(element, token)
@@ -7656,15 +7662,13 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         // The root's own `rem`/`r*` in `font-size` and `rlh` in `line-height`
         // must see the initial font metrics, never its previous computed style
         // (a root of `2rem` would double on every restyle).
-        let root_own_env;
-        let own_env: &Environment = if is_root {
-            root_own_env = Environment {
+        let own_env = if is_root {
+            Environment {
                 root_font: self.initial_root_font,
                 ..self.env
-            };
-            &root_own_env
+            }
         } else {
-            &self.env
+            self.env
         };
         let own_root_source = (!is_root && !self.env.root_font.resolved)
             .then(|| {
@@ -7688,7 +7692,7 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             parent,
             layout_parent,
             is_root,
-            env: own_env,
+            env: &own_env,
             control: form_control(self.cx, element),
             applies: all_longhands,
             shared_parent: Some(parent),
@@ -7699,7 +7703,11 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
             fonts: own_fonts,
         };
         // With its animations' values, which its pseudo-elements inherit.
-        let style = own_cascade.cascade(None, None, Some(&mut self.cache));
+        let mut style = own_cascade.cascade(None, None, Some(&mut self.cache));
+        // Its scrollbars' parts', before its animations, which are applied
+        // to what it has without them at each frame to come.
+        let scrollbars = self.webkit_scrollbars(element, &style, &sources, direct_parent, token);
+        scrollbar_parts::set(&mut style, scrollbars.clone());
         // Neither it nor an ancestor is `display: none`.
         let element_rendered = change
             .as_ref()
@@ -7734,6 +7742,10 @@ impl<'s, 'a, 'gc> Walk<'s, 'a, 'gc> {
         };
         if animated_own && !self.has_animated_elements && self.cx.element_has_animations(element) {
             self.has_animated_elements = true;
+        }
+        let mut style = style;
+        if animated_own && scrollbars.is_some() {
+            scrollbar_parts::set(&mut style, scrollbars);
         }
         self.record_container_unit_usage(own_cq_used.get(), own_cq_inline, own_cq_block);
         // Once `:root` has its final style (including animations), update the

@@ -24,6 +24,7 @@ mod path_measure;
 mod path_shapes;
 #[cfg(test)]
 mod path_shapes_tests;
+mod scrollbar_style;
 pub mod svg;
 mod transform;
 mod video_rotation;
@@ -44,6 +45,9 @@ pub use crate::element_box::{
 pub use crate::image::{Image, SvgImageRef, SvgImageWatch};
 pub use crate::node_id::{NodeId, NodeIdHashMap, NodeIdHashSet};
 pub use crate::path_hit::{LineCap, LineJoin, StrokeStyle};
+pub use crate::scrollbar_style::{
+    ScrollbarBarStyle, ScrollbarStyle, ScrollbarThickness, ScrollbarThumbStyle,
+};
 pub use crate::svg::{SvgGeometry, SvgTextChar};
 pub use crate::transform::{
     Decomposed3d, NEAR_W_EPS, Transform, quaternion_from_axis_angle, quaternion_slerp,

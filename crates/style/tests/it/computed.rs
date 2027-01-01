@@ -863,6 +863,31 @@ fn scroll_margins_paddings_and_overscroll_behavior() {
     assert_eq!(value(html, "p", "scroll-padding-top"), "0px");
 }
 
+/// `scrollbar-width`, `scrollbar-color` and `scrollbar-gutter`, computed:
+/// the colors as colors, `currentcolor` each element's own, which are
+/// inherited; the other two aren't.
+#[test]
+fn scrollbar_properties() {
+    let html = "<div id=p style='color: rgb(1, 2, 3); scrollbar-width: thin;
+                                 scrollbar-color: currentcolor #0008;
+                                 scrollbar-gutter: both-edges stable'><div id=c
+                     style='color: rgb(4, 5, 6)'><div id=a style='scrollbar-color: auto'></div></div></div>";
+    for (id, width, color, gutter) in [
+        (
+            "p",
+            "thin",
+            "rgb(1, 2, 3) rgba(0, 0, 0, 0.533)",
+            "stable both-edges",
+        ),
+        ("c", "auto", "rgb(4, 5, 6) rgba(0, 0, 0, 0.533)", "auto"),
+        ("a", "auto", "auto", "auto"),
+    ] {
+        assert_eq!(value(html, id, "scrollbar-width"), width, "{id}");
+        assert_eq!(value(html, id, "scrollbar-color"), color, "{id}");
+        assert_eq!(value(html, id, "scrollbar-gutter"), gutter, "{id}");
+    }
+}
+
 /// `position` and the insets, computed: the keyword, and lengths made
 /// absolute with the percentages and `auto` left alone (the resolved value
 /// of an inset is the used offset, which needs the box).
