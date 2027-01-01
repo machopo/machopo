@@ -12,6 +12,7 @@ license = "MIT OR Apache-2.0"
 
 # Internal crates.
 [workspace.dependencies]
+allocator = { path = "crates/allocator" }
 base = { path = "crates/base" }
 trace_event = { path = "crates/trace_event" }
 gfx = { path = "crates/gfx" }
@@ -373,7 +374,7 @@ taffy = { git = "https://github.com/wusyong/taffy", rev = "6f90b06e5583f828b4145
 # OpenType table reading (`text`, `layout`, and splitting font collections).
 read-fonts = "0.47"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# Rust's allocator in the `machopo` executable (`shell`): mimalloc v3, built with
+# Rust's allocator in the `machopo` executable (`allocator`): mimalloc v3, built with
 # `cc`, as Chromium's allocations go through PartitionAlloc; the platform's
 # malloc stays C++'s (V8, Skia).
 mimalloc = "0.1.52"
@@ -499,8 +500,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(ipc_loom)", "cfg(ipc_shutt
 unsafe_op_in_unsafe_fn = "deny"
 # `unsafe` is confined to `bindings` (V8 FFI), `ipc` (the channels' shared
 # memory), `viz_platform` (OS window presentation and display VSync FFI),
-# `media_ffmpeg` (FFmpeg's decoders), `media_platform` (the system's) and
-# `gl_angle` (ANGLE), which opt back in at their crate roots.
+# `media_ffmpeg` (FFmpeg's decoders), `media_platform` (the system's),
+# `gl_angle` (ANGLE) and `allocator` (the `#[global_allocator]`), which opt
+# back in at their crate roots.
 # Everything else builds on their safe APIs, and on elise's (the GC's) and
 # sunaba's (the sandbox's).
 unsafe_code = "deny"

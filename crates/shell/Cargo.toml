@@ -40,7 +40,7 @@ audio.workspace = true
 base.workspace = true
 gfx.workspace = true
 # The `machopo` executable's `#[global_allocator]`.
-mimalloc.workspace = true
+allocator.workspace = true
 compositor.workspace = true
 compositor_paint.workspace = true
 l10n.workspace = true

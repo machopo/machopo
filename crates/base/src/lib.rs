@@ -4,6 +4,7 @@
 //! ([`SequenceNumber`], [`AtomicSequenceNumber`]), and a thread's task
 //! queues ([`sequence_manager`]), the renderer's and each worker's;
 //! budgets that what is charged to them gives back as it goes ([`budget`]);
+//! what the process's Rust memory is used for ([`memory`]);
 //! and a temporary directory removed with its owner ([`ScopedTempDir`]).
 //! The rules for integer arithmetic are in this crate's README.
 
@@ -20,6 +21,7 @@
 
 pub mod budget;
 pub mod census;
+pub mod memory;
 pub mod numerics;
 mod scoped_temp_dir;
 mod sequence;

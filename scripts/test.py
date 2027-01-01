@@ -22,6 +22,8 @@
     python scripts/test.py ipc fuzz [--minutes M] | miri | models
                                        # the channels' core: its fuzzers (cargo-fuzz), its tests under Miri,
                                        # what its threads share under loom and shuttle
+    python scripts/test.py allocator miri
+                                       # the executable's allocator: its tests under Miri
     python scripts/test.py tla [--crate NAME]
                                        # every crate's TLA+ models (crates/*/tla/), checked with TLC
     python scripts/test.py browser fuzz [--minutes M] [--jobs N] [--side-by-side] [--shrink]
@@ -1908,6 +1910,24 @@ def cmd_ipc(args: argparse.Namespace) -> int:
     return run_fuzzers("ipc", IPC_FUZZ, IPC_FUZZ_TARGETS, args.minutes)
 
 
+def cmd_allocator(args: argparse.Namespace) -> int:
+    """`miri`: the tests of `allocator`, the executable's
+    `#[global_allocator]`, under Miri, each of its models of what a pointer
+    may reach in turn (Stacked Borrows, Tree Borrows), with a ledger kept.
+    On the nightly `ipc`'s fuzzers pin (`rustup +<it> component add miri`),
+    in a target directory of its own (target/miri). Non-zero on a failure."""
+    command = ["cargo", f"+{ipc_nightly()}", "miri", "test", "-p", "allocator", "--lib"]
+    for model in ("", "-Zmiri-tree-borrows"):
+        # Permissive: it turns a block's address back into the pointer it
+        # was made with, which strict provenance has no way to say.
+        flags = f"-Zmiri-permissive-provenance -Zmiri-env-set=MACHOPO_MEMORY_PARTS=1 {model}".rstrip()
+        env = dict(os.environ, MIRIFLAGS=flags, CARGO_TARGET_DIR=str(ROOT / "target" / "miri"))
+        print(f"--- MIRIFLAGS='{flags}' {' '.join(command)}", flush=True)
+        if subprocess.run(command, cwd=ROOT, env=env).returncode != 0:
+            return 1
+    return 0
+
+
 def run_fuzzers(
     crate: str,
     fuzz: Path,
@@ -2593,6 +2613,9 @@ def main() -> int:
     ipc.add_argument(
         "--minutes", type=float, default=5, metavar="M", help="fuzz: how long each fuzzer runs (default 5)"
     )
+
+    allocator = command("allocator", cmd_allocator, "the executable's allocator: its tests under Miri")
+    allocator.add_argument("what", choices=["miri"], help="which check")
 
     browser = command("browser", cmd_browser, "the browser's side of a tab against any renderer: its fuzzers")
     media_ffmpeg = command("media_ffmpeg", cmd_media_ffmpeg, "FFmpeg's decoders against broken packets: their fuzzers")

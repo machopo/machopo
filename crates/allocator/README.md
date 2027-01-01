@@ -1,0 +1,45 @@
+# allocator
+
+`machopo` 執行檔裡 Rust 那一側的 allocator：mimalloc，需要時加上一本總帳，記著每個部分（排版、樣式、圖片……）各用了多少記憶體。對應 Chromium 的 `base/allocator`。
+
+它是 `GlobalAlloc`，所以可以寫 `unsafe`，論證在 `soundness.md`。部分的名字、「這條 thread 正在做什麼」的標和總帳的數字在 `base` 的 `memory`，那裡不需要 `unsafe`；要標或要讀數字的 crate 只依賴 `base`。
+
+## 用法
+
+```rust
+#[global_allocator]
+static GLOBAL: allocator::Allocator = allocator::Allocator;
+```
+
+只有 `shell` 的 `machopo` 這樣寫。其他 crate 的測試用平台的 allocator，總帳永遠是關的。
+
+標和讀：
+
+```rust
+use base::memory::{self, Part};
+
+let _part = memory::part(Part::Layout);        // 到這個範圍結束，這條 thread 要的都算排版的
+memory::in_part(Part::Network, future).await;  // async 的：只有輪到它時才算
+match memory::usage() {
+    Some(usage) => usage.of(Part::Layout),     // bytes，照程式要的大小
+    None => …,                                 // 沒有記，不是 0
+}
+```
+
+## 總帳
+
+- **`MACHOPO_MEMORY_PARTS=1` 打開**，其他值和沒設都是關著。`MACHOPO_` 開頭的會傳給每個 process。第一次配置時讀一次，之後不變：一塊怎麼配置的，就要怎麼釋放。
+- **開著時每一塊多要一個 byte**，寫在最後，說它是哪個部分的。釋放時 Rust 會給那一塊的大小，所以不用問 mimalloc 就找得到。
+- **長大、縮小的留在原本的部分**，不管當時在做什麼。
+- **關著時和直接用 mimalloc 一樣**，只多看一次開關。
+- 每條 thread 記自己的，讀的時候加起來。讀的時候別的 thread 不會停，所以它們正在要和正在放的可能只算到一半；都停下來時一個 byte 都不差。前 127 條 thread 之後的共用一份，用 atomic 加，慢一點，一樣準。
+- C++ 那一側（V8、Skia）不經過這裡。
+
+## 測試
+
+```sh
+cargo test -p allocator
+python3 scripts/test.py allocator miri   # 改了 `unsafe` 時：同一批測試在 Miri 底下，兩種 aliasing 的模型各一次
+```
+
+要總帳的測試在自己的 process 裡跑（`with_ledger`）：開不開由第一次配置決定，而且別的測試的配置不能混進來。

@@ -1,0 +1,145 @@
+# The ledger (`base::memory`) and the allocator that keeps it.
+test = ["cargo", "test", "-q", "--offline", "-p", "base", "-p", "allocator", "--lib"]
+timeout = 60
+
+[[mutant]]
+name = "the part before doesn't come back"
+file = "crates/base/src/memory.rs"
+from = '''LOCAL.with(|local| local.part.set(self.before));'''
+to = '''LOCAL.with(|local| local.part.set(local.part.get()));'''
+
+[[mutant]]
+name = "a future's part lasts past its poll"
+file = "crates/base/src/memory.rs"
+from = '''        let _part = part(of);
+        future.as_mut().poll(cx)'''
+to = '''        std::mem::forget(part(of));
+        future.as_mut().poll(cx)'''
+
+[[mutant]]
+name = "a future is in no part"
+file = "crates/base/src/memory.rs"
+from = '''        let _part = part(of);
+        future.as_mut().poll(cx)'''
+to = '''        let _ = of;
+        future.as_mut().poll(cx)'''
+
+[[mutant]]
+name = "what is freed is added"
+file = "crates/base/src/memory.rs"
+from = '''bytes.cast_signed().wrapping_neg()'''
+to = '''bytes.cast_signed()'''
+
+[[mutant]]
+name = "a resize charges the new size alone"
+file = "crates/base/src/memory.rs"
+from = '''to.cast_signed().wrapping_sub(from.cast_signed())'''
+to = '''to.cast_signed().wrapping_sub(from.cast_signed() & 0)'''
+
+[[mutant]]
+name = "the shared shard isn't added to atomically"
+file = "crates/base/src/memory.rs"
+from = '''    if shard == SHARED {'''
+to = '''    if shard == NO_SHARD {'''
+
+[[mutant]]
+name = "threads past the shards aren't counted"
+file = "crates/base/src/memory.rs"
+from = '''.min(SHARED)'''
+to = '''.min(SHARDS)'''
+
+[[mutant]]
+name = "a number that is no part's is another's"
+file = "crates/base/src/memory.rs"
+from = '''.and_then(|shard| shard.0.get(usize::from(part)))'''
+to = '''.and_then(|shard| shard.0.get(usize::from(part) % PARTS))'''
+
+[[mutant]]
+name = "a ledger is there without being kept"
+file = "crates/base/src/memory.rs"
+from = '''    if !KEPT.load(Ordering::Relaxed) {'''
+to = '''    if false {'''
+
+[[mutant]]
+name = "the total leaves out a part"
+file = "crates/base/src/memory.rs"
+from = '''self.0.iter().fold('''
+to = '''self.0.iter().skip(1).fold('''
+
+[[mutant]]
+name = "the variable isn't read"
+file = "crates/allocator/src/lib.rs"
+from = '''let kept = !value.is_null() && {'''
+to = '''let kept = false && !value.is_null() && {'''
+
+[[mutant]]
+name = "any value keeps a ledger"
+file = "crates/allocator/src/lib.rs"
+from = '''unsafe { CStr::from_ptr(value) == c"1" }'''
+to = '''unsafe { CStr::from_ptr(value) != c"2" }'''
+
+[[mutant]]
+name = "the blocks are larger without a ledger too"
+file = "crates/allocator/src/lib.rs"
+from = '''        // SAFETY: as the caller's.
+        unsafe { Blocks.alloc(layout) }'''
+to = '''        // SAFETY: as the caller's.
+        unsafe { ledger::alloc(layout) }'''
+
+[[mutant]]
+name = "no room for the owner"
+file = "crates/allocator/src/lib.rs"
+from = '''size.checked_add(1)?'''
+to = '''size.checked_add(0)?'''
+
+[[mutant]]
+name = "the alignment is lost"
+file = "crates/allocator/src/lib.rs"
+from = '''    Layout::from_size_align(size.checked_add(1)?, align).ok()'''
+to = '''    Layout::from_size_align(size.checked_add(1)?, align.min(8)).ok()'''
+
+[[mutant]]
+name = "zeroed blocks aren't"
+file = "crates/allocator/src/lib.rs"
+from = '''unsafe { Blocks.alloc_zeroed(whole) }'''
+to = '''unsafe { Blocks.alloc(whole) }'''
+
+[[mutant]]
+name = "zeroed blocks are no one's"
+file = "crates/allocator/src/lib.rs"
+from = '''        let block = unsafe { Blocks.alloc_zeroed(whole) };
+        // SAFETY: made with `whole`, just now.
+        unsafe { owned(block, layout) }'''
+to = '''        let block = unsafe { Blocks.alloc_zeroed(whole) };
+        // SAFETY: made with `whole`, just now.
+        block'''
+
+[[mutant]]
+name = "the owner is written within the block"
+file = "crates/allocator/src/lib.rs"
+from = '''unsafe { block.add(layout.size()).write(part) };'''
+to = '''unsafe { block.add(layout.size() - 1).write(part) };'''
+
+[[mutant]]
+name = "what is freed stays in the ledger"
+file = "crates/allocator/src/lib.rs"
+from = '''        memory::freed(part, layout.size());'''
+to = '''        let _ = part;'''
+
+[[mutant]]
+name = "a resized block has no owner"
+file = "crates/allocator/src/lib.rs"
+from = '''unsafe { resized.add(new_size).write(part) };'''
+to = '''let _ = part;'''
+
+[[mutant]]
+name = "a resize isn't in the ledger"
+file = "crates/allocator/src/lib.rs"
+from = '''            memory::resized(part, layout.size(), new_size);'''
+to = '''            memory::resized(part, layout.size(), layout.size());'''
+
+[[mutant]]
+name = "a block that can't be resized is made one byte short"
+file = "crates/allocator/src/lib.rs"
+from = '''Blocks.realloc(block, made_with, new_whole.size())'''
+to = '''Blocks.realloc(block, made_with, new_whole.size() - 1)'''

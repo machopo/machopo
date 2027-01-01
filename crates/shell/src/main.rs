@@ -47,10 +47,11 @@ const DEFAULT_URL: &str = "about:demo";
 // Rust's allocations in machopo (the nodes' data, the parser's, style's) go
 // through mimalloc, as Chromium's go through PartitionAlloc (PartitionAlloc-
 // Everywhere); C++'s (V8, Skia) stay with the platform's malloc, so memory
-// one side allocates the other must never free. Only this executable: the
-// other crates' tests keep the platform's allocator.
+// one side allocates the other must never free. On request `allocator` keeps
+// a ledger of what it is for. Only this executable: the other crates' tests
+// keep the platform's allocator.
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: allocator::Allocator = allocator::Allocator;
 
 const DEFAULT_LOG_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn";
 

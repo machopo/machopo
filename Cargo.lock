@@ -82,6 +82,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocator"
+version = "0.0.1"
+dependencies = [
+ "base",
+ "libc",
+ "mimalloc",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5940,6 +5949,7 @@ dependencies = [
 name = "shell"
 version = "0.0.1"
 dependencies = [
+ "allocator",
  "arboard",
  "audio",
  "base",
