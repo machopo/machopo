@@ -33,7 +33,7 @@
 | 4 記憶體和三個平台 | | |
 | 4a　一個網頁的上限照電腦的記憶體；所有的合計用完時不會一直重畫 | ✅ | 2027-01-01 |
 | 4b　看不到的分頁放掉備用的 texture；備用的留多少 | ✅ | 2027-01-02 |
-| 4c　畫布周圍的內容自己一層時，範圍對齊到 64 像素 | | |
+| 4c　畫布周圍的內容自己一層時，範圍對齊到 64 像素 | ✅ | 2027-01-02 |
 | 4d　用電池時的耗電，macOS 和 Windows | | |
 | 4e　預設打開，拿掉 `--gpu-canvas` | | |
 
@@ -269,3 +269,12 @@
 - 最後一個看得到的分頁藏起來時，renderer 叫 GPU process 放掉畫布的字、圖片和暫存的圖層（`GpuCanvases::hidden`）。
 - 4K 的畫布畫 WebGL 畫的，每格的 CPU 時間也少了三分之一以上（`details.md` 的「第 2 段做完量到的」）。
 - mutation test 17 個抓到 16 個（`mutants-hidden.toml`）。第一輪漏掉 2 個：renderer 沒有真的去放，補了測試；另一個是兩條 thread 剛好撞在一起才看得出來，記在 `docs/test-gaps.md`。
+
+**4c，層的範圍對齊到 64 像素**（2027-01-02）：
+
+- `paint` 的 `LAYER_GRID` 從 256 改成 64。原本和 CPU 的 tile 一樣大，由 GPU 畫時 tile 已經不是 256，沒有理由再一樣。
+- 100 張畫布夾著文字的一頁，renderer 的圖合計從 234 變成 162 MiB。
+- 錄好的網站沒有變慢，用同一個執行檔、只換這個數字比（各 9 輪，raster 合計的中位數，256 → 64）：捲動 Stripe 321 → 298 ms、MDN 24.8 → 24.4 ms；改視窗大小 MDN 74.8 → 76.7 ms，Stripe 59 → 65 ms，64 次更新合計多 6 ms。
+- Stripe 改視窗大小的數字有兩種，約 60 和約 250 ms：改回原本的大小之後，頁面停在兩個位置之一（`scrollY` 約 11971 或 11045），後者露出一個每格都在動的畫布。兩種大小的 `LAYER_GRID` 都是 9 輪裡 6 輪停在後者，和這次的改動無關；為什麼會停在兩個地方沒有查。
+- mutation test 5 個都抓到（`mutants-grid.toml`）。
+- 受影響的 reftest（`canvas`、`effects`、`images`、`scroll`、`position`、`transforms`、`frames`）71 個都過。WPT 的 `css-position`、`css-scroll-anchoring`、`css-overflow`、`css-transforms`、`filter-effects` 和 canvas 的三個目錄，2,946 個測試裡失敗 3 個，都是 `filter-effects` 的，以前就這樣（RFC 0012、0181 記過）。

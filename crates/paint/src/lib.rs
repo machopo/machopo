@@ -100,7 +100,7 @@ pub use intersection::{
     RemoteFrameGeometry, intersections, remote_frame_box, remote_frame_geometries,
 };
 pub use layerize::{
-    CompositedEffect, ForeignContent, ForeignLayer, LAYER_GRID, PendingLayer, composited_effects,
+    CompositedEffect, ForeignContent, ForeignLayer, PendingLayer, composited_effects,
     composited_scrollers, composited_sticky, layerize, layerize_with,
 };
 pub use paint_controller::{CachedItems, PaintController, PaintId};

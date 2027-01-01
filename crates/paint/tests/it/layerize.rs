@@ -480,34 +480,37 @@ fn after_bounds(html: &str, dsf: f32) -> RectF {
     layers[2].bounds
 }
 
-/// What is painted after a container is a layer as big as it, out to whole
-/// tiles of device pixels: not the whole document.
+/// What is painted after a container is a layer as big as it, out to the
+/// layer grid of device pixels: not the whole document.
 #[test]
 fn the_layer_after_a_scroller_is_as_big_as_what_it_paints() {
     let html = SCROLLER.replace("STYLE", "");
-    // The blue box, 0,150 100x50, out to 256 device px.
-    assert_eq!(after_bounds(&html, 1.0), RectF::new(0.0, 0.0, 256.0, 256.0));
+    // The blue box, 0,150 100x50, out to 64 device px.
     assert_eq!(
-        after_bounds(&html, 2.0),
+        after_bounds(&html, 1.0),
         RectF::new(0.0, 128.0, 128.0, 128.0)
     );
-    // Off the grid on the left too: 300 to 400 is the second tile.
+    assert_eq!(
+        after_bounds(&html, 2.0),
+        RectF::new(0.0, 128.0, 128.0, 96.0)
+    );
+    // Off the grid on the left too: 300 to 400.
     let right = html.replace(
         "height: 50px; background-color: blue",
         "height: 50px; margin-left: 300px; background-color: blue",
     );
     assert_eq!(
         after_bounds(&right, 1.0),
-        RectF::new(256.0, 0.0, 256.0, 256.0)
+        RectF::new(256.0, 128.0, 192.0, 128.0)
     );
-    // Growing inside its tiles, it keeps its origin; past them, it grows.
+    // Growing between two lines, it stays as it is; past them, it grows.
     let taller = html.replace(
         "height: 50px; background-color: blue",
         "height: 100px; background-color: blue",
     );
     assert_eq!(
         after_bounds(&taller, 1.0),
-        RectF::new(0.0, 0.0, 256.0, 256.0)
+        RectF::new(0.0, 128.0, 128.0, 128.0)
     );
     let tallest = html.replace(
         "height: 50px; background-color: blue",
@@ -515,7 +518,7 @@ fn the_layer_after_a_scroller_is_as_big_as_what_it_paints() {
     );
     assert_eq!(
         after_bounds(&tallest, 1.0),
-        RectF::new(0.0, 0.0, 256.0, 512.0)
+        RectF::new(0.0, 128.0, 128.0, 256.0)
     );
 }
 
@@ -538,10 +541,10 @@ fn the_layer_after_a_scroller_is_what_its_clips_and_transforms_leave() {
     // Clipped to 100px: the 2000px inside doesn't count. (By `clip`, so it
     // isn't a scroller of its own.)
     let clipped = "height: 100px; overflow: clip";
-    assert_eq!(after(clipped), RectF::new(0.0, 0.0, 256.0, 256.0));
-    // Moved down a tile and more.
+    assert_eq!(after(clipped), RectF::new(0.0, 128.0, 128.0, 128.0));
+    // Moved down, and its origin with it.
     let moved = after(&format!("{clipped}; transform: translate(0, 300px)"));
-    assert_eq!(moved, RectF::new(0.0, 256.0, 256.0, 512.0));
+    assert_eq!(moved, RectF::new(0.0, 448.0, 128.0, 128.0));
 }
 
 /// What is painted outside the document isn't seen: the layer stops at it.
@@ -555,7 +558,7 @@ fn the_layer_after_a_scroller_stays_in_the_document() {
 }
 
 /// Anti-aliasing reaches a pixel past what isn't drawn on whole pixels: a
-/// scaled box ending on a tile's edge takes the next tile too.
+/// scaled box ending on a line of the grid goes on to the next.
 #[test]
 fn the_layer_after_a_scroller_takes_the_pixel_anti_aliasing_reaches() {
     // At 181 (after the 150 above), 50px high, scaled 2x about its center:
@@ -564,7 +567,10 @@ fn the_layer_after_a_scroller_takes_the_pixel_anti_aliasing_reaches() {
         "<div style='height: 50px; background-color: blue'></div>",
         "<div style='margin-top: 31px; height: 50px; background-color: blue; transform: scale(2)'></div>",
     );
-    assert_eq!(after_bounds(&html, 1.0), RectF::new(0.0, 0.0, 256.0, 512.0));
+    assert_eq!(
+        after_bounds(&html, 1.0),
+        RectF::new(0.0, 128.0, 192.0, 192.0)
+    );
 }
 
 /// The layer holds everything after the container, each side taken from
@@ -580,7 +586,7 @@ fn the_layer_after_a_scroller_holds_all_it_paints() {
          <div style='margin: 100px 0 0 450px; height: 50px; background-color: blue'></div>",
     );
     // 300,270 to 400,320; 450,470 to 550,520; 0,20 to 100,70.
-    assert_eq!(after_bounds(&html, 1.0), RectF::new(0.0, 0.0, 768.0, 768.0));
+    assert_eq!(after_bounds(&html, 1.0), RectF::new(0.0, 0.0, 576.0, 576.0));
 }
 
 /// Content fixed to the main frame's viewport is a layer of its own, as
@@ -606,7 +612,7 @@ fn fixed_content_is_a_layer_of_its_own() {
     assert_eq!(fixed[0].chunks.len(), 2, "the box and the transformed one");
     // What it paints, grown to the layer grid, as any layer that isn't a
     // scroller's is.
-    assert_eq!(fixed[0].bounds, RectF::new(0.0, 0.0, 256.0, 256.0));
+    assert_eq!(fixed[0].bounds, RectF::new(0.0, 0.0, 256.0, 64.0));
     // The document's own layer is still the whole document, and the flow
     // around the fixed box stays in it.
     assert!(!layers[0].fixed);
@@ -864,9 +870,9 @@ fn a_sticky_box_the_compositor_moves_is_a_layer() {
         ]
     );
     // The bottom one is laid out at 200, below its container's 100: what
-    // it paints, cut to its own 100x20, out to the 256px grid.
+    // it paints, cut to its own 100x20, out to the layer grid.
     let bottom = &layers[3];
-    assert_eq!(bottom.bounds, RectF::new(0.0, 0.0, 256.0, 256.0));
+    assert_eq!(bottom.bounds, RectF::new(0.0, 192.0, 128.0, 64.0));
     assert_eq!(bottom.transform(&p.pre.trees), bottom.sticky.unwrap());
     assert_eq!(
         bottom.clip(&p.pre.trees),
@@ -874,7 +880,7 @@ fn a_sticky_box_the_compositor_moves_is_a_layer() {
     );
     // The top one, 800px wide at 100.
     let top = &layers[4];
-    assert_eq!(top.bounds, RectF::new(0.0, 0.0, 1024.0, 256.0));
+    assert_eq!(top.bounds, RectF::new(0.0, 64.0, 832.0, 64.0));
     assert_eq!(top.clip(&p.pre.trees), ClipNodeId(0));
 }
 
@@ -893,8 +899,8 @@ fn a_sticky_box_in_a_turned_container_is_a_layer_in_its_space() {
         .into_iter()
         .find(|layer| layer.sticky.is_some())
         .expect("a sticky layer");
-    // Its 200x20 at its space's origin, out to the 256px grid.
-    assert_eq!(sticky.bounds, RectF::new(0.0, 0.0, 256.0, 256.0));
+    // Its 200x20 at its space's origin, out to the layer grid.
+    assert_eq!(sticky.bounds, RectF::new(0.0, 0.0, 256.0, 64.0));
 }
 
 /// A container in a sticky box the compositor moves is a layer moved by
