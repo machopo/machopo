@@ -139,11 +139,11 @@
 3. **對不對得起來**：`python3 scripts/bench.py memory youtube`。錄檔不在 repo 裡，從 macOS 那台複製 `../third_party/recorded_pages/youtube.zip`，或用 `bench.py raster --record` 自己錄。
    - 每個 process 的「沒算到的」要不到總量的一成，超過的要說得出剩下的是什麼（「已決定的事項」第 9 項）。報告把 renderer 加在一起，一個一個的在 `about:memory` 或 `target/bench/memory/memory.json`。像 1b 那樣列空白頁和 YouTube 的表。
    - 超過時找出少了什麼，再決定補哪一類：Linux 看 `/proc/<pid>/smaps` 裡最大、沒有名字的；Windows 用 VMMap。Windows 本來就分不出程式自己的資料和 stack，先看空白頁差多少。
-4. **「握著」的來源**（「待決定」第 2 條）：
+4. **「握著」的來源**（「已決定的事項」第 12 項）：
    - Linux：`grep -c anon:mimalloc /proc/<renderer 的 pid>/smaps` 不是 0，表示 kernel 記名字。是 0 時用的是 mimalloc 的 `committed`，它不會減少，寫下 kernel 的版本和發行版。
    - Linux：每個 process 都要有 Shared memory 和 Program 這兩列，sandbox 裡的 renderer 也要：`smaps` 是進 sandbox 之前打開的。顯示卡那一列有沒有，看驅動有沒有 `VK_EXT_memory_budget`。
    - Windows：每個 process 都要有總量（不能是「The system doesn't say how much it has」）。離開 YouTube 之後，Rust 握著的要下降，才表示 `committed` 可以用。
-5. **問一次要多久**（「待決定」第 1 條），機器空著、不要同時編譯：下面兩個各跑一次，記報告裡「Asked … times」那一行，和有沒有「Busy threads」那一行。
+5. **問一次要多久**（「已決定的事項」第 11 項），機器空著、不要同時編譯：下面兩個各跑一次，記報告裡「Asked … times」那一行，和有沒有「Busy threads」那一行。
    - `python3 scripts/bench.py memory youtube --seconds 60`
    - `python3 scripts/bench.py memory --seconds 60 <busy.html 的 file:// 網址>`：`rfcs/0292-memory-metrics/busy.html` 一直重新排版，main thread 最忙。
 6. **用手看**：`python3 scripts/bench.py memory --watch about:memory`，視窗收得到滑鼠和鍵盤，開一個網站，回來重新整理，數字合理；關掉視窗之後有 `watch.md`。
@@ -248,4 +248,10 @@
   - `allocator` 的 `what_is_held_follows_what_is_used` 偶爾失敗（600 次裡 1 次），哪個平台都可能：mimalloc 一次只准一條 thread 歸還，別的 thread 剛好在做時，這次的 `mi_collect` 什麼都不做。改成沒歸還就再要一次，之後 2,000 次都過。只改了測試。
   - `smaps` 整份讀進一個 `String`，讀的途中 mimalloc 自己就多佔了幾 MB。改成一行一行讀。
 
-做完時更新這幾處：上面的步驟表，`docs/limitations.md` 裡 `about:memory` 和 `bench.py memory` 看不到的那幾條，`details.md` 的「各平台的資料從哪裡來」，和改了的 crate 的 README 和 `soundness.md`。
+**macOS，兩台的修改都進來之後**（2027-01-01，接到 `main` 的 `5d8a62239`，整個第 1 段的結尾）：
+
+- `cargo test --workspace` 12,679 個過、1 個失敗、13 個略過；失敗的是上面說過的 `ui` 的那一個，這份沒有動到。打開總帳的 `allocator`、`memory_test.py`、clippy、`cargo fmt --check`、`sanity.py` 的八項和 `protocol_overview.py --check` 都過。
+- `python3 scripts/test.py boundary`：84 個情境，沒有非預期的；`--explore 20` 的 20 個新 seed 都過。
+- **mutation test**：1b 的 mutant 裡，兩台改到的檔案的 46 個重跑，都抓到，包括 Linux 上沒有差別的「共用記憶體不在 macOS 的總量裡」。
+- **YouTube**（`perf`，20 秒）：33 次、每個 process 都有回答，中位數 25 ms，最慢 28 ms。每一秒、每個 process 的「沒算到的」最多 6%（google.com 的 renderer，18.0 MB 裡 −1.1 MB），和兩台改之前一樣。
+- **沒有驗證的**：`bench.py memory --against` 還是沒有真的比過兩個版本。這次的編譯到一半就停了。

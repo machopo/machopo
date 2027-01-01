@@ -159,7 +159,7 @@ GPU 的 texture 和 buffer、共用記憶體不經過 mimalloc。建立它們的
 - **V8 和 DOM 的 heap 只有自己的 thread 讀得到**：閒著的叫醒它，正在跑 script 的用 V8 的 interrupt 打斷一下（`for (;;) {}` 也停得下來），先到的那一個回答。一定要等的只剩很久不回到 script 的工作，例如一次很大的排版。
 
 - **細查由每條 thread 報自己的**：樣式和排版只有 main thread 碰得到，所以由它走訪。這和 Chromium 讓 provider 在自己的 task runner 上回報是同一件事。
-- **忙的 process 不能卡住別人**：時間到了就用已經收到的，沒回答的部分標成「沒回答」，不當成 0。一個 process 等它的 thread 1 秒，Browser 等每個 process 1.5 秒（Chromium 是 15 秒），暫定，見「待決定」。在 macOS 上量到最慢的一次是 109 ms。
+- **忙的 process 不能卡住別人**：時間到了就用已經收到的，沒回答的部分標成「沒回答」，不當成 0。一個 process 等它的 thread 1 秒，Browser 等每個 process 1.5 秒（Chromium 是 15 秒；第 11 項決定）。
 - **兩種細度**：「輕」是前兩層和總帳，可以每秒問一次；「細」加上細查的走訪，問一次做一次。
 - **收集的人和資料放在 `base::memory_dump`**（`MemoryDumpProvider`、`ProcessMemoryDump`，對應 Chromium 同名的類別）：有東西要報的各自登記，其他 crate 只依賴它。Chromium 一筆一個名字的 `MemoryAllocatorDump` 換成列舉 `Source`。
 - **Browser 的那一半**是 `browser` 的 `memory_instrumentation`（Chromium 的 `CoordinatorImpl`），在自己的 thread 上等，不擋 UI。
@@ -192,7 +192,7 @@ GPU 的 texture 和 buffer、共用記憶體不經過 mimalloc。建立它們的
 
 ### 分階段
 
-1. **總量、大類和記帳的 allocator，三個平台**。先做原型，在真的瀏覽器上確定總帳行得通（macOS 上已經確定，`details.md` 的「瀏覽器裡的原型」），並回答「待決定」第 1 條。再做第一、二層、收集的路、看的地方。`allocator` 加進來的同一個 commit 把准許 `unsafe` 的 crate 從六個改成七個：`CLAUDE.md`、`scripts/sanity.py` 的 `UNSAFE_ALLOWED`、`docs/architecture.md`，和 `machopo-soundness`、`machopo-testing` 兩份 skill。驗收：錄好的 YouTube 頁上，每個 process 的「沒算到的」不到總量的一成，超過的說得出剩下的是什麼（第 9 項決定），三個平台各量一次。Linux 和 Windows 在真的裝置上跑。
+1. **總量、大類和記帳的 allocator，三個平台**。先做原型，在真的瀏覽器上確定總帳行得通（macOS 上已經確定，`details.md` 的「瀏覽器裡的原型」），並定下收集的時限。再做第一、二層、收集的路、看的地方。`allocator` 加進來的同一個 commit 把准許 `unsafe` 的 crate 從六個改成七個：`CLAUDE.md`、`scripts/sanity.py` 的 `UNSAFE_ALLOWED`、`docs/architecture.md`，和 `machopo-soundness`、`machopo-testing` 兩份 skill。驗收：錄好的 YouTube 頁上，每個 process 的「沒算到的」不到總量的一成，超過的說得出剩下的是什麼（第 9 項決定），三個平台各量一次。Linux 和 Windows 在真的裝置上跑。
 2. **總帳的標，所有 process**，加上固定頁面的測試。驗收：同一頁上，每個 process 的「其他」不到 Rust 在用的一成。
 3. **細查最大的幾個部分**，接上 GPU 和共用記憶體的種類。驗收：選到的部分裡，「其他結構」不到兩成。做完時用錄好的幾頁留下三個平台的基準數字。
 
@@ -255,15 +255,15 @@ GPU 的 texture 和 buffer、共用記憶體不經過 mimalloc。建立它們的
 8. **Windows 上走一遍自己的記憶體區段來分類**（`VirtualQuery`）：write-combined 的是顯示卡的，算進總量；執行檔裡可以寫的和 stack 是程式自己的。這是 macOS 的做法，也是 Firefox 的 `about:memory` 在 Windows 上的做法；它看的是 process 裡真的有什麼，換顯示卡不用猜。不直接把驅動說的數字算進總量：別的顯示卡不一定把全部都放進 process 裡，那時會變成負的，程式自己的也還是分不出來。不維持原狀：YouTube 上 GPU process 有 74% 說不出用在哪裡。Chromium 在 Windows 上沒有這樣分，WebKit 走一遍只為了算總量。process 自己那個以外的 C heap 不算（第 9 項）。
 9. **Windows 上 C 的 `malloc` 只算 process 自己的那一個 heap**。GPU process 裡另外有十個，共 20 MB，幾乎都是顯示卡的驅動開的，留在「沒算到的」。不算進去：別人的 heap 隨時可能被它的主人刪掉，那時去問它的大小，GPU process 可能當掉；Firefox 也因為這樣只算預設的那一個。這 20 MB 空白頁和 YouTube 上一樣大，我們也省不掉。所以「沒算到的」不到一成的驗收，改成超過時要說得出剩下的是什麼。
 10. **Linux 上問 mimalloc 哪些區段是它的**（`mi_is_in_heap_region`），再加起 `smaps` 裡寫過的頁。原本看 `smaps` 裡的名字，kernel 不記名字時用 mimalloc 的 `committed`；Fedora 45 的 kernel 就不記，而 `committed` 不會減少（YouTube 的 browser process 說 103.9 MB，實際 55.8），算它時叫的 `getrusage` 還會讓 sandbox 裡的 process 被結束。不看區段有沒有 huge page 的標記：現在只有 mimalloc 有，但關掉 huge page 就認不出來。不留著 `committed` 讓 sandbox 准 `getrusage`：數字還是錯的。不在這種 kernel 上不說：空白頁的 browser 有一半以上沒算到。有名字的 kernel 也走同一條路，不然 Ubuntu 的 CI 測不到 Fedora 走的那一條。Chromium 和 Firefox 都用自己的 allocator 記的數字，mimalloc 的在 Linux 上不準，所以只問它位址是誰的；WebKit 在 Linux 上沒有分出這一類。
+11. **收集的時限是 1 秒和 1.5 秒**：一個 process 等它的 thread 1 秒，Browser 等每個 process 1.5 秒。三個平台上最慢的一次是 109 ms（macOS）、108 ms（Linux）和 95 ms（Windows），每一次都有回答，所以留了九倍的餘地。不照 Chromium 等 15 秒：真的卡住時，打開 `about:memory` 的人要等那麼久。
+12. **「握著」的來源，三個平台各用一種**。macOS 問系統，因為 mimalloc 的 `committed` 不會減少，問系統的和 `footprint` 說的一致。Linux 照第 10 項。Windows 用 `committed`：它會減少，和系統看到的差不到 1 MB。
+13. **HTTP cache 留著的內容算給要它的人**，也就是「網路」和「解壓縮」，「HTTP cache」只有它自己的索引，在報告裡說明。不在存進 cache 時複製一份：每份內容多複製一次，網頁還在用時佔兩份，沒打開總帳的人也付。這只差在沒有 profile 時（headless），內容才留在記憶體，最多 50 MB；有 profile 的存在硬碟。事後改記做不到：`Bytes` 不說自己是哪一塊、多大。Chromium 的 cache 回報自己有多大，不管是誰要的。
 
 ## 待決定
 
-1. **收集的時限**。先做成 1 秒和 1.5 秒，三個平台上最慢的一次是 109 ms（macOS）、108 ms（Linux）和 95 ms（Windows，`progress.md` 的 1b 和 1c），每一次都有回答。
-2. **「握著」的來源**，三個平台都有答案了。Linux：第 10 項決定。macOS：`committed` 不會減少，改問系統，和 `footprint` 說的一致。Windows：`committed` 會減少，和系統看到的差不到 1 MB，照用。
+第 3 段開始前：
 
-之後的段落：
-
-3. **細查哪幾個部分**（第 3 段開始前，照第 2 段量到的選）。
+1. **細查哪幾個部分**，照第 2 段量到的選。
 
 ## 之後的可能
 
