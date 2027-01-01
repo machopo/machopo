@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>A page that never stops laying out</title>
+<style>
+  .row { display: flex; gap: 4px; border: 1px solid #ccc; }
+  .row1 { color: red; }
+  .row2 p { font-weight: bold; }
+  p { margin: 0; width: 160px; }
+</style>
+<div id="all"></div>
+<script>
+  // Each task makes 1,500 rows anew and lays them out twice: how long the
+  // main thread is away from the questions it is to answer.
+  const row = (i, round) =>
+    `<div class="row row${i % 7}"><span>${i} of ${round}</span>` +
+    `<p>Some text of row ${i}, long enough to wrap in a narrow column of it</p>` +
+    `<ul><li>a${i}<li>b${round}</ul></div>`;
+  let round = 0;
+  (function again() {
+    round++;
+    all.innerHTML = Array.from({ length: 1500 }, (_, i) => row(i, round)).join("");
+    all.offsetHeight;
+    all.style.width = `${300 + (round % 5) * 40}px`;
+    all.offsetHeight;
+    setTimeout(again, 0);
+  })();
+</script>

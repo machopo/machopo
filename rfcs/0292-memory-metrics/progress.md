@@ -10,7 +10,9 @@
 | --- | --- | --- |
 | 1a. 記帳的 allocator：`allocator`、`base::memory`，准許 `unsafe` 的 crate 從六個變七個 | ✅ macOS | 2027-01-01 |
 | 1b. 總量和大類、收集的路、`about:memory`、`bench.py memory` | ✅ macOS | 2027-01-01 |
-| 1c. 第 1 段在 Linux 和 Windows 上跑 | ⬜ | |
+| 1c. 第 1 段在另外兩個平台上跑，照「1c」的步驟 | 🚧 | |
+| 　1c-1 Linux | ⬜ | |
+| 　1c-2 Windows | ⬜ | |
 | 2. 總帳的標，所有 process | ⬜ | |
 | 3. 細查最大的幾個部分 | ⬜ | |
 
@@ -104,7 +106,7 @@
 
 **`bench.py memory`** 走過 YouTube（15 秒）：全部的 process 從 102 MB 到 570 MB，最高 773 MB，回到空白頁還有 554 MB，其中 renderer 一直停在約 370 MB。原因沒有查，不在這份 RFC 的範圍，記著給之後省記憶體的工作。
 
-**mutation test**：`python3 scripts/test.py mutate rfcs/0292-memory-metrics/mutants-1b.toml`，79 個，全部抓到。第一次有 5 個沒抓到：共用檔案的那一個找到下面的 bug；共用記憶體的那一個是測試剛好用了一樣的大小，改成不同的；`about:memory` 在對話框關掉時提早出現，時限每個來源各算一次，和 `--watch` 的瀏覽器已經結束卻等到時限，各補了一個測試。
+**mutation test**：`python3 scripts/test.py mutate rfcs/0292-memory-metrics/mutants-1b.toml`，81 個，全部抓到。第一次有 5 個沒抓到：共用檔案的那一個找到下面的 bug；共用記憶體的那一個是測試剛好用了一樣的大小，改成不同的；`about:memory` 在對話框關掉時提早出現，時限每個來源各算一次，和 `--watch` 的瀏覽器已經結束卻等到時限，各補了一個測試。
 
 **其他**：整套測試：`base`、`allocator`、`bindings`、`protocol`、`viz_platform` 435 個，`browser` 1,049 個，`shell` 1,581 個，`renderer` 522 個，`dom_js` 1,342 個，`viz` 514 個，`ipc` 381 個，都過。整個 workspace 的 clippy、`cargo fmt --check`、`sanity.py` 的八項、Miri（兩種模型）都過。Browser 的五個 fuzzer 各跑 1 分鐘，沒有找到問題。量測工具的九份測試有一個失敗，和這份無關：`speedometer_test.py` 的 `test_the_probe_posts_what_machopo_lacks` 還以為 machopo 沒有 `<details>`，它已經有了。`test.py boundary` 和 `cargo test --workspace` 等整個第 1 段做完再跑。
 
@@ -121,3 +123,35 @@
 
 - Linux 和 Windows 沒有編過、跑過（1c）。
 - `bench.py memory --against` 沒有真的跑過，只有測試：要有一個已經能回答的 commit 才比得了。
+
+### 1c，Linux 和 Windows
+
+2027-01-01 把 branch 接到 `main` 的 `7e8ceece2`，讓兩台可以開始。**這兩個平台專用的程式沒有編過**，第一步可能就要修。兩台各做下面的步驟，結果寫在這一節，各平台一段，格式照 1b；找到的錯和修法也寫在這裡，一件事一個改動。作法有得選的，先列選項問過再做。
+
+只有這兩個平台會編的程式：`crates/allocator/src/usage.rs`、`crates/ipc/src/platform/process_memory.rs`、`crates/ipc/src/platform/{linux,windows}/memory.rs`、`crates/viz_platform/src/linux/{vulkan,shared_texture}.rs`、`crates/viz_platform/src/windows/adapters.rs`。
+
+1. **編得過**：`cargo clippy --workspace --all-targets -- -D warnings`。
+2. **測試**：`cargo test --workspace`，再打開總帳跑一次 `cargo test -p allocator`（環境變數 `MACHOPO_MEMORY_PARTS=1`）。先看這幾個，失敗時是平台的程式錯了，還是測試假設的不成立，要分清楚：
+   - `ipc` 的 `another_process_memory_is_told_as_it_goes_up_and_down`。Windows 上最後一行可能不成立：測試還拿著結束了的 process 的 handle，那時 `OpenProcess` 可能還打得開。
+   - `allocator` 的 `usage` 的測試：每一類配置一塊已知大小的。
+   - `viz_platform` 的 `what_is_made_is_in_use`：驅動說的有沒有跟著增加。
+   - `shell` 的 `what_each_process_uses_memory_for_is_read`：從 sandbox 裡的 process 也問得到。
+3. **對不對得起來**：`python3 scripts/bench.py memory youtube`。錄檔不在 repo 裡，從 macOS 那台複製 `../third_party/recorded_pages/youtube.zip`，或用 `bench.py raster --record` 自己錄。
+   - 每個 process 的「沒算到的」要不到總量的一成。報告把 renderer 加在一起，一個一個的在 `about:memory` 或 `target/bench/memory/memory.json`。像 1b 那樣列空白頁和 YouTube 的表。
+   - 超過時找出少了什麼，再決定補哪一類：Linux 看 `/proc/<pid>/smaps` 裡最大、沒有名字的；Windows 用 VMMap。Windows 本來就分不出程式自己的資料和 stack，先看空白頁差多少。
+4. **「握著」的來源**（「待決定」第 2 條）：
+   - Linux：`grep -c anon:mimalloc /proc/<renderer 的 pid>/smaps` 不是 0，表示 kernel 記名字。是 0 時用的是 mimalloc 的 `committed`，它不會減少，寫下 kernel 的版本和發行版。
+   - Linux：每個 process 都要有 Shared memory 和 Program 這兩列，sandbox 裡的 renderer 也要：`smaps` 是進 sandbox 之前打開的。顯示卡那一列有沒有，看驅動有沒有 `VK_EXT_memory_budget`。
+   - Windows：每個 process 都要有總量（不能是「The system doesn't say how much it has」）。離開 YouTube 之後，Rust 握著的要下降，才表示 `committed` 可以用。
+5. **問一次要多久**（「待決定」第 1 條），機器空著、不要同時編譯：下面兩個各跑一次，記報告裡「Asked … times」那一行，和有沒有「Busy threads」那一行。
+   - `python3 scripts/bench.py memory youtube --seconds 60`
+   - `python3 scripts/bench.py memory --seconds 60 <busy.html 的 file:// 網址>`：`rfcs/0292-memory-metrics/busy.html` 一直重新排版，main thread 最忙。
+6. **用手看**：`python3 scripts/bench.py memory --watch about:memory`，視窗收得到滑鼠和鍵盤，開一個網站，回來重新整理，數字合理；關掉視窗之後有 `watch.md`。
+
+**macOS，接上新的 `main` 之後**（2027-01-01，給另外兩台對照）：
+
+- `cargo test --workspace` 12,674 個過，1 個失敗：`ui` 的 `a_language_adds_a_font_of_its_own_if_any`，在 macOS 上本來就不過，這份沒有動 `ui`。clippy、`cargo fmt --check` 和 `sanity.py` 的八項都過。
+- 第 5 步：YouTube 問了 71 次，中位數 33 ms，最慢 37 ms；`busy.html` 問了 70 次，中位數 52 ms，最慢 75 ms；沒有一次少了回答。一秒問一次比 1b 接連著問的慢，因為 process 都閒下來了。
+- 第 3 步：每一秒、每個 process 的「沒算到的」最多 6%（google.com 的 renderer，22 MB 裡 −1.3 MB）。
+
+做完時更新這幾處：上面的步驟表，`docs/limitations.md` 裡 `about:memory` 和 `bench.py memory` 看不到的那幾條，`details.md` 的「各平台的資料從哪裡來」，和改了的 crate 的 README 和 `soundness.md`。
