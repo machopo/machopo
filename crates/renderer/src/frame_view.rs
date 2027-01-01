@@ -2849,6 +2849,7 @@ impl FrameView {
         self.document_size = layout::document_size(&fragment);
         // What can be scrolled may have changed.
         let mut viewport_scroll = scroll::viewport_scroll_node(
+            &fragment,
             viewport,
             self.document_size,
             box_tree.viewport_overflow(),
@@ -3885,8 +3886,9 @@ impl FrameView {
             if disabled {
                 viewport.node.user_scrollable_horizontal = false;
                 viewport.node.user_scrollable_vertical = false;
-            } else if let Some(box_tree) = &self.box_tree {
+            } else if let (Some(box_tree), Some(fragment)) = (&self.box_tree, &self.fragment) {
                 viewport.node = scroll::viewport_scroll_node(
+                    fragment,
                     self.viewport,
                     self.document_size,
                     box_tree.viewport_overflow(),
@@ -3992,7 +3994,8 @@ impl FrameView {
     /// `chain` (the focused element, or what the mouse last went down on,
     /// and its ancestors, each frame's document among them, out through
     /// the frames), in this frame or a child frame: pre-painted first.
-    /// Whether anything moved; what moved is painted again or (a layer)
+    /// Whether it is done with: anything moved, or an `overscroll-behavior`
+    /// keeps it from going on. What moved is painted again or (a layer)
     /// moved by the compositor at the commit, as script's scrolling is.
     pub(crate) fn keyboard_scroll(
         &mut self,
@@ -4014,7 +4017,7 @@ impl FrameView {
             return false;
         }
         self.update_pre_paint();
-        let Some((_, pre)) = &self.pre else {
+        let Some((fragment, pre)) = &self.pre else {
             return false;
         };
         let before = self.scroll_offsets();
@@ -4023,7 +4026,7 @@ impl FrameView {
         let children = &mut self.children;
         let mut child_moved_target: Option<(NodeId, Option<NodeId>)> = None;
         let (scrolled, local_target) = self.scroll.keyboard(
-            pre,
+            (fragment, pre),
             chain,
             key,
             shift,
@@ -4077,7 +4080,7 @@ impl FrameView {
         }
         let moved = self.containers_moved(&before) || scrolled.viewport || scrolled.containers;
         self.scrolled_by_script |= moved;
-        moved
+        moved || scrolled.kept
     }
 
     /// Whether a scroll offset in the frame tree moved since `before`
@@ -8837,6 +8840,219 @@ mod tests {
         assert!(page.view.keyboard_scroll(&chain, ScrollKey::Space, true));
         assert_eq!(offset(&page), Some(PointF::new(0.0, 0.0)));
         assert_eq!(page.view.viewport_scroll_offset(), PointF::new(0.0, 250.0));
+    }
+
+    /// A page's keys scroll by what `scroll-padding` leaves of the port: a
+    /// container's own, and for the viewport the root element's.
+    #[test]
+    fn a_page_is_what_scroll_padding_leaves() {
+        for (style, root, container, viewport) in [
+            ("", "", 43.75, 87.5),
+            ("scroll-padding: 10px 0", "", 26.25, 87.5),
+            ("", "scroll-padding-top: 20%", 43.75, 70.0),
+            ("scroll-padding: 50px", "scroll-padding: 500px", 1.0, 1.0),
+        ] {
+            let mut page = Page::new(&format!(
+                "<!doctype html><style>body {{ margin: 0; scroll-padding: 40px }}
+                   html {{ {root} }} #box {{ overflow: auto; height: 50px; {style} }}</style>\
+                 <div id=box><div id=in style='height: 300px'></div></div>\
+                 <div style='height: 300px'></div>"
+            ));
+            page.update(SIZE, 1.0);
+            let document = page.view.document.clone();
+            let chain = chain(&page, &document, "in");
+            assert!(
+                page.view
+                    .keyboard_scroll(&chain, ScrollKey::PageDown, false)
+            );
+            let offset = page.view.scroll.containers[&chain[1]];
+            assert_eq!(offset, PointF::new(0.0, container), "{style}");
+            let document = page.view.document_node;
+            assert!(
+                page.view
+                    .keyboard_scroll(&[document], ScrollKey::Space, false)
+            );
+            let offset = page.view.viewport_scroll_offset();
+            assert_eq!(offset, PointF::new(0.0, viewport), "{root}");
+        }
+        // A child frame's, its root element's.
+        for (root, by) in [("", 43.75), ("scroll-padding-top: 20px", 26.25)] {
+            let (mut page, child) = page_with_child(&format!(
+                "<!doctype html><style>html {{ {root} }} body {{ margin: 0 }}</style>\
+                 <div style='height: 300px'></div>"
+            ));
+            assert!(
+                page.view
+                    .keyboard_scroll(&[child], ScrollKey::PageDown, false)
+            );
+            let offset = page.view.view_of(child).expect("shown").scroll.viewport;
+            assert_eq!(offset, PointF::new(0.0, by), "{root}");
+        }
+    }
+
+    /// A key that a container can't take goes no further out if its
+    /// `overscroll-behavior` keeps that axis, even one that has nothing to
+    /// scroll: it is done with, so the page around this one doesn't get it
+    /// either. The viewport's is the root element's.
+    #[test]
+    fn overscroll_behavior_keeps_a_key() {
+        let key_in = |sheet: &str, style: &str, key: ScrollKey| {
+            let mut page = Page::new(&format!(
+                "<!doctype html><style>{sheet}</style><body style='margin: 0'>\
+                 <div id=box style='overflow: auto; height: 50px; width: 50px; {style}'>\
+                 <div id=in style='height: 10px; width: 10px'></div></div>\
+                 <div style='height: 300px; width: 600px'></div>"
+            ));
+            page.update(SIZE, 1.0);
+            let document = page.view.document.clone();
+            let chain = chain(&page, &document, "in");
+            let done = page.view.keyboard_scroll(&chain, key, false);
+            (done, page.view.viewport_scroll_offset())
+        };
+        let key = |style: &str, key: ScrollKey| key_in("", style, key);
+        let (down, right) = (PointF::new(0.0, 40.0), PointF::new(40.0, 0.0));
+        let still = PointF::new(0.0, 0.0);
+        use ScrollKey::{ArrowDown, ArrowRight, ArrowUp};
+        assert_eq!(key("", ArrowDown), (true, down));
+        assert_eq!(key("", ArrowUp), (false, still), "the page around may");
+        let contain = "overscroll-behavior: contain";
+        assert_eq!(key(contain, ArrowDown), (true, still));
+        assert_eq!(key(contain, ArrowUp), (true, still));
+        assert_eq!(key("overscroll-behavior-y: none", ArrowDown), (true, still));
+        assert_eq!(
+            key("overscroll-behavior-y: none", ArrowRight),
+            (true, right)
+        );
+        assert_eq!(key("overscroll-behavior-x: none", ArrowDown), (true, down));
+        for (sheet, done) in [
+            ("html { overscroll-behavior-y: contain }", true),
+            ("html { overscroll-behavior-x: contain }", false),
+            ("body { overscroll-behavior: contain }", false),
+        ] {
+            assert_eq!(key_in(sheet, "", ArrowUp), (done, still), "{sheet}");
+            assert_eq!(key_in(sheet, "", ArrowDown), (true, down), "{sheet}");
+        }
+    }
+
+    /// A style that changes only where scrolling goes moves no box, and is
+    /// seen all the same: by the viewport, and by a container's scroll node.
+    #[test]
+    fn a_change_of_overscroll_behavior_or_scroll_padding_alone_is_seen() {
+        let mut page = Page::new(
+            "<!doctype html><style>body { margin: 0 }
+               html.on { overscroll-behavior: contain; scroll-padding-top: 20px }
+               #box { overflow: auto; height: 50px }
+               #box.on { overscroll-behavior-y: none; scroll-padding-top: 10px }</style>\
+             <div id=box><div id=in style='height: 300px'></div></div>\
+             <div style='height: 300px'></div>",
+        );
+        let seen = |page: &Page| {
+            let viewport = page.view.viewport_scroll_node().expect("laid out");
+            let (_, pre) = page.view.pre.as_ref().expect("pre-painted");
+            let (_, node) = pre.trees.scroll_nodes().next().expect("the box's");
+            let keeps = viewport.overscroll_behavior;
+            (
+                (keeps.propagates_x, keeps.propagates_y),
+                (node.overscroll_behavior_y.propagates(), node.viewing_height),
+            )
+        };
+        page.update(SIZE, 1.0);
+        assert_eq!(seen(&page), ((true, true), (true, 50.0)));
+        let document = page.view.document.clone();
+        for (class, expected) in [
+            ("on", ((false, false), (false, 40.0))),
+            ("", ((true, true), (true, 50.0))),
+        ] {
+            page.dom.mutate(|cx| {
+                let document = document.get(cx.gc);
+                let root = cx.last_child(document).expect("the root element");
+                let container = cx.element_by_id(document, "box").expect("there");
+                cx.set_attribute(root, "class", class);
+                cx.set_attribute(container, "class", class);
+            });
+            page.update(SIZE, 1.0);
+            assert_eq!(seen(&page), expected, "{class}");
+        }
+        // And the keys' page, which the root element's padding shortens.
+        page.dom.mutate(|cx| {
+            let root = cx
+                .last_child(document.get(cx.gc))
+                .expect("the root element");
+            cx.set_attribute(root, "class", "on");
+        });
+        page.update(SIZE, 1.0);
+        let document = page.view.document_node;
+        assert!(
+            page.view
+                .keyboard_scroll(&[document], ScrollKey::Space, false)
+        );
+        let offset = page.view.viewport_scroll_offset();
+        assert_eq!(offset, PointF::new(0.0, (SIZE.height - 20.0) * 0.875));
+    }
+
+    /// In a child frame, its root element's `overscroll-behavior` (not its
+    /// `<body>`'s) keeps wheels and keys from the page around it; what its
+    /// own target is shown with is its `scroll-margin` there, and the
+    /// `<iframe>`'s own in the page.
+    #[test]
+    fn a_child_frames_root_keeps_overscroll_and_its_iframe_has_its_own_margin() {
+        for (style, kept) in [
+            ("", false),
+            ("body { overscroll-behavior: contain }", false),
+            ("html { overscroll-behavior: contain }", true),
+            (
+                "html { overscroll-behavior: contain; overflow: hidden }",
+                true,
+            ),
+        ] {
+            let (mut page, child) = page_with_child(&format!(
+                "<!doctype html><style>{style}</style><body style='margin: 0'>\
+                 <div style='height: 50px'></div>"
+            ));
+            let (at, down) = (PointF::new(20.0, 30.0), PointF::new(0.0, 10.0));
+            assert_eq!(page.view.wheel(at, down), !kept, "{style}");
+            let moved = if kept { 0.0 } else { 10.0 };
+            assert_eq!(page.view.viewport_scroll_offset().y, moved, "{style}");
+            page.update(SIZE, 1.0);
+            let key = page
+                .view
+                .keyboard_scroll(&[child], ScrollKey::ArrowDown, false);
+            assert!(key, "{style}");
+            let moved = if kept { 0.0 } else { 50.0 };
+            assert_eq!(page.view.viewport_scroll_offset().y, moved, "{style}");
+        }
+
+        let (mut page, child) = page_with_child_of(
+            "style='position: absolute; top: 120px; width: 100px; height: 50px; border: 0;
+                    scroll-margin-top: 7px'",
+            "<!doctype html><body style='margin: 0'><div style='height: 300px'></div>\
+             <div id=t style='height: 10px; scroll-margin-top: 4px'></div>\
+             <div style='height: 300px'></div>",
+        );
+        let (top, target) = page.dom.read(|cx| {
+            let document = page.view.view_of(child).expect("shown").document.clone();
+            let target = cx.element_by_id(document.get(cx.gc), "t").expect("there");
+            (page.view.document_node, cx.node_id(target))
+        });
+        let iframe = page
+            .view
+            .view_of(child)
+            .expect("shown")
+            .owner
+            .expect("has one")
+            .0;
+        let document_of = |node: NodeId| Some(if node == iframe { top } else { child });
+        let start = gfx::ScrollIntoViewParams {
+            block: gfx::ScrollAlignment::Start,
+            inline: gfx::ScrollAlignment::Nearest,
+            nearest_only: false,
+            behavior: ScrollBehaviorOption::Instant,
+        };
+        page.view.scroll_into_view(target, &document_of, start);
+        let inner = page.view.view_of(child).expect("shown").scroll.viewport;
+        assert_eq!(inner.y, 300.0 - 4.0);
+        // The target is 4px down in the iframe.
+        assert_eq!(page.view.viewport_scroll_offset().y, 120.0 + 4.0 - 7.0);
     }
 
     /// A key in a child frame scrolls its viewport, then (at its end) the

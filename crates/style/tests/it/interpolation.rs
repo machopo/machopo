@@ -313,6 +313,29 @@ fn lengths_and_percentages() {
     );
 }
 
+/// Each side of `scroll-margin` and `scroll-padding`, the margins below 0
+/// too; `auto`, and `overscroll-behavior`, step.
+#[test]
+fn scroll_margins_and_paddings() {
+    for side in ["top", "right", "bottom", "left"] {
+        let margin = format!("scroll-margin-{side}");
+        let cases = [(-0.5, "-10px"), (0.25, "5px"), (1.5, "30px")];
+        assert_at(&margin, "0px", "20px", &cases);
+        let padding = format!("scroll-padding-{side}");
+        let cases = [(-0.5, "0px"), (0.25, "5px"), (1.5, "30px")];
+        assert_at(&padding, "0px", "20px", &cases);
+        let cases = [(0.5, "calc(10% + 5px)")];
+        assert_at(&padding, "10px", "20%", &cases);
+        assert_at(&padding, "auto", "20px", &[(0.4, "auto"), (0.6, "20px")]);
+        assert!(!interpolates(&padding, "auto", "20px"));
+    }
+    for axis in ["x", "y"] {
+        let property = format!("overscroll-behavior-{axis}");
+        let cases = [(0.4, "auto"), (0.6, "contain")];
+        assert_at(&property, "auto", "contain", &cases);
+    }
+}
+
 /// Numbers, clamped to the property's range; integers rounded, halves up.
 #[test]
 fn numbers_and_integers() {

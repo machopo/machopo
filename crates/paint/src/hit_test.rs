@@ -47,16 +47,18 @@ pub struct HitTestResult {
 /// hit test data), by what moves it when the compositor scrolls: the rects
 /// in a container that is a layer move with its content.
 ///
-/// The compositor picks the innermost container that is a layer under the
-/// pointer by its border box, cut by the clips around it, and scrolls it and
-/// those around it that are layers, then the viewport. That is what the main
-/// thread would do, except where the region sends the wheel to it:
+/// The compositor picks the innermost container it knows of under the
+/// pointer (one that is a layer, or only keeps what is scrolled over it:
+/// [`crate::ScrollNode::only_keeps_overscroll`]) by its border box, cut by
+/// the clips around it, and scrolls it and those around it that are layers,
+/// then the viewport. That is what the main thread would do, except where the
+/// region sends the wheel to it:
 /// - over a scroll container that isn't a layer and that the user can
 ///   scroll, which the compositor can't;
-/// - over a container that is a layer and that something painted after it,
+/// - over a container it knows of and that something painted after it,
 ///   outside it, may cover: there the main thread may find that instead.
 ///
-/// A container that isn't a layer and that the user can't scroll is left
+/// A container that the user can't scroll and that keeps nothing is left
 /// out: the main thread passes the whole wheel on from it, as the compositor
 /// does by not knowing it. One that is a layer inside one the user can
 /// scroll needs nothing of its own: the outer one's rect covers it.
@@ -232,12 +234,23 @@ pub fn main_thread_scroll_hit_test_region(
     let scroller_of = composited_scroller_of(trees, composited);
     let (mover_of, sticky) = movers(trees, composited);
     let mut region = ScrollHitTestRegion::new(trees);
-    // Only a composited container can be covered.
-    let covered = if composited.contains(&true) {
+    let picked: Vec<bool> = trees
+        .scroll
+        .iter()
+        .zip(composited)
+        .map(|(node, &composited)| {
+            composited
+                || node
+                    .as_ref()
+                    .is_some_and(crate::ScrollNode::only_keeps_overscroll)
+        })
+        .collect();
+    // Only a container the compositor picks can be covered.
+    let covered = if picked.contains(&true) {
         let (covered, over) = covered_scrollers(
             &artifact.hit_test,
             pre,
-            composited,
+            &picked,
             to_root,
             &scroller_of,
             &sticky,
@@ -257,7 +270,7 @@ pub fn main_thread_scroll_hit_test_region(
     };
     for (id, node) in trees.scroll_nodes() {
         let index = id.0;
-        let needs_main_thread = if composited[index] {
+        let needs_main_thread = if picked[index] {
             covered[index]
         } else {
             node.user_can_scroll()
@@ -840,9 +853,9 @@ fn attribution_space(mover: Mover) -> AttributionSpace {
     }
 }
 
-/// For each scroll node that is a layer, whether something hit testing can
-/// find, painted after its border box and not in its scroll chain, may be
-/// over it, wherever the compositor scrolls what it can.
+/// For each scroll node the compositor picks (`picked`), whether something
+/// hit testing can find, painted after its border box and not in its scroll
+/// chain, may be over it, wherever the compositor scrolls what it can.
 ///
 /// Where each thing may be: its rect, cut by its clips, as painted; or, if
 /// the compositor scrolls something around it that doesn't move the
@@ -859,7 +872,7 @@ fn attribution_space(mover: Mover) -> AttributionSpace {
 fn covered_scrollers(
     data: &HitTestData,
     pre: &PrePaint,
-    composited: &[bool],
+    picked: &[bool],
     to_root: &[Transform],
     scroller_of: &[Option<ScrollNodeId>],
     sticky: &[bool],
@@ -938,7 +951,7 @@ fn covered_scrollers(
 
     let covered = (0..trees.scroll.len())
         .map(|index| {
-            if !composited[index] {
+            if !picked[index] {
                 return false;
             }
             let scroller = ScrollNodeId(index);

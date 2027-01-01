@@ -143,6 +143,31 @@ fn what_is_all_in_view_in_a_box_partly_in_view() {
     assert_eq!(laid.viewport_anchor(200.0), some("a", -200.0));
 }
 
+/// What `scroll-padding` covers of the port isn't looked in (the root
+/// element's for the viewport's, not `<body>`'s), but an anchor is still
+/// placed from the top of all of it.
+#[test]
+fn what_is_under_scroll_padding_is_no_anchor() {
+    let html = |root: &str, body: &str| {
+        format!(
+            "<style>html {{ {root} }} body {{ {body} }}</style>
+             <div id=a></div><div id=b></div><div id=c></div><div id=d></div>"
+        )
+    };
+    let laid = lay_out(&html("", "scroll-padding-top: 110px"));
+    assert_eq!(laid.viewport_anchor(100.0), some("b", 0.0));
+    let laid = lay_out(&html("scroll-padding-top: 110px", ""));
+    assert_eq!(laid.viewport_anchor(100.0), some("c", 100.0));
+    // A container's own.
+    for (padding, anchor) in [("0", some("s2", 0.0)), ("110px", some("s3", 100.0))] {
+        let laid = lay_out(&format!(
+            "<div id=s style='height: 200px; overflow: auto; scroll-padding-top: {padding}'>\
+             <div id=s1></div><div id=s2></div><div id=s3></div><div id=s4></div></div>"
+        ));
+        assert_eq!(laid.container_anchor("s", 100.0), anchor, "{padding}");
+    }
+}
+
 /// What is in contents that are skipped isn't one: the box itself is.
 #[test]
 fn what_is_in_skipped_contents_is_no_anchor() {

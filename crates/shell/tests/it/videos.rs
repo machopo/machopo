@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
 use compositor::{
     ClientSharedImage, CompositorHandle, CompositorSender, Layer, LayerId, LayerTreeHost,
-    LayerTreeSettings, PictureLayer, PropertyTrees, ProxyMain, ScrollNode, SharedImages,
-    ToMainThread, VideoEvent, VideoLayer, VideoMemory, VideoStream, channel,
+    LayerTreeSettings, OverscrollBehavior, PictureLayer, PropertyTrees, ProxyMain, ScrollNode,
+    SharedImages, ToMainThread, VideoEvent, VideoLayer, VideoMemory, VideoStream, channel,
 };
 use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -215,6 +215,7 @@ impl Page {
             bounds: SizeF::new(VIEWPORT.width as f32, PAGE_HEIGHT),
             user_scrollable_horizontal: false,
             user_scrollable_vertical: true,
+            overscroll_behavior: OverscrollBehavior::AUTO,
         }));
         Self {
             host: Some(host),

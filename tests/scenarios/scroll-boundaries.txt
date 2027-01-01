@@ -1,0 +1,41 @@
+# Where scrolling stops. A link to a heading shows it below the page's fixed
+# header, not under it (the root's `scroll-padding-top`), and lower still by
+# its own `scroll-margin-top`. What a box can't scroll stays in it
+# (`overscroll-behavior: contain`): one scrolled to its end, one whose
+# content fits, and a frame whose root element says so; beside them the page
+# scrolls.
+window size=800x600
+navigate pages/scroll-boundaries.html
+wait-loaded
+click #to-one
+click #where
+wait-text #where "1: page 950, list 0, frame 0"
+screenshot below-the-header
+click #to-two
+click #where
+wait-text #where "2: page 1930, list 0, frame 0"
+# Further than it goes, and then again at its end.
+wheel #list 0 500
+wheel #list 0 500
+click #where
+wait-text #where "3: page 1930, list 200, frame 0"
+wheel #fits 0 300
+click #where
+wait-text #where "4: page 1930, list 200, frame 0"
+wheel-at 100 404 0 500
+wheel-at 100 404 0 500
+click #where
+wait-text #where "5: page 1930, list 200, frame 50"
+# Beside them.
+wheel-at 600 400 0 70
+click #where
+wait-text #where "6: page 2000, list 200, frame 50"
+# The demo's chapters.
+navigate about:demo
+wait-loaded
+scroll-to #scroll-boundaries-demo
+click [data-to=sb-usage]
+wait-text #sb-note "Usage is 40px below the top of its box."
+screenshot demo-below-the-title
+click [data-to=sb-notes]
+wait-text #sb-note "Notes is 60px below the top of its box."

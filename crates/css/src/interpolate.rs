@@ -91,6 +91,14 @@ impl LonghandId {
             | PaddingRight
             | PaddingBottom
             | PaddingLeft
+            | ScrollMarginTop
+            | ScrollMarginRight
+            | ScrollMarginBottom
+            | ScrollMarginLeft
+            | ScrollPaddingTop
+            | ScrollPaddingRight
+            | ScrollPaddingBottom
+            | ScrollPaddingLeft
             | BorderTopWidth
             | BorderRightWidth
             | BorderBottomWidth
@@ -448,6 +456,16 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | TouchAction
         | ScrollBehavior
         | OverflowAnchor
+        | ScrollMarginTop
+        | ScrollMarginRight
+        | ScrollMarginBottom
+        | ScrollMarginLeft
+        | ScrollPaddingTop
+        | ScrollPaddingRight
+        | ScrollPaddingBottom
+        | ScrollPaddingLeft
+        | OverscrollBehaviorX
+        | OverscrollBehaviorY
         | BorderImageSource
         | BorderImageSlice
         | MaskImage
@@ -947,6 +965,7 @@ discrete!(
     computed_style::Resize,
     computed_style::ScrollBehavior,
     computed_style::OverflowAnchor,
+    computed_style::OverscrollBehavior,
     Option<Arc<computed_style::WillChange>>,
     computed_style::FontVariantLigatures,
     computed_style::FontVariantNumeric,
@@ -2418,6 +2437,10 @@ fn clamp(id: LonghandId, style: &mut ComputedStyle) {
         PaddingRight => lp(&mut style.surround_mut().padding.right),
         PaddingBottom => lp(&mut style.surround_mut().padding.bottom),
         PaddingLeft => lp(&mut style.surround_mut().padding.left),
+        ScrollPaddingTop => lp_or_auto(&mut style.scroll_insets_mut().padding.top),
+        ScrollPaddingRight => lp_or_auto(&mut style.scroll_insets_mut().padding.right),
+        ScrollPaddingBottom => lp_or_auto(&mut style.scroll_insets_mut().padding.bottom),
+        ScrollPaddingLeft => lp_or_auto(&mut style.scroll_insets_mut().padding.left),
         BorderTopWidth => style.border_mut().width.top = style.border.width.top.max(0.0),
         BorderRightWidth => style.border_mut().width.right = style.border.width.right.max(0.0),
         BorderBottomWidth => style.border_mut().width.bottom = style.border.width.bottom.max(0.0),
@@ -2945,6 +2968,32 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         Resize => field!(rare.resize),
         ScrollBehavior => field!(rare.scroll_behavior),
         OverflowAnchor => field!(rare.overflow_anchor),
+        ScrollMarginTop => {
+            field!(@ [rare.scroll_insets.margin.top] [scroll_insets_mut().margin.top])
+        }
+        ScrollMarginRight => {
+            field!(@ [rare.scroll_insets.margin.right] [scroll_insets_mut().margin.right])
+        }
+        ScrollMarginBottom => {
+            field!(@ [rare.scroll_insets.margin.bottom] [scroll_insets_mut().margin.bottom])
+        }
+        ScrollMarginLeft => {
+            field!(@ [rare.scroll_insets.margin.left] [scroll_insets_mut().margin.left])
+        }
+        ScrollPaddingTop => {
+            field!(@ [rare.scroll_insets.padding.top] [scroll_insets_mut().padding.top])
+        }
+        ScrollPaddingRight => {
+            field!(@ [rare.scroll_insets.padding.right] [scroll_insets_mut().padding.right])
+        }
+        ScrollPaddingBottom => {
+            field!(@ [rare.scroll_insets.padding.bottom] [scroll_insets_mut().padding.bottom])
+        }
+        ScrollPaddingLeft => {
+            field!(@ [rare.scroll_insets.padding.left] [scroll_insets_mut().padding.left])
+        }
+        OverscrollBehaviorX => field!(rare.overscroll_behavior_x),
+        OverscrollBehaviorY => field!(rare.overscroll_behavior_y),
         WillChange => field!(rare.will_change),
         TouchAction => field!(rare.touch_action),
         Cursor => field!(rare_inherited.cursor),

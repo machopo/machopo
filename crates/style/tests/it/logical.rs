@@ -67,6 +67,20 @@ fn each_sets_its_physical_longhand() {
         ("min-block-size", "min-height", "16px"),
         ("max-inline-size", "max-width", "17px"),
         ("max-block-size", "max-height", "18px"),
+        ("scroll-margin-block-start", "scroll-margin-top", "1px"),
+        ("scroll-margin-block-end", "scroll-margin-bottom", "-2px"),
+        ("scroll-margin-inline-start", "scroll-margin-left", "3px"),
+        ("scroll-margin-inline-end", "scroll-margin-right", "4px"),
+        ("scroll-padding-block-start", "scroll-padding-top", "5px"),
+        ("scroll-padding-block-end", "scroll-padding-bottom", "6%"),
+        ("scroll-padding-inline-start", "scroll-padding-left", "auto"),
+        ("scroll-padding-inline-end", "scroll-padding-right", "8px"),
+        (
+            "overscroll-behavior-inline",
+            "overscroll-behavior-x",
+            "contain",
+        ),
+        ("overscroll-behavior-block", "overscroll-behavior-y", "none"),
         // A corner's block side first.
         ("border-start-start-radius", "border-top-left-radius", "1px"),
         (

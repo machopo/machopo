@@ -15,10 +15,13 @@
 //! `PropertyTreeManager` turns paint's scroll nodes into cc's.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
-use compositor::{ElementId, ScrollCurve, ScrollKey, ScrollNode, key_scroll_delta};
-use computed_style::{Overflow, ScrollBehavior};
+use compositor::{
+    ElementId, OverscrollBehavior, ScrollCurve, ScrollKey, ScrollNode, key_scroll_delta,
+};
+use computed_style::{ComputedStyle, Overflow, ScrollBehavior, ScrollInsets};
 use gfx::{
     NodeId, NodeIdHashMap, PointF, RectF, ScrollAlignment, ScrollBehaviorOption,
     ScrollIntoViewParams, SizeF,
@@ -100,12 +103,16 @@ pub(crate) fn resolve_smooth(option: ScrollBehaviorOption, css: ScrollBehavior) 
 /// Returns the viewport's CSS `scroll-behavior` from the root element (`<html>`).
 /// Per CSSOM View, `<body>`'s `scroll-behavior` never propagates to the viewport.
 pub(crate) fn root_scroll_behavior(view: &BoxFragment) -> ScrollBehavior {
-    match view.children.first() {
-        Some(root) if root.fragment.role == layout::BoxRole::RootElement => {
-            root.fragment.style.rare.scroll_behavior
-        }
-        _ => ScrollBehavior::Auto,
-    }
+    layout::root_element(view).map_or(ScrollBehavior::Auto, |root| root.style.rare.scroll_behavior)
+}
+
+/// What of the viewport, `port` large, `scroll-padding` leaves, from its top
+/// left: the root element's (css-scroll-snap 1; never `<body>`'s).
+fn viewport_viewing_region(view: &BoxFragment, port: SizeF) -> RectF {
+    let port = RectF::new(0.0, 0.0, port.width, port.height);
+    layout::root_element(view).map_or(port, |root| {
+        root.style.rare.scroll_insets.optimal_viewing_region(port)
+    })
 }
 
 /// The offsets change only through [`ScrollState::set_viewport`] and
@@ -163,11 +170,13 @@ pub(crate) struct ScrollAnchor {
     pub(crate) offset: f32,
 }
 
-/// The viewport's scroller: `viewport` over the `document`, with the
-/// viewport's `overflow` (the box tree's, from the root element or
-/// `<body>`). Unlike a scroll container's, only `hidden` stops the user
+/// The viewport's scroller: `viewport` over the `document` of `view`, with
+/// the viewport's `overflow` (the box tree's, from the root element or
+/// `<body>`) and the root element's `overscroll-behavior` (never
+/// `<body>`'s). Unlike a scroll container's, only `hidden` stops the user
 /// scrolling it: a `visible` one scrolls.
 pub(crate) fn viewport_scroll_node(
+    view: &BoxFragment,
     viewport: SizeF,
     document: SizeF,
     overflow: (Overflow, Overflow),
@@ -177,7 +186,18 @@ pub(crate) fn viewport_scroll_node(
         bounds: document,
         user_scrollable_horizontal: overflow.0 != Overflow::Hidden,
         user_scrollable_vertical: overflow.1 != Overflow::Hidden,
+        overscroll_behavior: layout::root_element(view).map_or(OverscrollBehavior::AUTO, |root| {
+            overscroll_behavior(&root.style)
+        }),
     }
+}
+
+/// `style`'s `overscroll-behavior`, as the compositor has it.
+fn overscroll_behavior(style: &ComputedStyle) -> OverscrollBehavior {
+    compositing::overscroll_behavior(
+        style.rare.overscroll_behavior_x,
+        style.rare.overscroll_behavior_y,
+    )
 }
 
 /// A scroller as the main thread scrolls it (Blink's `ScrollableArea`):
@@ -223,6 +243,9 @@ pub(crate) struct Scrolled {
     pub(crate) viewport: bool,
     /// A container moved: pre-paint and paint run again.
     pub(crate) containers: bool,
+    /// Nothing moved, and it goes no further out: an `overscroll-behavior`
+    /// keeps it (a key's only: what is left of a wheel says so itself).
+    pub(crate) kept: bool,
 }
 
 impl ScrollState {
@@ -678,10 +701,11 @@ impl ScrollState {
 
     /// A wheel at `point` (viewport CSS px) scrolling by `delta`: the
     /// innermost scroll container under it that can move that way takes
-    /// what it can, the ones around it the rest, then the viewport. The
-    /// main frame's; a container in a child frame (or its viewport) is
-    /// `child_frame`'s to scroll, by its iframe and element, taking what
-    /// it can of the rest; whether it moved.
+    /// what it can, the ones around it the rest, then the viewport, as far
+    /// as their `overscroll-behavior` lets it go on. The main frame's; a
+    /// container in a child frame (or its viewport) is `child_frame`'s to
+    /// scroll, by its iframe and element, taking what it can of the rest;
+    /// whether it moved.
     #[cfg(test)]
     pub(crate) fn wheel(
         &mut self,
@@ -746,6 +770,7 @@ impl ScrollState {
                 Some(iframe) => child_frame(iframe, n.element, &scroller, &mut rest),
             };
             scrolled.containers |= moved;
+            scroller.node.overscroll_behavior.keep(&mut rest);
             node = n.parent.map(|p| p.0);
         }
         if let Some(viewport) = self.viewport_node {
@@ -764,6 +789,7 @@ impl ScrollState {
                 moved_targets.push(None);
             }
             scrolled.viewport |= m;
+            viewport.node.overscroll_behavior.keep(&mut rest);
         }
         (scrolled, rest, moved_targets)
     }
@@ -772,10 +798,11 @@ impl ScrollState {
     /// innermost scroll container around the first of `chain` that has one
     /// (the focused element and its ancestors, out through the frames),
     /// the first that can move that way moves by the key's step for it,
-    /// else the viewport. Returns `(scrolled, local_target_if_moved)`.
+    /// else the viewport: none past one whose `overscroll-behavior` keeps
+    /// it. Returns `(scrolled, local_target_if_moved)`.
     pub(crate) fn keyboard(
         &mut self,
-        pre: &PrePaint,
+        (view, pre): (&BoxFragment, &PrePaint),
         chain: &[NodeId],
         key: ScrollKey,
         shift: bool,
@@ -795,7 +822,7 @@ impl ScrollState {
                 node: compositing::scroll_node(n),
                 origin: n.origin,
             };
-            let mut step = key_scroll_delta(key, shift, &scroller.node);
+            let mut step = key_scroll_delta(key, shift, &scroller.node, n.viewing_height);
             let (moved, local_target) = match n.frame {
                 None => {
                     let target = Some(n.element);
@@ -820,10 +847,16 @@ impl ScrollState {
                 scrolled.containers = true;
                 return (scrolled, local_target);
             }
+            if keeps(&scroller, step) {
+                scrolled.kept = true;
+                return (scrolled, None);
+            }
             node = n.parent.map(|p| p.0);
         }
         if let Some(viewport) = self.viewport_node {
-            let mut step = key_scroll_delta(key, shift, &viewport.node);
+            let port = viewport.node.container_bounds;
+            let height = viewport_viewing_region(view, port).height;
+            let mut step = key_scroll_delta(key, shift, &viewport.node, height);
             let m = if let Some(now) = smooth {
                 let mut dest = self.active_smooth_target(None).unwrap_or(self.viewport);
                 viewport.scroll_by(&mut dest, &mut step)
@@ -836,6 +869,7 @@ impl ScrollState {
                 m
             };
             scrolled.viewport = m;
+            scrolled.kept = !m && keeps(&viewport, step);
             return (scrolled, m.then_some(None));
         }
         (scrolled, None)
@@ -881,13 +915,15 @@ impl ScrollState {
 
     /// Scrolls `target` into view (Blink's `ScrollRectToVisible` in one
     /// frame): every scroll container around it, innermost first, then the
-    /// viewport, each to show it as `params` says, as far as each can
+    /// viewport, each to show it, with its `scroll-margin`, in what its own
+    /// `scroll-padding` leaves of it, as `params` says, as far as each can
     /// scroll; only the first with `nearest_only`. `inner`: a rect in the
     /// target's content box to show instead of its border box (a child
-    /// frame's part of an iframe). Scripts' and fragments' scrolling isn't
-    /// limited to what the user may scroll: `overflow: hidden` moves too.
-    /// Where the target then is in the viewport; `None` if it has no box, or
-    /// one in contents that are skipped.
+    /// frame's part of an iframe, a caret in the block its text is in), with
+    /// the target's `scroll-margin` still. Scripts' and fragments'
+    /// scrolling isn't limited to what the user may scroll: `overflow:
+    /// hidden` moves too. Where the target then is in the viewport; `None`
+    /// if it has no box, or one in contents that are skipped.
     pub(crate) fn scroll_into_view(
         &mut self,
         view: &BoxFragment,
@@ -909,11 +945,12 @@ impl ScrollState {
         now: Instant,
     ) -> Option<RectF> {
         let mut scrolls = true;
-        let (top, rect) = view.children.iter().find_map(|child| {
-            let rect =
+        let (top, target) = view.children.iter().find_map(|child| {
+            let found =
                 self.bring_into_view(&child.fragment, target, inner, params, now, &mut scrolls)?;
-            Some((child, rect.offset(child.offset.x, child.offset.y)))
+            Some((child, found.offset(child.offset)))
         })?;
+        let rect = target.rect;
         // A box fixed to the viewport is the view's child, placed in the
         // viewport: it, and what is in it, move with the viewport, which
         // scrolling then brings no nearer (Blink's `IsFixedToFrame`, where
@@ -924,15 +961,19 @@ impl ScrollState {
         }
         let mut final_viewport = self.viewport;
         if scrolls && let Some(viewport) = self.viewport_node {
-            // The viewport's direction and `scroll-behavior` are the root
-            // element's.
-            let phys_params = match view.children.first() {
-                Some(root) if root.fragment.role == layout::BoxRole::RootElement => {
-                    physical(params, &root.fragment.style)
-                }
-                _ => params,
-            };
-            let dest = expose(self.viewport, rect, &viewport, phys_params);
+            // The viewport's direction, `scroll-behavior` and
+            // `scroll-padding` are the root element's.
+            let phys_params =
+                layout::root_element(view).map_or(params, |root| physical(params, &root.style));
+            let region = viewport_viewing_region(view, viewport.node.container_bounds);
+            let dest = expose(
+                self.viewport,
+                rect,
+                &target.scroll_insets,
+                &viewport,
+                region,
+                phys_params,
+            );
             final_viewport = dest;
             if dest != self.viewport {
                 if resolve_smooth(params.behavior, root_scroll_behavior(view)) {
@@ -966,10 +1007,11 @@ impl ScrollState {
         params: ScrollIntoViewParams,
         now: Instant,
         scrolls: &mut bool,
-    ) -> Option<RectF> {
+    ) -> Option<ScrollTarget> {
         let found = if fragment.node == Some(target) {
             let (b, p) = (&fragment.border, &fragment.padding);
-            match inner {
+            let scroll_insets = fragment.style.rare.scroll_insets.clone();
+            let rect = match inner {
                 // An inner rect inside the target (e.g., a text control caret
                 // inside its `inner-editor` scroll container): fall through so
                 // the target scrolls itself to reveal `rect` before propagating
@@ -977,24 +1019,27 @@ impl ScrollState {
                 Some(rect) => rect.offset(b.left + p.left, b.top + p.top),
                 // The target itself: not scrolled for its own sake.
                 None => {
-                    return Some(RectF::new(
-                        0.0,
-                        0.0,
-                        fragment.size.width,
-                        fragment.size.height,
-                    ));
+                    let SizeF { width, height } = fragment.size;
+                    return Some(ScrollTarget {
+                        rect: RectF::new(0.0, 0.0, width, height),
+                        scroll_insets,
+                    });
                 }
+            };
+            ScrollTarget {
+                rect,
+                scroll_insets,
             }
         } else if fragment.style.skips_contents() {
             // Blink's `ShouldIgnoreNodeDueToDisplayLock`: nothing scrolls to
             // what doesn't show.
             return None;
-        } else if let Some(rect) = in_lines(fragment, target) {
-            rect
+        } else if let Some(found) = in_lines(fragment, target) {
+            found
         } else {
             fragment.children.iter().find_map(|child| {
                 self.bring_into_view(&child.fragment, target, inner, params, now, scrolls)
-                    .map(|r| r.offset(child.offset.x, child.offset.y))
+                    .map(|found| found.offset(child.offset))
             })?
         };
         let Some((element, node)) = scroll_container(fragment) else {
@@ -1007,11 +1052,21 @@ impl ScrollState {
             .unwrap_or(PointF::new(0.0, 0.0));
         let offset = if *scrolls {
             // From the padding box, unscrolled.
-            let in_content = found.offset(-fragment.border.left, -fragment.border.top);
+            let in_content = found
+                .rect
+                .offset(-fragment.border.left, -fragment.border.top);
+            let port = node.node.container_bounds;
+            let port = RectF::new(0.0, 0.0, port.width, port.height);
             let dest = expose(
                 current,
                 in_content,
+                &found.scroll_insets,
                 &node,
+                fragment
+                    .style
+                    .rare
+                    .scroll_insets
+                    .optimal_viewing_region(port),
                 physical(params, &fragment.style),
             );
             if dest != current {
@@ -1034,7 +1089,32 @@ impl ScrollState {
         } else {
             current
         };
-        Some(found.offset(-offset.x, -offset.y))
+        Some(found.offset(PointF::new(-offset.x, -offset.y)))
+    }
+}
+
+/// Whether `scroller`'s `overscroll-behavior` keeps a key's `step`, which is
+/// along one axis, from the scrollers around it.
+fn keeps(scroller: &Scroller, step: PointF) -> bool {
+    let mut rest = step;
+    scroller.node.overscroll_behavior.keep(&mut rest);
+    rest != step
+}
+
+/// What is scrolled into view, on its way out through the scrollers.
+struct ScrollTarget {
+    rect: RectF,
+    /// The target's own: its `scroll-margin` counts in each scroller of its
+    /// document.
+    scroll_insets: Arc<ScrollInsets>,
+}
+
+impl ScrollTarget {
+    fn offset(self, by: PointF) -> Self {
+        Self {
+            rect: self.rect.offset(by.x, by.y),
+            ..self
+        }
     }
 }
 
@@ -1064,61 +1144,98 @@ fn physical(
     ScrollIntoViewParams { inline, ..params }
 }
 
-/// The offset that shows `rect` (in the scroller's content, unscrolled)
+/// The offset that shows `rect` (in the scroller's content, unscrolled),
+/// the `scroll-margin` of the target's `insets` around it, in `region` (the
+/// part of the port its `scroll-padding` leaves, from the port's top left)
 /// as `params` asks (Blink's `GetScrollOffsetToExpose`), clamped to what
 /// `node` can scroll, whatever the user may.
-fn expose(current: PointF, rect: RectF, node: &Scroller, params: ScrollIntoViewParams) -> PointF {
-    let port = node.node.container_bounds;
+fn expose(
+    current: PointF,
+    rect: RectF,
+    insets: &ScrollInsets,
+    node: &Scroller,
+    region: RectF,
+    params: ScrollIntoViewParams,
+) -> PointF {
+    let area = insets.outset(rect);
     node.clamp(PointF::new(
-        expose_axis(current.x, port.width, rect.x, rect.width, params.inline),
-        expose_axis(current.y, port.height, rect.y, rect.height, params.block),
+        expose_axis(
+            current.x,
+            (region.x, region.width),
+            (rect.x, rect.width),
+            (area.x, area.width),
+            params.inline,
+        ),
+        expose_axis(
+            current.y,
+            (region.y, region.height),
+            (rect.y, rect.height),
+            (area.y, area.height),
+            params.block,
+        ),
     ))
 }
 
-/// One axis of [`expose`]: the offset of a port `port` long, now at
-/// `current`, that puts the span from `start`, `size` long, where `align`
-/// says.
-fn expose_axis(current: f32, port: f32, start: f32, size: f32, align: ScrollAlignment) -> f32 {
+/// One axis of [`expose`], each span a start and a length: the offset of the
+/// scroller, now at `current`, that puts `area` where `align` says in
+/// `region`. `rect`, the `area` without its margin, says whether any of it
+/// is in view now: its margin alone isn't it.
+fn expose_axis(
+    current: f32,
+    region: (f32, f32),
+    rect: (f32, f32),
+    area: (f32, f32),
+    align: ScrollAlignment,
+) -> f32 {
+    let (start, size) = area;
     let end = start + size;
+    let (inset, port) = region;
+    let port_start = current + inset;
+    let port_end = port_start + port;
+    let to_start = start - inset;
+    let to_end = end - (inset + port);
+    let to_center = (start + end - port) / 2.0 - inset;
     match align {
-        ScrollAlignment::Start => start,
-        ScrollAlignment::Center => (start + end - port) / 2.0,
-        ScrollAlignment::End => end - port,
+        ScrollAlignment::Start => to_start,
+        ScrollAlignment::Center => to_center,
+        ScrollAlignment::End => to_end,
         ScrollAlignment::Nearest | ScrollAlignment::CenterIfNeeded => {
             // By the edges, not by how much is shown: a difference of
             // `f32`s far down a page is off in its last bits, and a span
             // just in view would count as partly out.
-            let port_end = current + port;
-            if (start >= current && end <= port_end) || (start <= current && end >= port_end) {
+            if (start >= port_start && end <= port_end) || (start <= port_start && end >= port_end)
+            {
                 // All of it in view, or it fills the view: as it is.
                 current
             } else if align == ScrollAlignment::CenterIfNeeded
-                && (end <= current || start >= port_end)
+                && (rect.0 + rect.1 <= port_start || rect.0 >= port_end)
             {
                 // None of it in view (touching the edge isn't).
-                (start + end - port) / 2.0
-            } else if (end > current + port && size < port) || (end < current + port && size > port)
-            {
+                to_center
+            } else if (end > port_end && size < port) || (end < port_end && size > port) {
                 // The closest edge is the end: past the end and smaller
                 // than the port, or before it and larger.
-                end - port
+                to_end
             } else {
-                start
+                to_start
             }
         }
     }
 }
 
-/// The rect around `target`'s boxes on `fragment`'s lines, from its
-/// border box (Blink's `AbsoluteBoundingBoxRectForScrollIntoView`). An
+/// `target`'s boxes on `fragment`'s lines, from its border box: the rect
+/// around them (Blink's `AbsoluteBoundingBoxRectForScrollIntoView`). An
 /// atomic inline is one of its children.
-fn in_lines(fragment: &BoxFragment, target: NodeId) -> Option<RectF> {
-    fragment
+fn in_lines(fragment: &BoxFragment, target: NodeId) -> Option<ScrollTarget> {
+    let mut boxes = fragment
         .lines
         .iter()
-        .flat_map(|line| line.boxes.iter().filter(|b| b.node == target))
-        .map(|b| b.rect)
-        .reduce(|a, b| a.union(&b))
+        .flat_map(|line| line.boxes.iter().filter(|b| b.node == target));
+    let first = boxes.next()?;
+    Some(ScrollTarget {
+        rect: boxes.fold(first.rect, |rect, b| rect.union(&b.rect)),
+        scroll_insets: first.style.rare.scroll_insets.clone(),
+    })
 }
 
 /// The element whose `overflow` it is and its scroller if `fragment` is a
@@ -1138,6 +1255,7 @@ pub(crate) fn scroll_container(fragment: &BoxFragment) -> Option<(NodeId, Scroll
         bounds: overflow.size(),
         user_scrollable_horizontal: fragment.style.overflow_x.user_scrollable(),
         user_scrollable_vertical: fragment.style.overflow_y.user_scrollable(),
+        overscroll_behavior: overscroll_behavior(&fragment.style),
     };
     let origin = PointF::new(-overflow.x, -overflow.y);
     Some((element, Scroller { node, origin }))
@@ -1216,10 +1334,10 @@ mod tests {
 
     /// What `FrameView` keeps after laying out a document of `size` with
     /// the viewport's `overflow`: nothing scrolled yet.
-    fn laid_out(size: SizeF, overflow: (Overflow, Overflow)) -> ScrollState {
+    fn laid_out(view: &BoxFragment, size: SizeF, overflow: (Overflow, Overflow)) -> ScrollState {
         ScrollState {
             viewport_node: Some(Scroller {
-                node: viewport_scroll_node(VIEWPORT, size, overflow),
+                node: viewport_scroll_node(view, VIEWPORT, size, overflow),
                 origin: PointF::new(0.0, 0.0),
             }),
             ..Default::default()
@@ -1245,7 +1363,7 @@ mod tests {
         let (tree, view, ids) = lay_out_tree(PAGE);
         let (size, overflow) = (layout::document_size(&view), tree.viewport_overflow());
         let element = ids["box"];
-        let mut state = laid_out(size, overflow);
+        let mut state = laid_out(&view, size, overflow);
         assert!(!state.has_scrolled());
         state.scroll_to(&view, Some(element), PointF::new(0.0, 10.0));
         state.scroll_to(&view, None, PointF::new(0.0, 20.0));
@@ -1285,7 +1403,7 @@ mod tests {
              <div id=hidden style='width: 100px; height: 50px; overflow: hidden'><div style='height: 80px'></div></div>
              <div id=plain style='height: 950px'></div>",
         );
-        let mut state = laid_out(size, overflow);
+        let mut state = laid_out(&view, size, overflow);
         let to = |state: &mut ScrollState, target: Option<&str>, x: f32, y: f32| {
             state.scroll_to(&view, target.map(|t| ids[t]), PointF::new(x, y))
         };
@@ -1318,7 +1436,7 @@ mod tests {
                style='width: 300px; height: 10px'><span id=start>x</span></div></div>",
         );
         let box_ = ids["box"];
-        let mut state = laid_out(size, overflow);
+        let mut state = laid_out(&view, size, overflow);
         let to = |state: &mut ScrollState, x: f32| {
             state.scroll_to(&view, Some(box_), PointF::new(x, 0.0));
             state.containers[&box_].x
@@ -1359,7 +1477,7 @@ mod tests {
         );
         let mut state = ScrollState {
             viewport_node: Some(Scroller {
-                node: viewport_scroll_node(VIEWPORT, size, overflow),
+                node: viewport_scroll_node(&view, VIEWPORT, size, overflow),
                 origin: layout::document_origin(&view),
             }),
             ..Default::default()
@@ -1390,14 +1508,15 @@ mod tests {
     fn a_wheel_scrolls_the_container_under_it_then_the_viewport() {
         let (view, ids, size, _) = lay_out(PAGE);
         let box_ = ids["box"];
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         // Over the container: it takes the scroll.
         let s = wheel(&mut state, &view, (10.0, 10.0), 150.0);
         assert_eq!(
             s,
             Scrolled {
                 viewport: false,
-                containers: true
+                containers: true,
+                ..Default::default()
             }
         );
         assert_eq!(state.containers[&box_].y, 150.0);
@@ -1407,7 +1526,8 @@ mod tests {
             s,
             Scrolled {
                 viewport: true,
-                containers: true
+                containers: true,
+                ..Default::default()
             }
         );
         assert_eq!((state.containers[&box_].y, state.viewport.y), (200.0, 50.0));
@@ -1417,7 +1537,8 @@ mod tests {
             s,
             Scrolled {
                 viewport: true,
-                containers: false
+                containers: false,
+                ..Default::default()
             }
         );
         assert_eq!(state.viewport.y, 900.0);
@@ -1439,7 +1560,7 @@ mod tests {
                <div style='height: 250px'></div>
              </div>",
         );
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         // The inner one can take 100; the outer the other 30.
         wheel(&mut state, &view, (10.0, 10.0), 130.0);
         assert_eq!(
@@ -1463,13 +1584,92 @@ mod tests {
              </div>
              <div style='height: 950px'></div>",
         );
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         wheel(&mut state, &view, (10.0, 70.0), 30.0);
         assert_eq!(state.viewport.y, 30.0);
         assert!(!state.containers.contains_key(&ids["inner"]));
         // Inside the outer one, the inner one takes it.
         wheel(&mut state, &view, (10.0, 10.0), 30.0);
         assert_eq!(state.containers[&ids["inner"]].y, 30.0);
+    }
+
+    /// Two 50px ports over 250px, one in the other with the style `inner`,
+    /// in a page to scroll: where a wheel by `delta` over both leaves the
+    /// inner one, the outer one and the viewport, and what is left of it.
+    fn nested_wheel(inner: &str, root: &str, delta: (f32, f32)) -> [PointF; 4] {
+        let (view, ids, size, overflow) = lay_out(&format!(
+            "<style>html, body {{ margin: 0 }} html {{ {root} }}
+                    .s {{ width: 50px; height: 50px; overflow: auto }}
+                    .big {{ width: 250px; height: 250px }}</style>
+             <div id=outer class=s><div id=inner class=s style='{inner}'>
+               <div class=big></div></div><div class=big></div></div>
+             <div style='width: 1000px; height: 1000px'></div>"
+        ));
+        let mut state = laid_out(&view, size, overflow);
+        let pre = paint::pre_paint(&view, &state.containers, 1.0);
+        let (_, rest, _) = state.wheel_with_remaining(
+            &pre,
+            &view,
+            PointF::new(10.0, 10.0),
+            PointF::new(delta.0, delta.1),
+            None,
+            &mut |_, _, _, _| unreachable!("no child frames"),
+        );
+        let at = |id: &str| state.containers.get(&ids[id]).copied().unwrap_or_default();
+        [at("inner"), at("outer"), state.viewport, rest]
+    }
+
+    /// What a scroller can't take goes on to the one around it on the axes
+    /// its `overscroll-behavior` is `auto` or `chain`, and is dropped on the
+    /// others, whether or not it can scroll; not with `overflow: visible` or
+    /// `clip`, which scroll nothing. The root element's is the viewport's:
+    /// what it leaves for a page around this one.
+    #[test]
+    fn overscroll_behavior_keeps_what_a_scroller_cant_take() {
+        let p = |x: f32, y: f32| PointF::new(x, y);
+        // 200 and 250 (its margin) to scroll in the two, then 800 or more.
+        let all = (600.0, 700.0);
+        let none = p(0.0, 0.0);
+        let inner = p(200.0, 200.0);
+        for style in [
+            "",
+            "overscroll-behavior: auto",
+            "overscroll-behavior: chain",
+        ] {
+            let [at, outer, viewport, rest] = nested_wheel(style, "", all);
+            assert_eq!((at, outer.x, rest), (inner, 200.0, none), "{style}");
+            assert_eq!(viewport.x, 200.0);
+            assert_eq!(outer.y + viewport.y, 500.0);
+        }
+        for style in ["contain", "none"] {
+            let style = format!("overscroll-behavior: {style}");
+            assert_eq!(nested_wheel(&style, "", all), [inner, none, none, none]);
+            // It can't scroll, or the user can't scroll it.
+            for other in ["; overflow: hidden", "; width: 250px; height: 250px"] {
+                let style = format!("{style}{other}");
+                assert_eq!(nested_wheel(&style, "", (40.0, 30.0)), [none; 4], "{style}");
+            }
+            for other in ["; overflow: visible", "; overflow: clip"] {
+                let style = format!("{style}{other}");
+                let [_, outer, ..] = nested_wheel(&style, "", (40.0, 30.0));
+                assert_eq!(outer, p(40.0, 30.0), "{style}");
+            }
+        }
+        // One axis.
+        let [at, outer, viewport, _] = nested_wheel("overscroll-behavior-x: contain", "", all);
+        assert_eq!((at, outer.x, viewport.x), (inner, 0.0, 0.0));
+        assert_eq!(outer.y + viewport.y, 500.0);
+        let [at, outer, viewport, _] = nested_wheel("overscroll-behavior-y: none", "", all);
+        assert_eq!((at, outer.y, viewport.y), (inner, 0.0, 0.0));
+        assert_eq!(outer.x + viewport.x, 400.0);
+        // The viewport's: what goes to the page around it.
+        let far = (9000.0, 9000.0);
+        let [.., rest] = nested_wheel("", "", far);
+        assert!(rest.x > 0.0 && rest.y > 0.0, "{rest:?}");
+        let [.., rest] = nested_wheel("", "overscroll-behavior-y: contain", far);
+        assert!(rest.x > 0.0 && rest.y == 0.0, "{rest:?}");
+        let [.., rest] = nested_wheel("", "} body { overscroll-behavior: contain", far);
+        assert!(rest.x > 0.0 && rest.y > 0.0, "not the body's: {rest:?}");
     }
 
     /// Blink's `GetScrollOffsetToExpose`, on one axis of a 100px port at
@@ -1481,7 +1681,7 @@ mod tests {
     fn each_alignment_exposes_a_span_as_blink_does() {
         use ScrollAlignment::*;
         let at = |current: f32, start: f32, size: f32, align| {
-            expose_axis(current, 100.0, start, size, align)
+            expose_axis(current, (0.0, 100.0), (start, size), (start, size), align)
         };
         assert_eq!(at(0.0, 150.0, 20.0, Start), 150.0);
         assert_eq!(at(0.0, 150.0, 20.0, Center), 110.0);
@@ -1534,7 +1734,7 @@ mod tests {
             nearest_only: false,
             behavior: ScrollBehaviorOption::Instant,
         };
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         let rect = state.scroll_into_view(&view, ids["target"], None, center);
         // In the container: 200 + 5 - 25. The container, 300 to 350, then
         // centered in the 100px viewport: 325 - 50.
@@ -1543,7 +1743,7 @@ mod tests {
         assert_eq!(rect, Some(RectF::new(0.0, 45.0, 10.0, 10.0)));
         assert_eq!(state.take_scrolled(), [Some(ids["box"]), None]);
 
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         let nearest_only = ScrollIntoViewParams {
             nearest_only: true,
             ..center
@@ -1557,6 +1757,180 @@ mod tests {
             state.scroll_into_view(&view, ids["none"], None, center),
             None
         );
+    }
+
+    fn block(block: ScrollAlignment) -> ScrollIntoViewParams {
+        ScrollIntoViewParams {
+            block,
+            inline: ScrollAlignment::Nearest,
+            nearest_only: false,
+            behavior: ScrollBehaviorOption::Instant,
+        }
+    }
+
+    /// A 200px port with the style `scroller` over 900px, 300px down in it
+    /// a target with the style `target`: where each of `aligns` scrolls it
+    /// to from `at`.
+    fn shown_at<const N: usize>(
+        scroller: &str,
+        target: &str,
+        at: f32,
+        aligns: [ScrollAlignment; N],
+    ) -> [f32; N] {
+        let (view, ids, size, _) = lay_out(&format!(
+            "<style>html, body {{ margin: 0 }}</style>
+             <div id=s style='width: 200px; height: 200px; overflow: auto; {scroller}'>
+               <div style='height: 300px'></div><div id=t style='height: 40px; {target}'></div>
+               <div style='height: 560px'></div>
+             </div>"
+        ));
+        aligns.map(|align| {
+            let mut state = laid_out(&view, size, Default::default());
+            state.containers.insert(ids["s"], PointF::new(0.0, at));
+            state.scroll_into_view(&view, ids["t"], None, block(align));
+            state.containers[&ids["s"]].y
+        })
+    }
+
+    /// `scroll-padding` is what of the port is left, `scroll-margin` what is
+    /// shown around the target: where Chrome 159 scrolls to.
+    #[test]
+    fn scroll_padding_and_margin_move_where_a_target_is_shown() {
+        use ScrollAlignment::*;
+        for (scroller, target, expected) in [
+            ("", "", [300.0, 140.0, 220.0, 140.0, 220.0]),
+            (
+                "scroll-padding: 30px",
+                "",
+                [270.0, 170.0, 220.0, 170.0, 220.0],
+            ),
+            (
+                "scroll-padding: 10%",
+                "",
+                [280.0, 160.0, 220.0, 160.0, 220.0],
+            ),
+            (
+                "",
+                "scroll-margin: 20px",
+                [280.0, 160.0, 220.0, 160.0, 220.0],
+            ),
+            (
+                "scroll-padding: 30px",
+                "scroll-margin: 20px",
+                [250.0, 190.0, 220.0, 190.0, 220.0],
+            ),
+            (
+                "",
+                "scroll-margin: -10px",
+                [310.0, 130.0, 220.0, 130.0, 220.0],
+            ),
+            // More than there is: none is left below the top's.
+            (
+                "scroll-padding: 150px",
+                "",
+                [150.0, 190.0, 170.0, 150.0, 170.0],
+            ),
+            // Not both edges alike.
+            (
+                "scroll-padding-top: 60px",
+                "scroll-margin-bottom: 20px",
+                [240.0, 160.0, 200.0, 160.0, 200.0],
+            ),
+        ] {
+            let shown = shown_at(
+                scroller,
+                target,
+                0.0,
+                [Start, End, Center, Nearest, CenterIfNeeded],
+            );
+            assert_eq!(shown, expected, "{scroller}; {target}");
+        }
+    }
+
+    /// Whether the target is in view goes by its margin; whether none of it
+    /// is doesn't (Chrome 159's `scrollIntoView` with `nearest`, `focus()`
+    /// and `scrollIntoViewIfNeeded`).
+    #[test]
+    fn a_margin_out_of_view_is_scrolled_to_and_one_in_view_alone_is_not_the_target() {
+        use ScrollAlignment::*;
+        for (at, expected) in [
+            (100.0, [160.0, 220.0]),
+            (130.0, [160.0, 160.0]),
+            (165.0, [165.0, 165.0]),
+            (275.0, [275.0, 275.0]),
+            (285.0, [280.0, 280.0]),
+            (310.0, [280.0, 280.0]),
+            (345.0, [280.0, 220.0]),
+        ] {
+            let shown = shown_at("", "scroll-margin: 20px", at, [Nearest, CenterIfNeeded]);
+            assert_eq!(shown, expected, "at {at}");
+        }
+        // Larger than the port with its margin only.
+        for (at, expected) in [
+            (0.0, [280.0, 290.0]),
+            (275.0, [280.0, 280.0]),
+            (290.0, [290.0, 290.0]),
+            (320.0, [300.0, 300.0]),
+            (500.0, [300.0, 290.0]),
+        ] {
+            let style = "scroll-margin: 20px; height: 180px";
+            let shown = shown_at("", style, at, [Nearest, CenterIfNeeded]);
+            assert_eq!(shown, expected, "larger, at {at}");
+        }
+        // Under the padding isn't in view.
+        for (at, expected) in [
+            (130.0, 220.0),
+            (175.0, 190.0),
+            (190.0, 190.0),
+            (265.0, 250.0),
+            (310.0, 220.0),
+        ] {
+            let (padding, margin) = ("scroll-padding: 30px", "scroll-margin: 20px");
+            let shown = shown_at(padding, margin, at, [CenterIfNeeded]);
+            assert_eq!(shown, [expected], "with padding, at {at}");
+        }
+    }
+
+    /// The target's margin counts in each scroller around it, one around it
+    /// its own padding but not its own margin; the viewport has the root
+    /// element's padding, not `<body>`'s; an element on lines has its own
+    /// margin, not its block's; a rect in an element, the element's.
+    #[test]
+    fn each_scroller_shows_the_targets_margin_in_its_own_padding() {
+        let page = |root: &str, body: &str| {
+            format!(
+                "<style>html, body {{ margin: 0 }} html {{ {root} }} body {{ {body} }}</style>
+                 <div style='height: 500px'></div>
+                 <div id=s style='width: 100px; height: 50px; overflow: auto; scroll-margin: 7px;
+                                  scroll-padding-top: 5px'>
+                   <div style='height: 300px'></div>
+                   <div id=t style='height: 10px; scroll-margin: 3px'></div>
+                   <div style='height: 300px'></div>
+                 </div>
+                 <div style='height: 100px'></div>
+                 <div style='scroll-margin: 40px; height: 20px'><span id=i
+                      style='scroll-margin-top: 10px'>x</span><b id=b>x</b></div>
+                 <div style='height: 2000px'></div>"
+            )
+        };
+        let start = block(ScrollAlignment::Start);
+        for (html, port_top) in [
+            (page("", "scroll-padding-top: 20%"), 0.0),
+            (page("scroll-padding-top: 20%", ""), 20.0),
+        ] {
+            let (view, ids, size, overflow) = lay_out(&html);
+            let mut state = laid_out(&view, size, overflow);
+            state.scroll_into_view(&view, ids["t"], None, start);
+            assert_eq!(state.containers[&ids["s"]].y, 300.0 - 3.0 - 5.0);
+            assert_eq!(state.viewport.y, 500.0 + 8.0 - 3.0 - port_top);
+            state.scroll_into_view(&view, ids["b"], None, start);
+            let without = state.viewport.y;
+            state.scroll_into_view(&view, ids["i"], None, start);
+            assert_eq!(state.viewport.y, without - 10.0);
+            let inner = RectF::new(0.0, 4.0, 1.0, 1.0);
+            state.scroll_into_view(&view, ids["t"], Some(inner), start);
+            assert_eq!(state.containers[&ids["s"]].y, 304.0 - 3.0 - 5.0);
+        }
     }
 
     /// Nothing scrolls to what is in contents that are skipped, a block or
@@ -1576,7 +1950,7 @@ mod tests {
             nearest_only: false,
             behavior: ScrollBehaviorOption::Instant,
         };
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         for id in ["block", "inline"] {
             assert_eq!(state.scroll_into_view(&view, ids[id], None, start), None);
         }
@@ -1611,7 +1985,7 @@ mod tests {
             nearest_only: false,
             behavior: ScrollBehaviorOption::Instant,
         };
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         state.scroll_into_view(&view, ids["in-fixed"], None, start);
         assert_eq!(state.viewport, PointF::new(0.0, 0.0));
         state.scroll_into_view(&view, ids["in-scroller"], None, start);
@@ -1654,7 +2028,7 @@ mod tests {
             ("nested", 40.0),
         ] {
             for nearest_only in [false, true] {
-                let mut state = laid_out(size, Default::default());
+                let mut state = laid_out(&view, size, Default::default());
                 state.viewport = PointF::new(0.0, 500.0);
                 let params = ScrollIntoViewParams {
                     nearest_only,
@@ -1701,7 +2075,7 @@ mod tests {
             ("in-contained", 1800.0),
             ("in-both", 2100.0),
         ] {
-            let mut state = laid_out(size, Default::default());
+            let mut state = laid_out(&view, size, Default::default());
             state.viewport = PointF::new(0.0, 500.0);
             let rect = state.scroll_into_view(&view, ids[id], None, start).unwrap();
             assert_eq!(state.viewport, PointF::new(0.0, viewport), "{id}");
@@ -1710,7 +2084,7 @@ mod tests {
                 assert_eq!(state.containers[&ids["around"]], PointF::new(0.0, 400.0));
                 // Its scroll container alone: where that leaves it in the
                 // viewport, which didn't move.
-                let mut state = laid_out(size, Default::default());
+                let mut state = laid_out(&view, size, Default::default());
                 state.viewport = PointF::new(0.0, 500.0);
                 let only = ScrollIntoViewParams {
                     nearest_only: true,
@@ -1732,13 +2106,14 @@ mod tests {
              </div>
              <div style='height: 950px'></div>",
         );
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         let s = wheel(&mut state, &view, (10.0, 10.0), 30.0);
         assert_eq!(
             s,
             Scrolled {
                 viewport: true,
-                containers: false
+                containers: false,
+                ..Default::default()
             }
         );
         assert_eq!(state.viewport.y, 30.0);
@@ -1767,7 +2142,7 @@ mod tests {
              <div style='width: 400px; height: 950px'></div>",
         );
         let box_ = ids["box"];
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         wheel(&mut state, &view, (10.0, 10.0), 30.0);
         assert_eq!(state.containers[&box_], PointF::new(0.0, 30.0));
         let pre = paint::pre_paint(&view, &state.containers, 1.0);
@@ -1798,7 +2173,7 @@ mod tests {
         );
         let size = layout::document_size(&view);
         let box_ = ids["box"];
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         wheel(&mut state, &view, (20.0, 30.0), 5000.0);
         assert_eq!(state.containers[&box_].y, 180.0);
         state.containers.insert(box_, PointF::new(0.0, 5000.0));
@@ -1810,12 +2185,12 @@ mod tests {
         state.apply_compositor_delta(&view, PointF::new(0.0, 0.0), &delta);
         assert_eq!(state.containers[&box_].y, 57.0);
         // Over the legend a wheel is the page's.
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         wheel(&mut state, &view, (20.0, 10.0), 40.0);
         assert!(!state.containers.contains_key(&box_));
         assert_eq!(state.viewport.y, 40.0);
 
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         let nearest = ScrollIntoViewParams {
             block: ScrollAlignment::Nearest,
             inline: ScrollAlignment::Nearest,
@@ -1825,7 +2200,7 @@ mod tests {
         let rect = state.scroll_into_view(&view, ids["target"], None, nearest);
         assert_eq!(state.containers[&box_].y, 180.0);
         assert_eq!(rect, Some(RectF::new(4.0, 40.0, 100.0, 10.0)));
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         assert!(
             state
                 .scroll_into_view(&view, ids["legend"], None, nearest)
@@ -1856,7 +2231,7 @@ mod tests {
         );
         let size = layout::document_size(&view);
         let box_ = ids["box"];
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         wheel(&mut state, &view, (20.0, 20.0), 5000.0);
         assert_eq!(state.containers[&box_].y, 200.0);
         state.containers.insert(box_, PointF::new(0.0, 5000.0));
@@ -1869,7 +2244,7 @@ mod tests {
         let (view, ids, size, _) = lay_out(PAGE);
         let box_ = ids["box"];
         let element = compositing::element_id(box_);
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         state.containers.insert(box_, PointF::new(0.0, 30.0));
         let down = |y| PointF::new(0.0, y);
         state.apply_compositor_delta(&view, down(100.0), &[]);
@@ -1896,7 +2271,7 @@ mod tests {
     #[test]
     fn the_compositors_scrolling_starts_a_container_main_never_scrolled() {
         let (view, ids, size, _) = lay_out(PAGE);
-        let mut state = laid_out(size, Default::default());
+        let mut state = laid_out(&view, size, Default::default());
         let element = compositing::element_id(ids["box"]);
         state.apply_compositor_delta(
             &view,
@@ -1910,12 +2285,12 @@ mod tests {
     /// user scrolling it too.
     #[test]
     fn body_overflow_clip_is_hidden_on_the_viewport() {
-        let (_, _, size, overflow) = lay_out(
+        let (view, _, size, overflow) = lay_out(
             "<style>html, body { margin: 0 } body { overflow: clip }</style>
              <div style='height: 1000px'></div>",
         );
         assert_eq!(overflow, (Overflow::Hidden, Overflow::Hidden));
-        let state = laid_out(size, overflow);
+        let state = laid_out(&view, size, overflow);
         let viewport = state.viewport_node.expect("laid out").node;
         assert!(!viewport.user_scrollable_vertical && !viewport.user_scrollable_horizontal);
     }
@@ -1927,7 +2302,7 @@ mod tests {
              <div style='height: 1000px'></div><div id=end style='height: 10px'></div>",
         );
         assert_eq!(overflow, (Overflow::Hidden, Overflow::Hidden));
-        let mut state = laid_out(size, overflow);
+        let mut state = laid_out(&view, size, overflow);
         let viewport = state.viewport_node.expect("laid out").node;
         assert!(!viewport.user_scrollable_vertical && !viewport.user_scrollable_horizontal);
         assert_eq!(
@@ -1973,7 +2348,7 @@ mod tests {
             containers: [(ids["box"], PointF::new(0.0, 5000.0))]
                 .into_iter()
                 .collect(),
-            ..laid_out(size, Default::default())
+            ..laid_out(&view, size, Default::default())
         };
         state.clamp(&tree, &view);
         assert_eq!(
@@ -2008,7 +2383,7 @@ mod tests {
         let scrolled = ["deep", "outer", "inner", "out", "visible", "none", "inline"];
         let mut state = ScrollState {
             containers: scrolled.iter().map(|id| (ids[*id], far)).collect(),
-            ..laid_out(layout::document_size(&view), Default::default())
+            ..laid_out(&view, layout::document_size(&view), Default::default())
         };
         state.clamp(&tree, &view);
         let mut offsets: Vec<(&str, f32)> = ids

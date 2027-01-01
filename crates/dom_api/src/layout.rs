@@ -812,8 +812,9 @@ pub trait FrameLayout: Any {
     /// ancestors, each frame's document among them, out through the
     /// frames), else the top-level viewport, by the key's step for it
     /// (Blink's `ScrollManager::LogicalScroll`); the frame tree's layout,
-    /// lent for the top-level document. Whether anything moved: nothing
-    /// for another key, and nothing by default.
+    /// lent for the top-level document. Whether it goes no further: anything
+    /// moved, or a box's `overscroll-behavior` keeps it; not for another
+    /// key, and not by default.
     fn keyboard_scroll(&mut self, chain: &[NodeId], key: &str, shift: bool) -> bool {
         let _ = (chain, key, shift);
         false

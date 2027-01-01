@@ -1,0 +1,396 @@
+# Stage 1: `scroll-margin`, `scroll-padding` and `overscroll-behavior`.
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+timeout = 600
+
+# ----- computed_style: what the insets leave.
+
+[[mutant]]
+name = "insets: the bottom first"
+file = "crates/computed_style/src/scroll_insets.rs"
+from = '''let bottom = inset(&self.padding.bottom, height, height - top);'''
+to = '''let bottom = inset(&self.padding.bottom, height, height);'''
+test = ["cargo", "test", "-q", "-p", "computed_style"]
+
+[[mutant]]
+name = "insets: percentages of the width"
+file = "crates/computed_style/src/scroll_insets.rs"
+from = '''let top = inset(&self.padding.top, height, height);'''
+to = '''let top = inset(&self.padding.top, width, height);'''
+test = ["cargo", "test", "-q", "-p", "computed_style"]
+
+[[mutant]]
+name = "insets: the right unlimited"
+file = "crates/computed_style/src/scroll_insets.rs"
+from = '''let right = inset(&self.padding.right, width, width - left);'''
+to = '''let right = inset(&self.padding.right, width, width);'''
+test = ["cargo", "test", "-q", "-p", "computed_style"]
+
+[[mutant]]
+name = "insets: the margin's top only taller"
+file = "crates/computed_style/src/scroll_insets.rs"
+from = '''rect.y - margin.top,'''
+to = '''rect.y,'''
+test = ["cargo", "test", "-q", "-p", "computed_style"]
+
+[[mutant]]
+name = "insets: chain keeps"
+file = "crates/computed_style/src/scroll_insets.rs"
+from = '''            Self::Auto | Self::Chain => true,
+            Self::Contain | Self::None => false,'''
+to = '''            Self::Auto => true,
+            Self::Chain | Self::Contain | Self::None => false,'''
+test = ["cargo", "test", "-q", "-p", "computed_style"]
+
+# ----- css: parsing, and animating.
+
+[[mutant]]
+name = "css: overscroll-behavior's y is auto alone"
+file = "crates/css/src/properties.rs"
+from = '''                    .try_parse(|i| OverscrollBehaviorY.parse_value(i))
+                    .unwrap_or_else(|_| x.clone());'''
+to = '''                    .try_parse(|i| OverscrollBehaviorY.parse_value(i))
+                    .unwrap_or(Value::OverscrollBehavior(computed_style::OverscrollBehavior::Auto));'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it", "cssom::"]
+
+[[mutant]]
+name = "css: scroll-padding below 0"
+file = "crates/css/src/properties.rs"
+from = '''            ScrollPaddingTop | ScrollPaddingRight | ScrollPaddingBottom | ScrollPaddingLeft => {
+                Value::AutoOr(auto_or(input, false)?)'''
+to = '''            ScrollPaddingTop | ScrollPaddingRight | ScrollPaddingBottom | ScrollPaddingLeft => {
+                Value::AutoOr(auto_or(input, true)?)'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it"]
+
+[[mutant]]
+name = "css: scroll-margin not below 0"
+file = "crates/css/src/properties.rs"
+from = '''            ScrollMarginTop | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft => {
+                Value::Length(Length::parse(input, true)?)'''
+to = '''            ScrollMarginTop | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft => {
+                Value::Length(Length::parse(input, false)?)'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it"]
+
+[[mutant]]
+name = "css: overscroll-behavior-inline is y"
+file = "crates/css/src/properties.rs"
+from = '''OverscrollBehaviorInline => size(OverscrollBehaviorX, OverscrollBehaviorY).0,'''
+to = '''OverscrollBehaviorInline => size(OverscrollBehaviorX, OverscrollBehaviorY).1,'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it"]
+
+[[mutant]]
+name = "css: scroll-margin-inline-start at the end"
+file = "crates/css/src/properties.rs"
+from = '''ScrollMarginInlineStart => pick(inline_start, SCROLL_MARGIN),'''
+to = '''ScrollMarginInlineStart => pick(inline_end, SCROLL_MARGIN),'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it"]
+
+[[mutant]]
+name = "css: scroll-padding-block-end at the start"
+file = "crates/css/src/properties.rs"
+from = '''ScrollPaddingBlockEnd => pick(block_end, SCROLL_PADDING),'''
+to = '''ScrollPaddingBlockEnd => pick(block_start, SCROLL_PADDING),'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it"]
+
+[[mutant]]
+name = "css: an animated scroll-padding below 0"
+file = "crates/css/src/interpolate.rs"
+from = '''ScrollPaddingLeft => lp_or_auto(&mut style.scroll_insets_mut().padding.left),'''
+to = '''ScrollPaddingLeft => {}'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "interpolation::"]
+
+[[mutant]]
+name = "css: an animated scroll-margin of another side"
+file = "crates/css/src/interpolate.rs"
+from = '''field!(@ [rare.scroll_insets.margin.bottom] [scroll_insets_mut().margin.bottom])'''
+to = '''field!(@ [rare.scroll_insets.margin.bottom] [scroll_insets_mut().margin.top])'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "interpolation::"]
+
+# ----- layout: a change moves nothing; the anchor.
+
+[[mutant]]
+name = "layout: an anchor under the root's scroll-padding"
+file = "crates/layout/src/scroll_anchor.rs"
+from = '''                .optimal_viewing_region(viewport),'''
+to = '''                .optimal_viewing_region(viewport).union(&viewport),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "scroll_anchor::"]
+
+[[mutant]]
+name = "layout: an anchor under a container's scroll-padding"
+file = "crates/layout/src/scroll_anchor.rs"
+from = '''                .optimal_viewing_region(padding_box),'''
+to = '''                .optimal_viewing_region(padding_box).union(&padding_box),'''
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it", "scroll_anchor::"]
+
+# ----- compositor.
+
+[[mutant]]
+name = "compositor: x kept is y kept"
+file = "crates/compositor/src/scroll_node.rs"
+from = '''        if !self.propagates_x {
+            rest.x = 0.0;
+        }'''
+to = '''        if !self.propagates_y {
+            rest.x = 0.0;
+        }'''
+test = ["cargo", "test", "-q", "-p", "compositor"]
+
+[[mutant]]
+name = "compositor: a page of 0"
+file = "crates/compositor/src/scroll_utils.rs"
+from = '''(viewing_height * PAGE_FRACTION).max(1.0)'''
+to = '''viewing_height * PAGE_FRACTION'''
+test = ["cargo", "test", "-q", "-p", "compositor"]
+
+[[mutant]]
+name = "compositor: a page of the whole port"
+file = "crates/compositor/src/scroll_utils.rs"
+from = '''(viewing_height * PAGE_FRACTION).max(1.0)'''
+to = '''(viewing_height.max(node.container_bounds.height) * PAGE_FRACTION).max(1.0)'''
+test = ["cargo", "test", "-q", "-p", "compositor"]
+
+[[mutant]]
+name = "compositor: a container keeps nothing"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            scroller.overscroll_behavior.keep(&mut rest);
+        }
+        if let Some(viewport) = viewport {
+            if self.scroll.scroll_by'''
+to = '''        }
+        if let Some(viewport) = viewport {
+            if self.scroll.scroll_by'''
+test = ["cargo", "test", "-q", "-p", "compositor"]
+
+[[mutant]]
+name = "compositor: a smooth scroll isn't kept"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''            scroller.overscroll_behavior.keep(&mut rest);
+        }
+        if let Some(viewport) = viewport {
+            let target'''
+to = '''        }
+        if let Some(viewport) = viewport {
+            let target'''
+test = ["cargo", "test", "-q", "-p", "compositor"]
+
+[[mutant]]
+name = "compositor: the viewport keeps nothing"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                moved_targets.push(ElementId::VIEWPORT);
+            }
+            viewport.overscroll_behavior.keep(&mut rest);'''
+to = '''                moved_targets.push(ElementId::VIEWPORT);
+            }'''
+test = ["cargo", "test", "-q", "-p", "compositor"]
+
+[[mutant]]
+name = "compositor: the viewport keeps nothing of a smooth scroll"
+file = "crates/compositor/src/layer_tree_host_impl.rs"
+from = '''                    self.scroll.scroll_to_clamped(&viewport, dest);
+                }
+            }
+            viewport.overscroll_behavior.keep(&mut rest);'''
+to = '''                    self.scroll.scroll_to_clamped(&viewport, dest);
+                }
+            }'''
+test = ["cargo", "test", "-q", "-p", "compositor"]
+
+[[mutant]]
+name = "compositor: what is fixed is hit where the document was"
+file = "crates/compositor/src/property_trees.rs"
+from = '''            at = PointF::new(at.x - scrolled.x, at.y - scrolled.y);'''
+to = '''            at = PointF::new(at.x - scrolled.x * 0.0, at.y);'''
+test = ["cargo", "test", "-q", "-p", "compositor"]
+
+[[mutant]]
+name = "compositor: everything is hit as if fixed"
+file = "crates/compositor/src/property_trees.rs"
+from = '''        if let Some(scrolled) = offsets.get(&ElementId::VIEWPORT)
+            && self.is_fixed(node)
+        {'''
+to = '''        if let Some(scrolled) = offsets.get(&ElementId::VIEWPORT) {
+'''
+test = ["cargo", "test", "-q", "-p", "compositor"]
+
+# ----- paint: what the compositor knows of.
+
+[[mutant]]
+name = "paint: one the user scrolls only keeps"
+file = "crates/paint/src/property_trees.rs"
+from = '''        !self.user_can_scroll()
+            && !(self'''
+to = '''        true
+            && !(self'''
+test = ["cargo", "test", "-q", "-p", "paint"]
+
+[[mutant]]
+name = "paint: keeps only on both axes"
+file = "crates/paint/src/property_trees.rs"
+from = '''!(self.overscroll_behavior_x.propagates() && self.overscroll_behavior_y.propagates())'''
+to = '''!(self.overscroll_behavior_x.propagates() || self.overscroll_behavior_y.propagates())'''
+
+[[mutant]]
+name = "paint: a keeper that is covered isn't the main thread's"
+file = "crates/paint/src/hit_test.rs"
+from = '''                || node
+                    .as_ref()
+                    .is_some_and(crate::ScrollNode::only_keeps_overscroll)'''
+to = '''                || node
+                    .as_ref()
+                    .is_some_and(|_| false)'''
+test = ["cargo", "test", "-q", "-p", "paint"]
+
+[[mutant]]
+name = "paint: a container's page is the port"
+file = "crates/paint/src/lib.rs"
+from = '''                                .optimal_viewing_region(padding_box)
+                                .height,'''
+to = '''                                .optimal_viewing_region(padding_box)
+                                .height
+                                .max(padding_box.height),'''
+
+[[mutant]]
+name = "paint: a child frame keeps nothing"
+file = "crates/paint/src/lib.rs"
+from = '''                overscroll_behavior_y: overscroll.1,'''
+to = '''                overscroll_behavior_y: OverscrollBehavior::Auto,'''
+
+[[mutant]]
+name = "paint: a child frame's page is the port"
+file = "crates/paint/src/lib.rs"
+from = '''                    insets.optimal_viewing_region(port).height'''
+to = '''                    insets.optimal_viewing_region(port).height.max(port.height)'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "frame_view::"]
+
+# ----- renderer.
+
+[[mutant]]
+name = "renderer: the compositor doesn't know of keepers"
+file = "crates/renderer/src/compositing.rs"
+from = '''if !self.composited[index] && !node.only_keeps_overscroll() {'''
+to = '''if !self.composited[index] {'''
+
+[[mutant]]
+name = "renderer: a keeper is no parent"
+file = "crates/renderer/src/compositing.rs"
+from = '''while let Some(p) = parent.filter(|p| !ids.contains_key(p)) {'''
+to = '''while let Some(p) = parent.filter(|p| !ids.contains_key(p) || !self.composited[p.0]) {'''
+
+[[mutant]]
+name = "renderer: x and y swapped"
+file = "crates/renderer/src/compositing.rs"
+from = '''        propagates_x: x.propagates(),
+        propagates_y: y.propagates(),'''
+to = '''        propagates_x: y.propagates(),
+        propagates_y: x.propagates(),'''
+
+[[mutant]]
+name = "renderer: the viewport keeps nothing"
+file = "crates/renderer/src/scroll.rs"
+from = '''            overscroll_behavior(&root.style)
+        }),'''
+to = '''            let _ = overscroll_behavior(&root.style); OverscrollBehavior::AUTO
+        }),'''
+
+[[mutant]]
+name = "renderer: a wheel isn't kept by a container"
+file = "crates/renderer/src/scroll.rs"
+from = '''            scroller.node.overscroll_behavior.keep(&mut rest);
+            node = n.parent'''
+to = '''            node = n.parent'''
+
+[[mutant]]
+name = "renderer: a wheel isn't kept by the viewport"
+file = "crates/renderer/src/scroll.rs"
+from = '''            scrolled.viewport |= m;
+            viewport.node.overscroll_behavior.keep(&mut rest);'''
+to = '''            scrolled.viewport |= m;'''
+
+[[mutant]]
+name = "renderer: a key isn't kept by a container"
+file = "crates/renderer/src/scroll.rs"
+from = '''            if keeps(&scroller, step) {'''
+to = '''            if false && keeps(&scroller, step) {'''
+
+[[mutant]]
+name = "renderer: a key isn't kept by the viewport"
+file = "crates/renderer/src/scroll.rs"
+from = '''            scrolled.kept = !m && keeps(&viewport, step);'''
+to = '''            scrolled.kept = false;'''
+
+[[mutant]]
+name = "renderer: a key kept goes on to the page around"
+file = "crates/renderer/src/frame_view.rs"
+from = '''        moved || scrolled.kept'''
+to = '''        moved'''
+
+[[mutant]]
+name = "renderer: the viewport's page is the port"
+file = "crates/renderer/src/scroll.rs"
+from = '''let height = viewport_viewing_region(view, port).height;'''
+to = '''let height = viewport_viewing_region(view, port).height.max(port.height);'''
+
+[[mutant]]
+name = "renderer: the root's scroll-padding ignored"
+file = "crates/renderer/src/scroll.rs"
+from = '''        root.style.rare.scroll_insets.optimal_viewing_region(port)
+    })'''
+to = '''        let _ = root; port
+    })'''
+
+[[mutant]]
+name = "renderer: a container's scroll-padding ignored"
+file = "crates/renderer/src/scroll.rs"
+from = '''                    .optimal_viewing_region(port),
+                physical'''
+to = '''                    .optimal_viewing_region(port).union(&port),
+                physical'''
+
+[[mutant]]
+name = "renderer: the target's margin ignored"
+file = "crates/renderer/src/scroll.rs"
+from = '''    let area = insets.outset(rect);'''
+to = '''    let area = insets.outset(rect).intersect(&rect);'''
+
+[[mutant]]
+name = "renderer: start at the port's"
+file = "crates/renderer/src/scroll.rs"
+from = '''    let to_start = start - inset;'''
+to = '''    let to_start = start - inset * 0.0;'''
+
+[[mutant]]
+name = "renderer: end at the port's"
+file = "crates/renderer/src/scroll.rs"
+from = '''    let to_end = end - (inset + port);'''
+to = '''    let to_end = end - port;'''
+
+[[mutant]]
+name = "renderer: center of the port"
+file = "crates/renderer/src/scroll.rs"
+from = '''    let to_center = (start + end - port) / 2.0 - inset;'''
+to = '''    let to_center = (start + end - port) / 2.0;'''
+
+[[mutant]]
+name = "renderer: in view by its margin"
+file = "crates/renderer/src/scroll.rs"
+from = '''(rect.0 + rect.1 <= port_start || rect.0 >= port_end)'''
+to = '''(rect.0.max(end) <= port_start || start >= port_end)'''
+
+[[mutant]]
+name = "renderer: an inline target has its block's margin"
+file = "crates/renderer/src/scroll.rs"
+from = '''        scroll_insets: first.style.rare.scroll_insets.clone(),'''
+to = '''        scroll_insets: fragment.style.rare.scroll_insets.clone(),'''
+
+[[mutant]]
+name = "renderer: an iframe's own margin ignored"
+file = "crates/renderer/src/scroll.rs"
+from = '''            ScrollTarget {
+                rect,
+                scroll_insets,
+            }
+        } else if fragment.style.skips_contents()'''
+to = '''            ScrollTarget {
+                rect,
+                scroll_insets: Arc::new({ let _ = scroll_insets; ScrollInsets::initial() }),
+            }
+        } else if fragment.style.skips_contents()'''

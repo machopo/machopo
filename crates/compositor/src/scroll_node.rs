@@ -18,6 +18,38 @@ pub struct ScrollNode {
     /// `#fragment`s scroll either way.
     pub user_scrollable_horizontal: bool,
     pub user_scrollable_vertical: bool,
+    /// Whether what it can't scroll goes on to the scroller around it.
+    pub overscroll_behavior: OverscrollBehavior,
+}
+
+/// `cc::OverscrollBehavior`: what CSS's `overscroll-behavior` says of each
+/// axis, as far as scrolling goes (there is no effect at the edges, which
+/// `contain` and `none` differ in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverscrollBehavior {
+    /// Whether scrolling goes on (`auto` and `chain`) past this scroller.
+    pub propagates_x: bool,
+    pub propagates_y: bool,
+}
+
+impl OverscrollBehavior {
+    pub const AUTO: Self = Self {
+        propagates_x: true,
+        propagates_y: true,
+    };
+
+    /// Takes what doesn't go on to the scroller around this one from
+    /// `rest`, what this one left: on an axis that doesn't propagate, all of
+    /// it, whether or not this one can scroll there. (cc goes no further
+    /// with either axis once one doesn't propagate.)
+    pub fn keep(self, rest: &mut PointF) {
+        if !self.propagates_x {
+            rest.x = 0.0;
+        }
+        if !self.propagates_y {
+            rest.y = 0.0;
+        }
+    }
 }
 
 impl ScrollNode {
@@ -77,6 +109,22 @@ mod tests {
             bounds: SizeF::new(300.0, 250.0),
             user_scrollable_horizontal: true,
             user_scrollable_vertical: true,
+            overscroll_behavior: OverscrollBehavior::AUTO,
+        }
+    }
+
+    #[test]
+    fn an_axis_that_doesnt_propagate_keeps_its_own_alone() {
+        for (propagates_x, propagates_y) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut rest = PointF::new(3.0, -4.0);
+            OverscrollBehavior {
+                propagates_x,
+                propagates_y,
+            }
+            .keep(&mut rest);
+            assert_eq!((rest.x != 0.0, rest.y != 0.0), (propagates_x, propagates_y));
         }
     }
 

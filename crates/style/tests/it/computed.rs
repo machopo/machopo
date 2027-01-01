@@ -820,6 +820,49 @@ fn overflow_anchor_is_not_inherited() {
     assert_eq!(value(html, "c", "overflow-anchor"), "auto");
 }
 
+/// `scroll-margin` computes to lengths, `scroll-padding` keeps its
+/// percentages and `auto`, `overscroll-behavior` its keywords (`chain` is
+/// not `auto`): each side and axis its own; none is inherited.
+#[test]
+fn scroll_margins_paddings_and_overscroll_behavior() {
+    let html = "<div id=p style='font-size: 10px; scroll-margin: 1em 2px -3px calc(1em + 4px);
+                                 scroll-padding: 1em 20% auto calc(10% + 1em);
+                                 overscroll-behavior: contain chain'><div id=c></div></div>";
+    for (property, initial, set) in [
+        ("scroll-margin-top", "0px", "10px"),
+        ("scroll-margin-right", "0px", "2px"),
+        ("scroll-margin-bottom", "0px", "-3px"),
+        ("scroll-margin-left", "0px", "14px"),
+        ("scroll-padding-top", "auto", "10px"),
+        ("scroll-padding-right", "auto", "20%"),
+        ("scroll-padding-bottom", "auto", "auto"),
+        ("scroll-padding-left", "auto", "calc(10% + 10px)"),
+        ("overscroll-behavior-x", "auto", "contain"),
+        ("overscroll-behavior-y", "auto", "chain"),
+    ] {
+        assert_eq!(value(html, "p", property), set, "{property}");
+        assert_eq!(value(html, "c", property), initial, "{property}");
+    }
+    for (property, set) in [
+        ("scroll-margin", "10px 2px -3px 14px"),
+        ("scroll-margin-block", "10px -3px"),
+        ("scroll-padding", "10px 20% auto calc(10% + 10px)"),
+        ("scroll-padding-inline", "calc(10% + 10px) 20%"),
+        ("overscroll-behavior", "contain chain"),
+    ] {
+        let values: Vec<(&str, String)> = shorthand_longhands(property)
+            .expect("a shorthand")
+            .into_iter()
+            .map(|longhand| (longhand, value(html, "p", longhand)))
+            .collect();
+        let read = shorthand_value(property, &values);
+        assert_eq!(read.as_deref(), Some(set), "{property}");
+    }
+    // Less than nothing, once it is known, is nothing.
+    let html = "<div id=p style='scroll-padding-top: calc(1px - 2em)'></div>";
+    assert_eq!(value(html, "p", "scroll-padding-top"), "0px");
+}
+
 /// `position` and the insets, computed: the keyword, and lengths made
 /// absolute with the percentages and `auto` left alone (the resolved value
 /// of an inset is the used offset, which needs the box).

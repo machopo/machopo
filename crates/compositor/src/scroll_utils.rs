@@ -21,10 +21,12 @@ pub fn wheel_scroll_delta(delta: ScrollDelta) -> PointF {
 
 /// How far `key` scrolls `node`: a line for the arrows, a page for Page
 /// Up / Down and the space bar (up with shift), the whole content for Home
-/// and End. It doesn't depend on where `node` is: `ScrollNode::scroll_by`
-/// stops it at the ends.
-pub fn key_scroll_delta(key: Key, shift: bool, node: &ScrollNode) -> PointF {
-    let page = node.container_bounds.height * PAGE_FRACTION;
+/// and End. A page is most of `viewing_height`, how much of the port's
+/// height `scroll-padding` leaves, and at least a pixel (`ScrollUtils::
+/// CalculatePageStep`). It doesn't depend on where `node` is:
+/// `ScrollNode::scroll_by` stops it at the ends.
+pub fn key_scroll_delta(key: Key, shift: bool, node: &ScrollNode, viewing_height: f32) -> PointF {
+    let page = (viewing_height * PAGE_FRACTION).max(1.0);
     let document = node.bounds.height;
     match key {
         Key::ArrowUp => PointF::new(0.0, -PIXELS_PER_LINE),
@@ -51,6 +53,7 @@ mod tests {
         bounds: SizeF::new(200.0, 1000.0),
         user_scrollable_horizontal: true,
         user_scrollable_vertical: true,
+        overscroll_behavior: crate::OverscrollBehavior::AUTO,
     };
 
     #[test]
@@ -67,7 +70,7 @@ mod tests {
 
     #[test]
     fn each_key_scrolls_its_granularity() {
-        let delta = |key, shift| key_scroll_delta(key, shift, &VIEWPORT);
+        let delta = |key, shift| key_scroll_delta(key, shift, &VIEWPORT, 100.0);
         assert_eq!(delta(Key::ArrowUp, false), PointF::new(0.0, -40.0));
         assert_eq!(delta(Key::ArrowDown, false), PointF::new(0.0, 40.0));
         assert_eq!(delta(Key::ArrowLeft, false), PointF::new(-40.0, 0.0));
@@ -78,6 +81,20 @@ mod tests {
         assert_eq!(delta(Key::Space, true), PointF::new(0.0, -87.5));
         assert_eq!(delta(Key::Home, false), PointF::new(0.0, -1000.0));
         assert_eq!(delta(Key::End, false), PointF::new(0.0, 1000.0));
+    }
+
+    /// Only a page's keys are of what `scroll-padding` leaves; with nothing
+    /// left, they still scroll.
+    #[test]
+    fn a_page_is_of_what_can_be_viewed() {
+        let delta = |key, height| key_scroll_delta(key, false, &VIEWPORT, height).y;
+        assert_eq!(delta(Key::PageDown, 40.0), 35.0);
+        assert_eq!(delta(Key::Space, 40.0), 35.0);
+        assert_eq!(delta(Key::PageUp, 40.0), -35.0);
+        assert_eq!(delta(Key::PageDown, 0.0), 1.0);
+        assert_eq!(delta(Key::PageUp, 0.0), -1.0);
+        assert_eq!(delta(Key::ArrowDown, 0.0), 40.0);
+        assert_eq!(delta(Key::End, 40.0), 1000.0);
     }
 
     #[test]
@@ -92,10 +109,10 @@ mod tests {
     fn home_and_end_reach_the_ends_from_anywhere() {
         for start in [0.0, 333.3, 900.0] {
             let mut offset = PointF::new(0.0, start);
-            let mut delta = key_scroll_delta(Key::End, false, &VIEWPORT);
+            let mut delta = key_scroll_delta(Key::End, false, &VIEWPORT, 100.0);
             VIEWPORT.scroll_by(&mut offset, &mut delta);
             assert_eq!(offset.y, 900.0);
-            let mut delta = key_scroll_delta(Key::Home, false, &VIEWPORT);
+            let mut delta = key_scroll_delta(Key::Home, false, &VIEWPORT, 100.0);
             VIEWPORT.scroll_by(&mut offset, &mut delta);
             assert_eq!(offset.y, 0.0);
         }

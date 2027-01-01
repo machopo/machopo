@@ -64,7 +64,7 @@ use compositor_paint::{
 use computed_style::{
     AppliedTextDecoration, BackgroundAttachment, BackgroundBox, BackgroundClip, BackgroundImage,
     BorderStyle, BoxShadow, CaptionSide, ComputedStyle, CounterSymbol, Direction, EmptyCells,
-    OutlineStyle, Overflow, Sides, TableDisplay, WillChangeEffects,
+    OutlineStyle, Overflow, OverscrollBehavior, Sides, TableDisplay, WillChangeEffects,
 };
 use gfx::{
     Affine, Color, ImageData, NodeId, NodeIdHashMap, NodeIdHashSet, Path, PointF, RRectF, RectF,
@@ -2002,31 +2002,41 @@ impl PrePaint {
                 if perspective.is_none() {
                     contents_flatten = true;
                 }
-                scroll_node = Some(self.scroll_node(
-                    key(NodeRole::Scroll),
-                    ScrollNode {
-                        frame: context.frame,
-                        parent: parent_scroll,
-                        element,
-                        container: padding_box,
-                        border_box: RectF::new(
-                            offset.x,
-                            offset.y,
-                            fragment.size.width,
-                            fragment.size.height,
-                        ),
-                        transform: local.transform,
-                        clip: local.clip,
-                        overflow_clip: contents.clip,
-                        effect: local.effect,
-                        scroll_translation: contents.transform,
-                        contents: overflow.size(),
-                        origin: PointF::new(-overflow.x, -overflow.y),
-                        user_scrollable_x: style.overflow_x.user_scrollable(),
-                        user_scrollable_y: style.overflow_y.user_scrollable(),
-                        is_rtl: style.rare_inherited.direction == computed_style::Direction::Rtl,
-                    },
-                ));
+                scroll_node = Some(
+                    self.scroll_node(
+                        key(NodeRole::Scroll),
+                        ScrollNode {
+                            frame: context.frame,
+                            parent: parent_scroll,
+                            element,
+                            container: padding_box,
+                            border_box: RectF::new(
+                                offset.x,
+                                offset.y,
+                                fragment.size.width,
+                                fragment.size.height,
+                            ),
+                            transform: local.transform,
+                            clip: local.clip,
+                            overflow_clip: contents.clip,
+                            effect: local.effect,
+                            scroll_translation: contents.transform,
+                            contents: overflow.size(),
+                            origin: PointF::new(-overflow.x, -overflow.y),
+                            user_scrollable_x: style.overflow_x.user_scrollable(),
+                            user_scrollable_y: style.overflow_y.user_scrollable(),
+                            overscroll_behavior_x: style.rare.overscroll_behavior_x,
+                            overscroll_behavior_y: style.rare.overscroll_behavior_y,
+                            viewing_height: style
+                                .rare
+                                .scroll_insets
+                                .optimal_viewing_region(padding_box)
+                                .height,
+                            is_rtl: style.rare_inherited.direction
+                                == computed_style::Direction::Rtl,
+                        },
+                    ),
+                );
             }
         }
         // A replaced element's content (an image, a child frame) is cut to
@@ -2333,6 +2343,15 @@ impl PrePaint {
             false,
         );
         let port = RectF::new(0.0, 0.0, content_box.width, content_box.height);
+        // Its viewport's are its root element's.
+        let root = layout::root_element(&frame.layout_view).map(|root| &root.style);
+        let overscroll = root.map_or(
+            (OverscrollBehavior::Auto, OverscrollBehavior::Auto),
+            |root| {
+                let rare = &root.rare;
+                (rare.overscroll_behavior_x, rare.overscroll_behavior_y)
+            },
+        );
         let viewport = self.scroll_node(
             key(NodeRole::FrameScroll),
             ScrollNode {
@@ -2350,10 +2369,14 @@ impl PrePaint {
                 origin: layout::document_origin(&frame.layout_view),
                 user_scrollable_x: frame.user_scrollable_x,
                 user_scrollable_y: frame.user_scrollable_y,
-                is_rtl: frame.layout_view.children.first().is_some_and(|root| {
-                    root.fragment.role == layout::BoxRole::RootElement
-                        && root.fragment.style.rare_inherited.direction
-                            == computed_style::Direction::Rtl
+                overscroll_behavior_x: overscroll.0,
+                overscroll_behavior_y: overscroll.1,
+                viewing_height: root.map_or(port.height, |root| {
+                    let insets = &root.rare.scroll_insets;
+                    insets.optimal_viewing_region(port).height
+                }),
+                is_rtl: root.is_some_and(|root| {
+                    root.rare_inherited.direction == computed_style::Direction::Rtl
                 }),
             },
         );

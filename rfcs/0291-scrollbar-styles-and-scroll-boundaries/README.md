@@ -96,9 +96,11 @@ html      { scroll-padding-top: 64px }           /* 連結跳到的標題停在�
 
 `compositor` 的 `ScrollNode` 每個方向多一個值。main thread 和 compositor 都用它，所以兩邊的捲動一樣。
 
-捲動從最裡面的容器往外傳，每一層拿走它捲得動的，剩下的給外面。改成：某一層在那個方向不是 `auto` 或 `chain` 時，**剩下的到這裡歸零**，不管這一層捲不捲得動。兩個方向分開算。
+捲動從最裡面的容器往外傳，每一層拿走它捲得動的，剩下的給外面。改成：某一層在那個方向不是 `auto` 或 `chain` 時，**剩下的到這裡歸零**，不管這一層捲不捲得動。兩個方向分開算，照規範和 Safari；Chrome 只要有一個方向留住，斜著滾時兩個方向都不傳（`details.md`）。
 
 - 接的地方有四個：compositor 的 `scroll_from_with_phase` 和 `smooth_scroll_from`，`renderer` 的 `wheel_with_remaining` 和 `keyboard`。
+- **自己捲不動、只會留住捲動的容器**（`overflow: hidden`，或內容放得下的 `auto`）：compositor 的捲動樹原本只有成為 layer 的容器，不知道它們。這種容器也放進捲動樹，不給它 layer，和 cc 一樣。不選「當成主執行緒的範圍」：整頁外面包一層 `overflow: hidden; overscroll-behavior: contain` 的網頁，裡面每一次捲動都會變成等主執行緒。
+- **一併修好固定在視窗上的捲動區**（`position: fixed` 的側邊欄）：頁面捲動過之後，在它上面滾會捲到頁面。compositor 找容器時拿文件裡的位置去比，沒有換算回視窗上的位置。這是原本就有的問題，但不修的話，`contain` 對最常用它的側邊欄沒有作用。
 - **iframe**：裡面那份文件的根元素寫了 `contain`，就不傳到外面的頁面。別的 process 的 iframe 走同一條規則：它回報「沒有剩下的」，不用新的訊息。
 - **script 的捲動不受影響**。
 - `chain` 是規範新加的值，Chrome 159 認得，Firefox 和 Safari 還沒有。收下，和 `auto` 一樣：兩個只差在回彈，machopo 沒有回彈。

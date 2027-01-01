@@ -3469,6 +3469,46 @@
         });
       })();
     </script>
+    <div class="script" id="scroll-boundaries-demo">
+      <p>Scroll boundaries: a chapter's button shows its heading below the box's sticky title, not
+         under it (the box's <code>scroll-padding-top</code> is the title's 40px), and "Notes" keeps
+         20px more above it (its <code>scroll-margin-top</code>). Scroll the list on the left past
+         its end: the page stays where it is (<code>overscroll-behavior: contain</code>); past the
+         box's on the right, the page goes on.</p>
+      <div style="display: flex; gap: 12px">
+        <div id="sb-list" class="scroller" style="width: 160px; overscroll-behavior: contain">
+          <div class="a">List 1</div><div class="b">List 2</div><div class="a">List 3</div>
+          <div class="b">List 4</div><div class="a">List 5</div>
+        </div>
+        <div id="sb-box" class="scroller" style="width: 260px; scroll-padding-top: 40px">
+          <div style="position: sticky; top: 0; background-color: #202124; color: #fff">The title stays</div>
+          <div id="sb-intro" class="a">Intro</div><div class="b">text</div><div class="b">text</div>
+          <div id="sb-usage" class="a">Usage</div><div class="b">text</div><div class="b">text</div>
+          <div id="sb-notes" class="a" style="scroll-margin-top: 20px">Notes</div>
+          <div class="b">text</div><div class="b">text</div><div class="b">text</div>
+        </div>
+      </div>
+      <p>
+        <button type="button" data-to="sb-intro">Intro</button>
+        <button type="button" data-to="sb-usage">Usage</button>
+        <button type="button" data-to="sb-notes">Notes</button>
+        <span id="sb-note">Pick a chapter.</span>
+      </p>
+    </div>
+    <script>
+      (() => {
+        const box = document.getElementById("sb-box");
+        for (const button of document.querySelectorAll("#scroll-boundaries-demo button")) {
+          button.addEventListener("click", () => {
+            const heading = document.getElementById(button.dataset.to);
+            heading.scrollIntoView({ block: "start", container: "nearest" });
+            const top = heading.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientTop;
+            document.getElementById("sb-note").textContent =
+              `${heading.textContent} is ${Math.round(top)}px below the top of its box.`;
+          });
+        }
+      })();
+    </script>
     <div class="script" id="at-property-demo">
       <p>CSS Properties and Values API (<code>@property</code> &amp; <code>CSS.registerProperty()</code>):
          typed <code>&lt;angle&gt;</code> and <code>&lt;color&gt;</code> custom properties animate a

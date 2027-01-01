@@ -233,6 +233,7 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::Resize(v) => keyword(dest, resize_name(*v)),
         Value::ScrollBehavior(v) => keyword(dest, scroll_behavior_name(*v)),
         Value::OverflowAnchor(v) => keyword(dest, overflow_anchor_name(*v)),
+        Value::OverscrollBehavior(v) => keyword(dest, overscroll_behavior_name(*v)),
         Value::WillChange(v) => crate::will_change::to_css(v.as_deref(), dest),
         Value::TouchAction(v) => touch_action_to_css(*v, dest),
         Value::PrintColorAdjust(v) => keyword(dest, print_color_adjust_name(*v)),
@@ -390,6 +391,7 @@ pub(crate) fn shorthand_to_css(shorthand: Shorthand, values: &[(&Value, bool)]) 
             text
         }
         Shorthand::Overflow
+        | Shorthand::OverscrollBehavior
         | Shorthand::ContainIntrinsicSize
         | Shorthand::Gap
         | Shorthand::Place(_)
@@ -1665,6 +1667,15 @@ pub(crate) fn overflow_anchor_name(value: computed_style::OverflowAnchor) -> &'s
     match value {
         computed_style::OverflowAnchor::Auto => "auto",
         computed_style::OverflowAnchor::None => "none",
+    }
+}
+
+pub(crate) fn overscroll_behavior_name(value: computed_style::OverscrollBehavior) -> &'static str {
+    match value {
+        computed_style::OverscrollBehavior::Auto => "auto",
+        computed_style::OverscrollBehavior::Chain => "chain",
+        computed_style::OverscrollBehavior::Contain => "contain",
+        computed_style::OverscrollBehavior::None => "none",
     }
 }
 

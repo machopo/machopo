@@ -1029,7 +1029,7 @@ impl EventHandler {
     /// the mouse last went down on there, else the document, out through
     /// the frames around it (`FrameLayout::keyboard_scroll`, the frame
     /// tree's layout of `top`). Returns `Some((key, shift))` if `input` was
-    /// a scrolling key and nothing in this local root moved.
+    /// a scrolling key and nothing in this local root took it.
     fn keyboard_scroll<H: ScriptHost>(
         &mut self,
         host: &mut H,
@@ -1041,7 +1041,7 @@ impl EventHandler {
         let index = self.frame_index(host, document);
         let pressed = self.frames[index].1.press_node.clone();
         let shift = input.modifiers & dom::modifiers::SHIFT != 0;
-        let moved = host.mutate(|cx| {
+        let taken = host.mutate(|cx| {
             let document = document.get(cx.gc);
             let start = cx.focused_element(document).or_else(|| {
                 pressed
@@ -1060,7 +1060,7 @@ impl EventHandler {
                 shift,
             )
         });
-        (!moved).then_some((scroll_key, shift))
+        (!taken).then_some((scroll_key, shift))
     }
 }
 
@@ -1068,7 +1068,7 @@ impl EventHandler {
 /// `<iframe>` element `remote_owner` inside `top`'s local root: skips DOM
 /// `keydown` and scrolls along the ancestor chain starting at `remote_owner`
 /// (trying any enclosing scroll containers before the parent document's
-/// viewport). Returns whether anything scrolled.
+/// viewport). Returns whether anything took it.
 pub fn handle_bubbled_key_scroll<H: ScriptHost>(
     host: &mut H,
     top: &NodeRoot,

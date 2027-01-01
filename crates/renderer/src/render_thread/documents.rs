@@ -4140,8 +4140,7 @@ impl ActiveRoot<'_> {
                 }
             }
             InputEvent::BubbledKeyScroll { source, key, shift } => {
-                let moved = lr.handle_bubbled_key_scroll(*source, *key, *shift);
-                if moved {
+                if lr.handle_bubbled_key_scroll(*source, *key, *shift) {
                     self.request_main_frame();
                     None
                 } else {

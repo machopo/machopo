@@ -272,6 +272,16 @@ pub enum LonghandId {
     Resize,
     ScrollBehavior,
     OverflowAnchor,
+    ScrollMarginTop,
+    ScrollMarginRight,
+    ScrollMarginBottom,
+    ScrollMarginLeft,
+    ScrollPaddingTop,
+    ScrollPaddingRight,
+    ScrollPaddingBottom,
+    ScrollPaddingLeft,
+    OverscrollBehaviorX,
+    OverscrollBehaviorY,
     WillChange,
     TouchAction,
     PrintColorAdjust,
@@ -344,6 +354,16 @@ pub enum LonghandId {
     MaxBlockSize,
     ContainIntrinsicInlineSize,
     ContainIntrinsicBlockSize,
+    ScrollMarginBlockStart,
+    ScrollMarginBlockEnd,
+    ScrollMarginInlineStart,
+    ScrollMarginInlineEnd,
+    ScrollPaddingBlockStart,
+    ScrollPaddingBlockEnd,
+    ScrollPaddingInlineStart,
+    ScrollPaddingInlineEnd,
+    OverscrollBehaviorInline,
+    OverscrollBehaviorBlock,
 }
 
 use LonghandId::*;
@@ -388,6 +408,16 @@ macro_rules! logical_longhands {
             | MaxBlockSize
             | ContainIntrinsicInlineSize
             | ContainIntrinsicBlockSize
+            | ScrollMarginBlockStart
+            | ScrollMarginBlockEnd
+            | ScrollMarginInlineStart
+            | ScrollMarginInlineEnd
+            | ScrollPaddingBlockStart
+            | ScrollPaddingBlockEnd
+            | ScrollPaddingInlineStart
+            | ScrollPaddingInlineEnd
+            | OverscrollBehaviorInline
+            | OverscrollBehaviorBlock
     };
 }
 pub(crate) use logical_longhands;
@@ -395,6 +425,19 @@ pub(crate) use logical_longhands;
 const MARGIN: [LonghandId; 4] = [MarginTop, MarginRight, MarginBottom, MarginLeft];
 const PADDING: [LonghandId; 4] = [PaddingTop, PaddingRight, PaddingBottom, PaddingLeft];
 const INSET: [LonghandId; 4] = [Top, Right, Bottom, Left];
+const SCROLL_MARGIN: [LonghandId; 4] = [
+    ScrollMarginTop,
+    ScrollMarginRight,
+    ScrollMarginBottom,
+    ScrollMarginLeft,
+];
+const SCROLL_PADDING: [LonghandId; 4] = [
+    ScrollPaddingTop,
+    ScrollPaddingRight,
+    ScrollPaddingBottom,
+    ScrollPaddingLeft,
+];
+const OVERSCROLL_BEHAVIOR: [LonghandId; 2] = [OverscrollBehaviorX, OverscrollBehaviorY];
 const BORDER_WIDTH: [LonghandId; 4] = [
     BorderTopWidth,
     BorderRightWidth,
@@ -527,6 +570,10 @@ const PADDING_BLOCK: [LonghandId; 2] = [PaddingBlockStart, PaddingBlockEnd];
 const PADDING_INLINE: [LonghandId; 2] = [PaddingInlineStart, PaddingInlineEnd];
 const INSET_BLOCK: [LonghandId; 2] = [InsetBlockStart, InsetBlockEnd];
 const INSET_INLINE: [LonghandId; 2] = [InsetInlineStart, InsetInlineEnd];
+const SCROLL_MARGIN_BLOCK: [LonghandId; 2] = [ScrollMarginBlockStart, ScrollMarginBlockEnd];
+const SCROLL_MARGIN_INLINE: [LonghandId; 2] = [ScrollMarginInlineStart, ScrollMarginInlineEnd];
+const SCROLL_PADDING_BLOCK: [LonghandId; 2] = [ScrollPaddingBlockStart, ScrollPaddingBlockEnd];
+const SCROLL_PADDING_INLINE: [LonghandId; 2] = [ScrollPaddingInlineStart, ScrollPaddingInlineEnd];
 const BORDER_BLOCK_WIDTH: [LonghandId; 2] = [BorderBlockStartWidth, BorderBlockEndWidth];
 const BORDER_BLOCK_STYLE: [LonghandId; 2] = [BorderBlockStartStyle, BorderBlockEndStyle];
 const BORDER_BLOCK_COLOR: [LonghandId; 2] = [BorderBlockStartColor, BorderBlockEndColor];
@@ -535,7 +582,7 @@ const BORDER_INLINE_STYLE: [LonghandId; 2] = [BorderInlineStartStyle, BorderInli
 const BORDER_INLINE_COLOR: [LonghandId; 2] = [BorderInlineStartColor, BorderInlineEndColor];
 /// The two-value flow-relative shorthands (`margin-block` and its kin):
 /// each name and its start and end longhands.
-const PAIRS: [(&str, [LonghandId; 2]); 12] = [
+const PAIRS: [(&str, [LonghandId; 2]); 16] = [
     ("margin-block", MARGIN_BLOCK),
     ("margin-inline", MARGIN_INLINE),
     ("padding-block", PADDING_BLOCK),
@@ -548,6 +595,10 @@ const PAIRS: [(&str, [LonghandId; 2]); 12] = [
     ("border-inline-width", BORDER_INLINE_WIDTH),
     ("border-inline-style", BORDER_INLINE_STYLE),
     ("border-inline-color", BORDER_INLINE_COLOR),
+    ("scroll-margin-block", SCROLL_MARGIN_BLOCK),
+    ("scroll-margin-inline", SCROLL_MARGIN_INLINE),
+    ("scroll-padding-block", SCROLL_PADDING_BLOCK),
+    ("scroll-padding-inline", SCROLL_PADDING_INLINE),
 ];
 /// `background`'s longhands, in Blink's order.
 pub(crate) const BACKGROUND: [LonghandId; 9] = [
@@ -573,7 +624,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 287] = [
+    pub const ALL: [Self; 307] = [
         Display,
         BoxSizing,
         Position,
@@ -791,6 +842,16 @@ impl LonghandId {
         Resize,
         ScrollBehavior,
         OverflowAnchor,
+        ScrollMarginTop,
+        ScrollMarginRight,
+        ScrollMarginBottom,
+        ScrollMarginLeft,
+        ScrollPaddingTop,
+        ScrollPaddingRight,
+        ScrollPaddingBottom,
+        ScrollPaddingLeft,
+        OverscrollBehaviorX,
+        OverscrollBehaviorY,
         WillChange,
         TouchAction,
         PrintColorAdjust,
@@ -861,6 +922,16 @@ impl LonghandId {
         MaxBlockSize,
         ContainIntrinsicInlineSize,
         ContainIntrinsicBlockSize,
+        ScrollMarginBlockStart,
+        ScrollMarginBlockEnd,
+        ScrollMarginInlineStart,
+        ScrollMarginInlineEnd,
+        ScrollPaddingBlockStart,
+        ScrollPaddingBlockEnd,
+        ScrollPaddingInlineStart,
+        ScrollPaddingInlineEnd,
+        OverscrollBehaviorInline,
+        OverscrollBehaviorBlock,
     ];
 
     /// Whether this longhand's entire grammar is `<color>` (plus CSS-wide
@@ -1106,6 +1177,16 @@ impl LonghandId {
             "resize" => Resize,
             "scroll-behavior" => ScrollBehavior,
             "overflow-anchor" => OverflowAnchor,
+            "scroll-margin-top" => ScrollMarginTop,
+            "scroll-margin-right" => ScrollMarginRight,
+            "scroll-margin-bottom" => ScrollMarginBottom,
+            "scroll-margin-left" => ScrollMarginLeft,
+            "scroll-padding-top" => ScrollPaddingTop,
+            "scroll-padding-right" => ScrollPaddingRight,
+            "scroll-padding-bottom" => ScrollPaddingBottom,
+            "scroll-padding-left" => ScrollPaddingLeft,
+            "overscroll-behavior-x" => OverscrollBehaviorX,
+            "overscroll-behavior-y" => OverscrollBehaviorY,
             "will-change" => WillChange,
             "touch-action" => TouchAction,
             "print-color-adjust" | "-webkit-print-color-adjust" => PrintColorAdjust,
@@ -1176,6 +1257,16 @@ impl LonghandId {
             "max-block-size" => MaxBlockSize,
             "contain-intrinsic-inline-size" => ContainIntrinsicInlineSize,
             "contain-intrinsic-block-size" => ContainIntrinsicBlockSize,
+            "scroll-margin-block-start" => ScrollMarginBlockStart,
+            "scroll-margin-block-end" => ScrollMarginBlockEnd,
+            "scroll-margin-inline-start" => ScrollMarginInlineStart,
+            "scroll-margin-inline-end" => ScrollMarginInlineEnd,
+            "scroll-padding-block-start" => ScrollPaddingBlockStart,
+            "scroll-padding-block-end" => ScrollPaddingBlockEnd,
+            "scroll-padding-inline-start" => ScrollPaddingInlineStart,
+            "scroll-padding-inline-end" => ScrollPaddingInlineEnd,
+            "overscroll-behavior-inline" => OverscrollBehaviorInline,
+            "overscroll-behavior-block" => OverscrollBehaviorBlock,
             _ => return None,
         })
     }
@@ -1400,6 +1491,16 @@ impl LonghandId {
             Resize => "resize",
             ScrollBehavior => "scroll-behavior",
             OverflowAnchor => "overflow-anchor",
+            ScrollMarginTop => "scroll-margin-top",
+            ScrollMarginRight => "scroll-margin-right",
+            ScrollMarginBottom => "scroll-margin-bottom",
+            ScrollMarginLeft => "scroll-margin-left",
+            ScrollPaddingTop => "scroll-padding-top",
+            ScrollPaddingRight => "scroll-padding-right",
+            ScrollPaddingBottom => "scroll-padding-bottom",
+            ScrollPaddingLeft => "scroll-padding-left",
+            OverscrollBehaviorX => "overscroll-behavior-x",
+            OverscrollBehaviorY => "overscroll-behavior-y",
             WillChange => "will-change",
             TouchAction => "touch-action",
             PrintColorAdjust => "print-color-adjust",
@@ -1470,6 +1571,16 @@ impl LonghandId {
             MaxBlockSize => "max-block-size",
             ContainIntrinsicInlineSize => "contain-intrinsic-inline-size",
             ContainIntrinsicBlockSize => "contain-intrinsic-block-size",
+            ScrollMarginBlockStart => "scroll-margin-block-start",
+            ScrollMarginBlockEnd => "scroll-margin-block-end",
+            ScrollMarginInlineStart => "scroll-margin-inline-start",
+            ScrollMarginInlineEnd => "scroll-margin-inline-end",
+            ScrollPaddingBlockStart => "scroll-padding-block-start",
+            ScrollPaddingBlockEnd => "scroll-padding-block-end",
+            ScrollPaddingInlineStart => "scroll-padding-inline-start",
+            ScrollPaddingInlineEnd => "scroll-padding-inline-end",
+            OverscrollBehaviorInline => "overscroll-behavior-inline",
+            OverscrollBehaviorBlock => "overscroll-behavior-block",
         }
     }
 
@@ -1516,6 +1627,16 @@ impl LonghandId {
             MaxBlockSize => MaxHeight,
             ContainIntrinsicInlineSize => ContainIntrinsicWidth,
             ContainIntrinsicBlockSize => ContainIntrinsicHeight,
+            ScrollMarginBlockStart => ScrollMarginTop,
+            ScrollMarginBlockEnd => ScrollMarginBottom,
+            ScrollMarginInlineStart => ScrollMarginLeft,
+            ScrollMarginInlineEnd => ScrollMarginRight,
+            ScrollPaddingBlockStart => ScrollPaddingTop,
+            ScrollPaddingBlockEnd => ScrollPaddingBottom,
+            ScrollPaddingInlineStart => ScrollPaddingLeft,
+            ScrollPaddingInlineEnd => ScrollPaddingRight,
+            OverscrollBehaviorInline => OverscrollBehaviorX,
+            OverscrollBehaviorBlock => OverscrollBehaviorY,
             _ => self,
         }
     }
@@ -1643,6 +1764,16 @@ impl LonghandId {
             MaxBlockSize => size(MaxWidth, MaxHeight).1,
             ContainIntrinsicInlineSize => size(ContainIntrinsicWidth, ContainIntrinsicHeight).0,
             ContainIntrinsicBlockSize => size(ContainIntrinsicWidth, ContainIntrinsicHeight).1,
+            ScrollMarginBlockStart => pick(block_start, SCROLL_MARGIN),
+            ScrollMarginBlockEnd => pick(block_end, SCROLL_MARGIN),
+            ScrollMarginInlineStart => pick(inline_start, SCROLL_MARGIN),
+            ScrollMarginInlineEnd => pick(inline_end, SCROLL_MARGIN),
+            ScrollPaddingBlockStart => pick(block_start, SCROLL_PADDING),
+            ScrollPaddingBlockEnd => pick(block_end, SCROLL_PADDING),
+            ScrollPaddingInlineStart => pick(inline_start, SCROLL_PADDING),
+            ScrollPaddingInlineEnd => pick(inline_end, SCROLL_PADDING),
+            OverscrollBehaviorInline => size(OverscrollBehaviorX, OverscrollBehaviorY).0,
+            OverscrollBehaviorBlock => size(OverscrollBehaviorX, OverscrollBehaviorY).1,
             _ => self,
         }
     }
@@ -1684,6 +1815,9 @@ impl LonghandId {
             &MIN_SIZE,
             &MAX_SIZE,
             &CONTAIN_INTRINSIC_SIZE,
+            &SCROLL_MARGIN,
+            &SCROLL_PADDING,
+            &OVERSCROLL_BEHAVIOR,
         ]
         .into_iter()
         .find(|group| group.contains(&physical))
@@ -2675,6 +2809,24 @@ impl LonghandId {
                     _ => return Option::None,
                 })
             })?),
+            ScrollMarginTop | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft => {
+                Value::Length(Length::parse(input, true)?)
+            }
+            ScrollPaddingTop | ScrollPaddingRight | ScrollPaddingBottom | ScrollPaddingLeft => {
+                Value::AutoOr(auto_or(input, false)?)
+            }
+            OverscrollBehaviorX | OverscrollBehaviorY => {
+                Value::OverscrollBehavior(parse_keyword(input, |k| {
+                    use computed_style::OverscrollBehavior::*;
+                    Some(match_ignore_ascii_case! { k,
+                        "auto" => Auto,
+                        "chain" => Chain,
+                        "contain" => Contain,
+                        "none" => None,
+                        _ => return Option::None,
+                    })
+                })?)
+            }
             WillChange => Value::WillChange(crate::will_change::parse(input)?),
             TouchAction => Value::TouchAction(parse_touch_action(input)?),
             PrintColorAdjust => Value::PrintColorAdjust(parse_keyword(input, |k| {
@@ -3755,6 +3907,7 @@ pub enum Value {
     Resize(computed_style::Resize),
     ScrollBehavior(computed_style::ScrollBehavior),
     OverflowAnchor(computed_style::OverflowAnchor),
+    OverscrollBehavior(computed_style::OverscrollBehavior),
     /// `will-change`: `None` is `auto`.
     WillChange(Option<Arc<computed_style::WillChange>>),
     TouchAction(computed_style::TouchAction),
@@ -3978,6 +4131,7 @@ impl Value {
             | Self::Resize(_)
             | Self::ScrollBehavior(_)
             | Self::OverflowAnchor(_)
+            | Self::OverscrollBehavior(_)
             | Self::WillChange(_)
             | Self::TouchAction(_)
             | Self::PrintColorAdjust(_)
@@ -4187,6 +4341,8 @@ pub enum Shorthand {
     WebkitTextStroke,
     /// `overflow`: one value for both axes, or x then y.
     Overflow,
+    /// `overscroll-behavior`: `-x`, then `-y` (`-x`'s if omitted).
+    OverscrollBehavior,
     /// `white-space`: a keyword (`normal`, `pre`, `nowrap`, `pre-wrap`,
     /// `pre-line`, `break-spaces`), or `<'white-space-collapse'> ||
     /// <'text-wrap-mode'>` (css-text 4, as Chrome has it).
@@ -4248,13 +4404,15 @@ pub enum Shorthand {
 /// `direction` and `unicode-bidi`.
 pub(crate) const ALL_SHORTHAND_LONGHAND_COUNT: usize = LonghandId::COUNT - 2;
 
-const SIDES_SHORTHANDS: [(&str, [LonghandId; 4]); 6] = [
+const SIDES_SHORTHANDS: [(&str, [LonghandId; 4]); 8] = [
     ("margin", MARGIN),
     ("padding", PADDING),
     ("inset", INSET),
     ("border-width", BORDER_WIDTH),
     ("border-style", BORDER_STYLE),
     ("border-color", BORDER_COLOR),
+    ("scroll-margin", SCROLL_MARGIN),
+    ("scroll-padding", SCROLL_PADDING),
 ];
 
 const GRID_LINES_SHORTHANDS: [(&str, [LonghandId; 2]); 2] = [
@@ -4277,7 +4435,7 @@ impl Shorthand {
         {
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "PAIRS has 12 entries, which always fits in u8"
+                reason = "PAIRS has 16 entries, which always fits in u8"
             )]
             return Some(Self::Pair(i as u8));
         }
@@ -4288,6 +4446,8 @@ impl Shorthand {
             "border-width" => Self::Sides(3),
             "border-style" => Self::Sides(4),
             "border-color" => Self::Sides(5),
+            "scroll-margin" => Self::Sides(6),
+            "scroll-padding" => Self::Sides(7),
             "border-top" => Self::BorderSide(0),
             "border-right" => Self::BorderSide(1),
             "border-bottom" => Self::BorderSide(2),
@@ -4307,6 +4467,7 @@ impl Shorthand {
             "text-decoration" => Self::TextDecoration,
             "-webkit-text-stroke" => Self::WebkitTextStroke,
             "overflow" => Self::Overflow,
+            "overscroll-behavior" => Self::OverscrollBehavior,
             "white-space" => Self::WhiteSpace,
             "text-wrap" => Self::TextWrap,
             "flex" => Self::Flex,
@@ -4359,6 +4520,7 @@ impl Shorthand {
             Self::TextDecoration => "text-decoration",
             Self::WebkitTextStroke => "-webkit-text-stroke",
             Self::Overflow => "overflow",
+            Self::OverscrollBehavior => "overscroll-behavior",
             Self::WhiteSpace => "white-space",
             Self::TextWrap => "text-wrap",
             Self::Flex => "flex",
@@ -4388,7 +4550,7 @@ impl Shorthand {
     }
 
     /// Every shorthand, each once.
-    pub(crate) const ALL: [Self; 63] = [
+    pub(crate) const ALL: [Self; 70] = [
         Self::All,
         Self::Sides(0),
         Self::Sides(1),
@@ -4396,6 +4558,8 @@ impl Shorthand {
         Self::Sides(3),
         Self::Sides(4),
         Self::Sides(5),
+        Self::Sides(6),
+        Self::Sides(7),
         Self::BorderSide(0),
         Self::BorderSide(1),
         Self::BorderSide(2),
@@ -4415,6 +4579,7 @@ impl Shorthand {
         Self::TextDecoration,
         Self::WebkitTextStroke,
         Self::Overflow,
+        Self::OverscrollBehavior,
         Self::WhiteSpace,
         Self::TextWrap,
         Self::Flex,
@@ -4443,6 +4608,10 @@ impl Shorthand {
         Self::Pair(9),
         Self::Pair(10),
         Self::Pair(11),
+        Self::Pair(12),
+        Self::Pair(13),
+        Self::Pair(14),
+        Self::Pair(15),
         Self::FlowBorderSide(0),
         Self::FlowBorderSide(1),
         Self::FlowBorderSide(2),
@@ -4555,6 +4724,11 @@ impl Shorthand {
             Self::Overflow => {
                 f(OverflowX);
                 f(OverflowY);
+            }
+            Self::OverscrollBehavior => {
+                for &id in &OVERSCROLL_BEHAVIOR {
+                    f(id);
+                }
             }
             Self::WhiteSpace => {
                 f(WhiteSpaceCollapse);
@@ -5014,6 +5188,13 @@ impl Shorthand {
                 let x = OverflowX.parse_value(input)?;
                 let y = input
                     .try_parse(|i| OverflowY.parse_value(i))
+                    .unwrap_or_else(|_| x.clone());
+                Ok(vec![x, y])
+            }
+            Self::OverscrollBehavior => {
+                let x = OverscrollBehaviorX.parse_value(input)?;
+                let y = input
+                    .try_parse(|i| OverscrollBehaviorY.parse_value(i))
                     .unwrap_or_else(|_| x.clone());
                 Ok(vec![x, y])
             }
@@ -5783,6 +5964,17 @@ macro_rules! set_mask {
     }};
 }
 
+/// Sets side `$i` of `$field` (`margin`, `padding`) of the scroll insets
+/// unless it is `$value` already, going on sharing those it has.
+macro_rules! set_scroll_inset {
+    ($style:expr, $field:ident, $i:expr, $value:expr) => {{
+        let (i, value) = ($i, $value);
+        if *side(&$style.rare.scroll_insets.$field, i) != value {
+            *side_mut(&mut $style.scroll_insets_mut().$field, i) = value;
+        }
+    }};
+}
+
 /// Sets a `BoxData` field unless it already holds `$value`.
 macro_rules! set_box {
     ($style:expr, $field:ident, $value:expr) => {
@@ -5856,7 +6048,7 @@ pub fn apply(
         None => LengthPercentageOrAuto::Auto,
         Some(lp) => LengthPercentageOrAuto::LengthPercentage(lp.compute(cx)),
     };
-    let side = |ids: [LonghandId; 4]| ids.iter().position(|&i| i == id).unwrap();
+    let side_of = |ids: [LonghandId; 4]| ids.iter().position(|&i| i == id).unwrap();
     match (id, declaration.value.clone()) {
         (Display, Value::Display(v)) => style.display = v,
         (BoxSizing, Value::BoxSizing(v)) => set_box!(style, box_sizing, v),
@@ -5878,9 +6070,9 @@ pub fn apply(
             }
         }
         (Top | Right | Bottom | Left, Value::AutoOr(v)) => {
-            let i = side(INSET);
+            let i = side_of(INSET);
             let value = auto_or(v);
-            if *crate::properties::side(&style.surround.inset, i) != value {
+            if *side(&style.surround.inset, i) != value {
                 *side_mut(&mut style.surround_mut().inset, i) = value;
             }
         }
@@ -5933,16 +6125,16 @@ pub fn apply(
             )
         }
         (MarginTop | MarginRight | MarginBottom | MarginLeft, Value::AutoOr(v)) => {
-            let i = side(MARGIN);
+            let i = side_of(MARGIN);
             let value = auto_or(v);
-            if *crate::properties::side(&style.surround.margin, i) != value {
+            if *side(&style.surround.margin, i) != value {
                 *side_mut(&mut style.surround_mut().margin, i) = value;
             }
         }
         (PaddingTop | PaddingRight | PaddingBottom | PaddingLeft, Value::LengthPercentage(v)) => {
-            let i = side(PADDING);
+            let i = side_of(PADDING);
             let value = v.compute(cx);
-            if *crate::properties::side(&style.surround.padding, i) != value {
+            if *side(&style.surround.padding, i) != value {
                 *side_mut(&mut style.surround_mut().padding, i) = value;
             }
         }
@@ -5951,9 +6143,9 @@ pub fn apply(
             Value::LineWidth(v),
         ) => {
             // Zeroed later if the style ends up `none` (`finish`).
-            let i = side(BORDER_WIDTH);
+            let i = side_of(BORDER_WIDTH);
             let value = v.to_px(cx);
-            if *crate::properties::side(&style.border.width, i) != value {
+            if *side(&style.border.width, i) != value {
                 *side_mut(&mut style.border_mut().width, i) = value;
             }
         }
@@ -5961,8 +6153,8 @@ pub fn apply(
             BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle,
             Value::BorderStyle(v),
         ) => {
-            let i = side(BORDER_STYLE);
-            if *crate::properties::side(&style.border.style, i) != v {
+            let i = side_of(BORDER_STYLE);
+            if *side(&style.border.style, i) != v {
                 *side_mut(&mut style.border_mut().style, i) = v;
             }
         }
@@ -5970,9 +6162,9 @@ pub fn apply(
             BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor,
             Value::Color(v),
         ) => {
-            let i = side(BORDER_COLOR);
+            let i = side_of(BORDER_COLOR);
             let value = v.compute(cx);
-            if *crate::properties::side(&style.border.color, i) != value {
+            if *side(&style.border.color, i) != value {
                 *side_mut(&mut style.border_mut().color, i) = value;
             }
         }
@@ -6470,6 +6662,20 @@ pub fn apply(
         (Resize, Value::Resize(v)) => style.rare_mut().resize = v,
         (ScrollBehavior, Value::ScrollBehavior(v)) => style.rare_mut().scroll_behavior = v,
         (OverflowAnchor, Value::OverflowAnchor(v)) => style.rare_mut().overflow_anchor = v,
+        (
+            ScrollMarginTop | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft,
+            Value::Length(v),
+        ) => set_scroll_inset!(style, margin, side_of(SCROLL_MARGIN), v.to_px(cx)),
+        (
+            ScrollPaddingTop | ScrollPaddingRight | ScrollPaddingBottom | ScrollPaddingLeft,
+            Value::AutoOr(v),
+        ) => set_scroll_inset!(style, padding, side_of(SCROLL_PADDING), auto_or(v)),
+        (OverscrollBehaviorX, Value::OverscrollBehavior(v)) => {
+            set_rare!(style, overscroll_behavior_x, v)
+        }
+        (OverscrollBehaviorY, Value::OverscrollBehavior(v)) => {
+            set_rare!(style, overscroll_behavior_y, v)
+        }
         (TouchAction, Value::TouchAction(v)) => style.rare_mut().touch_action = v.computed(),
         (PrintColorAdjust, Value::PrintColorAdjust(v)) => {
             style.rare_inherited_mut().print_color_adjust = v
@@ -7017,6 +7223,12 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         Resize => to.rare_mut().resize = from.rare.resize,
         ScrollBehavior => to.rare_mut().scroll_behavior = from.rare.scroll_behavior,
         OverflowAnchor => to.rare_mut().overflow_anchor = from.rare.overflow_anchor,
+        OverscrollBehaviorX => {
+            set_rare!(to, overscroll_behavior_x, from.rare.overscroll_behavior_x)
+        }
+        OverscrollBehaviorY => {
+            set_rare!(to, overscroll_behavior_y, from.rare.overscroll_behavior_y)
+        }
         TouchAction => to.rare_mut().touch_action = from.rare.touch_action,
         PrintColorAdjust => {
             to.rare_inherited_mut().print_color_adjust = from.rare_inherited.print_color_adjust
@@ -7109,6 +7321,11 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
                 if side(&to.border.color, i) != value {
                     *side_mut(&mut to.border_mut().color, i) = value.clone();
                 }
+            } else if let Some(i) = side_of(SCROLL_MARGIN) {
+                set_scroll_inset!(to, margin, i, *side(&from.rare.scroll_insets.margin, i));
+            } else if let Some(i) = side_of(SCROLL_PADDING) {
+                let value = side(&from.rare.scroll_insets.padding, i).clone();
+                set_scroll_inset!(to, padding, i, value);
             } else if BORDER_RADIUS.contains(&id) {
                 let i = corner(id);
                 *corner_mut(&mut to.rare_mut().border_radius, i) =
@@ -7130,7 +7347,7 @@ mod tests {
             assert_eq!(id.index(), i, "{id:?}");
         }
         // The last variant is the last one listed.
-        assert_eq!(ContainIntrinsicBlockSize.index(), LonghandId::COUNT - 1);
+        assert_eq!(OverscrollBehaviorBlock.index(), LonghandId::COUNT - 1);
     }
 
     #[test]
@@ -7192,6 +7409,11 @@ mod tests {
             "font-synthesis",
             "text-decoration",
             "overflow",
+            "overscroll-behavior",
+            "scroll-margin",
+            "scroll-padding",
+            "scroll-margin-block",
+            "scroll-padding-inline",
             "white-space",
             "text-wrap",
             "flex",

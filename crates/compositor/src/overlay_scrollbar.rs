@@ -613,6 +613,7 @@ mod tests {
             bounds: SizeF::new(200.0, height),
             user_scrollable_horizontal: true,
             user_scrollable_vertical: true,
+            overscroll_behavior: crate::OverscrollBehavior::AUTO,
         }
     }
 
@@ -659,6 +660,7 @@ mod tests {
                 bounds: SizeF::new(600.0, 400.0),
                 user_scrollable_horizontal: true,
                 user_scrollable_vertical: true,
+                overscroll_behavior: crate::OverscrollBehavior::AUTO,
             },
             PointF::new(0.0, 0.0),
             true,
@@ -686,6 +688,7 @@ mod tests {
                 bounds: SizeF::new(800.0, 800.0),
                 user_scrollable_horizontal: false,
                 user_scrollable_vertical: false,
+                overscroll_behavior: crate::OverscrollBehavior::AUTO,
             },
             PointF::new(0.0, 0.0),
             false,

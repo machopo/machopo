@@ -36,13 +36,13 @@ use crate::serialize::{
     display_name, empty_cells_name, fill_rule_name, flex_direction_name, flex_wrap_name,
     float_name, font_smoothing_name, font_style_name, forced_color_adjust_name, hyphens_name,
     image_rendering_name, item_alignment_to_css, list_style_position_name, list_style_type,
-    outline_style_name, overflow_anchor_name, overflow_wrap_name, percent_to_css,
-    pointer_events_name, position_name, print_color_adjust_name, resize_name, scroll_behavior_name,
-    stroke_linecap_name, stroke_linejoin_name, table_layout_name, text_align_name,
-    text_decoration_line_to_css, text_overflow_name, text_rendering_name, text_transform_name,
-    text_wrap_mode_name, touch_action_to_css, unicode_bidi_name, user_modify_name,
-    user_select_name, vertical_align_name, visibility_name, white_space_collapse_name,
-    word_break_name,
+    outline_style_name, overflow_anchor_name, overflow_wrap_name, overscroll_behavior_name,
+    percent_to_css, pointer_events_name, position_name, print_color_adjust_name, resize_name,
+    scroll_behavior_name, stroke_linecap_name, stroke_linejoin_name, table_layout_name,
+    text_align_name, text_decoration_line_to_css, text_overflow_name, text_rendering_name,
+    text_transform_name, text_wrap_mode_name, touch_action_to_css, unicode_bidi_name,
+    user_modify_name, user_select_name, vertical_align_name, visibility_name,
+    white_space_collapse_name, word_break_name,
 };
 use crate::svg::{d_to_css, url_to_css};
 use crate::values::write_number;
@@ -1098,6 +1098,20 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         }),
         ScrollBehavior => dest.push_str(scroll_behavior_name(style.rare.scroll_behavior)),
         OverflowAnchor => dest.push_str(overflow_anchor_name(style.rare.overflow_anchor)),
+        ScrollMarginTop => px_to_css(style.rare.scroll_insets.margin.top, dest),
+        ScrollMarginRight => px_to_css(style.rare.scroll_insets.margin.right, dest),
+        ScrollMarginBottom => px_to_css(style.rare.scroll_insets.margin.bottom, dest),
+        ScrollMarginLeft => px_to_css(style.rare.scroll_insets.margin.left, dest),
+        ScrollPaddingTop => auto_or(&style.rare.scroll_insets.padding.top, dest),
+        ScrollPaddingRight => auto_or(&style.rare.scroll_insets.padding.right, dest),
+        ScrollPaddingBottom => auto_or(&style.rare.scroll_insets.padding.bottom, dest),
+        ScrollPaddingLeft => auto_or(&style.rare.scroll_insets.padding.left, dest),
+        OverscrollBehaviorX => {
+            dest.push_str(overscroll_behavior_name(style.rare.overscroll_behavior_x))
+        }
+        OverscrollBehaviorY => {
+            dest.push_str(overscroll_behavior_name(style.rare.overscroll_behavior_y))
+        }
         WillChange => crate::will_change::to_css(style.rare.will_change.as_deref(), dest),
         TouchAction => touch_action_to_css(style.rare.touch_action, dest),
         PrintColorAdjust => dest.push_str(print_color_adjust_name(

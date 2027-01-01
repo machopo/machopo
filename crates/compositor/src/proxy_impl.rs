@@ -1908,6 +1908,7 @@ pub(crate) mod tests {
             bounds: SizeF::new(100.0, 300.0),
             user_scrollable_horizontal: true,
             user_scrollable_vertical: true,
+            overscroll_behavior: crate::OverscrollBehavior::AUTO,
         }
     }
 
@@ -2292,6 +2293,7 @@ pub(crate) mod tests {
                 bounds: SizeF::new(100.0, height),
                 user_scrollable_horizontal: true,
                 user_scrollable_vertical: true,
+                overscroll_behavior: crate::OverscrollBehavior::AUTO,
             },
             transform: TransformNodeId(0),
             border_box: RectF::new(0.0, 20.0, 100.0, 50.0),
@@ -2931,6 +2933,15 @@ pub(crate) mod tests {
     /// a layer in the first one's content at y 100, 100x40, over 200 of
     /// content. Both are below the setup's 100x100 viewport's top 20px.
     fn drawn_with_nested_container_layers() -> Setup {
+        drawn_with_nested(crate::OverscrollBehavior::AUTO, true)
+    }
+
+    /// The inner one with `overscroll_behavior`, and scrolled by the user if
+    /// `scrollable`.
+    fn drawn_with_nested(
+        overscroll_behavior: crate::OverscrollBehavior,
+        scrollable: bool,
+    ) -> Setup {
         let (mut s, _) = drawn_with_a_container_layer();
         let mut trees = s.proxy.host_impl.active_property_trees();
         trees.transform.push(TransformNode {
@@ -2954,8 +2965,9 @@ pub(crate) mod tests {
             scroller: ScrollNode {
                 container_bounds: SizeF::new(100.0, 40.0),
                 bounds: SizeF::new(100.0, 200.0),
-                user_scrollable_horizontal: true,
-                user_scrollable_vertical: true,
+                user_scrollable_horizontal: scrollable,
+                user_scrollable_vertical: scrollable,
+                overscroll_behavior,
             },
             transform: TransformNodeId(1),
             border_box: RectF::new(0.0, 100.0, 100.0, 40.0),
@@ -3061,6 +3073,74 @@ pub(crate) mod tests {
             "each to its end, the inner one first"
         );
         assert!(s.to_main.lock().unwrap().is_empty());
+    }
+
+    /// What a container's `overscroll-behavior` keeps goes no further: not
+    /// to the container around it nor the viewport, whether by px at once or
+    /// by lines smoothly, nor to the page around this one; one the user
+    /// can't scroll keeps it too.
+    #[test]
+    fn overscroll_behavior_keeps_what_a_container_cant_take() {
+        use protocol::renderer::WheelScrollOutcome;
+        let keeps = |propagates_x, propagates_y| crate::OverscrollBehavior {
+            propagates_x,
+            propagates_y,
+        };
+        // Where the inner one is once the outer one is scrolled 100 down.
+        let wheel = |s: &mut Setup, smooth: bool, dy: f32| {
+            s.proxy.handle_input_event(wheel_at(10.0, 30.0, 100.0));
+            let host = &mut s.proxy.host_impl;
+            let from = host.scroll_hit_test(PointF::new(10.0, 30.0), false);
+            assert_eq!(
+                from,
+                crate::property_trees::ScrollHitTest::Scroll(Some(crate::ScrollNodeId(1)))
+            );
+            let (from, delta) = (Some(crate::ScrollNodeId(1)), down(dy));
+            let result = if smooth {
+                host.smooth_scroll_from(from, delta, Instant::now())
+            } else {
+                host.scroll_from(from, delta)
+            };
+            (result.moved_targets, result.remaining)
+        };
+        let everything = vec![INNER, CONTAINER, ElementId::VIEWPORT];
+        for smooth in [false, true] {
+            for auto in [keeps(true, true), keeps(false, true)] {
+                let mut s = drawn_with_nested(auto, true);
+                let (moved, rest) = wheel(&mut s, smooth, 1000.0);
+                assert_eq!(moved, everything);
+                assert_eq!(rest, down(1000.0 - 160.0 - 150.0 - 200.0));
+            }
+            let mut s = drawn_with_nested(keeps(true, false), true);
+            let (moved, rest) = wheel(&mut s, smooth, 1000.0);
+            assert_eq!((moved, rest), (vec![INNER], down(0.0)), "{smooth}");
+            // At its end, and one that never scrolls.
+            let mut s = drawn_with_nested(keeps(true, false), false);
+            let (moved, rest) = wheel(&mut s, smooth, 1000.0);
+            assert_eq!((moved, rest), (vec![], down(0.0)), "{smooth}");
+        }
+        // The viewport's, which the page around this one would take the
+        // rest of.
+        for (behavior, left) in [(keeps(true, true), 10.0), (keeps(true, false), 0.0)] {
+            for smooth in [false, true] {
+                let mut s = drawn();
+                s.host.set_viewport_scroll_node(Some(ScrollNode {
+                    user_scrollable_horizontal: false,
+                    overscroll_behavior: behavior,
+                    ..viewport_node()
+                }));
+                commit_unwaited(&mut s, Vec::new());
+                let host = &mut s.proxy.host_impl;
+                let result = if smooth {
+                    host.smooth_scroll_from(None, down(210.0), Instant::now())
+                } else {
+                    host.scroll_from(None, down(210.0))
+                };
+                assert_eq!(result.remaining, down(left), "{smooth}");
+                let outcome = WheelScrollOutcome::from_remaining(result.remaining);
+                assert_eq!(outcome == WheelScrollOutcome::Consumed, left == 0.0);
+            }
+        }
     }
 
     #[test]
@@ -4582,6 +4662,7 @@ pub(crate) mod tests {
             bounds: SizeF::new(100.0, 500.0),
             user_scrollable_horizontal: false,
             user_scrollable_vertical: true,
+            overscroll_behavior: crate::OverscrollBehavior::AUTO,
         }));
         s.host
             .set_root_layer(tall_layer(Color::WHITE, img_a.clone()));
@@ -5132,6 +5213,7 @@ pub(crate) mod tests {
             bounds: SizeF::new(100.0, content_height),
             user_scrollable_horizontal: true,
             user_scrollable_vertical: true,
+            overscroll_behavior: crate::OverscrollBehavior::AUTO,
         }));
         s.proxy.set_needs_begin_main_frame(true);
         s.proxy.begin_frame(args(1));
@@ -5758,6 +5840,7 @@ pub(crate) mod tests {
             bounds: SizeF::new(200.0, 200.0),
             user_scrollable_horizontal: false,
             user_scrollable_vertical: false,
+            overscroll_behavior: crate::OverscrollBehavior::AUTO,
         }));
 
         let build_trees = |occluded: bool| {
@@ -5785,6 +5868,7 @@ pub(crate) mod tests {
                     bounds: SizeF::new(100.0, 400.0),
                     user_scrollable_horizontal: false,
                     user_scrollable_vertical: true,
+                    overscroll_behavior: crate::OverscrollBehavior::AUTO,
                 },
                 transform: TransformNodeId(0),
                 border_box: RectF::new(0.0, 20.0, 100.0, 100.0),

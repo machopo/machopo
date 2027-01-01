@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use compositor_paint::{BlendMode, ImageFilter};
-use computed_style::{BackgroundBox, PseudoId};
+use computed_style::{BackgroundBox, OverscrollBehavior, PseudoId};
 use gfx::{NodeId, Path, PointF, RRectF, RectF, SizeF, Transform};
 use rustc_hash::FxHashMap;
 
@@ -229,6 +229,13 @@ pub struct ScrollNode {
     /// Whether the user can scroll each axis (`auto` / `scroll`).
     pub user_scrollable_x: bool,
     pub user_scrollable_y: bool,
+    /// Whether what it can't scroll on each axis goes on to the container
+    /// around it.
+    pub overscroll_behavior_x: OverscrollBehavior,
+    pub overscroll_behavior_y: OverscrollBehavior,
+    /// How much of the port's height its `scroll-padding` leaves: what
+    /// scrolling by a page goes by.
+    pub viewing_height: f32,
     /// Whether this scroll container's inline direction is right-to-left
     /// (`direction: rtl`), placing vertical overlay scrollbars on the left edge.
     pub is_rtl: bool,
@@ -241,6 +248,14 @@ impl ScrollNode {
     pub fn user_can_scroll(&self) -> bool {
         (self.user_scrollable_x && self.contents.width > self.container.width)
             || (self.user_scrollable_y && self.contents.height > self.container.height)
+    }
+
+    /// Whether all it does to a wheel is keep it, on an axis or both, from
+    /// the containers around it (`overscroll-behavior`): the user can't
+    /// scroll it. No layer, but the compositor has to know of it.
+    pub fn only_keeps_overscroll(&self) -> bool {
+        !self.user_can_scroll()
+            && !(self.overscroll_behavior_x.propagates() && self.overscroll_behavior_y.propagates())
     }
 
     /// Where a wheel picks this container, in its space: its border box,

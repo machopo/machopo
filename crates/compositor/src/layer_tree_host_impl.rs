@@ -1875,8 +1875,9 @@ impl LayerTreeHostImpl {
 
     /// The impl side scrolls by `delta` (CSS px), as far as it goes
     /// (`LayerTreeHostImpl::ScrollUpdate`): from the container `from`, each
-    /// takes what it can and the one around it the rest, then the viewport
-    /// (scroll chaining, as the main thread does). Returns whether anything
+    /// takes what it can and the one around it the rest, if its
+    /// `overscroll-behavior` lets it, then the viewport (scroll chaining, as
+    /// the main thread does). Returns whether anything
     /// moved together with the unconsumed remainder for cross-process scroll
     /// bubbling.
     #[cfg(test)]
@@ -1931,14 +1932,16 @@ impl LayerTreeHostImpl {
                 moved = true;
                 moved_targets.push(element);
             }
+            scroller.overscroll_behavior.keep(&mut rest);
         }
-        if let Some(viewport) = viewport
-            && self.scroll.scroll_by(&viewport, &mut rest)
-        {
-            self.animator
-                .cancel_animation_only(SmoothScrollTarget::Viewport);
-            moved = true;
-            moved_targets.push(ElementId::VIEWPORT);
+        if let Some(viewport) = viewport {
+            if self.scroll.scroll_by(&viewport, &mut rest) {
+                self.animator
+                    .cancel_animation_only(SmoothScrollTarget::Viewport);
+                moved = true;
+                moved_targets.push(ElementId::VIEWPORT);
+            }
+            viewport.overscroll_behavior.keep(&mut rest);
         }
         if self.settings.overlay_scrollbars {
             for &target in &moved_targets {
@@ -1995,6 +1998,7 @@ impl LayerTreeHostImpl {
                     }
                 }
             }
+            scroller.overscroll_behavior.keep(&mut rest);
         }
         if let Some(viewport) = viewport {
             let target = SmoothScrollTarget::Viewport;
@@ -2007,6 +2011,7 @@ impl LayerTreeHostImpl {
                     self.scroll.scroll_to_clamped(&viewport, dest);
                 }
             }
+            viewport.overscroll_behavior.keep(&mut rest);
         }
         if self.settings.overlay_scrollbars {
             for &target in &moved_targets {
@@ -2068,58 +2073,6 @@ impl LayerTreeHostImpl {
         }
     }
 
-    /// Maps `point` (viewport CSS px) into `transform`'s CSS-px space, handling
-    /// both document-scrolled and `position: fixed` transforms.
-    fn point_in_transform(
-        tree: &LayerTreeImpl,
-        transform: TransformNodeId,
-        point: PointF,
-        doc_at: PointF,
-        offsets: &ScrollOffsets,
-    ) -> Option<PointF> {
-        let sample = if tree.property_trees.is_fixed(transform) {
-            point
-        } else {
-            doc_at
-        };
-        tree.property_trees.point_in(transform, sample, offsets)
-    }
-
-    /// Checks whether `point` (viewport CSS px) lies inside `clip` and every
-    /// ancestor clip along its chain.
-    fn clips_contain_viewport(
-        tree: &LayerTreeImpl,
-        mut clip: ClipNodeId,
-        point: PointF,
-        doc_at: PointF,
-        offsets: &ScrollOffsets,
-    ) -> bool {
-        let trees = &tree.property_trees;
-        loop {
-            let Some(node) = trees.clip.get(clip.0) else {
-                return true;
-            };
-            if let Some(rect) = node.rect {
-                let inside = Self::point_in_transform(tree, node.transform, point, doc_at, offsets)
-                    .is_some_and(|local| {
-                        rect.contains(local)
-                            && node.paths.as_ref().is_none_or(|paths| {
-                                paths
-                                    .iter()
-                                    .any(|path| path.contains(local, path.fill_rule()))
-                            })
-                    });
-                if !inside {
-                    return false;
-                }
-            }
-            match node.parent {
-                Some(parent) => clip = parent,
-                None => return true,
-            }
-        }
-    }
-
     /// Hit-tests `point` (viewport CSS px) against overlay scrollbar hot zones:
     /// root viewport first (always topmost), then composited containers in
     /// reverse scroll-tree order unless occluded by
@@ -2159,7 +2112,8 @@ impl LayerTreeHostImpl {
             {
                 continue;
             }
-            if Self::point_in_transform(tree, sticky.transform, point, doc_at, &drawn_offsets)
+            if trees
+                .point_in(sticky.transform, doc_at, &drawn_offsets)
                 .is_some_and(|local| {
                     sticky
                         .main_thread_scroll_hit_test_region
@@ -2177,9 +2131,7 @@ impl LayerTreeHostImpl {
             {
                 continue;
             }
-            let Some(local) =
-                Self::point_in_transform(tree, node.transform, point, doc_at, &drawn_offsets)
-            else {
+            let Some(local) = trees.point_in(node.transform, doc_at, &drawn_offsets) else {
                 continue;
             };
             if !node.container.contains(local) {
@@ -2190,7 +2142,7 @@ impl LayerTreeHostImpl {
             } else {
                 node.clip
             };
-            if !Self::clips_contain_viewport(tree, clip_to_check, point, doc_at, &drawn_offsets) {
+            if !trees.clips_contain(clip_to_check, doc_at, &drawn_offsets) {
                 continue;
             }
             // Check ancestor scrollers' covering regions (e.g. a sibling painted
@@ -2201,19 +2153,15 @@ impl LayerTreeHostImpl {
                 let Some(anc_node) = trees.scroll.get(anc_id.0) else {
                     break;
                 };
-                if Self::point_in_transform(
-                    tree,
-                    anc_node.scroll_translation,
-                    point,
-                    doc_at,
-                    &drawn_offsets,
-                )
-                .is_some_and(|anc_local| {
-                    anc_node
-                        .main_thread_scroll_hit_test_region
-                        .iter()
-                        .any(|rect| rect.contains(anc_local))
-                }) {
+                if trees
+                    .point_in(anc_node.scroll_translation, doc_at, &drawn_offsets)
+                    .is_some_and(|anc_local| {
+                        anc_node
+                            .main_thread_scroll_hit_test_region
+                            .iter()
+                            .any(|rect| rect.contains(anc_local))
+                    })
+                {
                     occluded = true;
                     break;
                 }
@@ -2256,7 +2204,8 @@ impl LayerTreeHostImpl {
             let offset = Self::viewport_offset(self.scroll.current(), tree);
             let doc_at = PointF::new(point.x + offset.x, point.y + offset.y);
             let drawn_offsets = self.drawn_offsets(tree);
-            Self::point_in_transform(tree, node.transform, point, doc_at, &drawn_offsets)?
+            tree.property_trees
+                .point_in(node.transform, doc_at, &drawn_offsets)?
         };
         Some(match axis {
             ScrollbarAxis::Vertical => local.y,
@@ -7425,6 +7374,7 @@ mod tests {
                 bounds: SizeF::new(100.0, 300.0),
                 user_scrollable_horizontal: true,
                 user_scrollable_vertical: true,
+                overscroll_behavior: crate::OverscrollBehavior::AUTO,
             },
             transform: TransformNodeId(0),
             border_box: RectF::new(0.0, 50.0, 100.0, 100.0),
@@ -10120,6 +10070,7 @@ mod tests {
                 bounds: SizeF::new(100.0, 300.0),
                 user_scrollable_horizontal: true,
                 user_scrollable_vertical: true,
+                overscroll_behavior: crate::OverscrollBehavior::AUTO,
             },
             transform: TransformNodeId(1),
             border_box: RectF::new(0.0, 0.0, 80.0, 30.0),
@@ -11767,6 +11718,7 @@ mod tests {
                 bounds: SizeF::new(100.0, 400.0),
                 user_scrollable_horizontal: false,
                 user_scrollable_vertical: true,
+                overscroll_behavior: crate::OverscrollBehavior::AUTO,
             },
             transform: TransformNodeId(0),
             border_box: RectF::new(10.0, 20.0, 100.0, 100.0),
@@ -11800,6 +11752,7 @@ mod tests {
             bounds: SizeF::new(200.0, 600.0),
             user_scrollable_horizontal: false,
             user_scrollable_vertical: true,
+            overscroll_behavior: crate::OverscrollBehavior::AUTO,
         }));
         host.set_scroll_offsets(ScrollOffsets::from([(scroller_el, PointF::new(0.0, 15.0))]));
         host.set_viewport_rect_and_scale(Size::new(400, 400), 2.0, LocalSurfaceId::default());

@@ -115,6 +115,8 @@ B 做出來的捲軸和 Chrome 看得出來的差別：不動時會淡出、內�
 - 焦點在容器裡按 PageDown 三次，有沒有傳到外面，結果和滾輪一樣。
 - iframe 裡的文件：`html { overscroll-behavior: contain }` 擋得住，寫在 `body` 上的擋不住。
 - 剩 60px 時滾一次 150px，容器捲 60px，多的 90px 丟掉，不給頁面；machopo 會給（不做 wheel latching，不在範圍內）。
+- 斜著滾（右 150、下 150），容器只有 `overscroll-behavior-y: contain`、內容放得下：頁面兩個方向都不動；接著只往右滾，頁面往右 150。Chrome 是「有一個方向留住，這一次就都不往外傳」，machopo 分開算。
+- `overflow-x: scroll; overflow-y: clip` 的容器上，`overscroll-behavior-y: contain` 沒有作用（Chrome 159 的單軸捲動容器）。machopo 把這個 `clip` 算成 `hidden`，所以有作用；WPT 的 `overscroll-behavior-single-axis*.html` 兩份因此過不了。
 
 ### `scroll-padding` 和 `scroll-margin`
 
@@ -132,7 +134,11 @@ B 做出來的捲軸和 Chrome 看得出來的差別：不動時會淡出、內�
 
 - 最後一列：上邊扣掉 150，剩 50 給下邊，看得見的範圍縮成 150 位置的一條線。翻頁至少走 1px。
 - `#fragment`：`html { scroll-padding-top: 60px }` 停在前 60px，`body` 的沒有作用；百分比照視窗的高度。
-- 在 `contenteditable` 裡打字，游標停在扣掉 `scroll-padding` 的範圍裡。
+- 在 `contenteditable` 裡打字，游標停在扣掉 `scroll-padding` 的範圍裡：200px 高的容器、padding 30，捲到 147；那一行再寫 `scroll-margin: 20px`，捲到 167。
+- 目標是行內的元素時，照它自己的 `scroll-margin`，不照它所在的 block 的。
+- 兩層捲動容器：目標的 `scroll-margin` 在每一層都算，`scroll-padding` 照各層自己的；裡面那一層容器自己的 `scroll-margin` 不算。
+- `focus()`：目標自己有沒有一部分在看得見的範圍裡，決定要不要置中，只有 `scroll-margin` 在裡面算看不到；有一部分在裡面時和 `nearest` 一樣，捲到連 margin 都看得見為止。
+- `<fieldset>` 自己捲時，它的 `scroll-padding` 和 `overscroll-behavior` 都沒有作用，有沒有 legend 都一樣（Chrome 一律有匿名的內容盒子，那兩個 property 沒有傳給它）。machopo 有 legend 時一樣；沒有時沒有內容盒子，所以有作用。
 - iframe 裡的目標捲進來時，`<iframe>` 寫了 `scroll-margin-top: 25px`，外面的頁面還是停在 0 的位置。Chromium 現在的原始碼（`scroll_into_view_util.cc`）已經改成用 `<iframe>` 的 `scroll-margin`。
 
 ### `overflow-clip-margin`

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<!-- Where scrolling stops, for scroll-boundaries.txt: #one at 1000 and #two
+     at 2000, under a 50px header that the root's scroll-padding-top keeps
+     clear; on the left, boxes that keep what they can't scroll. "Where"
+     says what is scrolled to where. -->
+<title>scroll boundaries</title>
+<style>
+  html { scroll-padding-top: 50px }
+  body { margin: 0; height: 4000px }
+  #header { position: fixed; top: 0; left: 0; right: 0; height: 50px; background-color: #e8f0fe }
+  .side { position: fixed; left: 0; width: 200px; height: 100px; overflow: auto;
+          box-sizing: border-box; border: 1px solid #202124; overscroll-behavior: contain }
+  #list { top: 60px }
+  #list div { height: 298px; background-color: #fce8e6 }
+  #fits { top: 170px }
+  iframe { position: fixed; left: 0; top: 280px; width: 200px; height: 100px; border: 0 }
+  h1 { position: absolute; left: 300px; margin: 0; height: 40px }
+  #one { top: 1000px }
+  #two { top: 2000px; scroll-margin-top: 20px }
+</style>
+<div id="header"><a id="to-one" href="#one">One</a> <a id="to-two" href="#two">Two</a>
+  <span id="where" onclick="where()">Where?</span></div>
+<div id="list" class="side"><div>The list is taller than its box.</div></div>
+<div id="fits" class="side">This one fits.</div>
+<iframe id="frame" srcdoc="<!DOCTYPE html><style>html { overscroll-behavior: contain }
+  body { margin: 0; height: 150px; background-color: #e6f4ea }</style>A frame"></iframe>
+<h1 id="one">One</h1>
+<h1 id="two">Two</h1>
+<script>
+  let asked = 0;
+  function where() {
+    asked += 1;
+    const at = [scrollY, list.scrollTop, frame.contentWindow.scrollY].map(Math.round);
+    document.getElementById("where").textContent =
+      `${asked}: page ${at[0]}, list ${at[1]}, frame ${at[2]}`;
+  }
+  const list = document.getElementById("list"), frame = document.getElementById("frame");
+</script>

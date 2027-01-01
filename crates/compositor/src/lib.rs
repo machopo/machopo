@@ -87,7 +87,7 @@ pub use scroll_animator::{
     SmoothScrollCommand, SmoothScrollOp, SmoothScrollTarget, WHEEL_SCROLLEND_TIMEOUT,
 };
 pub use scroll_curve::{MAX_SCROLL_DURATION, MIN_SCROLL_DURATION, ScrollCurve};
-pub use scroll_node::ScrollNode;
+pub use scroll_node::{OverscrollBehavior, ScrollNode};
 pub use scroll_utils::{Key as ScrollKey, key_scroll_delta, wheel_scroll_delta};
 pub use shared_image::{ClientSharedImage, NoVideoImage, PixelBuffer, SharedImages, VideoMemory};
 pub use single_thread_proxy::SingleThreadProxy;

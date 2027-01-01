@@ -597,12 +597,12 @@ impl Page {
         // box (its border box and its overflow clip), and in each of its
         // clips, each in its own space.
         let picked_at = |i: usize, p: PointF| {
-            if !composited[i] {
+            let Some(node) = trees.scroll[i].as_ref() else {
+                return false;
+            };
+            if !composited[i] && !node.only_keeps_overscroll() {
                 return false;
             }
-            let node = trees.scroll[i]
-                .as_ref()
-                .expect("a composited container's node");
             point_in(node.transform, p).is_some_and(|at| node.picked_box(trees).contains(at))
                 && trees.clip_chain(node.clip).iter().all(|clip| {
                     let clip = &trees.clip[clip.0];
@@ -621,6 +621,10 @@ impl Page {
                 let n = &trees.scroll(node);
                 if movable(n) && (!only_composited || composited[node.0]) {
                     out.push(node);
+                }
+                let known = !only_composited || composited[node.0] || n.only_keeps_overscroll();
+                if known && !n.overscroll_behavior_y.propagates() {
+                    break;
                 }
                 from = n.parent;
             }
@@ -764,6 +768,80 @@ fn the_viewports_overflow_has_no_container_and_bodys_own_is_one() {
     );
     assert_eq!(page.pre(&Default::default()).trees.scroll.len(), 1);
     page.assert_compositor_agrees_unscrolled(area(0.0, 0.0, 820.0, 200.0), 2.0);
+}
+
+/// A container the user can't scroll that keeps what is scrolled over it
+/// (`overscroll-behavior`) is the compositor's to pick as one that is a
+/// layer is, in one and around one: no region, so nothing in it scrolls on
+/// the main thread for it; but what covers it is the main thread's.
+#[test]
+fn a_container_that_only_keeps_what_is_scrolled_needs_no_region() {
+    let html = |style: &str, after: &str| {
+        format!(
+            "{RESET}<div style='width: 200px; height: 200px; overflow: auto'>
+               <div style='width: 150px; height: 150px; padding: 10px; overflow: hidden; {style}'>
+                 <div style='width: 50px; height: 50px; overflow: auto'>
+                   <div style='height: 300px'></div></div>
+                 <div style='height: 300px'></div>
+               </div>
+               <div style='height: 300px'></div>
+             </div>{after}"
+        )
+    };
+    for style in [
+        "",
+        "overscroll-behavior: contain",
+        "overscroll-behavior-y: none",
+        "overscroll-behavior-x: none",
+        "overscroll-behavior: contain; overflow: clip",
+    ] {
+        let page = lay_out(&html(style, ""));
+        let region = page.region(&Default::default());
+        assert_eq!(region.root, [], "{style}");
+        assert!(region.scrollers.iter().all(Vec::is_empty), "{style}");
+        page.assert_compositor_agrees_unscrolled(area(-5.0, -5.0, 230.0, 230.0), 1.0);
+    }
+    let cover =
+        "<div style='margin-top: -200px; width: 20px; height: 20px; position: relative'></div>";
+    let page = lay_out(&html("overscroll-behavior: contain", cover));
+    assert!(!page.region(&Default::default()).root.is_empty());
+    page.assert_compositor_agrees_unscrolled(area(-5.0, -5.0, 230.0, 230.0), 1.0);
+
+    // By itself, covered; and one the user can scroll does more than keep:
+    // without a layer, it is the main thread's.
+    let one = |style: &str| {
+        lay_out(&format!(
+            "{RESET}<div style='width: 200px; height: 200px; {style}'>
+               <div style='height: 300px'></div></div>{cover}"
+        ))
+        .with_layers(&[false])
+    };
+    let all = vec![area(-1.0, -1.0, 202.0, 202.0)];
+    for (style, region) in [
+        ("overflow: hidden", vec![]),
+        (
+            "overflow: hidden; overscroll-behavior: contain",
+            all.clone(),
+        ),
+        ("overflow: auto; overscroll-behavior: contain", all.clone()),
+    ] {
+        assert_eq!(
+            one(style).region(&Default::default()).root,
+            region,
+            "{style}"
+        );
+    }
+    let page = lay_out(&format!(
+        "{RESET}<div style='width: 200px; height: 200px; overflow: auto;
+                            overscroll-behavior: contain'>
+           <div style='height: 300px'></div></div>"
+    ))
+    .with_layers(&[false]);
+    assert_eq!(
+        page.region(&Default::default()).root,
+        all,
+        "nothing over it"
+    );
 }
 
 /// A fieldset with a legend is scrolled by the box below the legend, which the

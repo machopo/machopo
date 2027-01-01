@@ -187,6 +187,7 @@ mod tests {
             bounds: SizeF::new(100.0, height),
             user_scrollable_horizontal: true,
             user_scrollable_vertical: true,
+            overscroll_behavior: crate::OverscrollBehavior::AUTO,
         }
     }
 

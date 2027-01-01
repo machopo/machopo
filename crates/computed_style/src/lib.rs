@@ -39,6 +39,7 @@ mod calc;
 mod color_space;
 mod mask;
 mod path_data;
+mod scroll_insets;
 mod style_image;
 mod variables;
 
@@ -61,6 +62,7 @@ pub use crate::color_space::{
     missing_bit, normalize_hue, srgb_u8,
 };
 pub use crate::mask::{CompositingOperator, CoordBox, MaskClip, MaskLayer, MaskMode, Masks};
+pub use crate::scroll_insets::{OverscrollBehavior, ScrollInsets};
 pub use crate::style_image::{ImageUrl, ImageUrlData, StyleImage};
 pub use crate::variables::{
     ComputedCustomValue, CustomTransformOp, StyleVariables, TransformFunctionKind,
@@ -4123,6 +4125,10 @@ pub struct RareNonInherited {
     pub resize: Resize,
     pub scroll_behavior: ScrollBehavior,
     pub overflow_anchor: OverflowAnchor,
+    pub overscroll_behavior_x: OverscrollBehavior,
+    pub overscroll_behavior_y: OverscrollBehavior,
+    /// `scroll-margin` and `scroll-padding`, the initial ones shared.
+    pub scroll_insets: Arc<ScrollInsets>,
     pub border_image: BorderImage,
     /// The `mask-*` longhands, the initial ones shared.
     pub masks: Arc<Masks>,
@@ -4815,6 +4821,9 @@ impl ComputedStyle {
                 resize: Resize::None,
                 scroll_behavior: ScrollBehavior::Auto,
                 overflow_anchor: OverflowAnchor::Auto,
+                overscroll_behavior_x: OverscrollBehavior::Auto,
+                overscroll_behavior_y: OverscrollBehavior::Auto,
+                scroll_insets: Arc::new(ScrollInsets::initial()),
                 border_image: BorderImage::initial(),
                 masks: Arc::new(Masks::initial()),
                 outline_width: 3.0,
@@ -5108,6 +5117,9 @@ impl ComputedStyle {
                         resize: Resize::None,
                         scroll_behavior: ScrollBehavior::Auto,
                         overflow_anchor: OverflowAnchor::Auto,
+                        overscroll_behavior_x: OverscrollBehavior::Auto,
+                        overscroll_behavior_y: OverscrollBehavior::Auto,
+                        scroll_insets: Arc::clone(&r.scroll_insets),
                         border_image: BorderImage::initial(),
                         masks: Arc::clone(&r.masks),
                         outline_width: 3.0,

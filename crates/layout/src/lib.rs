@@ -1025,6 +1025,10 @@ fn rare_layout_equal(
         resize: _,
         scroll_behavior: _,
         overflow_anchor: _,
+        // Where scrolling goes, which asks for them then.
+        overscroll_behavior_x: _,
+        overscroll_behavior_y: _,
+        scroll_insets: _,
         border_image: _,
         outline_width: _,
         outline_style: _,
@@ -4900,13 +4904,16 @@ pub fn document_origin(layout_view: &BoxFragment) -> PointF {
 /// Whether the viewport takes `rtl` from the root element (Blink's
 /// `Document::PropagateStyleToViewport`).
 fn rtl_document(layout_view: &BoxFragment) -> bool {
-    layout_view
-        .children
-        .first()
-        .filter(|link| link.fragment.role == BoxRole::RootElement)
-        .is_some_and(|link| {
-            link.fragment.style.rare_inherited.direction == computed_style::Direction::Rtl
-        })
+    root_element(layout_view)
+        .is_some_and(|root| root.style.rare_inherited.direction == computed_style::Direction::Rtl)
+}
+
+/// The root element's box, if it has one: what the viewport has its
+/// scrolling's properties from (`scroll-padding`, `overscroll-behavior`:
+/// not `<body>`, whose `overflow` may be the viewport's).
+pub fn root_element(layout_view: &BoxFragment) -> Option<&BoxFragment> {
+    let root = &*layout_view.children.first()?.fragment;
+    (root.role == BoxRole::RootElement).then_some(root)
 }
 
 /// The document's rect, from the viewport's origin (`document_size`).
@@ -6577,6 +6584,25 @@ mod style_difference_tests {
         );
         assert_eq!(
             diff_after(|s| s.rare_mut().overflow_anchor = computed_style::OverflowAnchor::None),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.scroll_insets_mut().margin.top = 5.0),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.scroll_insets_mut().padding.top =
+                LengthPercentageOrAuto::LengthPercentage(LengthPercentage::Px(5.0))),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_mut().overscroll_behavior_x =
+                computed_style::OverscrollBehavior::Contain),
+            StyleDifference::Paint
+        );
+        assert_eq!(
+            diff_after(|s| s.rare_mut().overscroll_behavior_y =
+                computed_style::OverscrollBehavior::Contain),
             StyleDifference::Paint
         );
 

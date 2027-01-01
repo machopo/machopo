@@ -441,6 +441,21 @@ pub(crate) fn scroll_node(node: &paint::ScrollNode) -> ScrollNode {
         bounds: node.contents,
         user_scrollable_horizontal: node.user_scrollable_x,
         user_scrollable_vertical: node.user_scrollable_y,
+        overscroll_behavior: overscroll_behavior(
+            node.overscroll_behavior_x,
+            node.overscroll_behavior_y,
+        ),
+    }
+}
+
+/// `overscroll-behavior-x` and `-y` as the compositor has them.
+pub(crate) fn overscroll_behavior(
+    x: computed_style::OverscrollBehavior,
+    y: computed_style::OverscrollBehavior,
+) -> compositor::OverscrollBehavior {
+    compositor::OverscrollBehavior {
+        propagates_x: x.propagates(),
+        propagates_y: y.propagates(),
     }
 }
 
@@ -601,19 +616,20 @@ impl<'a> PropertyTreeManager<'a> {
         }
     }
 
-    /// A scroll node for each container that is a layer, its parent the
-    /// nearest such around it, with the region: what is in it in its node,
-    /// the rest in the trees'.
+    /// A scroll node for each container that is a layer, or that isn't but
+    /// keeps what is scrolled over it, its parent the nearest such around
+    /// it, with the region: what is in it in its node, the rest in the
+    /// trees'.
     fn scroll_tree(&mut self, region: &paint::ScrollHitTestRegion) {
         let mut ids: HashMap<paint::ScrollNodeId, ScrollNodeId> = HashMap::new();
         // Each after its parent.
         for (id, node) in self.paint.scroll_nodes() {
             let index = id.0;
-            if !self.composited[index] {
+            if !self.composited[index] && !node.only_keeps_overscroll() {
                 continue;
             }
             let mut parent = node.parent;
-            while let Some(p) = parent.filter(|p| !self.composited[p.0]) {
+            while let Some(p) = parent.filter(|p| !ids.contains_key(p)) {
                 parent = self.paint.scroll(p).parent;
             }
             let scroll_node = ScrollTreeNode {
@@ -1253,6 +1269,54 @@ mod tests {
                 .main_thread_scroll_hit_test_region
                 .is_empty()
         );
+    }
+
+    /// A container the user can't scroll but that keeps what is scrolled
+    /// over it has a scroll node, no layer: its parent the container around
+    /// it, the one in it its child; one that keeps nothing has none.
+    #[test]
+    fn the_scroll_tree_has_the_containers_that_keep_overscroll() {
+        let nodes = |style: &str| {
+            let (layers, trees) = compose(
+                &mut PaintArtifactCompositor::default(),
+                &format!(
+                    "<style>html, body {{ margin: 0 }} .s {{ height: 50px; overflow: auto }}</style>
+                     <div class=s><div style='{style}'>
+                       <div class=s><div style='height: 300px'></div></div>
+                     </div><div style='height: 300px'></div></div>"
+                ),
+            );
+            let nodes: Vec<_> = trees
+                .scroll
+                .iter()
+                .map(|node| {
+                    let keeps = node.scroller.overscroll_behavior;
+                    let parent = node.parent.map(|parent| parent.0);
+                    (parent, keeps.propagates_x, keeps.propagates_y)
+                })
+                .collect();
+            (layers.len(), nodes)
+        };
+        let (layers, plain) = nodes("overflow: hidden");
+        assert_eq!(plain, [(None, true, true), (Some(0), true, true)]);
+        for (style, x, y) in [
+            ("overflow: hidden; overscroll-behavior: none", false, false),
+            (
+                "overflow: auto; overscroll-behavior-y: contain",
+                true,
+                false,
+            ),
+            (
+                "overflow: auto; overscroll-behavior-x: contain",
+                false,
+                true,
+            ),
+        ] {
+            let all = [(None, true, true), (Some(0), x, y), (Some(1), true, true)];
+            assert_eq!(nodes(style), (layers, all.to_vec()), "{style}");
+        }
+        let visible = nodes("overscroll-behavior: contain");
+        assert_eq!(visible, (layers, plain), "not a scroll container");
     }
 
     /// A page with a canvas, `style` around it, between two boxes.

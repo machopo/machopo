@@ -232,14 +232,16 @@ pub struct ClipNode {
 }
 
 /// A node of cc's `ScrollTree`: a scroll container that is a layer, which
-/// the compositor scrolls by its element's offset. The viewport, the root
-/// of cc's tree, is kept apart (`LayerTreeHost::set_viewport_scroll_node`).
+/// the compositor scrolls by its element's offset; or one that isn't, since
+/// the user can't scroll it, but whose `overscroll-behavior` keeps what is
+/// scrolled over it. The viewport, the root of cc's tree, is kept apart
+/// (`LayerTreeHost::set_viewport_scroll_node`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScrollTreeNode {
-    /// The nearest container around it that is a layer too, which takes
+    /// The nearest container around it that has a node too, which takes
     /// what it can't; `None`: the viewport. A container between them that
-    /// isn't a layer can't be scrolled by the user, or a wheel there goes
-    /// to the main thread.
+    /// has none can't be scrolled by the user, or a wheel there goes to the
+    /// main thread.
     pub parent: Option<ScrollNodeId>,
     pub element: ElementId,
     /// Its port and content.
@@ -279,7 +281,8 @@ pub struct PropertyTrees {
     pub transform: Vec<TransformNode>,
     pub clip: Vec<ClipNode>,
     pub effect: Vec<EffectNode>,
-    /// Each container a scroll translation node scrolls by its element.
+    /// Each container a scroll translation node scrolls by its element, and
+    /// each that only keeps what is scrolled over it.
     pub scroll: Vec<ScrollTreeNode>,
     /// Where a wheel needs the main thread, in the document's space,
     /// outside every container in `scroll`. Painted with the layers, so the
@@ -685,12 +688,19 @@ impl PropertyTrees {
     /// Where `at` (the document's space, CSS px) is in `node`'s space, the
     /// containers at `offsets` (cc's `PointHitsRect` projecting a ray onto
     /// the layer's `z = 0` plane); `None` where edge-on or behind the camera.
+    /// What is fixed to the viewport starts from its top left, wherever the
+    /// document is scrolled to ([`ElementId::VIEWPORT`]'s offset).
     pub(crate) fn point_in(
         &self,
         node: TransformNodeId,
-        at: PointF,
+        mut at: PointF,
         offsets: &ScrollOffsets,
     ) -> Option<PointF> {
+        if let Some(scrolled) = offsets.get(&ElementId::VIEWPORT)
+            && self.is_fixed(node)
+        {
+            at = PointF::new(at.x - scrolled.x, at.y - scrolled.y);
+        }
         self.to_document(node, offsets).project_point_2d(at)
     }
 
@@ -698,7 +708,12 @@ impl PropertyTrees {
     /// around it, each in its own space: their rects, and a path clip's
     /// paths, as the main thread's hit test has them (a rounded clip's
     /// curves aren't looked at).
-    fn clips_contain(&self, mut clip: ClipNodeId, at: PointF, offsets: &ScrollOffsets) -> bool {
+    pub(crate) fn clips_contain(
+        &self,
+        mut clip: ClipNodeId,
+        at: PointF,
+        offsets: &ScrollOffsets,
+    ) -> bool {
         loop {
             let node = &self.clip[clip.0];
             if let Some(rect) = node.rect {
@@ -1170,6 +1185,7 @@ mod tests {
                 bounds: gfx::SizeF::new(100.0, 300.0),
                 user_scrollable_horizontal: true,
                 user_scrollable_vertical: true,
+                overscroll_behavior: crate::OverscrollBehavior::AUTO,
             },
             transform: TransformNodeId(1),
             border_box: RectF::new(0.0, 0.0, 104.0, 54.0),
@@ -1191,6 +1207,34 @@ mod tests {
 
     const CONTAINER: ScrollHitTest = ScrollHitTest::Scroll(Some(ScrollNodeId(0)));
     const VIEWPORT: ScrollHitTest = ScrollHitTest::Scroll(None);
+
+    /// A container fixed to the viewport is picked where it shows, wherever
+    /// the document is scrolled to, as are the clip and the region that
+    /// move with it.
+    #[test]
+    fn a_wheel_picks_a_fixed_container_where_it_shows() {
+        let mut trees = picked();
+        trees.transform[1].fixed = true;
+        // Its space is at (10, 20) in the viewport: what shows of it, its
+        // top 30px.
+        trees.clip[2].transform = TransformNodeId(1);
+        trees.clip[2].rect = Some(RectF::new(0.0, 0.0, 104.0, 30.0));
+        trees.scroll[0].main_thread_scroll_hit_test_region =
+            Arc::from([RectF::new(0.0, 0.0, 20.0, 200.0)]);
+        for (x, y) in [(0.0, 0.0), (40.0, 300.0)] {
+            let scroll = scrolled(ElementId::VIEWPORT, x, y);
+            let at = |px: f32, py: f32| hit(&trees, x + px, y + py, &scroll);
+            assert_eq!(at(60.0, 30.0), CONTAINER, "{y}");
+            assert_eq!(at(60.0, 49.0), CONTAINER, "{y}");
+            assert_eq!(at(60.0, 51.0), VIEWPORT, "{y}: clipped away");
+            assert_eq!(at(60.0, 19.0), VIEWPORT, "{y}: above it");
+            let region = ScrollHitTest::MainThread { blocking: false };
+            assert_eq!(at(20.0, 30.0), region, "{y}");
+        }
+        // Where it was in the document before that scrolled.
+        let scroll = scrolled(ElementId::VIEWPORT, 0.0, 300.0);
+        assert_eq!(hit(&trees, 60.0, 30.0, &scroll), VIEWPORT);
+    }
 
     /// A path clip around a container cuts where a wheel picks it to its
     /// paths, as the main thread's hit test has them (a mask layer draws
@@ -1884,6 +1928,7 @@ mod tests {
                 bounds: gfx::SizeF::new(100.0, 300.0),
                 user_scrollable_horizontal: true,
                 user_scrollable_vertical: true,
+                overscroll_behavior: crate::OverscrollBehavior::AUTO,
             },
             transform: TransformNodeId(1),
             border_box: RectF::new(0.0, 0.0, 100.0, 100.0),
@@ -2023,6 +2068,7 @@ mod tests {
                 bounds: SizeF::new(100.0, 300.0),
                 user_scrollable_horizontal: true,
                 user_scrollable_vertical: true,
+                overscroll_behavior: crate::OverscrollBehavior::AUTO,
             },
             transform: TransformNodeId(4),
             border_box: RectF::new(-100.0, 0.0, 100.0, 100.0),

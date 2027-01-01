@@ -136,6 +136,11 @@ pub fn scroll_anchor_offset_walked_for_testing(
 /// mapping of its content to the root.
 struct Scrollport<'a> {
     visible: RectF,
+    /// What of it an anchor is looked for in: without its `scroll-padding`
+    /// (Blink's `GetVisibleRect`), which something is in the way of. Where
+    /// an anchor is, is from the top of all of it, so that changing the
+    /// padding moves nothing.
+    region: RectF,
     fragment: &'a BoxFragment,
     offset: PointF,
     contents: Space,
@@ -185,6 +190,14 @@ fn scrollport<'a>(
 fn viewport_port(layout_view: &BoxFragment, viewport: RectF) -> Scrollport<'_> {
     Scrollport {
         visible: viewport,
+        region: match crate::root_element(layout_view) {
+            Some(root) => root
+                .style
+                .rare
+                .scroll_insets
+                .optimal_viewing_region(viewport),
+            None => viewport,
+        },
         fragment: layout_view,
         offset: PointF::new(0.0, 0.0),
         contents: Space::IDENTITY,
@@ -210,6 +223,13 @@ fn port_of<'a>(
     );
     Some(Scrollport {
         visible: place.to_root.map_rect(padding_box),
+        region: place.to_root.map_rect(
+            fragment
+                .style
+                .rare
+                .scroll_insets
+                .optimal_viewing_region(padding_box),
+        ),
         fragment,
         offset: place.offset,
         contents: place.contents,
@@ -417,7 +437,7 @@ fn examine_children(
         &mut out_of_flow,
     );
     let mut search = Search {
-        visible: port.visible,
+        visible: port.region,
         scroll,
         sticky,
         skip,

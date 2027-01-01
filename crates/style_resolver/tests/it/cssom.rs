@@ -55,6 +55,55 @@ fn overflow_anchor() {
     assert_eq!(read_back("overflow-anchor", "auto none"), None);
 }
 
+/// `scroll-margin`, `scroll-padding` and `overscroll-behavior` as Chrome 159
+/// writes them back: the margins may be negative but not percentages, the
+/// paddings the other way around, and `auto`.
+#[test]
+fn scroll_margins_paddings_and_overscroll_behavior() {
+    assert_values(&[
+        ("scroll-margin-top", "1px", "1px"),
+        ("scroll-margin-right", "-1.5em", "-1.5em"),
+        ("scroll-margin-block-start", "0", "0px"),
+        ("scroll-margin-left", "calc(1px + 2px)", "calc(3px)"),
+        ("scroll-padding-top", "AUTO", "auto"),
+        ("scroll-padding-bottom", "10%", "10%"),
+        ("scroll-padding-inline-end", "0", "0px"),
+        ("scroll-padding-left", "calc(1px - 2px)", "calc(-1px)"),
+        ("overscroll-behavior-x", "Contain", "contain"),
+        ("overscroll-behavior-y", "none", "none"),
+        ("overscroll-behavior-inline", "chain", "chain"),
+        ("overscroll-behavior-block", "auto", "auto"),
+        ("scroll-margin", "1px 2px 1px", "1px 2px"),
+        ("scroll-margin", "1px 1px 1px 2px", "1px 1px 1px 2px"),
+        ("scroll-margin-block", "1px 1px", "1px"),
+        ("scroll-margin-inline", "1px -2px", "1px -2px"),
+        ("scroll-padding", "auto auto", "auto"),
+        ("scroll-padding", "1px auto 3%", "1px auto 3%"),
+        ("scroll-padding-block", "auto 2px", "auto 2px"),
+        ("scroll-padding-inline", "3px", "3px"),
+        ("overscroll-behavior", "contain contain", "contain"),
+        ("overscroll-behavior", "contain NONE", "contain none"),
+        ("overscroll-behavior", "chain", "chain"),
+    ]);
+    for (property, value) in [
+        ("scroll-margin-top", "auto"),
+        ("scroll-margin-top", "1%"),
+        ("scroll-margin-top", "calc(1% + 1px)"),
+        ("scroll-margin-top", "1px 2px"),
+        ("scroll-margin", "1px 2px 3px 4px 5px"),
+        ("scroll-margin-block", "1px 2px 3px"),
+        ("scroll-padding-top", "-1px"),
+        ("scroll-padding-top", "-1%"),
+        ("scroll-padding-top", "normal"),
+        ("scroll-padding", "1px -2px"),
+        ("overscroll-behavior-x", "contain none"),
+        ("overscroll-behavior", "contain none auto"),
+        ("overscroll-behavior", "normal"),
+    ] {
+        assert_eq!(read_back(property, value), None, "{property}: {value}");
+    }
+}
+
 /// `cursor` as Chrome writes it back: a `-webkit-` alias as written, the
 /// hot spot's numbers whole (toward 0, within an `i32`), math functions
 /// done.
