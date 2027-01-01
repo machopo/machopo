@@ -543,13 +543,15 @@ pub mod linux {
     /// The kinds of `ioctl` the GPU process makes on a GPU's files (a
     /// request's bits 8 to 15, its type): DRM's (`'d'`: every driver's
     /// commands, buffers, sync objects and PRIME), dma-buf's (`'b'`: a
-    /// buffer's fence as a sync file, out and in), udmabuf's (`'u'`: the
-    /// CPU's Vulkan driver makes its buffers dmabufs so), and NVIDIA's own
-    /// driver's (`'F'`, as Firefox allows it; not tried here). No
+    /// buffer's fence as a sync file, out and in), sync files' (`'>'`:
+    /// Mesa's for AMD makes one of all that a submission waits for which
+    /// has nothing to draw), udmabuf's (`'u'`: the CPU's Vulkan driver
+    /// makes its buffers dmabufs so), and NVIDIA's own driver's (`'F'`, as
+    /// Firefox allows it; not tried here). No
     /// socket's, file system's or terminal's: the process has its
     /// channels' sockets, shared memory, its trace's file and standard
     /// error open, which the policy doesn't otherwise let it ask about.
-    const IOCTL_TYPES: [u8; 4] = *b"dbuF";
+    const IOCTL_TYPES: [u8; 5] = *b"db>uF";
 
     /// The GPU process's policy, entered once Viz's device and its window's
     /// presenter are made, and libva has loaded what decodes videos, with the
