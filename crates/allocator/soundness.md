@@ -57,6 +57,7 @@ Rust 交回來的指標不一定管得到整塊。`Box<T>` 的指標照 Stacked 
 | `macos::gpu` 的 `task_info` | 同上：`count` 是 `task_vm_info` 的長度。比較舊的系統少寫幾個 word，剩下的是 0 |
 | `macos::malloc_in_use` 的 `malloc_zone_statistics` | 寫進活著的區域變數；zone 是 null 代表全部 |
 | `windows::of_mappings` 的 `VirtualQuery` | 寫進活著的區域變數，長度照它給的；要問的位址只是一個數字，不從那裡讀。別的 thread 同時在改區段時，答案是那一刻的 |
+| `linux::is_rusts` 的 `mi_is_in_heap_region` | 在 mimalloc 自己的表裡查這個位址，不從那裡讀，所以什麼位址都可以問。表只在 process 結束時才拆（還要打開 `destroy_on_exit`，我們沒有）；別的 thread 同時在配置時，答案是那一刻的 |
 | `linux_malloc` 的 `mallinfo2` | 只回答，自己拿每個 arena 的鎖 |
 | `windows_malloc` 的 `GetProcessHeap`、`HeapSummary` | process 的 heap 一直都在；結構活到呼叫結束，`cb` 是它的長度 |
 

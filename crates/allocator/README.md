@@ -47,14 +47,16 @@ match memory::usage() {
 
 | | macOS | Linux | Windows |
 | --- | --- | --- | --- |
-| Rust 握著的 | 名字（標籤）是 241 的區段裡寫過的頁 | `smaps` 裡叫 `[anon:mimalloc]` 的；kernel 不記名字時用 mimalloc 的 `committed` | mimalloc 的 `committed` |
+| Rust 握著的 | 名字（標籤）是 241 的區段裡寫過的頁 | `smaps` 裡沒有名字的區段中，mimalloc 說是它的（`mi_is_in_heap_region`） | mimalloc 的 `committed` |
 | C 的 `malloc` 握著的 | 名字是它那幾個的區段 | `mallinfo2`（glibc） | `HeapSummary` |
 | C 的 `malloc` 在用的 | `malloc_zone_statistics` | 同上 | 同上 |
 | 顯示卡 | 系統記的 graphics、media 和 purgeable（`IOSurface` 是 purgeable） | 驅動說（`viz_platform`） | 自己的區段裡 write-combined 的 |
 | 碰過的共用記憶體 | 沒有名字、和別人共用的區段 | `/memfd:` 的 | 沒有 |
-| 程式自己的資料和 stack | 檔案裡寫過的頁，和 stack | 同左；glibc 的 thread stack 要夠新才有名字 | 執行檔裡可以寫的頁，和有 guard page 的區段（stack） |
+| 程式自己的資料和 stack | 檔案裡寫過的頁，和 stack | 同左；thread 的 stack 要 glibc 取了名字、kernel 也記著才算得到 | 執行檔裡可以寫的頁，和有 guard page 的區段（stack） |
 
-- **mimalloc 自己的 `committed` 在 macOS 和 Linux 上不會減少**：還給系統的它照樣算著，所以問系統。
+- **mimalloc 自己的 `committed` 在 macOS 和 Linux 上不會減少**：還給系統的它照樣算著，所以問系統。Linux 上也不能問它：算的時候會叫 `getrusage`，sandbox 裡的 process 會因此被結束。
+- **Linux 不靠區段的名字認 mimalloc**：匿名記憶體的名字要 kernel 開了 `CONFIG_ANON_VMA_NAME` 才有，Fedora 的沒有開。mimalloc 一次向系統要 1 GiB，和別人的區段隔開，所以區段裡只要有一個位址是它的，整段都是它的。有名字的 kernel 上也這樣問，兩種走同一條路。
+- `smaps` 一行一行讀：整份讀進來的話，讀的時候自己就多佔了 Rust 的記憶體。
 - **標籤 241 是我們選的**：mimalloc 預設的 100 和顯示卡的驅動一樣，分不開。在第一次配置之前設好。
 - macOS 和 Windows 上走一遍所有區段，macOS 的 renderer 有上萬個，要幾毫秒，所以在收集的 thread 上做。
 - **Windows 的區段沒有名字**，照它怎麼來的分。總量（private bytes）把要了的都算進去，寫過沒有都一樣，所以這裡也是。

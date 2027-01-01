@@ -7,7 +7,9 @@
 //! What the allocators hold is more than what is in use: what was freed is kept
 //! for a while, and a page with one block in it is held whole. mimalloc can't
 //! say how much it holds on macOS and Linux, where what it gives back it goes
-//! on counting: the system is asked there, which knows its memory by a name.
+//! on counting: the system is asked there. On macOS that knows its memory by a
+//! name; on Linux not every kernel keeps names, and mimalloc says which of the
+//! mappings are its own.
 //! The same look at the mappings tells what nobody in the process could: how
 //! much of the shared memory was ever touched, and what the program's own data
 //! takes.
@@ -83,18 +85,16 @@ impl Provider {
 impl Provider {
     fn read(&self) -> (Held, Option<u64>) {
         let read = |smaps: &std::sync::Mutex<std::fs::File>| {
-            use std::io::{Read as _, Seek as _};
+            use std::io::Seek as _;
             let mut smaps = smaps
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut text = String::new();
             smaps.rewind().ok()?;
-            smaps.read_to_string(&mut text).ok()?;
-            Some(of_smaps(&text))
+            // A line at a time: room for all of it would be Rust's memory too,
+            // and there only while this looks.
+            of_smaps(std::io::BufReader::new(&*smaps), linux::is_rusts).ok()
         };
         let mut held = self.smaps.as_ref().and_then(read).unwrap_or_default();
-        // A kernel that keeps no names: what was ever held at once, at most.
-        held.rust = held.rust.or_else(committed);
         let malloc = linux_malloc();
         held.malloc = malloc.held;
         (held, malloc.in_use)
@@ -340,6 +340,26 @@ mod windows {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::ops::Range;
+
+    /// How mimalloc divides its memory (`MI_ARENA_SLICE_SIZE`): a page of its
+    /// is some of these, and it knows of each whose it is.
+    const SLICE: usize = 64 << 10;
+
+    /// Whether mimalloc has blocks at any of these addresses, which are one
+    /// mapping's. It asks for a GiB at once and keeps it apart from others'
+    /// mappings, so one with any of its blocks is all its.
+    pub(super) fn is_rusts(addresses: Range<usize>) -> bool {
+        addresses.step_by(SLICE).any(|address| {
+            // SAFETY: it looks the address up in a table of mimalloc's own,
+            // which is there as long as the process, and reads nothing at it.
+            unsafe { libmimalloc_sys::mi_is_in_heap_region(std::ptr::without_provenance(address)) }
+        })
+    }
+}
+
 /// glibc's, all its arenas' and its large blocks'.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn linux_malloc() -> Amount {
@@ -378,15 +398,17 @@ fn windows_malloc() -> Amount {
     }
 }
 
-/// What mimalloc says it has committed: on Windows, what it holds.
-#[cfg(any(all(test, not(miri)), not(target_os = "macos")))]
+/// What mimalloc says it has committed: on Windows, what it holds. (On Linux it
+/// isn't, and asking makes a system call, `getrusage`, that a process in its
+/// sandbox ends by.)
+#[cfg(any(all(test, not(miri)), windows))]
 fn committed() -> Option<u64> {
     let statistics = mimalloc::MiMalloc::stats_json().ok()?;
     committed_of(statistics.to_str().ok()?)
 }
 
 /// The `current` of the `committed` of mimalloc's statistics, which are JSON.
-#[cfg(any(all(test, not(miri)), not(target_os = "macos")))]
+#[cfg(any(all(test, not(miri)), windows))]
 fn committed_of(statistics: &str) -> Option<u64> {
     let (_, after) = statistics.split_once("\"committed\"")?;
     let (committed, _) = after.split_once('}')?;
@@ -398,57 +420,114 @@ fn committed_of(statistics: &str) -> Option<u64> {
     current.get(..end)?.parse().ok()
 }
 
-/// What the mappings in `smaps` (Linux's `/proc/self/smaps`) have, by their
-/// names. C's `malloc` gives its own none, and can tell itself.
+/// Whose a mapping of `smaps` is.
 #[cfg(any(all(test, not(miri)), target_os = "linux"))]
-fn of_smaps(smaps: &str) -> Held {
-    let mut held = Held::default();
-    let mut name = "";
-    for line in smaps.lines() {
-        let Some((key, value)) = line.split_once(' ') else {
-            continue;
-        };
-        // `Anonymous:   64 kB` tells of the mapping whose line was the last
-        // that began with its addresses: `7f00-7f01 rw-p 0 00:00 0   name`.
-        let Some(key) = key.strip_suffix(':') else {
-            name = (0..4).fold(value, |rest, _| {
-                rest.trim_start()
-                    .split_once(' ')
-                    .map_or("", |(_, rest)| rest)
-            });
-            name = name.trim_start();
-            continue;
-        };
-        let is_shared = name.starts_with("/memfd:");
-        let sum = if is_shared {
-            &mut held.shared_memory
-        } else if name == "[anon:mimalloc]" {
-            &mut held.rust
+enum Mapping {
+    Rust,
+    SharedMemory,
+    Program,
+    /// An allocator's, or some library's: at these addresses.
+    Unnamed(std::ops::Range<usize>),
+    /// Nobody's who is asked here. (C's `malloc` can tell itself what it has.)
+    Other,
+}
+
+#[cfg(any(all(test, not(miri)), target_os = "linux"))]
+impl Mapping {
+    /// By the line a mapping begins with, whose first word is `addresses`:
+    /// `7f00-7f01 rw-p 0 00:00 0   name`.
+    fn new(addresses: &str, rest: &str) -> Self {
+        let name = (0..4).fold(rest, |rest, _| {
+            rest.trim_start()
+                .split_once(' ')
+                .map_or("", |(_, rest)| rest)
+        });
+        let name = name.trim();
+        if name.starts_with("/memfd:") {
+            Self::SharedMemory
         } else if name.starts_with('/')
             || name == "[stack]"
             || name.starts_with("[anon: glibc: pthread stack")
         {
             // Of a file, what is anonymous is a copy, made as it was written:
             // the data of the program and its libraries.
-            &mut held.program
+            Self::Program
+        } else if name.is_empty() || name.starts_with("[anon:") {
+            // Who made it may have named it, where the kernel keeps that
+            // (`CONFIG_ANON_VMA_NAME`); the same is asked where it doesn't.
+            let address = |hex| usize::from_str_radix(hex, 16).ok();
+            addresses
+                .split_once('-')
+                .and_then(|(start, end)| Some(Self::Unnamed(address(start)?..address(end)?)))
+                .unwrap_or(Self::Other)
         } else {
-            continue;
-        };
-        let of_memory = if is_shared { "Rss" } else { "Anonymous" };
-        if key == of_memory || key == "Swap" {
-            let kib = value.trim().strip_suffix(" kB").map(str::parse::<u64>);
-            if let Some(Ok(kib)) = kib {
-                add(sum, kib.saturating_mul(1024));
-            }
+            Self::Other
         }
     }
-    held
+}
+
+/// What the mappings in `smaps` (Linux's `/proc/self/smaps`) have. `is_rusts`
+/// says whether the addresses of one that has no name of its own are mimalloc's.
+#[cfg(any(all(test, not(miri)), target_os = "linux"))]
+fn of_smaps(
+    mut smaps: impl std::io::BufRead,
+    is_rusts: impl Fn(std::ops::Range<usize>) -> bool,
+) -> std::io::Result<Held> {
+    let mut held = Held::default();
+    let mut mapping = Mapping::Other;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if smaps.read_line(&mut line)? == 0 {
+            return Ok(held);
+        }
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        // `Anonymous:   64 kB` tells of the mapping whose line was the last
+        // that began with its addresses.
+        let Some(key) = key.strip_suffix(':') else {
+            mapping = Mapping::new(key, value);
+            continue;
+        };
+        let of_memory = match mapping {
+            Mapping::Other => continue,
+            Mapping::SharedMemory => "Rss",
+            Mapping::Rust | Mapping::Program | Mapping::Unnamed(_) => "Anonymous",
+        };
+        if key != of_memory && key != "Swap" {
+            continue;
+        }
+        let kib = value.trim().strip_suffix(" kB").map(str::parse::<u64>);
+        let Some(Ok(kib)) = kib else {
+            continue;
+        };
+        // Asked of those alone that have anything: V8 and the DOM's heap
+        // reserve a great many addresses.
+        if let Mapping::Unnamed(addresses) = &mapping {
+            if kib == 0 {
+                continue;
+            }
+            mapping = if is_rusts(addresses.clone()) {
+                Mapping::Rust
+            } else {
+                Mapping::Other
+            };
+        }
+        let sum = match mapping {
+            Mapping::Rust => &mut held.rust,
+            Mapping::SharedMemory => &mut held.shared_memory,
+            Mapping::Program => &mut held.program,
+            Mapping::Unnamed(_) | Mapping::Other => continue,
+        };
+        add(sum, kib.saturating_mul(1024));
+    }
 }
 
 #[cfg(all(test, not(miri)))]
 mod tests {
     use std::sync::{OnceLock, mpsc};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use base::memory_dump::ProcessMemoryDump;
 
@@ -484,28 +563,76 @@ mod tests {
         assert!(held(Source::Rust) >= rust + 250 * MIB);
         assert!(held(Source::Malloc) < malloc + 50 * MIB);
         drop(block);
-        // It is kept for a while for who asks next, and held until then.
-        // SAFETY: any thread may, at any time.
-        unsafe { libmimalloc_sys::mi_collect(true) };
-        let after = held(Source::Rust);
-        assert!(after < rust + 50 * MIB, "{after} {rust}");
+        // It is kept for a while for who asks next, and held until then. Only
+        // one thread gives back at a time: while another does, this one's call
+        // does nothing, and is made again.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            // SAFETY: any thread may, at any time.
+            unsafe { libmimalloc_sys::mi_collect(true) };
+            let after = held(Source::Rust);
+            if after < rust + 50 * MIB {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{after} {rust}");
+        }
 
         let size = 256 << 20;
         // SAFETY: a block of `size` bytes, all written, and freed once.
-        let in_use = unsafe {
+        let dump = unsafe {
             let block = libc::malloc(size);
             assert!(!block.is_null());
             libc::memset(block, 1, size);
             std::hint::black_box(block);
             let dump = dump();
             libc::free(block);
-            dump.of(Source::Malloc)
+            dump
         };
+        let after = dump.of(Source::Rust).held.expect("said");
+        assert!(after < rust + 50 * MIB, "{after} {rust}");
+        let in_use = dump.of(Source::Malloc);
         assert!(in_use.held.expect("said") >= malloc + 250 * MIB);
         assert!(in_use.in_use.expect("said") >= 250 * MIB);
         // (The system's may keep it, and then holds it still.)
-        let now = dump().of(Source::Malloc).in_use.expect("said");
+        let now = self::dump().of(Source::Malloc).in_use.expect("said");
         assert!(now < 50 * MIB, "{now}");
+
+        // Here, and not a test of its own: it would be too much beside this.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        what_any_thread_has_of_malloc_counts();
+    }
+
+    /// Small blocks are in the arena of the thread that asked for them, which
+    /// isn't the program's first.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn what_any_thread_has_of_malloc_counts() {
+        let before = dump().of(Source::Malloc);
+        // SAFETY: new blocks, all written.
+        let blocks: Vec<_> = std::iter::repeat_with(|| unsafe {
+            let block = libc::malloc(1000);
+            assert!(!block.is_null());
+            libc::memset(block, 1, 1000)
+        })
+        .take(64 << 10)
+        .collect();
+        let after = dump().of(Source::Malloc);
+        for block in blocks {
+            // SAFETY: each was made above, and is freed once.
+            unsafe { libc::free(block) };
+        }
+        let more = |of: fn(Amount) -> Option<u64>| {
+            of(after)
+                .expect("said")
+                .saturating_sub(of(before).expect("said"))
+        };
+        assert!(
+            more(|amount| amount.in_use) >= 50 * MIB,
+            "{before:?} to {after:?}"
+        );
+        assert!(
+            more(|amount| amount.held) >= 50 * MIB,
+            "{before:?} to {after:?}"
+        );
     }
 
     /// Maps `len` bytes, of `file` if there is one.
@@ -772,28 +899,37 @@ mod tests {
         assert_eq!(committed_of("{}"), None);
     }
 
+    /// What has no name is Rust's where its addresses are said to be, whether
+    /// or not the kernel keeps the name mimalloc gave it.
     #[test]
-    fn the_mappings_called_so_are_added_up() {
+    fn the_mappings_of_each_are_added_up() {
         let smaps = "\
-7f0000000000-7f0000100000 rw-p 00000000 00:00 0                          [anon:mimalloc]
+20000000000-20000100000 rw-p 00000000 00:00 0                            [anon:mimalloc]
 Size:               1024 kB
 Rss:                 100 kB
 Anonymous:            60 kB
 SwapPss:               1 kB
 Swap:                  4 kB
 VmFlags: rd wr mr mw me ac
+20000200000-20000300000 rw-p 00000000 00:00 0
+Anonymous:             8 kB
+Swap:                  0 kB
+20000400000-20000500000 rw-p 00000000 00:00 0
+Anonymous:             0 kB
+Swap:                 16 kB
 7f0000100000-7f0000200000 rw-p 00000000 00:00 0
 Anonymous:           500 kB
 Swap:                500 kB
 7f0000200000-7f0000300000 r-xp 00000000 08:01 12   /usr/lib/a library [anon:mimalloc].so
 Anonymous:           500 kB
-7f0000300000-7f0000400000 rw-p 00000000 00:00 0                          [anon:mimalloc]
-Anonymous:             8 kB
-Swap:                  0 kB
+7f0000300000-7f0000380000 rw-p 00000000 00:00 0                          [anon: glibc: pthread stack: 7]
+Anonymous:            32 kB
 7f0000400000-7f0000500000 rw-s 00000000 00:01 7                          /memfd:machopo-region (deleted)
 Rss:                  12 kB
 Anonymous:             0 kB
 Swap:                  2 kB
+7f0000600000-7f0000700000 rw-p 00000000 00:00 0                          [heap]
+Anonymous:           700 kB
 7ffc00000000-7ffc00100000 rw-p 00000000 00:00 0                          [stack]
 Rss:                  40 kB
 Anonymous:            36 kB
@@ -801,20 +937,35 @@ Anonymous:            36 kB
 Anonymous:             4 kB
 ";
         let kib = |kib: u64| Some(kib * 1024);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let held = of_smaps(smaps.as_bytes(), |addresses| {
+            asked.borrow_mut().push(addresses.clone());
+            addresses.start < 1 << 42
+        });
         assert_eq!(
-            of_smaps(smaps),
+            held.expect("it is all there"),
             Held {
-                rust: kib(72),
+                rust: kib(88),
                 malloc: None,
                 gpu: None,
                 shared_memory: kib(14),
-                program: kib(536),
+                program: kib(568),
             }
         );
-        // Called so, with nothing in memory: none held, not unknown.
-        let (_, last) = smaps.split_once("7f0000300000").expect("a line of it");
-        let empty = last.replace("8 kB", "0 kB");
-        assert_eq!(of_smaps(&empty).rust, Some(0));
-        assert_eq!(of_smaps("").rust, None);
+        let each = |start: usize| start..start + (1 << 20);
+        assert_eq!(
+            *asked.borrow(),
+            [
+                each(0x200_0000_0000),
+                each(0x200_0020_0000),
+                each(0x200_0040_0000),
+                each(0x7f00_0010_0000)
+            ]
+        );
+        // With nothing in memory there is nothing to ask of.
+        let (empty, _) = smaps.split_once("Rss").expect("a line of it");
+        let empty = format!("{empty}Anonymous:             0 kB\nSwap:                  0 kB\n");
+        let held = of_smaps(empty.as_bytes(), |_| panic!("asked"));
+        assert_eq!(held.expect("it is all there"), Held::default());
     }
 }

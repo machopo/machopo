@@ -529,10 +529,10 @@
 - `machopo` 的 Rust 那一側用 mimalloc，空出來的記憶體預設留 10 ms（arena 的再乘 10）才還給系統：Speedometer 的記憶體峰值比平台的 allocator 多約 13%（macOS，phys footprint；TodoMVC-jQuery 多約 40%）。`MIMALLOC_PURGE_DELAY=0` 立刻歸還，峰值只多約 6%，時間慢約 2.7%。Linux 和 Windows 上還沒量。C++ 那一側（V8）照舊用平台的 `malloc`。
 - mimalloc 延後的歸還落在當時那一次配置或釋放裡：剛釋放大量記憶體之後，一次普通的配置可能在 kernel 裡花 1.5 到 4.4 ms（以前 `gc_bench` 重播讀完幾 GB 的錄製之後，GC 的 scavenge 停頓因此偶爾有一次這麼長；`MIMALLOC_PURGE_DELAY=-1` 時沒有）。總成本不變，只是落在誰身上；還沒改成在 idle 時歸還。
 - `about:memory` 和 `bench.py memory` 看不到的：
-  - Linux 上還沒有編過、跑過；macOS 和 Windows 上對過系統的數字。
   - Windows 說不出共用記憶體碰過多少。C 的 `malloc` 只有 process 自己的那一個 heap：顯示卡的驅動另外開的，和它直接向系統要的，都在「沒算到的」裡，所以 GPU process 的超過一成。
   - Windows 上顯示卡的記憶體照 process 裡 write-combined 的頁算，只在一張 AMD 的獨立顯示卡上對過；別的驅動沒有把它放進 process 裡時會少算。
-  - Linux 上顯示卡的記憶體不在 process 的總量裡，另外列。驅動沒有 `VK_EXT_memory_budget` 時沒有顯示卡的數字。
+  - Linux 上顯示卡的記憶體不在 process 的總量裡，另外列。驅動沒有 `VK_EXT_memory_budget` 時沒有顯示卡的數字；AMD 的 RADV 有，但 `wgpu-hal` 因為 Mesa 算錯過（匯入的 dmabuf，Mesa 的 issue 15725）把它藏起來，所以在 AMD 上也沒有。
+  - Linux 的 kernel 不記匿名記憶體的名字時（`CONFIG_ANON_VMA_NAME`，例如 Fedora 的），認不出 thread 的 stack，在「沒算到的」裡，每個 process 不到 1 MB。
   - wasm 的記憶體（V8 自己向系統要的）沒有人回報，在「沒算到的」裡。
   - 一條 thread 1 秒內沒有回到 script 或工作之間（例如一次很大的排版）時，那一次沒有它的 V8 和 DOM 的 heap，標成沒回答。
 
