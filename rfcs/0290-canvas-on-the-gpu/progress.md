@@ -279,6 +279,8 @@
 - mutation test 5 個都抓到（`mutants-grid.toml`）。
 - 受影響的 reftest（`canvas`、`effects`、`images`、`scroll`、`position`、`transforms`、`frames`）71 個都過。WPT 的 `css-position`、`css-scroll-anchoring`、`css-overflow`、`css-transforms`、`filter-effects` 和 canvas 的三個目錄，2,946 個測試裡失敗 3 個，都是 `filter-effects` 的，以前就這樣（RFC 0012、0181 記過）。
 
+**4d，Linux 上用電池時的耗電**（2027-01-02）：由 GPU 畫比由 CPU 畫，整台少用約四成的電；和 Chrome 比，圖表少用，小圖片一樣（`details.md` 的「用電池時的耗電」）。
+
 **4d，macOS 和 Windows 要看的**（整份一次做完，不用每段都跑）：
 
 1. 測試：`cargo test -p gfx -p canvas -p protocol -p webgl -p compositor -p raster -p renderer -p viz -p browser -p dom -p dom_js -p shell`。

@@ -286,6 +286,23 @@ MotionMark 裡用 2D 畫布的四項（版本和跑法同 [RFC 0282 量的](../0
 - `worker` 每格的 CPU 時間比 Chrome 多 8 % 到 28 %，`bitmap` 比 Chrome 少 23 % 到 54 %。Chrome 的 `bitmap` 為什麼比它的 `worker` 多，沒有查。
 - 記憶體在 4K 上不到 Chrome 的一半。
 
+### 用電池時的耗電
+
+2027-01-02，同一台筆電，用電池，`perf` 的 build，1400×880 的視窗（scale 1.33，畫布 1867×1075）。三種畫法輪流跑，各兩次，第二輪的順序反過來；每次先跑 20 秒讓讀數穩定，再量 40 秒。「晶片」是 CPU 和 GPU 合計（amdgpu 的 PPT），「整台」是電池的電流乘電壓，都是兩次的平均：
+
+| | 晶片，W | 整台，W | CPU，% | fps |
+| --- | --- | --- | --- | --- |
+| chart，由 CPU 畫 | 7.8 | 16.3 | 94 | 60 |
+| chart，由 GPU 畫 | 4.0 | 10.2 | 26 | 60 |
+| chart，Chrome | 6.8 | 13.5 | 59 | 60 |
+| sprites，由 CPU 畫 | 9.1 | 17.6 | 120 | 46 |
+| sprites，由 GPU 畫 | 4.1 | 10.3 | 16 | 60 |
+| sprites，Chrome | 4.2 | 10.4 | 33 | 60 |
+
+- 由 GPU 畫比由 CPU 畫，晶片少用一半左右，整台少四成。sprites 由 CPU 畫還到不了 60 fps。
+- 和 Chrome 比，chart 的晶片少四成，sprites 一樣。Chrome 的視窗小一點，畫布是 1835×1041，少 5 % 的像素。它的 chart 為什麼比 sprites 多用這麼多，沒有查。
+- 晶片的兩次差在 0.2 W 以內。整台的起伏大得多，由 GPU 畫的兩次差到 1.4 W：兩輪的螢幕亮度不同，同一輪裡一樣。所以整台的小差別不能當真。
+
 ### macOS 上量到的
 
 2027-01-02，MacBook Air（M4、24 GB，macOS 26.7.3，插著電），`python3 scripts/bench.py canvas`，三輪、每輪 5 秒的中位數。每一格是「現在用 CPU 畫 / 用 GPU 畫」，比例是後者除以前者。macOS 說不出 GPU 忙多久和佔多少記憶體；Chrome 沒有量。`video` 是 1080p 60 fps 的 H.264，由顯示卡解碼。
