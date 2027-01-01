@@ -9,14 +9,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use protocol::viz::{ChildProcessId, DecodedPictureId};
 use protocol::webgl::{
-    Answer, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, MAX_READ_BYTES,
-    PresentedRows, SHOWN_ON_THE_WAY, TASK_ON_THE_WAY, ToWebGl, WebGlAsk, WebGlClientMsg,
-    WebGlContextId, WebGlMsg, WebGlPictureId, on_the_way,
+    Answer, CanvasForWebGl, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS,
+    MAX_READ_BYTES, PresentedRows, SHOWN_ON_THE_WAY, TASK_ON_THE_WAY, ToWebGl, WebGlAsk,
+    WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId, canvas_on_the_way, on_the_way,
 };
 use protocol::{BoundedBigBuffer, LocalFrameToken};
 
 use super::context::{Context, Over};
+use super::sources::Left;
 use super::{Allowed, Angle, InAngle, Place, WebGl};
+use crate::canvases_for_webgl::{AwaitedCanvas, CanvasToGive};
 use crate::picture_reader::{PictureToRead, read_rows};
 use crate::video_decoders::PastRoom;
 use crate::webgl_images::{CantPromise, ContextOf, Promise, PromisedImage};
@@ -46,6 +48,9 @@ pub struct ClientWebGl {
     webgl: Option<Arc<WebGl>>,
     /// Those that it hasn't closed, though some may be lost.
     contexts: HashMap<WebGlContextId, Arc<Sequence>>,
+    /// What gives each of them the canvases that it waits for, which the process is yet to
+    /// say where they are. No more of a context's than may be on the way to it.
+    canvases: HashMap<CanvasForWebGl, (WebGlContextId, CanvasToGive)>,
 }
 
 impl ClientWebGl {
@@ -66,6 +71,7 @@ impl ClientWebGl {
             client: Arc::new(client),
             webgl,
             contexts: HashMap::new(),
+            canvases: HashMap::new(),
         }
     }
 
@@ -84,9 +90,31 @@ impl ClientWebGl {
         }
         if msg == WebGlMsg::Close {
             self.contexts.remove(&id).ok_or(PastRoom)?.close();
+            self.canvases.retain(|_, (context, _)| *context != id);
             return Ok(());
         }
-        self.contexts.get(&id).ok_or(PastRoom)?.add(msg)
+        let sequence = self.contexts.get(&id).ok_or(PastRoom)?;
+        let WebGlMsg::Canvas { picture, .. } = msg else {
+            return sequence.add(msg);
+        };
+        if self.canvases.contains_key(&picture) {
+            return Err(PastRoom);
+        }
+        let waits = Arc::downgrade(sequence);
+        let (give, awaited) = CanvasToGive::new(move || {
+            if let Some(sequence) = waits.upgrade() {
+                sequence.needs_turn(sequence.line());
+            }
+        });
+        sequence.add_with(msg, With::Canvas(awaited))?;
+        self.canvases.insert(picture, (id, give));
+        Ok(())
+    }
+
+    /// What gives `picture` to the context that waits for it, if one does yet.
+    pub(crate) fn canvas(&mut self, picture: CanvasForWebGl) -> Option<CanvasToGive> {
+        let (_, give) = self.canvases.remove(&picture)?;
+        Some(give)
     }
 }
 
@@ -121,6 +149,8 @@ enum With {
     Promise(Promise),
     /// The decoder doesn't have it back till then, though its client is done with it.
     Picture(PictureToRead),
+    /// It isn't done before this is there, or it is known that it never will be.
+    Canvas(Arc<AwaitedCanvas>),
 }
 
 #[derive(Default)]
@@ -147,6 +177,12 @@ struct Line {
 }
 
 impl Line {
+    /// Whether what is next has to wait for a canvas's picture, and all after it does for that.
+    fn waits_for_canvas(&self) -> bool {
+        let next = self.waiting.front();
+        next.is_some_and(|ToDo(_, with)| matches!(with, With::Canvas(it) if !it.is_settled()))
+    }
+
     /// Whether there is room for `msg` now, which is in line then.
     fn takes(&mut self, msg: &WebGlMsg) -> Result<(), PastRoom> {
         let is_one_already = match msg {
@@ -240,7 +276,7 @@ impl Sequence {
         self.line.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `msg` is to be done after those before it, if there is room for it.
+    /// `msg` is to be done after those before it, if there is room for it, with what it needs.
     fn add(self: &Arc<Self>, msg: WebGlMsg) -> Result<(), PastRoom> {
         let with = match msg {
             WebGlMsg::Show(number) | WebGlMsg::Copy(number) => {
@@ -249,7 +285,11 @@ impl Sequence {
             WebGlMsg::Video { picture, .. } => self.picture(picture).map(With::Picture),
             _ => None,
         };
-        let to_do = ToDo(msg, with.unwrap_or(With::Nothing));
+        self.add_with(msg, with.unwrap_or(With::Nothing))
+    }
+
+    fn add_with(self: &Arc<Self>, msg: WebGlMsg, with: With) -> Result<(), PastRoom> {
+        let to_do = ToDo(msg, with);
         let mut line = self.line();
         line.takes(&to_do.0)?;
         if line.is_over {
@@ -298,9 +338,12 @@ impl Sequence {
         drop(given_up);
     }
 
-    /// Lines up, if it isn't in line already, and there may be one.
+    /// Lines up, if it isn't in line already, there may be one, and it waits for no canvas.
     fn needs_turn(self: &Arc<Self>, mut line: MutexGuard<'_, Line>) {
-        if line.is_asked_for || std::mem::replace(&mut line.has_turn, true) {
+        if line.is_asked_for
+            || line.waits_for_canvas()
+            || std::mem::replace(&mut line.has_turn, true)
+        {
             return;
         }
         drop(line);
@@ -419,7 +462,14 @@ impl Sequence {
                     _ => None,
                 };
                 let context = self.with_room(webgl, contexts, place)?;
-                context.video(display, picture, &conversion)?;
+                context.takes_picture(display, Left::OnGpu(picture, conversion))?;
+                self.took(bytes);
+            }
+            WebGlMsg::Canvas { conversion, .. } => {
+                if let With::Canvas(canvas) = with {
+                    let context = self.with_room(webgl, contexts, place)?;
+                    context.takes_picture(display, Left::OnCanvas(canvas, conversion))?;
+                }
                 self.took(bytes);
             }
             WebGlMsg::Show(_) => {
@@ -552,6 +602,7 @@ fn bytes_of(msg: &WebGlMsg) -> usize {
     match msg {
         WebGlMsg::Commands(batch) => on_the_way(batch.len()),
         WebGlMsg::Video { .. } => on_the_way(0),
+        WebGlMsg::Canvas { size, .. } => canvas_on_the_way(*size),
         WebGlMsg::Show(_) | WebGlMsg::Copy(_) | WebGlMsg::Present => SHOWN_ON_THE_WAY,
         WebGlMsg::Submit => TASK_ON_THE_WAY,
         _ => 0,
@@ -575,6 +626,7 @@ impl Turn {
     pub(super) fn take(mut self, angle: &mut Angle) -> Option<Self> {
         let sequence = self.0.take()?;
         let (webgl, place) = sequence.webgl.as_ref()?;
+        // It has no turn as long as what is next waits for a canvas.
         let next = sequence.line().waiting.pop_front();
         if let Some(to_do) = next
             && let Err(over) = sequence.do_next(angle, place, to_do)
@@ -603,7 +655,8 @@ impl Turn {
             sequence.withdraw();
             return None;
         }
-        line.has_turn = !line.waiting.is_empty();
+        // One that waits for a canvas lines up once that is settled.
+        line.has_turn = !line.waiting.is_empty() && !line.waits_for_canvas();
         line.has_turn.then(|| {
             drop(line);
             Self(Some(Arc::clone(&sequence)))
@@ -643,8 +696,8 @@ mod tests {
     use protocol::BoundedBigBuffer;
     use protocol::viz::{VideoDecoderId, VizHostMsg};
     use protocol::webgl::{
-        BufferId, Command, DrawingBufferAttributes, FramebufferId, Part, PixelsOf, Plain, Question,
-        Texels, TextureId, VideoConversion, WebGlVersion, push,
+        BufferId, CanvasConversion, Command, DrawingBufferAttributes, FramebufferId, Part,
+        PixelsOf, Plain, Question, Texels, TextureId, VideoConversion, WebGlVersion, push,
     };
 
     #[cfg(target_os = "linux")]
@@ -657,6 +710,8 @@ mod tests {
     use super::super::tests::{TIMEOUT, webgl_for, webgl_on, webgl_that_asks};
     use super::super::{Line as ToThread, PLACES, lock};
     use super::*;
+    use crate::canvases_for_webgl::ForWebGl;
+    use crate::canvases_for_webgl::tests::{canvas, uncounted};
     use crate::display::DirectRenderer;
     use crate::surface_aggregator::AggregatedFrame;
     use crate::webgl_images::PromisedImageLease;
@@ -871,7 +926,7 @@ mod tests {
                 border: 0,
                 format: gl::GL_RGBA,
                 kind: gl::GL_UNSIGNED_BYTE,
-                pixels: Texels::Video,
+                pixels: Texels::Picture,
             },
             Command::CreateFramebuffer { framebuffer },
             Command::BindFramebuffer {
@@ -933,6 +988,236 @@ mod tests {
     }
 
     /// Its renderer hears of the room before there is none, and not of each message.
+    /// The context is to have a canvas's picture of 8 by 8 by this number.
+    fn of_canvas(number: u64) -> WebGlMsg {
+        WebGlMsg::Canvas {
+            picture: CanvasForWebGl(number),
+            size: Size::new(8, 8),
+            conversion: CanvasConversion {
+                is_flipped: false,
+                is_unpremultiplied: false,
+            },
+        }
+    }
+
+    /// A texture that is bound, of 16 by 8, and can be read.
+    fn texture() -> WebGlMsg {
+        let (texture, framebuffer) = (TextureId(1), FramebufferId(1));
+        let target = gl::GL_TEXTURE_2D;
+        batch(&[
+            Command::CreateTexture { texture },
+            Command::BindTexture {
+                target,
+                texture: Some(texture),
+            },
+            Command::TexImage {
+                part: Part::All,
+                target,
+                level: 0,
+                internal_format: gl::GL_RGBA.cast_signed(),
+                size: [16, 8, 1],
+                border: 0,
+                format: gl::GL_RGBA,
+                kind: gl::GL_UNSIGNED_BYTE,
+                pixels: Texels::Zeros,
+            },
+            Command::CreateFramebuffer { framebuffer },
+            Command::BindFramebuffer {
+                target: gl::GL_FRAMEBUFFER,
+                framebuffer: Some(framebuffer),
+            },
+            Command::FramebufferTexture2D {
+                target: gl::GL_FRAMEBUFFER,
+                attachment: gl::GL_COLOR_ATTACHMENT0,
+                texture_target: target,
+                texture: Some(texture),
+                level: 0,
+            },
+        ])
+    }
+
+    /// The texture's columns from `x` on have the picture that there is.
+    fn from_column(x: i32) -> WebGlMsg {
+        batch(&[Command::TexSubImage {
+            part: Part::All,
+            target: gl::GL_TEXTURE_2D,
+            level: 0,
+            at: [x, 0, 0],
+            size: [8, 8, 1],
+            format: gl::GL_RGBA,
+            kind: gl::GL_UNSIGNED_BYTE,
+            pixels: Texels::Picture,
+        }])
+    }
+
+    /// Its columns 7 and 8.
+    fn columns() -> WebGlMsg {
+        WebGlMsg::Ask(Question::Pixels(PixelsOf {
+            x: 7,
+            y: 0,
+            width: 2,
+            height: 1,
+            format: gl::GL_RGBA,
+            kind: gl::GL_UNSIGNED_BYTE,
+            bytes: 8,
+        }))
+    }
+
+    impl Process {
+        /// `context` answers next, and with these pixels.
+        fn has(&self, context: WebGlContextId, pixels: [[u8; 4]; 2]) {
+            match self.next() {
+                (of, WebGlClientMsg::Answer(Answer::Pixels(answer))) if of == context => {
+                    assert_eq!(answer.bytes[..], *pixels.as_flattened());
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// The process says where the canvas of this number is, which has one `color`.
+        fn gives(&mut self, webgl: &WebGl, number: u64, color: [u8; 4]) {
+            let give = self.contexts.canvas(CanvasForWebGl(number)).unwrap();
+            let image = canvas(&webgl.images, Size::new(8, 8), &color.repeat(64));
+            give.give(image, uncounted());
+        }
+
+        /// `context` is asked and answers more often than any other has anything to do.
+        fn goes_on(&mut self, context: WebGlContextId) {
+            for _ in 0..8 {
+                self.send(context, WebGlMsg::Ask(Question::Error)).unwrap();
+                assert_eq!(self.next(), (context, error(gl::GL_NO_ERROR)));
+            }
+        }
+    }
+
+    /// Till each canvas is there, or it is known that it won't be, all that the context was
+    /// sent after waits, in its order. Others don't.
+    #[test]
+    fn a_context_waits_for_its_canvases_and_no_other_does() {
+        let (webgl, _device) = webgl();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        process.create(ONE);
+        process.create(OTHER);
+        process.send(ONE, texture()).unwrap();
+        let pictures = |process: &mut Process, numbers: [u64; 2]| {
+            for (number, x) in numbers.into_iter().zip([0, 8]) {
+                process.send(ONE, of_canvas(number)).unwrap();
+                process.send(ONE, from_column(x)).unwrap();
+            }
+            process.send(ONE, columns()).unwrap();
+        };
+        pictures(&mut process, [1, 2]);
+        process.goes_on(OTHER);
+        // The second is there first.
+        process.gives(&webgl, 2, BLUE);
+        process.goes_on(OTHER);
+        process.gives(&webgl, 1, RED);
+        process.has(ONE, [RED, BLUE]);
+        // There before it is its turn.
+        let go_on = busy(&webgl);
+        pictures(&mut process, [3, 4]);
+        process.gives(&webgl, 3, BLUE);
+        process.gives(&webgl, 4, RED);
+        drop(go_on);
+        process.has(ONE, [BLUE, RED]);
+        // One never will be: what it was for is as it was.
+        pictures(&mut process, [5, 6]);
+        process.gives(&webgl, 6, GREEN);
+        process.goes_on(OTHER);
+        drop(process.contexts.canvas(CanvasForWebGl(5)).unwrap());
+        process.has(ONE, [BLUE, GREEN]);
+        // Nobody waits for what was given, or what nobody asked for.
+        for number in [5, 6, 7] {
+            assert!(process.contexts.canvas(CanvasForWebGl(number)).is_none());
+        }
+        assert!(process.refused.try_recv().is_err());
+    }
+
+    /// Nothing is left of what it waited for then, and another of its process's waits on.
+    #[test]
+    fn a_context_is_closed_as_it_waits_for_a_canvas() {
+        let (webgl, _device) = webgl();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        for (context, number) in [(ONE, 1), (OTHER, 2)] {
+            process.create(context);
+            process.send(context, texture()).unwrap();
+            process.send(context, of_canvas(number)).unwrap();
+            process.send(context, from_column(0)).unwrap();
+            process.send(context, columns()).unwrap();
+        }
+        // One that is given is the context's till it has it.
+        let counted = ForWebGl::default();
+        process.send(ONE, of_canvas(3)).unwrap();
+        let image = canvas(&webgl.images, Size::new(8, 8), &RED.repeat(64));
+        let left = Arc::downgrade(&image);
+        let give = process.contexts.canvas(CanvasForWebGl(3)).unwrap();
+        give.give(image, counted.hold(1, 1).unwrap());
+        drop(give);
+        assert!(left.upgrade().is_some() && counted.hold(1, 1).is_none());
+        process.send(ONE, WebGlMsg::Close).unwrap();
+        assert!(left.upgrade().is_none() && counted.hold(1, 1).is_some());
+        assert!(process.contexts.canvas(CanvasForWebGl(1)).is_none());
+        process.gives(&webgl, 2, RED);
+        process.has(OTHER, [RED, [0; 4]]);
+        // One whose process is gone.
+        process.send(OTHER, of_canvas(4)).unwrap();
+        process.send(OTHER, columns()).unwrap();
+        let give = process.contexts.canvas(CanvasForWebGl(4)).unwrap();
+        drop(process.contexts);
+        none_is_left(&webgl);
+        drop(give);
+        assert!(process.said.try_recv().is_err());
+    }
+
+    /// Once all are lost, those that wait are too, and do nothing with what they are given.
+    #[test]
+    fn a_context_is_lost_as_it_waits_for_a_canvas() {
+        let (webgl, _device) = webgl();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        process.create(ONE);
+        process.send(ONE, of_canvas(1)).unwrap();
+        process.send(ONE, columns()).unwrap();
+        webgl.lose_all();
+        assert_eq!(process.next(), (ONE, WebGlClientMsg::Lost));
+        process.gives(&webgl, 1, RED);
+        // Nor does it wait for any after that.
+        process.send(ONE, of_canvas(2)).unwrap();
+        process.gives(&webgl, 2, RED);
+        process.create(OTHER);
+        process.goes_on(OTHER);
+        drop(process.contexts);
+        none_is_left(&webgl);
+    }
+
+    /// A canvas counts for its pixels till it was made a texture's, and what there is no room
+    /// for isn't waited for: nor is another by the number of one that is.
+    #[test]
+    fn so_many_canvases_are_on_the_way_at_a_time() {
+        let (webgl, _device) = webgl();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        process.create(ONE);
+        let large = |number| {
+            let mut msg = of_canvas(number);
+            if let WebGlMsg::Canvas { size, .. } = &mut msg {
+                *size = Size::new(2048, 2048);
+            }
+            msg
+        };
+        for number in 1..=4 {
+            process.send(ONE, large(number)).unwrap();
+        }
+        assert_eq!(process.send(ONE, of_canvas(5)), Err(PastRoom));
+        assert!(process.contexts.canvas(CanvasForWebGl(5)).is_none());
+        for (number, color) in [(1, RED), (2, BLUE)] {
+            process.gives(&webgl, number, color);
+            process.is_drawn(ONE);
+        }
+        assert_eq!(process.send(ONE, of_canvas(3)), Err(PastRoom));
+        process.send(ONE, of_canvas(5)).unwrap();
+        assert!(process.contexts.canvas(CanvasForWebGl(3)).is_some());
+        process.is_drawn(ONE);
+    }
+
     #[test]
     fn there_is_so_much_room_and_a_context_says_when_there_is_again() {
         let (webgl, _device) = webgl();
@@ -1221,6 +1506,7 @@ mod tests {
     }
 
     const RED: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
     const BLUE: [u8; 4] = [0, 0, 255, 255];
 
     /// Longer than any picture is drawn for that is held.

@@ -8671,6 +8671,9 @@ mod tests {
         fn video(&self, _: &gfx::ImageData, _: protocol::webgl::VideoConversion) -> bool {
             false
         }
+        fn canvas(&self, _: &gfx::ImageData, _: protocol::webgl::CanvasConversion) -> bool {
+            false
+        }
         fn presented(&self) -> Arc<dyn webgl::Presented> {
             unreachable!("the page's thread draws")
         }

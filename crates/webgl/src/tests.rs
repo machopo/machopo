@@ -8,9 +8,9 @@ mod framebuffer_2;
 mod local_storage;
 mod loss;
 mod program;
+mod source;
 mod texture;
 mod uniform_buffer;
-mod video;
 mod volume;
 mod webgl2;
 
@@ -56,7 +56,7 @@ struct Process {
     is_behind: bool,
     /// How many times the GPU was to begin.
     submitted: u32,
-    /// The images that are videos' pictures which it has.
+    /// The images that are videos' pictures or canvases' which it has.
     on_gpu: Vec<u64>,
     /// Whether it has lost those that it gave of the canvas, if it has room for any.
     snapshots: Option<Arc<AtomicBool>>,
@@ -332,6 +332,14 @@ impl Gpu for Fake {
         let mut process = self.process();
         let is_there = process.on_gpu.contains(&image.id);
         let told = format!("video {is_there} {conversion:?}");
+        process.told.push(vec![told]);
+        is_there
+    }
+
+    fn canvas(&self, image: &ImageData, conversion: CanvasConversion) -> bool {
+        let mut process = self.process();
+        let is_there = process.on_gpu.contains(&image.id);
+        let told = format!("canvas {is_there} {conversion:?}");
         process.told.push(vec![told]);
         is_there
     }
@@ -971,6 +979,9 @@ fn an_answer_to_something_else_is_the_contexts_end() {
         }
         fn submit(&self) {}
         fn video(&self, _: &ImageData, _: VideoConversion) -> bool {
+            false
+        }
+        fn canvas(&self, _: &ImageData, _: CanvasConversion) -> bool {
             false
         }
         fn presented(&self) -> Arc<dyn Presented> {

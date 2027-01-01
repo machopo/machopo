@@ -1,0 +1,399 @@
+# WebGL's textures of what the GPU process has for canvases, where it is: `webgl`, `dom_api`,
+# `compositor`, `renderer`, `protocol`, `viz` and the GPU process's sandbox.
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+timeout = 300
+
+[[mutant]]
+name = "any number of small canvases are on the way"
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib"]
+file = "crates/protocol/src/webgl.rs"
+from = '''bytes.clamp(MAX_BYTES_ON_THE_WAY / 256, SHOWN_ON_THE_WAY)'''
+to = '''bytes.min(SHOWN_ON_THE_WAY)'''
+
+[[mutant]]
+name = "a large canvas is never on the way"
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib"]
+file = "crates/protocol/src/webgl.rs"
+from = '''bytes.clamp(MAX_BYTES_ON_THE_WAY / 256, SHOWN_ON_THE_WAY)'''
+to = '''bytes.max(MAX_BYTES_ON_THE_WAY / 256)'''
+
+[[mutant]]
+name = "a tile is for WebGL"
+test = ["cargo", "test", "-q", "-p", "protocol", "--lib"]
+file = "crates/protocol/src/gpu_raster.rs"
+from = '''GpuRasterMsg::Begin | GpuRasterMsg::LetGoOfImages(_) | GpuRasterMsg::LetGo => Ok(()),'''
+to = '''GpuRasterMsg::Begin | GpuRasterMsg::LetGoOfImages(_) | GpuRasterMsg::LetGo | GpuRasterMsg::ForWebGl(_) => Ok(()),'''
+
+[[mutant]]
+name = "a canvas that isn't drawn yet is given"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''        image.wait_until_sent();
+        let number = CanvasForWebGl'''
+to = '''        let number = CanvasForWebGl'''
+
+[[mutant]]
+name = "a canvas that is lost is given"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''let picture = image.backing::<Picture>().filter(|it| !it.is_lost());
+        let Some(Picture { image, size, .. })'''
+to = '''let picture = image.backing::<Picture>();
+        let Some(Picture { image, size, .. })'''
+
+[[mutant]]
+name = "each canvas has the same number"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''CanvasForWebGl(self.for_webgl.get_next())'''
+to = '''CanvasForWebGl(1)'''
+
+[[mutant]]
+name = "a canvas is given to who doesn't wait"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''if tell(number, *size) {'''
+to = '''if tell(number, *size) || true {'''
+
+[[mutant]]
+name = "nobody is given a canvas"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''if tell(number, *size) {'''
+to = '''if tell(number, *size) && false {'''
+
+[[mutant]]
+name = "a canvas waits for no room"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/webgl.rs"
+from = '''let has_room = self.waits_for_room(canvas_on_the_way(size));'''
+to = '''let has_room = true;'''
+
+[[mutant]]
+name = "a canvas counts as a task"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/webgl.rs"
+from = '''self.waits_for_room(canvas_on_the_way(size))'''
+to = '''self.waits_for_room(TASK_ON_THE_WAY)'''
+
+[[mutant]]
+name = "the context isn't told to wait"
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib"]
+file = "crates/renderer/src/webgl.rs"
+from = '''            if has_room {
+                self.opened.tell(WebGlMsg::Canvas {'''
+to = '''            if has_room && size.width == 0 {
+                self.opened.tell(WebGlMsg::Canvas {'''
+
+[[mutant]]
+name = "a canvas is given each time"
+test = ["cargo", "test", "-q", "-p", "webgl", "--lib"]
+file = "crates/webgl/src/source.rs"
+from = '''        if self.ready != Some(ready) {
+            // What it drew before is of the picture before.
+            self.send();
+            let gpu'''
+to = '''        if true {
+            // What it drew before is of the picture before.
+            self.send();
+            let gpu'''
+
+[[mutant]]
+name = "what was drawn before is of the canvas after"
+test = ["cargo", "test", "-q", "-p", "webgl", "--lib"]
+file = "crates/webgl/src/source.rs"
+from = '''        if self.ready != Some(ready) {
+            // What it drew before is of the picture before.
+            self.send();
+'''
+to = '''        if self.ready != Some(ready) {
+'''
+
+[[mutant]]
+name = "another canvas is the one before"
+test = ["cargo", "test", "-q", "-p", "webgl", "--lib"]
+file = "crates/webgl/src/source.rs"
+from = '''            image: canvas.id,'''
+to = '''            image: 1,'''
+
+[[mutant]]
+name = "no canvas is flipped"
+test = ["cargo", "test", "-q", "-p", "webgl", "--lib"]
+file = "crates/webgl/src/source.rs"
+from = '''is_flipped: unpack.is_flipped,
+                is_unpremultiplied'''
+to = '''is_flipped: false,
+                is_unpremultiplied'''
+
+[[mutant]]
+name = "a canvas is multiplied the other way"
+test = ["cargo", "test", "-q", "-p", "webgl", "--lib"]
+file = "crates/webgl/src/source.rs"
+from = '''is_unpremultiplied: !unpack.is_premultiplied'''
+to = '''is_unpremultiplied: unpack.is_premultiplied'''
+
+[[mutant]]
+name = "a canvas's colors are of any color space"
+test = ["cargo", "test", "-q", "-p", "webgl", "--lib"]
+file = "crates/webgl/src/source.rs"
+from = '''if !(keeps_colors && self.may_be_picture(image, by, size))'''
+to = '''if !self.may_be_picture(image, by, size)'''
+
+[[mutant]]
+name = "any texture may have a canvas's picture"
+test = ["cargo", "test", "-q", "-p", "webgl", "--lib"]
+file = "crates/webgl/src/source.rs"
+from = '''if !(keeps_colors && self.may_be_picture(image, by, size))'''
+to = '''if !keeps_colors'''
+
+[[mutant]]
+name = "a canvas that isn't there is one"
+test = ["cargo", "test", "-q", "-p", "webgl", "--lib"]
+file = "crates/webgl/src/source.rs"
+from = '''            let is_there = gpu.map(|gpu| gpu.canvas(canvas, ready.conversion));
+            if !is_there.is_ok_and(|is_there| is_there) {
+                return false;
+            }'''
+to = '''            let is_there = gpu.map(|gpu| gpu.canvas(canvas, ready.conversion));
+            if is_there.is_err() {
+                return false;
+            }'''
+
+[[mutant]]
+name = "a canvas that isn't there is ready"
+test = ["cargo", "test", "-q", "-p", "webgl", "--lib"]
+file = "crates/webgl/src/source.rs"
+from = '''            let is_there = gpu.map(|gpu| gpu.canvas(canvas, ready.conversion));
+            if'''
+to = '''            let is_there = gpu.map(|gpu| gpu.canvas(canvas, ready.conversion));
+            self.ready = Some(ready);
+            if'''
+
+[[mutant]]
+name = "a canvas is read for a texture"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "webgl"]
+file = "crates/dom_api/src/webgl/texture.rs"
+from = '''        && data.is_on_gpu()
+'''
+to = '''        && !data.is_on_gpu()
+'''
+
+[[mutant]]
+name = "a canvas is as large as it is said to be"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "webgl"]
+file = "crates/dom_api/src/webgl/texture.rs"
+from = '''            image.place.size = [width.cast_signed(), height.cast_signed(), 1];
+        }
+        if cx.with_webgl(this, |context| {
+            context.tex_image_of_canvas'''
+to = '''        }
+        if cx.with_webgl(this, |context| {
+            context.tex_image_of_canvas'''
+
+[[mutant]]
+name = "what is held is held for good"
+file = "crates/viz/src/canvases_for_webgl.rs"
+from = '''        *held = held.saturating_sub(self.bytes);'''
+to = '''        *held = held.saturating_sub(0);'''
+
+[[mutant]]
+name = "as much as there may be is too much"
+file = "crates/viz/src/canvases_for_webgl.rs"
+from = '''filter(|sum| *sum <= most)'''
+to = '''filter(|sum| *sum < most)'''
+
+[[mutant]]
+name = "nobody hears that there is no canvas"
+file = "crates/viz/src/canvases_for_webgl.rs"
+from = '''        self.to.0.get_or_init(|| None);
+'''
+to = ''''''
+
+[[mutant]]
+name = "nobody goes on"
+file = "crates/viz/src/canvases_for_webgl.rs"
+from = '''        (self.on_settled)();
+'''
+to = ''''''
+
+[[mutant]]
+name = "what a closed context waited for is kept"
+file = "crates/viz/src/webgl/contexts.rs"
+from = '''            self.canvases.retain(|_, (context, _)| *context != id);
+'''
+to = ''''''
+
+[[mutant]]
+name = "all that wait for canvases go with one"
+file = "crates/viz/src/webgl/contexts.rs"
+from = '''self.canvases.retain(|_, (context, _)| *context != id);'''
+to = '''self.canvases.clear();'''
+
+[[mutant]]
+name = "two canvases have one number"
+file = "crates/viz/src/webgl/contexts.rs"
+from = '''        if self.canvases.contains_key(&picture) {
+            return Err(PastRoom);
+        }
+'''
+to = ''''''
+
+[[mutant]]
+name = "what there is no room for is waited for"
+file = "crates/viz/src/webgl/contexts.rs"
+from = '''        sequence.add_with(msg, With::Canvas(awaited))?;
+        self.canvases.insert(picture, (id, give));
+        Ok(())'''
+to = '''        let added = sequence.add_with(msg, With::Canvas(awaited));
+        self.canvases.insert(picture, (id, give));
+        added'''
+
+[[mutant]]
+name = "no context waits for its canvas"
+file = "crates/viz/src/webgl/contexts.rs"
+from = '''        next.is_some_and(|ToDo(_, with)| matches!(with, With::Canvas(it) if !it.is_settled()))'''
+to = '''        next.is_some() && false'''
+
+[[mutant]]
+name = "a context waits for any canvas of its"
+file = "crates/viz/src/webgl/contexts.rs"
+from = '''        let next = self.waiting.front();
+        next.is_some_and(|ToDo(_, with)|'''
+to = '''        let mut next = self.waiting.iter();
+        next.any(|ToDo(_, with)|'''
+
+[[mutant]]
+name = "a context that waits has a turn"
+file = "crates/viz/src/webgl/contexts.rs"
+from = '''            || line.waits_for_canvas()
+'''
+to = ''''''
+
+[[mutant]]
+name = "a context goes on as it waits"
+file = "crates/viz/src/webgl/contexts.rs"
+from = '''line.has_turn = !line.waiting.is_empty() && !line.waits_for_canvas();'''
+to = '''line.has_turn = !line.waiting.is_empty();'''
+
+[[mutant]]
+name = "a context that waited doesn't go on"
+file = "crates/viz/src/webgl/contexts.rs"
+from = '''                sequence.needs_turn(sequence.line());
+'''
+to = '''                let _ = &sequence;
+'''
+
+[[mutant]]
+name = "a canvas is on the way for good"
+file = "crates/viz/src/webgl/contexts.rs"
+from = '''                    context.takes_picture(display, Left::OnCanvas(canvas, conversion))?;
+                }
+                self.took(bytes);'''
+to = '''                    context.takes_picture(display, Left::OnCanvas(canvas, conversion))?;
+                }'''
+
+[[mutant]]
+name = "a canvas counts for nothing on the way"
+file = "crates/viz/src/webgl/contexts.rs"
+from = '''WebGlMsg::Canvas { size, .. } => canvas_on_the_way(*size),'''
+to = '''WebGlMsg::Canvas { .. } => 0,'''
+
+[[mutant]]
+name = "a canvas isn't what textures get"
+file = "crates/viz/src/webgl/contexts.rs"
+from = '''                    context.takes_picture(display, Left::OnCanvas(canvas, conversion))?;
+'''
+to = '''                    let _ = (context, canvas, conversion);
+'''
+
+[[mutant]]
+name = "no canvas is upside down"
+file = "crates/viz/src/webgl_converter.rs"
+from = '''u32::from(is_flipped) << 2 | u32::from(is_unpremultiplied) << 5'''
+to = '''u32::from(is_unpremultiplied) << 5'''
+
+[[mutant]]
+name = "each canvas is multiplied by its alpha"
+file = "crates/viz/src/webgl_converter.rs"
+from = '''u32::from(is_flipped) << 2 | u32::from(is_unpremultiplied) << 5'''
+to = '''u32::from(is_flipped) << 2'''
+
+[[mutant]]
+name = "a canvas's picture counts for nothing"
+file = "crates/viz/src/webgl/sources.rs"
+from = '''        planes.saturating_add(rgb_bytes(picture.size()))'''
+to = '''        planes'''
+
+[[mutant]]
+name = "a canvas that isn't there is the one before"
+file = "crates/viz/src/webgl/sources.rs"
+from = '''        self.is_not_there();
+        // It stays so'''
+to = '''        // It stays so'''
+
+[[mutant]]
+name = "there is no room for good"
+file = "crates/viz/src/webgl/sources.rs"
+from = '''        self.has_no_room &= matches!(left, Left::InPlanes(_)) && self.planes.is_none();
+'''
+to = ''''''
+
+[[mutant]]
+name = "a canvas's bytes are none"
+file = "crates/viz/src/display.rs"
+from = '''Some((image, charge.bytes))'''
+to = '''Some((image, 0))'''
+
+[[mutant]]
+name = "a sink's tile is a canvas"
+file = "crates/viz/src/display.rs"
+from = '''let owner = ImageOwner::Canvases(process);
+        let (image, charge)'''
+to = '''let owner = ImageOwner::Sink(FrameSinkId { client_id: 1, sink_id: 1 });
+        let (image, charge)'''
+
+[[mutant]]
+name = "what is for WebGL isn't counted"
+file = "crates/viz/src/thread.rs"
+from = '''gpu_raster.for_webgl(process, bytes)?'''
+to = '''gpu_raster.for_webgl(process, bytes.min(0))?'''
+
+[[mutant]]
+name = "contexts have any amount of canvases"
+file = "crates/viz/src/thread.rs"
+from = '''its.for_webgl.hold(bytes, self.canvas_bytes)'''
+to = '''its.for_webgl.hold(bytes, u64::MAX)'''
+
+[[mutant]]
+name = "what is for WebGL doesn't wait for WebGL"
+file = "crates/viz/src/thread.rs"
+from = '''&& canvas_commands.send(process, give, its, &to_gpu).is_err()'''
+to = '''&& {
+                                        drop(its);
+                                        to_gpu.send(give).is_err()
+                                    }'''
+
+[[mutant]]
+name = "what is for WebGL isn't held"
+file = "crates/viz/src/thread.rs"
+from = '''used: vec![Arc::clone(it)]'''
+to = '''used: Vec::new()'''
+
+[[mutant]]
+name = "nobody is given a canvas that is there"
+file = "crates/viz/src/thread.rs"
+from = '''                    to.give(Arc::clone(picture), held);'''
+to = '''                    drop((picture, held));'''
+
+[[mutant]]
+name = "nobody waits for what Viz is told"
+file = "crates/viz/src/viz_main.rs"
+from = '''HeldForRaster(vec![give.map(|give| Arc::new(give) as _)])'''
+to = '''HeldForRaster(vec![give.map(|give| Arc::new(give) as _).filter(|_: &Arc<dyn std::any::Any + Send + Sync>| false)])'''
+
+[[mutant]]
+name = "sync files aren't the GPU's"
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "gpu_sandbox_linux"]
+file = "crates/shell/src/gpu_sandbox.rs"
+from = '''*b"db>uF"'''
+to = '''*b"dbduF"'''

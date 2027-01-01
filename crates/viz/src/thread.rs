@@ -41,11 +41,12 @@ use protocol::message_name::Named;
 use protocol::viz::{
     AggregatedHitTestRegions, ChildProcessId, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
     CopyOutputRequestId, DecodedPictureId, DisplayMsg, FrameSinkBadMessage, FrameSinkClient,
-    FrameSinkId, HeldForBatch, Mailbox, ResourceId, SharedImageFormat, SharedImageLimits,
+    FrameSinkId, HeldForRaster, Mailbox, ResourceId, SharedImageFormat, SharedImageLimits,
     TransferableResource, VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace, gpu_text,
 };
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
+use crate::canvases_for_webgl::{CanvasToGive, ForWebGl, HeldForWebGl};
 use crate::display::{
     BeforeTiles, DisplayCore, ImageOwner, Lent, NoMoreTiles, NotMade, Pixels, RecorderId,
     SharedImageFailure, SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn, VideoToLend,
@@ -95,6 +96,11 @@ impl SharedImageLease {
     }
 }
 
+/// What `CrGpuMain` knows `image` by, if it is one that it makes.
+fn id_of(image: &SharedImageHandle) -> Option<SharedImageId> {
+    Some(image.downcast_ref::<SharedImageLease>()?.id)
+}
+
 /// Whether `image` is one that `CrGpuMain` has yet to be told to draw: a frame that shows it
 /// isn't to be drawn before.
 pub(crate) fn is_held_back(image: &SharedImageHandle) -> bool {
@@ -120,6 +126,8 @@ struct GpuRasterClients {
     now: GpuRasterClientMsg,
     /// What they are told once it does: how much each may have there.
     on: GpuRasterClientMsg,
+    /// How much of its canvases' pictures the WebGL contexts of each may have.
+    canvas_bytes: u64,
 }
 
 struct RasterProcess {
@@ -128,6 +136,8 @@ struct RasterProcess {
     has_failed: bool,
     /// Some of a canvas's picture is being read for it.
     is_reading: Arc<AtomicBool>,
+    /// What its WebGL contexts have of its canvases' pictures.
+    for_webgl: ForWebGl,
 }
 
 /// A process reads a second canvas before it has heard of the first.
@@ -143,6 +153,7 @@ impl GpuRasterClients {
                 image_bytes: limits.raster_image_bytes_per_client,
                 canvas_bytes: limits.canvas_bytes_per_client,
             },
+            canvas_bytes: limits.canvas_bytes_per_client,
         }
     }
 
@@ -158,6 +169,7 @@ impl GpuRasterClients {
                     client,
                     has_failed: false,
                     is_reading: Arc::default(),
+                    for_webgl: ForWebGl::default(),
                 };
                 self.clients.insert(process, its);
             }
@@ -207,6 +219,14 @@ impl GpuRasterClients {
         }
         let (client, is_reading) = (its.client.clone(), its.is_reading.clone());
         Ok(Some(CanvasReading::new(read, client, is_reading)))
+    }
+
+    /// Counts a picture of `bytes` that a WebGL context of `process`'s is to have: none if
+    /// they would have more than its canvases may. Without that a process could let go of
+    /// pictures that its contexts have yet, and have more of them drawn.
+    fn for_webgl(&self, process: ChildProcessId, bytes: u64) -> Option<HeldForWebGl> {
+        let its = self.clients.get(&process)?;
+        its.for_webgl.hold(bytes, self.canvas_bytes)
     }
 }
 
@@ -272,6 +292,8 @@ enum VizToGpu {
     NoMoreTiles(ChildProcessId, NoMoreTiles),
     /// `DirectRenderer::read_canvas`.
     ReadCanvas(SharedImageId, CanvasReading),
+    /// A canvas's picture is for the WebGL context that waits for it.
+    GiveToWebGl(SharedImageId, Arc<CanvasToGive>, HeldForWebGl),
     FlushSharedImages,
     ReleaseSharedImage(SharedImageId),
     /// Nobody draws one of WebGL's any more.
@@ -458,7 +480,7 @@ fn take(grants: &mut SinkGrants, msg: VizMsg, host: &FrameSinkManagerClient) -> 
 struct Closed;
 
 /// `videos` as a batch is drawn with them, which has the pictures `held` for it.
-fn videos_to_lend(videos: &[LentVideo], held: HeldForBatch) -> Vec<VideoToLend> {
+fn videos_to_lend(videos: &[LentVideo], held: HeldForRaster) -> Vec<VideoToLend> {
     let held = held.0.into_iter().chain(std::iter::repeat(None));
     let to_lend = |(video, held): (&LentVideo, Option<Arc<dyn Any + Send + Sync>>)| VideoToLend {
         image: video.image,
@@ -474,6 +496,7 @@ enum RasterTask {
     BeforeTiles(BeforeTiles),
     Read(CanvasRead),
     WebGl(PictureOfWebGl),
+    ForWebGl(Mailbox),
     DestroyPicture(Mailbox),
     DestroyPictures(Mailbox),
 }
@@ -494,6 +517,7 @@ impl From<GpuRasterMsg> for RasterTask {
             GpuRasterMsg::Read(read) => return Self::Read(read),
             GpuRasterMsg::DestroyPicture(picture) => return Self::DestroyPicture(picture),
             GpuRasterMsg::WebGl(picture) => return Self::WebGl(picture),
+            GpuRasterMsg::ForWebGl(picture) => return Self::ForWebGl(picture.mailbox),
             GpuRasterMsg::DestroyPictures(before) => return Self::DestroyPictures(before),
         })
     }
@@ -751,6 +775,12 @@ fn run_gpu_main<R: DirectRenderer>(
                 // nothing to read.
                 if let Some(picture) = gpu_images.get(&id) {
                     renderer.read_canvas(picture, reading);
+                }
+            }
+            VizToGpu::GiveToWebGl(id, to, held) => {
+                // One that isn't there wasn't drawn, and the context hears that it has none.
+                if let Some(picture) = gpu_images.get(&id) {
+                    to.give(Arc::clone(picture), held);
                 }
             }
             VizToGpu::FlushSharedImages => {
@@ -1430,14 +1460,14 @@ where
                                 let owner = sink
                                     .map_or(ImageOwner::Canvases(process), ImageOwner::Sink);
                                 let mut its = Images::default();
-                                let mut id_of = |core: &DisplayCore, image| {
+                                let mut used = |core: &DisplayCore, image| {
                                     let image = core.shared_image(owner, image)?;
-                                    let id = image.downcast_ref::<SharedImageLease>()?.id;
+                                    let id = id_of(image)?;
                                     its.used.push(Arc::clone(image));
                                     Some(id)
                                 };
                                 let to_lend = |LentPicture { picture, image }| {
-                                    (image, id_of(&core, picture))
+                                    (image, used(&core, picture))
                                 };
                                 let lent = lent.into_iter().map(to_lend).collect();
                                 let mut to_make = Vec::with_capacity(tiles.len());
@@ -1450,7 +1480,7 @@ where
                                         | DrawnOver::Picture(LentPicture { picture: of, .. }) => Some(of),
                                     };
                                     // Before it is one itself.
-                                    let was = was.and_then(|was| id_of(&core, was));
+                                    let was = was.and_then(|was| used(&core, was));
                                     let id = match core
                                         .validate_drawn_image(owner, mailbox, size)
                                     {
@@ -1525,13 +1555,29 @@ where
                                     }
                                 }
                             }
+                            // Not given, what gives it is dropped, and says that there is none.
+                            RasterTask::ForWebGl(picture) => {
+                                let give = core.canvas(process, picture).and_then(|(it, bytes)| {
+                                    let to = held.0.into_iter().next()??;
+                                    let to = to.downcast::<CanvasToGive>().ok()?;
+                                    let counted = gpu_raster.for_webgl(process, bytes)?;
+                                    let its = Images {
+                                        drawn: Vec::new(),
+                                        used: vec![Arc::clone(it)],
+                                    };
+                                    Some((VizToGpu::GiveToWebGl(id_of(it)?, to, counted), its))
+                                });
+                                if let Some((give, its)) = give
+                                    && canvas_commands.send(process, give, its, &to_gpu).is_err()
+                                {
+                                    break 'run;
+                                }
+                            }
                             RasterTask::Read(read) => match gpu_raster.read(process, read) {
                                 Ok(Some(reading)) => {
                                     let picture = core
                                         .shared_image(ImageOwner::Canvases(process), read.picture);
-                                    let id = picture
-                                        .and_then(|it| it.downcast_ref::<SharedImageLease>())
-                                        .map(|picture| picture.id);
+                                    let id = picture.and_then(id_of);
                                     if let Some(id) = id {
                                         let its = Images {
                                             drawn: Vec::new(),

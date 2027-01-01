@@ -1494,6 +1494,79 @@ fn what_webgl_drew_after_others_were_lost_is_there() {
     assert!(!after.is_lost());
 }
 
+/// A WebGL context hears that it is to wait for a canvas's picture, and then the GPU process
+/// that the context is to have it: once that is sent, and with another number each time. What
+/// WebGL drew is such a picture too.
+#[test]
+fn webgl_has_textures_made_of_what_a_canvas_has() {
+    let page = Page::new();
+    let mut canvas = page.canvas(LEAST);
+    let drawn = canvas.drawn(square(1));
+    let image = canvas.gpu.snapshot(canvas.picture()).unwrap();
+    let gives = |image, is_told| {
+        let mut heard = None;
+        let is_there = page.canvases.for_webgl(image, |number, size| {
+            heard = Some((number, size, page.sent.take()));
+            is_told
+        });
+        assert!(is_there);
+        heard.unwrap()
+    };
+    let (number, size, before) = std::thread::scope(|scope| {
+        let waits = scope.spawn(|| gives(&image, true));
+        while canvas.picture().waiting() < 1 {
+            assert!(!waits.is_finished());
+            std::thread::yield_now();
+        }
+        assert!(page.sent.take().is_empty());
+        page.draw(vec![drawn]);
+        waits.join().unwrap()
+    });
+    assert_eq!(size, LEAST);
+    assert!(
+        matches!(&before[..], [GpuRasterMsg::Begin, GpuRasterMsg::Draw(_)]),
+        "{before:?}"
+    );
+    let is_given = |image: &ClientSharedImage, number| {
+        let wanted = PictureForWebGl {
+            mailbox: image.mailbox(),
+            picture: number,
+        };
+        match &page.sent.take()[..] {
+            [GpuRasterMsg::ForWebGl(given)] => assert_eq!(*given, wanted),
+            sent => panic!("{sent:?}"),
+        }
+    };
+    is_given(canvas.picture(), number);
+    let (again, ..) = gives(&image, true);
+    assert_ne!(again, number);
+    is_given(canvas.picture(), again);
+    // A context that is lost waits for nothing.
+    gives(&image, false);
+    assert!(page.sent.take().is_empty());
+
+    let size = Size::new(3, 2);
+    let of_webgl = page.canvases.of_webgl(size, || Some(of_webgl(7))).unwrap();
+    assert_eq!(gives(&of_webgl, true).1, size);
+}
+
+/// What is in memory is none of its, nor what is lost.
+#[test]
+fn webgl_has_no_textures_made_of_what_isnt_there() {
+    let page = Page::new();
+    let mut canvas = page.canvas(LEAST);
+    page.draw(vec![canvas.drawn(square(1))]);
+    let image = canvas.gpu.snapshot(canvas.picture()).unwrap();
+    page.sent.take();
+    let is_there = |image: &ImageData| {
+        let not_told = |_, _| panic!("there is nothing to wait for");
+        page.canvases.for_webgl(image, not_told)
+    };
+    assert!(!is_there(&ImageData::decoded(Size::new(1, 1), vec![0; 4])));
+    page.canvases.lost_context();
+    assert!(!is_there(&image));
+}
+
 /// Whoever is to hear that canvases are lost does as some are: not if there are none, or
 /// only what is shown of them yet.
 #[test]

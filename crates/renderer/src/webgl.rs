@@ -18,9 +18,10 @@ use media::{LeftPixels, left_picture};
 use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::VizChannel;
 use protocol::webgl::{
-    Answer, Created, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY, MAX_CONTEXTS, PresentedRows,
-    Question, SHOWN_ON_THE_WAY, TASK_ON_THE_WAY, ToWebGl, VideoConversion, WebGlClientMsg,
-    WebGlContextId, WebGlMsg, WebGlPictureId, on_the_way,
+    Answer, CanvasConversion, Created, FromWebGl, MAX_BATCH_BYTES, MAX_BYTES_ON_THE_WAY,
+    MAX_CONTEXTS, PresentedRows, Question, SHOWN_ON_THE_WAY, TASK_ON_THE_WAY, ToWebGl,
+    VideoConversion, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId, canvas_on_the_way,
+    on_the_way,
 };
 use protocol::{BoundedBigBuffer, LocalFrameToken};
 pub use webgl::{Loss, NoContext, Wanted};
@@ -518,12 +519,14 @@ pub struct WebGlContext {
     opened: Arc<Opened>,
     /// Its pictures' numbers.
     shown: AtomicSequenceNumber<u64>,
-    /// Of whom other canvases are drawn with what it draws, if that is the GPU process.
+    /// Of whom other canvases are drawn with what it draws, and textures made of theirs, if
+    /// that is the GPU process.
     canvases: Option<Arc<GpuCanvases>>,
 }
 
 impl WebGlContext {
-    /// Others may be drawn with what it draws by `canvases`, if there are any.
+    /// Others may be drawn with what it draws by `canvases`, if there are any, and its
+    /// textures be made of theirs.
     pub(crate) fn with_canvases(mut self, canvases: Option<Arc<GpuCanvases>>) -> Self {
         self.canvases = canvases;
         self
@@ -614,6 +617,25 @@ impl WebGlContext {
         true
     }
 
+    /// Has the picture that `image` is, if the GPU process has it for a canvas, be what
+    /// textures get that are made of a canvas's. Whether it is.
+    pub fn canvas(&self, image: &ImageData, conversion: CanvasConversion) -> bool {
+        let Some(canvases) = &self.canvases else {
+            return false;
+        };
+        canvases.for_webgl(image, |picture, size| {
+            let has_room = self.waits_for_room(canvas_on_the_way(size));
+            if has_room {
+                self.opened.tell(WebGlMsg::Canvas {
+                    picture,
+                    size,
+                    conversion,
+                });
+            }
+            has_room
+        })
+    }
+
     /// Whether the GPU has yet to draw what two pictures count for, or more.
     pub fn is_behind(&self) -> bool {
         self.opened.context.state().on_the_way >= IS_BEHIND
@@ -675,6 +697,10 @@ impl webgl::Gpu for WebGlContext {
 
     fn video(&self, image: &ImageData, conversion: VideoConversion) -> bool {
         Self::video(self, image, conversion)
+    }
+
+    fn canvas(&self, image: &ImageData, conversion: CanvasConversion) -> bool {
+        Self::canvas(self, image, conversion)
     }
 
     fn presented(&self) -> Arc<dyn webgl::Presented> {
@@ -1084,6 +1110,63 @@ mod tests {
         assert!(context.snapshot(Size::new(1024, 1024)).is_none());
         gpu.says(id, WebGlClientMsg::Lost);
         assert!(context.snapshot(SIZE).is_none());
+        assert!(gpu.sent.try_recv().is_err() && told.try_recv().is_err());
+    }
+
+    /// The context waits for the picture that another canvas has, which that is told to give it
+    /// after. It counts for as much as it is, for which who draws waits.
+    #[test]
+    fn a_texture_is_made_of_another_canvas() {
+        let gpu = Gpu::new();
+        let ToCanvases(canvases, told) = &ToCanvases::new();
+        let conversion = CanvasConversion {
+            is_flipped: true,
+            is_unpremultiplied: false,
+        };
+        let context = gpu.create();
+        let image = canvases.of_webgl(Size::new(200, 300), || {
+            Some(WebGlPictureId {
+                context: context.opened.context.id,
+                number: 9,
+            })
+        });
+        let image = image.unwrap();
+        told.try_iter().count();
+        assert!(!context.canvas(&image, conversion));
+        let context = context.with_canvases(Some(Arc::clone(canvases)));
+        let in_memory = ImageData::decoded(Size::new(1, 1), vec![0; 4]);
+        assert!(!context.canvas(&in_memory, conversion));
+        assert!(gpu.sent.try_recv().is_err());
+        assert!(context.canvas(&image, conversion));
+        let WebGlMsg::Canvas {
+            picture,
+            size,
+            conversion: wanted,
+        } = gpu.next().msg
+        else {
+            panic!("it is to wait for the picture");
+        };
+        assert_eq!((size, wanted), (Size::new(200, 300), conversion));
+        match told.try_recv() {
+            Ok(GpuRasterMsg::ForWebGl(given)) => assert_eq!(given.picture, picture),
+            msg => panic!("{msg:?}"),
+        }
+        let bytes = 200 * 300 * 4;
+        assert_eq!(context.opened.context.state().on_the_way, bytes);
+
+        while context.opened.context.state().on_the_way + bytes <= MAX_BYTES_ON_THE_WAY {
+            assert!(context.canvas(&image, conversion));
+        }
+        gpu.sent.try_iter().count();
+        told.try_iter().count();
+        std::thread::scope(|scope| {
+            let waits = scope.spawn(|| context.canvas(&image, conversion));
+            assert!(gpu.sent.recv_timeout(Duration::from_millis(20)).is_err());
+            assert!(!waits.is_finished() && told.try_recv().is_err());
+            // Nor does it wait any more once it is lost, which is no reason to read it.
+            gpu.says(context.opened.context.id, WebGlClientMsg::Lost);
+            assert!(waits.join().unwrap());
+        });
         assert!(gpu.sent.try_recv().is_err() && told.try_recv().is_err());
     }
 

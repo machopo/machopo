@@ -27,8 +27,9 @@ use canvas::bitmap::{
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 use gfx::PredefinedColorSpace;
 use protocol::webgl::{
-    ActiveInfo, Awaited, Blocks, BytesOf, Data, Extension, Log, MAX_BATCH_BYTES, Numbers, Pixels,
-    PixelsOf, Texels, Text, UniformBlock, UniformPlace, VideoConversion, WebGlContextId, commands,
+    ActiveInfo, Awaited, Blocks, BytesOf, CanvasConversion, Data, Extension, Log, MAX_BATCH_BYTES,
+    Numbers, Pixels, PixelsOf, Texels, Text, UniformBlock, UniformPlace, VideoConversion,
+    WebGlContextId, commands,
 };
 use protocol::{BoundedBigBuffer, BoundedString, BoundedVec};
 use webgl::{
@@ -71,6 +72,8 @@ struct Process {
     of_plane: Option<i32>,
     /// Whether it has the pictures of videos that are on the GPU.
     has_videos: bool,
+    /// And those that are canvases'.
+    has_canvases: bool,
     /// Whether it has room for what is on canvases, for others to be drawn with.
     has_room: bool,
 }
@@ -180,7 +183,7 @@ impl Gpu for Fake {
             Command::TexImage { pixels, .. } | Command::TexSubImage { pixels, .. } => {
                 match pixels {
                     Texels::Here(pixels) => Some(pixels.0.to_vec()),
-                    Texels::InBuffer { .. } | Texels::Zeros | Texels::Video => None,
+                    Texels::InBuffer { .. } | Texels::Zeros | Texels::Picture => None,
                 }
             }
             Command::CompressedTexImage { blocks, .. }
@@ -230,6 +233,12 @@ impl Gpu for Fake {
         let mut process = self.0.lock().unwrap();
         process.told.push(format!("{conversion:?}"));
         process.has_videos
+    }
+
+    fn canvas(&self, _: &gfx::ImageData, conversion: CanvasConversion) -> bool {
+        let mut process = self.0.lock().unwrap();
+        process.told.push(format!("{conversion:?}"));
+        process.has_canvases
     }
 
     fn presented(&self) -> Arc<dyn Presented> {

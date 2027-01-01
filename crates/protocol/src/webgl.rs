@@ -66,6 +66,14 @@ pub const SHOWN_ON_THE_WAY: usize = MAX_BYTES_ON_THE_WAY / 4;
 /// one, but they may be as much to draw.
 pub const TASK_ON_THE_WAY: usize = MAX_BYTES_ON_THE_WAY / 16;
 
+/// What a canvas's picture of `size` counts for on the way ([`WebGlMsg::Canvas`]), till
+/// textures can have it: as much as its pixels are, as the GPU process keeps it till then, but
+/// no more than what is shown does, and not so little that there are any number of them.
+pub fn canvas_on_the_way(size: Size) -> usize {
+    let bytes = size.checked_byte_size().unwrap_or(usize::MAX);
+    bytes.clamp(MAX_BYTES_ON_THE_WAY / 256, SHOWN_ON_THE_WAY)
+}
+
 /// The most contexts that a renderer process has at a time: a page's, and those of a dozen
 /// workers. Chromium has no such limit, but for how much each thread draws with.
 pub const MAX_CONTEXTS: usize = 64;
@@ -198,13 +206,23 @@ pub enum WebGlMsg {
     /// [Commands]: Command
     /// @boundary size=bounded(8MiB); reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
     Commands(BoundedBigBuffer<MAX_BATCH_BYTES>),
-    /// A video's picture is what textures get that are made of one ([`Texels::Video`]) from
+    /// A video's picture is what textures get that are made of one ([`Texels::Picture`]) from
     /// now on: one that a decoder of the process's left on the GPU, which the renderer may be
     /// done with once it has said this. If it isn't there any more, they are 0.
     /// @boundary size=fixed; reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
     Video {
         picture: DecodedPictureId,
         conversion: VideoConversion,
+    },
+    /// As that, a canvas's picture, of `size`, which the GPU process has: it is told of it by
+    /// this number next ([`GpuRasterMsg::ForWebGl`](crate::gpu_raster::GpuRasterMsg::ForWebGl)),
+    /// and the context does nothing that comes after till that is drawn. As much is on the way
+    /// with it as [`canvas_on_the_way`] says.
+    /// @boundary size=fixed; reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
+    Canvas {
+        picture: CanvasForWebGl,
+        size: Size,
+        conversion: CanvasConversion,
     },
     /// What it drew till now is its picture of this number, which the renderer makes a
     /// shared image of
@@ -260,6 +278,20 @@ pub struct VideoConversion {
     pub rotation: VideoRotation,
     /// The first row that a texture has is then the picture's last.
     pub is_flipped: bool,
+}
+
+/// Which canvas's picture a context waits for: no other of its process's, ever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, MaxWireLen)]
+pub struct CanvasForWebGl(pub u64);
+
+/// How the picture of a canvas that textures get is made of what the canvas has, which is
+/// upright, and multiplied by its alpha.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct CanvasConversion {
+    /// The first row that a texture has is then the picture's last.
+    pub is_flipped: bool,
+    /// Its colors are as they are without its alpha.
+    pub is_unpremultiplied: bool,
 }
 
 /// What a page waits for.
@@ -593,6 +625,21 @@ mod tests {
         let most = MAX_BYTES_ON_THE_WAY / on_the_way(0);
         assert!((1..=1 << 20).contains(&most), "{most}");
         assert!(on_the_way(MAX_BATCH_BYTES) < MAX_BYTES_ON_THE_WAY);
+    }
+
+    /// As much as the GPU process keeps for it, but that a page may always have some on the way,
+    /// and never any number.
+    #[test]
+    fn a_canvas_counts_for_its_pixels() {
+        let of = |width, height| canvas_on_the_way(Size::new(width, height));
+        assert_eq!(of(300, 200), 300 * 200 * 4);
+        for (width, height) in [(1024, 1024), (8192, 8192), (u32::MAX, u32::MAX)] {
+            assert_eq!(of(width, height), SHOWN_ON_THE_WAY);
+        }
+        const { assert!(SHOWN_ON_THE_WAY * 2 <= MAX_BYTES_ON_THE_WAY) };
+        let most = MAX_BYTES_ON_THE_WAY / of(1, 1);
+        assert!((16..=1 << 10).contains(&most), "{most}");
+        assert_eq!(of(0, 1), of(1, 1));
     }
 
     #[test]

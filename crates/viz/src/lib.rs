@@ -45,6 +45,7 @@
 
 mod begin_frame_source;
 mod bsp_tree;
+mod canvases_for_webgl;
 #[cfg(windows)]
 mod d3d12_video_decoder;
 #[cfg(windows)]

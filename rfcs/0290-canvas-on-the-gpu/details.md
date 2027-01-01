@@ -393,6 +393,22 @@ WebGL 在 GPU process 的另一條 thread 上畫，renderer 送出指令就走�
 - **哪些還是讀回來**：`toDataURL()` 這些要像素的；`createImageBitmap()` 和 `transferToImageBitmap()` 遇到沒有乘上 alpha 或 `display-p3` 的畫布時，因為它們之後可能再變成 texture，要原來的值；worker 裡的 WebGL，等第 3 段。
 - **不見了的和新的**：context 不見時 renderer 說「之前的都丟掉」，但 WebGL 的圖不是由畫布的那條 thread 送的，新的第一張可能比這句話先到。所以這句話帶一個編號，只丟比它小的。
 
+### 2D 的畫布當 WebGL 的 texture
+
+方向反過來，這次是 WebGL 等 2D 的畫布。三家（讀原始碼）：
+
+| | 怎麼拿 | 沒畫好時誰等 |
+|---|---|---|
+| Chromium | 在 GPU 上複製進 texture（`TexImageViaGPU`、`CopyToTexture`） | GPU process 的排程只擋那個 WebGL 的指令（`SyncToken`） |
+| Firefox | 只送編號（`SurfaceDescriptorCanvasSurface`），WebGL 那一側去拿 | 兩種畫布在同一條 thread 上，拿的時候先把 2D 還沒做的做完（`CanvasTranslator::TryResolveExportedSurface`） |
+| WebKit | 讀成像素再當 texture（`GraphicsContextGLImageExtractor`） | 網頁等 |
+| 這裡 | 和 Chromium 一樣 | 和 Chromium 一樣：只擋那個 context（`webgl/contexts.rs` 的 `Line`） |
+
+- **哪些用法**：和影片一樣，只有整張、`TEXTURE_2D`、`RGB` 或 `RGBA`、`UNSIGNED_BYTE`、`unpackColorSpace` 是 `srgb` 的。其他的照舊讀像素。Chromium 的格式多得多。
+- **main thread 為什麼要等圖送出去**：不等的話，兩邊可能互相等。2D 那一串指令可能停著等一張 WebGL 的圖，那個 context 又停著等一張畫布，而那張畫布排在 2D 那一串的後面。先送出去再叫 context 等，WebGL 的圖要等的東西就一定都排在它前面。等的是畫布的 thread 算形狀，不是 GPU；Chromium 的這件事本來就在 main thread 上做。
+- **誰交給誰**：context 先聽到編號，做出一個「等的」和一個「給的」。「給的」跟著 Viz 收到的那一則走，到 `CrGpuMain` 才把圖放進去。走到哪裡被丟掉都一樣：context 聽到沒有這張圖，接著往下做。沒有圖的時候，`texImage2D()` 得到一張透明的，`texSubImage2D()` 不改原來的。
+- **記憶體**：context 拿著的圖，畫布可能早就放掉、不算了。讓 WebGL 停著，一直畫新的、給它、再放掉，GPU 的記憶體就沒有上限。所以另外數 context 拿著多少，和畫布用同一個上限，超過的就不給。在路上的也算，一張至少算 64 KiB，所以一個 context 最多等 256 張。
+
 ## 三家的做法
 
 2026-12-31 讀的，都是各自的 `main`。Chromium 是 `f7fea509a2b8`，其他兩家沒有記 commit。

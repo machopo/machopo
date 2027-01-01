@@ -19,17 +19,15 @@ use protocol::webgl::{
     MAX_NAME_BYTES, MAX_NUMBERS, MAX_READ_BYTES, MAX_VARYINGS, Numbers, Part, PixelStoreParams,
     Pixels, PixelsOf, Plain, ProgramId, QueryId, Question, ReadLimits, RenderbufferId, SamplerId,
     ShaderId, SyncId, Texels, Text, TextOf, TextureId, TransformFeedbackId, UniformBlock,
-    UniformKind, UniformPlace, VertexArrayId, VideoConversion, WebGl2Limits, WebGlVersion,
-    commands,
+    UniformKind, UniformPlace, VertexArrayId, WebGl2Limits, WebGlVersion, commands,
 };
 
 use super::Pictures;
 use super::drawing_buffer::DrawingBuffer;
 use super::extensions::Extensions;
 use super::memory::{Change, Memory, Texels as TexelsOf, bound, bound_texture};
-use super::videos::{Left, Videos};
+use super::sources::{Left, Sources};
 use crate::display::SharedImageHandle;
-use crate::picture_reader::PictureToRead;
 use crate::wgpu_renderer::GpuSharedImages;
 
 /// Why a context can't go on, or not even start.
@@ -68,7 +66,7 @@ pub(super) struct Context {
     made: Made,
     drawing_buffer: DrawingBuffer,
     extensions: Extensions,
-    videos: Videos,
+    sources: Sources,
 }
 
 /// What the context made for the page, by the renderer's numbers.
@@ -120,7 +118,7 @@ impl Context {
             WebGlVersion::Two => gl_angle::WebGl::Two,
         };
         let mut context = display.create_context(webgl).map_err(failed)?;
-        let videos = Videos::new(display, Arc::clone(&images));
+        let sources = Sources::new(display, Arc::clone(&images));
         let pictures = Pictures::new(display, images, buffer.premultiplied_alpha);
         let mut gl = display.make_current(&mut context).map_err(failed)?;
         let limits = Limits::read(&mut OfContext(&mut gl));
@@ -161,7 +159,7 @@ impl Context {
             },
             drawing_buffer,
             extensions,
-            videos,
+            sources,
         };
         Ok((context, created))
     }
@@ -185,25 +183,18 @@ impl Context {
                 &mut gl,
                 &mut self.drawing_buffer,
                 &mut self.extensions,
-                &mut self.videos,
+                &mut self.sources,
                 command,
             )?;
         }
         goes_on(&mut gl)
     }
 
-    /// The picture that a decoder left on the GPU is what textures get that are made of a
-    /// video's from now on: none if it isn't there any more.
-    pub(super) fn video(
-        &mut self,
-        display: &mut Display,
-        picture: Option<PictureToRead>,
-        conversion: &VideoConversion,
-    ) -> Result<(), Over> {
+    /// What is `left` of a video or a canvas is the picture that textures get from now on: none
+    /// if it isn't there any more.
+    pub(super) fn takes_picture(&mut self, display: &mut Display, left: Left) -> Result<(), Over> {
         let mut gl = display.make_current(&mut self.context).map_err(failed)?;
-        let left = Left::OnGpu(picture);
-        self.made
-            .convert(&mut gl, &mut self.videos, left, conversion);
+        self.made.convert(&mut gl, &mut self.sources, left);
         goes_on(&mut gl)
     }
 
@@ -514,7 +505,7 @@ impl Made {
         gl: &mut Current<'_>,
         drawing_buffer: &mut DrawingBuffer,
         extensions: &mut Extensions,
-        videos: &mut Videos,
+        sources: &mut Sources,
         command: Command<'_>,
     ) -> Result<(), Over> {
         match command {
@@ -1063,7 +1054,7 @@ impl Made {
                 let internal_format = extensions.internal_format(internal_format, kind);
                 let texels = TexelsOf::of(internal_format.cast_unsigned(), kind);
                 let change = self.memory.level(gl, target, level, size, texels);
-                let is_video = pixels == Texels::Video;
+                let is_picture = pixels == Texels::Picture;
                 let is_made = self.allocate(gl, change, |gl| {
                     with_texels(gl, pixels, |gl, pixels| {
                         if is_deep(target) {
@@ -1096,10 +1087,10 @@ impl Made {
                 if part == Part::First {
                     self.goes_on = is_made;
                 }
-                if is_made && is_video {
+                if is_made && is_picture {
                     let to = bound_texture(gl, target);
                     let [width, height, _] = size;
-                    if !videos.copy_to(gl, to, level, [0; 2], [width, height]) {
+                    if !sources.copy_to(gl, to, level, [0; 2], [width, height]) {
                         self.fail(gl::GL_OUT_OF_MEMORY);
                     }
                 }
@@ -1112,7 +1103,7 @@ impl Made {
                 size,
                 format,
                 kind,
-                pixels: Texels::Video,
+                pixels: Texels::Picture,
             } => {
                 let ([x, y, _], [width, height, _]) = (at, size);
                 self.take_errors(gl);
@@ -1121,7 +1112,7 @@ impl Made {
                 gl.tex_sub_image_2d(target, level, x, y, 0, 0, format, kind, none);
                 if !self.take_errors(gl) {
                     let to = bound_texture(gl, target);
-                    if !videos.copy_to(gl, to, level, [x, y], [width, height]) {
+                    if !sources.copy_to(gl, to, level, [x, y], [width, height]) {
                         self.fail(gl::GL_OUT_OF_MEMORY);
                     }
                 }
@@ -1156,38 +1147,31 @@ impl Made {
                 if !is_video_size(size) {
                     return Err(lost("no video is as large"));
                 }
-                if !videos.has_planes(size) {
-                    let change = Change::Videos(videos.bytes_with_planes(size));
+                if !sources.has_planes(size) {
+                    let change = Change::Sources(sources.bytes_with_planes(size));
                     if self.memory.has_room_for(&change) {
-                        videos.make_planes(size);
+                        sources.make_planes(size);
                     } else {
-                        videos.has_no_room_for_planes();
+                        sources.has_no_room_for_planes();
                     }
-                    self.memory.changed(Change::Videos(videos.bytes()));
+                    self.memory.changed(Change::Sources(sources.bytes()));
                 }
-                videos.write_rows(size, plane, row, &samples)?;
+                sources.write_rows(size, plane, row, &samples)?;
             }
-            Command::Video(conversion) => self.convert(gl, videos, Left::InPlanes, &conversion),
+            Command::Video(conversion) => self.convert(gl, sources, Left::InPlanes(conversion)),
         }
         Ok(())
     }
 
-    /// What is `left` of a video is the picture that textures get from now on, if there is room
-    /// for it.
-    fn convert(
-        &mut self,
-        gl: &mut Current<'_>,
-        videos: &mut Videos,
-        left: Left,
-        conversion: &VideoConversion,
-    ) {
-        let change = Change::Videos(videos.bytes_with(&left, conversion));
+    /// What is `left` is the picture that textures get from now on, if there is room for it.
+    fn convert(&mut self, gl: &mut Current<'_>, sources: &mut Sources, left: Left) {
+        let change = Change::Sources(sources.bytes_with(&left));
         if self.memory.has_room_for(&change) {
-            videos.convert(gl, left, conversion);
+            sources.convert(gl, left);
         } else {
-            videos.has_no_room();
+            sources.has_no_room();
         }
-        self.memory.changed(Change::Videos(videos.bytes()));
+        self.memory.changed(Change::Sources(sources.bytes()));
     }
 
     /// What there is once `plain` is done, if that takes memory.
@@ -1593,7 +1577,7 @@ fn with_texels(
 ) {
     let (offset, params) = match pixels {
         // A video's picture is copied there next.
-        Texels::Zeros | Texels::Video => return run(gl, gl_angle::Texels::Zeros),
+        Texels::Zeros | Texels::Picture => return run(gl, gl_angle::Texels::Zeros),
         Texels::Here(pixels) => return run(gl, gl_angle::Texels::Memory(&pixels)),
         Texels::InBuffer { offset, params } => (offset, params),
     };

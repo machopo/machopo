@@ -338,9 +338,9 @@ PROTOCOL_ALLOWED = {
         # `gpu_channel::ToGpu` has none of it.
         "#[serde(skip)]": "the client's end, `FrameSinkClient`",
         # What the GPU process's IO thread holds for Viz, whose queue it is in.
-        "pub struct HeldForBatch(pub Vec<Option<Arc<dyn Any + Send + Sync>>>);":
+        "pub struct HeldForRaster(pub Vec<Option<Arc<dyn Any + Send + Sync>>>);":
             "within the process Viz is in",
-        "GpuRasterFrom(ChildProcessId, ToGpuRaster, #[serde(skip)] HeldForBatch),":
+        "GpuRasterFrom(ChildProcessId, ToGpuRaster, #[serde(skip)] HeldForRaster),":
             "within the process Viz is in",
         # A client's end within the process Viz is in: the browser's, or
         # the GPU process's, which writes to the channel back.

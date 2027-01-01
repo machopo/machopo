@@ -34,10 +34,10 @@ mod parameter;
 mod pixels;
 mod program;
 mod sampler;
+mod source;
 mod texture;
 mod uniform_buffer;
 mod vertex_array;
-mod video;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -51,7 +51,9 @@ pub use protocol::webgl::{
     Extension, Extensions, Limits, Linked, Plain, PresentedRows, Question, UniformKind,
     WebGl2Limits, WebGlContextId, WebGlPictureId, WebGlVersion,
 };
-use protocol::webgl::{FramebufferId, MAX_BATCH_BYTES, RenderbufferId, VideoConversion, push};
+use protocol::webgl::{
+    CanvasConversion, FramebufferId, MAX_BATCH_BYTES, RenderbufferId, VideoConversion, push,
+};
 
 pub use crate::awaited::Counted;
 use crate::awaited::Waiting;
@@ -70,10 +72,10 @@ use crate::object::LetGo;
 use crate::parameter::Kind;
 pub use crate::parameter::{Parameter, ShaderPrecision};
 pub use crate::program::Slice;
+use crate::source::Ready;
+pub use crate::source::Video;
 pub use crate::texture::{Array, By, Image, Pixels, Place, Source, Unpack};
 use crate::texture::{PixelStore, Units};
-pub use crate::video::Video;
-use crate::video::Videos;
 
 /// So many bytes of commands go at once, though the page goes on drawing: the GPU process
 /// draws those meanwhile. What most pages draw in a frame is less, and goes in one message.
@@ -101,6 +103,10 @@ pub trait Gpu: Send {
     /// get from now on that are made of a video's, once all is done that it was sent before.
     /// False if it isn't there.
     fn video(&self, image: &ImageData, conversion: VideoConversion) -> bool;
+    /// The picture that `image` is, which the GPU process has for a canvas, is what textures
+    /// get from now on that are made of a canvas's, as with [`video`](Self::video). False if
+    /// it isn't there.
+    fn canvas(&self, image: &ImageData, conversion: CanvasConversion) -> bool;
     /// For whoever has the canvas.
     fn presented(&self) -> Arc<dyn Presented>;
     /// Whether the GPU is so far behind with what is presented that whoever draws is to skip
@@ -247,7 +253,8 @@ pub struct Context {
     /// How many colors a framebuffer can have, once a page asked for more than one.
     color_attachments: Option<u32>,
     local_storage: LocalStorage,
-    videos: Videos,
+    /// None, to begin with and once there is another context in the GPU process.
+    ready: Option<Ready>,
 }
 
 impl Context {
@@ -303,7 +310,7 @@ impl Context {
             },
             color_attachments: None,
             local_storage: LocalStorage::default(),
-            videos: Videos::default(),
+            ready: None,
         }
     }
 

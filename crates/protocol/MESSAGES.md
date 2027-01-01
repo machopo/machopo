@@ -17,9 +17,9 @@
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
 | `VideoDecoderMsg` | Renderer -> GPU process (video) | 7 | 3 | 0 |
 | `VideoDecoderClientMsg` | GPU process -> Renderer (video) | 4 | 0 | 0 |
-| `GpuRasterMsg` | Renderer -> GPU process (tiles) | 9 | 5 | 0 |
+| `GpuRasterMsg` | Renderer -> GPU process (tiles) | 10 | 6 | 0 |
 | `GpuRasterClientMsg` | GPU process -> Renderer (tiles) | 2 | 0 | 0 |
-| `WebGlMsg` | Renderer -> GPU process (WebGL) | 11 | 9 | 0 |
+| `WebGlMsg` | Renderer -> GPU process (WebGL) | 12 | 10 | 0 |
 | `WebGlClientMsg` | GPU process -> Renderer (WebGL) | 5 | 2 | 0 |
 | `IdbHostRequest` | Renderer -> Browser (IndexedDB) | 11 | 8 | 0 |
 | `IdbClientEvent` | Browser -> Renderer (IndexedDB) | 12 | 11 | 0 |
@@ -358,6 +358,7 @@
 | `Draw` | `region(16MiB)` | — | viz-surface | sink-grants |
 | `Read` | `fixed` | CanvasRows | none | renderer->gpu |
 | `WebGl` | `fixed` | — | viz-surface | renderer->gpu |
+| `ForWebGl` | `fixed` | — | webgl-context | renderer->gpu |
 | `DestroyPicture` | `fixed` | — | — | — |
 | `DestroyPictures` | `fixed` | — | — | — |
 | `LetGo` | `fixed` | — | — | — |
@@ -380,6 +381,7 @@
 | `Create` | `fixed` | WebGlClientMsg::Answer | webgl-context | none |
 | `Commands` | `bounded(8MiB)` | WebGlClientMsg::Taken | webgl-context | none |
 | `Video` | `fixed` | WebGlClientMsg::Taken | webgl-context | none |
+| `Canvas` | `fixed` | WebGlClientMsg::Taken | webgl-context | none |
 | `Show` | `fixed` | WebGlClientMsg::Taken | webgl-context | none |
 | `Copy` | `fixed` | WebGlClientMsg::Taken | webgl-context | none |
 | `Present` | `fixed` | WebGlClientMsg::Taken | webgl-context | none |

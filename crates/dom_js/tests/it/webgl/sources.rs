@@ -8,6 +8,8 @@ use dom::{MediaPlayerEvent, MediaReadyState};
 use dom_api::ScriptEngine;
 use media::{DecodedInfo, PictureOnGpu, VideoCodec, VideoConfig, VideoFrame, VideoPixels};
 
+use protocol::webgl::CanvasConversion;
+
 use super::Page;
 
 /// A page whose `gl` has a texture bound. `image(source)` and `part(source)` are the two
@@ -391,8 +393,8 @@ fn a_texture_of_a_video_that_is_on_the_gpu() {
     let mut page = page();
     page.gpu.0.lock().unwrap().has_videos = true;
     add_video_of(&mut page, on_gpu(), MediaReadyState::CurrentData, true);
-    let whole = whole(2, 4).replace("Here(Data(32 bytes))", "Video");
-    let part = "TexSubImage { part: All, target: 3553, level: 1, at: [2, 3, 0], size: [2, 4, 1], format: 6408, kind: 5121, pixels: Video }";
+    let whole = whole(2, 4).replace("Here(Data(32 bytes))", "Picture");
+    let part = "TexSubImage { part: All, target: 3553, level: 1, at: [2, 3, 0], size: [2, 4, 1], format: 6408, kind: 5121, pixels: Picture }";
     page.does("image(v)", "0", &[&video(false), &whole]);
     page.does("part(v)", "0", &[part]);
     page.eval("gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)");
@@ -424,6 +426,57 @@ fn a_texture_of_a_video_that_is_on_the_gpu() {
     assert!(told[..3].iter().all(|of| of.starts_with("VideoRows")));
     assert_eq!(told[3], format!("Video({})", video(false)));
     assert_eq!(told[4], whole);
+}
+
+/// As a video's is what WebGL drew on another canvas, and an `ImageBitmap` of it: where its
+/// colors are to be as they are there, and its alpha at most divided by.
+#[test]
+fn a_texture_of_a_canvas_that_is_on_the_gpu() {
+    let mut page = page();
+    {
+        let mut gpu = page.gpu.0.lock().unwrap();
+        (gpu.has_room, gpu.has_canvases) = (true, true);
+    }
+    page.eval(
+        "var gives = space => {
+             const o = new OffscreenCanvas(3, 2), gl = o.getContext('webgl');
+             gl.drawingBufferColorSpace = space;
+             gl.flush();
+             return o;
+         };
+         var drawn = gives('srgb'), vivid = gives('display-p3');
+         var bitmap = gives('srgb').transferToImageBitmap(); 0",
+    );
+    let uploaded = |page: &Page| std::mem::take(&mut page.gpu.0.lock().unwrap().uploaded);
+    let canvas = |is_flipped, is_unpremultiplied| {
+        let conversion = CanvasConversion {
+            is_flipped,
+            is_unpremultiplied,
+        };
+        format!("{conversion:?}")
+    };
+    let kept = "keeps Size { width: 3, height: 2 }";
+    let whole = whole(3, 2).replace("Here(Data(24 bytes))", "Picture");
+    let part = "TexSubImage { part: All, target: 3553, level: 1, at: [2, 3, 0], size: [3, 2, 1], format: 6408, kind: 5121, pixels: Picture }";
+    page.told();
+    page.does("image(drawn)", "0", &[kept, &canvas(false, true), &whole]);
+    page.does("part(drawn)", "0", &[part]);
+    page.eval("gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)");
+    page.does("image(drawn)", "0", &[&canvas(true, true), &whole]);
+    page.eval("gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)");
+    page.does("image(drawn)", "0", &[&canvas(true, false), &whole]);
+    // It is as its page had it made, whatever this one is to be.
+    page.does("image(bitmap)", "0", &[&canvas(false, false), &whole]);
+    assert!(uploaded(&page).is_empty());
+
+    page.eval("image(vivid)");
+    assert!(!page.told().contains(&whole), "of other colors");
+    assert_eq!(uploaded(&page).len(), 1);
+    // The GPU has it no more.
+    page.gpu.0.lock().unwrap().has_canvases = false;
+    page.eval("image(drawn)");
+    assert!(!page.told().contains(&whole));
+    assert_eq!(uploaded(&page).len(), 1);
 }
 
 /// A page could read what it isn't to see out of a texture.

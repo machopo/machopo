@@ -1,12 +1,13 @@
-//! A video's picture as a texture: the GPU makes it RGB, and the page's thread has nothing to
-//! do with its pixels (Blink's `TexImageHelperMediaVideoFrame`).
+//! A video's picture or a canvas's as a texture: the GPU makes it what the texture is to have,
+//! and the page's thread has nothing to do with its pixels (Blink's
+//! `TexImageHelperMediaVideoFrame` and `TexImageViaGPU`).
 
 use gfx::{ImageData, PredefinedColorSpace, Size, VideoRotation};
 use protocol::viz::YuvColorSpace;
-use protocol::webgl::{Data, MAX_DATA_BYTES, Part, Texels, VideoConversion};
+use protocol::webgl::{CanvasConversion, Data, MAX_DATA_BYTES, Part, Texels, VideoConversion};
 
 use crate::texture::command;
-use crate::{By, Command, Context, Image, gl};
+use crate::{By, Command, Context, Image, Unpack, gl};
 
 /// The picture that a video has now, as its decoder left it.
 pub struct Video<'a> {
@@ -21,13 +22,13 @@ pub struct Video<'a> {
     pub planes: Option<[Vec<&'a [u8]>; 3]>,
 }
 
-/// The picture that the GPU process has ready for textures: which image it is, and whether
-/// its last row is its first.
-type Ready = (u64, bool);
-
-/// None, to begin with and once there is another context in the GPU process.
-#[derive(Default)]
-pub(crate) struct Videos(Option<Ready>);
+/// The picture that the GPU process has ready for textures: which image it is, and what was
+/// made of it. No video is an image that a canvas is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ready {
+    image: u64,
+    conversion: CanvasConversion,
+}
 
 impl Context {
     /// As [`tex_image_of`](Self::tex_image_of) of `video`, an image that may be one
@@ -37,31 +38,80 @@ impl Context {
     /// As with WebKit, that is where a pixel is to be of a byte for each color: the drivers
     /// round others in ways of their own.
     pub fn tex_image_of_video(&mut self, image: &Image, by: By, video: &Video<'_>) -> bool {
-        let store = &self.pixel_store;
-        let upright = video.rotation.turned(video.size);
-        let [width, height] = [upright.width, upright.height].map(i32::try_from);
-        let is_whole = !image.place.is_deep
-            && [width, height, Ok(1)] == image.place.size.map(Ok)
-            && (store.unpack.skip_pixels, store.unpack.skip_rows) == (0, 0);
         let keeps_colors = self.color_spaces.unpack == PredefinedColorSpace::Srgb
-            || store.colorspace_conversion == gl::NONE;
-        let is_right = image.place.target == gl::TEXTURE_2D
-            && matches!(image.format, gl::RGB | gl::RGBA)
-            && image.kind == gl::UNSIGNED_BYTE
-            && by.has_place().is_ok();
-        if !(is_whole && keeps_colors && is_right && self.has_ready(video)) {
+            || self.pixel_store.colorspace_conversion == gl::NONE;
+        let upright = video.rotation.turned(video.size);
+        if !(keeps_colors && self.may_be_picture(image, by, upright) && self.has_ready(video)) {
             return false;
         }
-        self.run(&command(image, by, Part::All, Texels::Video));
+        self.run(&command(image, by, Part::All, Texels::Picture));
         true
+    }
+
+    /// As [`tex_image_of_video`](Self::tex_image_of_video) of `canvas`, which the GPU process
+    /// has for a canvas, and is to be taken as `unpack` says.
+    pub fn tex_image_of_canvas(
+        &mut self,
+        image: &Image,
+        by: By,
+        canvas: &ImageData,
+        unpack: &Unpack,
+    ) -> bool {
+        let Some(size) = canvas.decoded else {
+            return false;
+        };
+        let ready = Ready {
+            image: canvas.id,
+            conversion: CanvasConversion {
+                is_flipped: unpack.is_flipped,
+                is_unpremultiplied: !unpack.is_premultiplied,
+            },
+        };
+        let keeps_colors = unpack.color_space == PredefinedColorSpace::Srgb;
+        if !(keeps_colors && self.may_be_picture(image, by, size)) {
+            return false;
+        }
+        if self.ready != Some(ready) {
+            // What it drew before is of the picture before.
+            self.send();
+            let gpu = self.gpu.as_ref();
+            let is_there = gpu.map(|gpu| gpu.canvas(canvas, ready.conversion));
+            if !is_there.is_ok_and(|is_there| is_there) {
+                return false;
+            }
+            self.ready = Some(ready);
+        }
+        self.run(&command(image, by, Part::All, Texels::Picture));
+        true
+    }
+
+    /// Whether `image` may be had from a picture of `size` that the GPU process has ready: all
+    /// of it, where a pixel is a byte for each color.
+    fn may_be_picture(&self, image: &Image, by: By, size: Size) -> bool {
+        let unpack = &self.pixel_store.unpack;
+        let [width, height] = [size.width, size.height].map(i32::try_from);
+        let is_whole = !image.place.is_deep
+            && [width, height, Ok(1)] == image.place.size.map(Ok)
+            && (unpack.skip_pixels, unpack.skip_rows) == (0, 0);
+        is_whole
+            && image.place.target == gl::TEXTURE_2D
+            && matches!(image.format, gl::RGB | gl::RGBA)
+            && image.kind == gl::UNSIGNED_BYTE
+            && by.has_place().is_ok()
     }
 
     /// Has the GPU process have it ready, which it may be already: a page mostly draws more
     /// often than its video has another picture. False if it can't be.
     fn has_ready(&mut self, video: &Video<'_>) -> bool {
         let is_flipped = self.pixel_store.is_flipped;
-        let ready = (video.image.id, is_flipped);
-        if self.videos.0 == Some(ready) {
+        let ready = Ready {
+            image: video.image.id,
+            conversion: CanvasConversion {
+                is_flipped,
+                is_unpremultiplied: false,
+            },
+        };
+        if self.ready == Some(ready) {
             return true;
         }
         let conversion = VideoConversion {
@@ -85,7 +135,7 @@ impl Context {
                 return false;
             }
         }
-        self.videos.0 = Some(ready);
+        self.ready = Some(ready);
         true
     }
 

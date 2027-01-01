@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::frame_sink_channel::TILE_REGION_LEN;
 use crate::viz::{DecodedPictureId, FrameSinkId, MAX_TEXTURE_SIZE, Mailbox};
-use crate::webgl::{VideoConversion, WebGlPictureId};
+use crate::webgl::{CanvasForWebGl, VideoConversion, WebGlPictureId};
 use crate::{BoundedBigBuffer, BoundedVec, MaxWireLen, RegionBuffer};
 
 /// The largest tile there is, whatever the screen's size. Each costs the GPU
@@ -140,6 +140,11 @@ pub enum GpuRasterMsg {
     /// What a WebGL context drew is a canvas's picture from now on.
     /// @boundary size=fixed; retain=viz-surface; auth=renderer->gpu
     WebGl(PictureOfWebGl),
+    /// A canvas's picture is what a WebGL context waits for
+    /// ([`WebGlMsg::Canvas`](crate::webgl::WebGlMsg::Canvas)), once what came before is drawn.
+    /// If it isn't there, or the context is gone by now, there is nothing to do.
+    /// @boundary size=fixed; retain=webgl-context; auth=renderer->gpu
+    ForWebGl(PictureForWebGl),
     /// A canvas's picture is let go of (as `CompositorFrameSinkMsg::DestroySharedImage`):
     /// nothing is drawn with it from now on, and no frame sent after shows it.
     DestroyPicture(Mailbox),
@@ -161,6 +166,13 @@ pub struct PictureOfWebGl {
     pub mailbox: Mailbox,
     pub picture: WebGlPictureId,
     pub size: gfx::Size,
+}
+
+/// A canvas's picture, and as what a WebGL context of the process's waits for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct PictureForWebGl {
+    pub mailbox: Mailbox,
+    pub picture: CanvasForWebGl,
 }
 
 /// Rows of a canvas's picture: from `from` on, counted from the uppermost, as many as go
@@ -353,8 +365,10 @@ impl ToGpuRaster {
                 let is_right = self.recorder == RasterRecorder::Canvases && is_one;
                 is_right.then_some(()).ok_or(InvalidGpuRasterMsg)
             }
-            // Tiles aren't read, and are let go of by their sinks.
+            // Tiles aren't read, no texture is made of one, and they are let go of by their
+            // sinks.
             GpuRasterMsg::Read(_)
+            | GpuRasterMsg::ForWebGl(_)
             | GpuRasterMsg::DestroyPicture(_)
             | GpuRasterMsg::DestroyPictures(_) => match self.recorder {
                 RasterRecorder::Canvases => Ok(()),
@@ -608,7 +622,7 @@ mod tests {
         }
     }
 
-    /// Canvases are read and let go of, and no tiles.
+    /// Canvases are read, given to WebGL and let go of, and no tiles.
     #[test]
     fn what_is_read_is_a_canvas() {
         let read = CanvasRead {
@@ -618,8 +632,17 @@ mod tests {
         let read = || GpuRasterMsg::Read(read);
         assert_eq!(read().check_as(RasterRecorder::Canvases), Ok(()));
         assert_eq!(read().check(), Err(InvalidGpuRasterMsg));
-        let destroy = || GpuRasterMsg::DestroyPicture(Mailbox(3));
-        for msg in [destroy, || GpuRasterMsg::DestroyPictures(Mailbox(3))] {
+        let for_webgl = || {
+            GpuRasterMsg::ForWebGl(PictureForWebGl {
+                mailbox: Mailbox(3),
+                picture: CanvasForWebGl(1),
+            })
+        };
+        for msg in [
+            for_webgl,
+            || GpuRasterMsg::DestroyPicture(Mailbox(3)),
+            || GpuRasterMsg::DestroyPictures(Mailbox(3)),
+        ] {
             assert_eq!(msg().check_as(RasterRecorder::Canvases), Ok(()));
             assert_eq!(msg().check(), Err(InvalidGpuRasterMsg));
         }

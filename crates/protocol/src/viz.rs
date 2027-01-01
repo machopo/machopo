@@ -2080,15 +2080,17 @@ impl SinkGrant {
     }
 }
 
-/// The pictures of [`TileBatch::videos`](crate::gpu_raster::TileBatch::videos), in their
-/// order, each if it is there. Whoever reads the batch takes them: what its process says
-/// next may be that it is done with them. They never leave the GPU process.
+/// What a recorder's message goes with that whoever reads it has: a batch's pictures of
+/// [`videos`](crate::gpu_raster::TileBatch::videos), in their order, each if it is there, as
+/// what its process says next may be that it is done with them; or the WebGL context that waits
+/// for a canvas's picture ([`ForWebGl`](crate::gpu_raster::GpuRasterMsg::ForWebGl)). They never
+/// leave the GPU process.
 #[derive(Clone, Default)]
-pub struct HeldForBatch(pub Vec<Option<Arc<dyn Any + Send + Sync>>>);
+pub struct HeldForRaster(pub Vec<Option<Arc<dyn Any + Send + Sync>>>);
 
-impl fmt::Debug for HeldForBatch {
+impl fmt::Debug for HeldForRaster {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("HeldForBatch").field(&self.0.len()).finish()
+        f.debug_tuple("HeldForRaster").field(&self.0.len()).finish()
     }
 }
 
@@ -2117,7 +2119,7 @@ pub enum VizMsg {
     /// ([`ToGpuRaster::check`]) as it was read: Viz takes them as their sink's
     /// if the browser let the process have it. Those of a sink that is gone are
     /// drawn for no one: the next batch builds on what glyphs they left.
-    GpuRasterFrom(ChildProcessId, ToGpuRaster, #[serde(skip)] HeldForBatch),
+    GpuRasterFrom(ChildProcessId, ToGpuRaster, #[serde(skip)] HeldForRaster),
     /// What the browser lets a renderer process do, or no longer.
     Grant(ChildProcessId, SinkGrant),
     /// Whether there may be the WebGL context that the GPU process asked for
