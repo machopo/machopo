@@ -14,8 +14,7 @@ own whose `ImageBitmap` the page shows. Each browser (`BROWSERS`) runs it
 headless, one after the other, `--runs` times over: machopo with its canvases
 drawn by its renderer's CPU and by its GPU process, and Chrome for Testing,
 with the GPU. After `SETTLE` seconds the tool looks for `--seconds` at the
-frames the page drew, the CPU time of all of the browser's processes (Linux
-and Windows), and how busy they kept the GPU and what memory of it they have
+frames the page drew, the CPU time of all of the browser's processes, and how busy they kept the GPU and what memory of it they have
 (Linux, where the driver tells: `drm-engine-*` in `/proc/PID/fdinfo`).
 
 The report (`target/bench/canvas/canvas.md`, and `canvas.json`) has each

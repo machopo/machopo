@@ -26,7 +26,7 @@ their end, in machopo as it is run otherwise (`--window`: in a real window, on
 the screen as it is): what is decoded, whose time its sound tells. Its trace
 says when Viz drew another picture. The report (`files.md`, `files.json`) has
 the pictures nobody saw, how often one stood longer than its time and the
-longest of those, and the CPU time of all machopo's processes (not on macOS).
+longest of those, and the CPU time of all machopo's processes.
 With `--on-cpu` no GPU decodes them.
 
 Standard library only.
