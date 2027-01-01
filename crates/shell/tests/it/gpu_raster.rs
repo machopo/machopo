@@ -652,6 +652,60 @@ fn canvases_are_drawn_with_what_webgl_drew_where_it_is() {
     assert!(gpu.browser.end().success());
 }
 
+/// Canvases that are small for the GPU, drawn with what it has: one from the first on, one
+/// over what it had before, one with what WebGL drew, one with a pattern, and one with
+/// another of them; and one that never is. Another canvas is drawn with them all, larger.
+const SMALL: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
+    body { margin: 8px; background: #eef; }\
+    canvas { margin: 3px; vertical-align: top; }\
+    </style><p>Sphinx of black quartz<p>\
+    <canvas id=source width=160 height=140></canvas>\
+    <canvas id=webgl width=150 height=130></canvas>\
+    <canvas id=copies width=720 height=210></canvas><p>\
+    <script>\
+    const of = (id, kind) => document.getElementById(id).getContext(kind);\
+    const source = of('source', '2d'), copies = of('copies', '2d');\
+    const gl = of('webgl', 'webgl');\
+    const small = [60, 61, 62, 63, 64, 65].map(width => {\
+        const canvas = document.createElement('canvas');\
+        canvas.width = width; canvas.height = 50;\
+        document.querySelector('p:last-of-type').append(canvas);\
+        return canvas.getContext('2d');\
+    });\
+    function shapes(context, n, by) {\
+        context.fillStyle = `rgba(${70 * n}, 120, 200, 0.5)`;\
+        context.fillRect((10 + 20 * n) * by, 10 * by, 90 * by, 90 * by);\
+        context.beginPath(); context.arc(100 * by, (90 - 15 * n) * by, 30 * by, 0, 5);\
+        context.fillStyle = '#c37a'; context.fill();\
+    }\
+    function draw(n) {\
+        const [first, over, webgl, pattern, another, never] = small;\
+        shapes(source, n, 1);\
+        gl.clearColor(0.4 * n, 0.3, 0.5, 0.75);\
+        gl.clear(gl.COLOR_BUFFER_BIT);\
+        first.drawImage(source.canvas, 5 + 10 * n, 5, 40, 35);\
+        shapes(over, n, 0.4);\
+        if (n > 0) over.drawImage(source.canvas, 30, 10 * n, 30, 25);\
+        webgl.drawImage(gl.canvas, 5, 5 + 10 * n, 50, 20);\
+        pattern.fillStyle = pattern.createPattern(source.canvas, 'repeat');\
+        pattern.fillRect(5, 15 * n, 50, 15);\
+        another.globalAlpha = 0.8;\
+        another.drawImage(first.canvas, 10 * n, 0);\
+        shapes(never, n, 0.3);\
+        small.forEach((it, i) => copies.drawImage(it.canvas, 120 * i, 70 * n, 115, 65));\
+    }\
+    </script>";
+
+/// Small canvases are drawn with what the GPU process has where that is, and none of it is
+/// read back: those that are go there themselves, with what they had.
+#[test]
+fn small_canvases_are_drawn_with_what_the_gpu_process_has_where_it_is() {
+    let gpu = draws_canvases_as_the_cpu_does("canvas-small", SMALL, &[]);
+    assert_eq!(gpu.logged("canvases_read="), 0);
+    assert_eq!(gpu.logged("webgl_read="), 0);
+    assert!(gpu.browser.end().success());
+}
+
 /// WebGL canvases whose textures are made of what 2D canvases have: each way that a page may
 /// want it, all of a texture and a part of one, with smaller levels made of it, of a bitmap, of
 /// another WebGL canvas, and as it is at one time after another of the same task. One of them

@@ -7,14 +7,15 @@
 //! thread (`canvas_raster`) the first time it is drawn on, as Chromium's
 //! accelerated canvas is in the GPU process; one made with
 //! `willReadFrequently` stays on the main thread, drawn there (Blink's
-//! `kPreferCPU`). Or that thread has the GPU process draw it, once that does.
+//! `kPreferCPU`). Or that thread has the GPU process draw it, once that does, if it is of
+//! some size or drawn with what that process has.
 
 use canvas::{CanvasData, CanvasFlush};
 use compositor_paint::{DisplayItemList, PaintOp};
 use dom::NodeId;
 use gfx::Size;
 
-use crate::canvas_raster::{BitmapInfo, CanvasRaster, Item};
+use crate::canvas_raster::{BitmapInfo, CanvasRaster, Item, Shown};
 
 /// Draws what a context made with `settings` recorded in its `data` onto
 /// its bitmap, or adds it to `items` for the thread that has the bitmap,
@@ -55,13 +56,17 @@ pub(crate) fn flush_data(
         data.resource = None;
         data.snapshot = None;
     }
+    let shown = shown_by.map(|by| Shown {
+        by,
+        with_its_images: !data.kept_images.is_empty(),
+    });
     let id = match &data.resource {
         Some(resource) => resource.id(),
         None if ops.is_empty() || !data.has_valid_size() => return,
         // Moved to the thread or the GPU process, with the pixels it had here, if any.
         None => {
             let size = info.size;
-            let on_gpu = shown_by.and_then(|it| raster.new_resource_on_gpu(it, size));
+            let on_gpu = shown.and_then(|it| raster.new_resource_on_gpu(it, size));
             let pixels = data.pixels.take();
             let resource = match on_gpu {
                 Some(resource) => {
@@ -92,7 +97,7 @@ pub(crate) fn flush_data(
     };
     if !ops.is_empty() {
         data.snapshot = None;
-        raster.draw(id, ops, info, shown_by, items);
+        raster.draw(id, ops, info, shown, items);
     }
     if flush == CanvasFlush::Read && data.snapshot.is_none() {
         data.snapshot = Some(raster.snapshot(id, info, items));
@@ -148,7 +153,7 @@ mod tests {
     use compositor::{CanvasToDraw, ClientSharedImage, Texture};
     use compositor_paint::{PaintFlags, PaintOp};
     use computed_style::{CanvasFont, CanvasTextStyle, Direction, FontFamily, FontKerning};
-    use gfx::{Affine, Color, RectF};
+    use gfx::{Affine, Color, ImageData, RectF};
     use protocol::gpu_raster::GpuRasterClientMsg;
 
     use super::*;
@@ -379,6 +384,59 @@ mod tests {
         record_red(&mut data);
         assert!(flushed(&mut data, read_often, Some(ELEMENT), &mut raster).is_empty());
         assert!(data.pixels.is_some() && data.resource.is_none());
+    }
+
+    /// A small canvas is drawn by the GPU process once it is drawn with what that has, and
+    /// from then on: what it has would have to be read for the thread, each time. Not one
+    /// that is read often.
+    #[test]
+    fn a_small_canvas_goes_to_the_gpu_process_for_its_images() {
+        struct There;
+        impl gfx::TextureBacking for There {
+            fn read(&self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn is_lost(&self) -> bool {
+                false
+            }
+        }
+        let (mut raster, _, _) = on_gpu();
+        let settings = CanvasSettings::default();
+        let image_of = |image: &ImageData| PaintOp::DrawImage {
+            image: image.clone(),
+            src: None,
+            dst: RectF::new(0.0, 0.0, 1.0, 1.0),
+            filter: compositor_paint::FilterQuality::Low,
+            flags: None,
+        };
+        let there = image_of(&ImageData::on_gpu(Size::new(300, 300), There));
+        let here = image_of(&ImageData::decoded(Size::new(1, 1), vec![0; 4]));
+        let drawn = |data: &mut CanvasData, settings, image: &PaintOp, raster: &mut _| {
+            canvas::context::record_op(data, image.clone());
+            flushed(data, settings, Some(ELEMENT), raster)
+        };
+
+        let mut data = data();
+        let items = drawn(&mut data, settings, &here, &mut raster);
+        assert!(matches!(
+            items[..],
+            [Item::Create { .. }, Item::Draw { .. }]
+        ));
+        let items = drawn(&mut data, settings, &there, &mut raster);
+        assert!(matches!(items[..], [Item::MoveToGpu { .. }]));
+        drawn_on_gpu(drawn(&mut data, settings, &here, &mut raster));
+
+        let mut new = CanvasData::new((2, 1));
+        drawn_on_gpu(drawn(&mut new, settings, &there, &mut raster));
+
+        let read_often = CanvasSettings {
+            will_read_frequently: true,
+            ..settings
+        };
+        let mut data = CanvasData::new((2, 1));
+        assert!(drawn(&mut data, read_often, &there, &mut raster).is_empty());
+        assert!(data.resource.is_none());
     }
 
     /// What a bitmap had here is the first that is drawn there.

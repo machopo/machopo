@@ -173,7 +173,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 - 一批接著上一批，所以前一批沒畫成，後面的也不畫：那些 tile 的 sink 聽到 context lost，compositor 換一個新的 `TileRecorder`，下一批之前先說「重新開始」（`GpuRasterMsg::Begin`）：之後的都不靠之前的。沒聽到它之前，GPU process 不理會圖片，也不畫 tile。
 - 字的快取一頁 4 MiB、最多 4 頁；process 裡沒有一個 local root 看得到時，兩邊一起放掉，圖片也是（`GpuRasterMsg::LetGo`）；記錄到一半結束（換回 CPU、context lost）時也送它，GPU process 馬上放掉。
 
-**2D 的 canvas 也可以由 GPU process 上色**（`--gpu-canvas`，還在開發，沒有它時都由 CPU 畫）。面積 128×128 以上、邊長 8,192 以內、頁面上看得到、沒有設 `willReadFrequently` 的才是；其他的照舊由 CPU 畫，畫進頁面的 tile：
+**2D 的 canvas 也可以由 GPU process 上色**（`--gpu-canvas`，還在開發，沒有它時都由 CPU 畫）。面積 128×128 以上、邊長 8,192 以內、頁面上看得到、沒有設 `willReadFrequently` 的才是；其他的照舊由 CPU 畫，畫進頁面的 tile。更小的畫了 GPU process 裡的東西（另一個 canvas、WebGL 畫的、顯示卡解碼的影片）時也搬過去，不然每次都要讀回來：
 
 - renderer 這一側是 `compositor` 的 `GpuCanvases`，每個 process 一個，所有 local root 的 `CanvasRaster` thread 共用；形狀由那條 thread 算，和 CPU 畫的照同一個順序。記憶體算在它那裡：一個 canvas 照同時最多四張圖算（`protocol::viz::CANVAS_PICTURES`），放不下的由 CPU 畫。畫出來的圖屬於整個 process，不屬於哪個 frame sink（`SharedImageOf::Canvases`）：視窗關掉之後，別的視窗還能拿它的 canvas 來畫；context 不見時全部一起放掉。
 - **每次 flush 是一張新的圖**，畫在上一張上面（`BatchTile::over`）；一開始就整張蓋掉的，不看上一張。一批放不下時切成幾段，一段畫在另一段上面。

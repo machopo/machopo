@@ -286,6 +286,10 @@ pub struct KeptImages {
 }
 
 impl KeptImages {
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
     fn add(&mut self, image: &gfx::ImageData) {
         if image.is_on_gpu() && self.ids.insert(image.id) {
             let bytes = image.decoded.and_then(Size::checked_byte_size);
