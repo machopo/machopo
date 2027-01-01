@@ -4,14 +4,17 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 
-use gfx::Rect;
+use gfx::{Rect, VideoRotation};
 use protocol::BoundedVec;
 use protocol::gpu_raster::{
-    BatchImage, CanvasRows, DrawnOver, ImagePart, LentPicture, RasterRecorder, TilePart,
+    BatchImage, CanvasRows, DrawnOver, ImagePart, LentPicture, LentVideo, RasterRecorder, TilePart,
 };
-use protocol::viz::{SharedImageLimits, SinkGrant};
+use protocol::viz::{HeldForBatch, SharedImageLimits, SinkGrant, VideoDecoderId};
+use protocol::webgl::VideoConversion;
 
 use super::*;
+use crate::wgpu_renderer::drawing_tests;
+use crate::{GpuSharedImages, WgpuRenderer};
 
 /// More than a test sends or hears.
 const MOST: usize = 64;
@@ -47,6 +50,8 @@ enum Did {
         /// What it calls each picture that it is lent, and how wide that is, if it is
         /// there.
         lent: Vec<(u64, Option<u32>)>,
+        /// What it calls each video's picture, how that is made RGB, and whether it is there.
+        videos: Vec<(u64, VideoConversion, bool)>,
         words: u32,
         commands: Vec<Vec<u8>>,
     },
@@ -119,6 +124,11 @@ impl DirectRenderer for Tiling {
             parts: parts.map(was).collect(),
             images: tiles.images.to_vec(),
             lent: tiles.lent.iter().map(lent).collect(),
+            videos: tiles
+                .videos
+                .iter()
+                .map(|it| (it.image, it.conversion, it.picture.is_some()))
+                .collect(),
             words: tiles.words,
             commands: tiles.commands.iter().map(bytes_of).collect(),
         };
@@ -355,6 +365,7 @@ impl Viz {
             tiles: BoundedVec::try_new(tiles).unwrap(),
             images: BoundedVec::try_new(images.to_vec()).unwrap(),
             lent: BoundedVec::try_new(lent.to_vec()).unwrap(),
+            videos: BoundedVec::new(),
             words: 3,
             commands: BoundedVec::try_new(vec![region(&[1; 8]), region(&[2; 4])]).unwrap(),
         };
@@ -400,6 +411,7 @@ impl Viz {
             parts: parts.to_vec(),
             images: drawn(images),
             lent: lent.to_vec(),
+            videos: Vec::new(),
             words: 3,
             commands: vec![vec![1; 8], vec![2; 4]],
         };
@@ -413,7 +425,7 @@ impl Viz {
 
     fn says_as(&self, RecorderId { process, recorder }: RecorderId, msg: GpuRasterMsg) {
         let msg = ToGpuRaster { recorder, msg };
-        self.send(VizMsg::GpuRasterFrom(process, msg));
+        self.send(VizMsg::GpuRasterFrom(process, msg, HeldForBatch::default()));
     }
 
     /// It reads `read`.
@@ -1035,6 +1047,67 @@ fn a_batch_is_lent_its_processs_pictures() {
     viz.pictures(ONE, &[(6, 60)], &[(9, 2), (3, 1)]);
     viz.drew_pictures(ONE, &[60], &[(9, Some(20)), (3, None)]);
     viz.end();
+}
+
+/// A batch of canvases is drawn with the videos' pictures that came with it, each as it was
+/// said to be made RGB: one that didn't is none.
+#[test]
+fn a_batch_has_the_videos_that_came_with_it() {
+    let images = GpuSharedImages::new();
+    let _renderer = WgpuRenderer::offscreen(Size::new(8, 8), images.clone()).unwrap();
+    let viz = Viz::new(true, SharedImageLimits::default(), []);
+    let id = |number| DecodedPictureId {
+        decoder: VideoDecoderId(1),
+        number,
+    };
+    let (give_back, given_back) = bounded::<()>(0);
+    drawing_tests::video::decoded::leave(&images, ONE, id(2), give_back);
+    let its = images.decoded_picture_to_read(ONE, id(2)).unwrap();
+    images.release_decoded_picture(ONE, id(2));
+    let conversions = [VideoRotation::None, VideoRotation::Half].map(|rotation| VideoConversion {
+        color_space: drawing_tests::video::HD,
+        rotation,
+        is_flipped: false,
+    });
+    let video = |number, conversion| LentVideo {
+        picture: id(number),
+        conversion,
+        image: number + 20,
+    };
+    let videos = vec![video(1, conversions[0]), video(2, conversions[1])];
+    let tile = BatchTile {
+        mailbox: Mailbox(1),
+        size: Size::new(10, 1),
+        over: DrawnOver::Nothing,
+    };
+    let batch = TileBatch {
+        sink: None,
+        tiles: BoundedVec::try_new(vec![tile]).unwrap(),
+        images: BoundedVec::new(),
+        lent: BoundedVec::new(),
+        videos: BoundedVec::try_new(videos).unwrap(),
+        words: 0,
+        commands: BoundedVec::new(),
+    };
+    let of = canvases_of(ONE);
+    let msg = ToGpuRaster {
+        recorder: of.recorder,
+        msg: GpuRasterMsg::Draw(batch),
+    };
+    let held = HeldForBatch(vec![None, Some(Arc::new(its))]);
+    viz.send(VizMsg::GpuRasterFrom(ONE, msg, held));
+    viz.did(Did::Draw {
+        of,
+        widths: vec![10],
+        parts: Vec::new(),
+        images: Vec::new(),
+        lent: Vec::new(),
+        videos: vec![(21, conversions[0], false), (22, conversions[1], true)],
+        words: 0,
+        commands: Vec::new(),
+    });
+    viz.end();
+    assert_eq!(given_back.try_recv(), Err(TryRecvError::Disconnected));
 }
 
 /// A process's canvases' pictures are there after its sinks are gone, till it says that they

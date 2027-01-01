@@ -2,7 +2,7 @@
 //! those the CPU draws do.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use net::test_server::Route;
@@ -58,6 +58,22 @@ impl Machopo {
         Self { browser, log }
     }
 
+    /// One that has the computer's GPU decode videos.
+    fn start_decoding(name: &str, switches: &[&str]) -> Self {
+        let log = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("shell-raster-{name}.log"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_machopo"));
+        command
+            .args(["--remote-debugging-pipe", "--headless", GPU_PROCESS])
+            .arg("--test-fonts")
+            .args(switches)
+            .env("RUST_LOG", "viz=info,compositor=debug,renderer=debug")
+            .env("NO_COLOR", "1")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap());
+        let browser = Browser::started(&mut command);
+        Self { browser, log }
+    }
+
     /// How many times tiles were given the GPU process to draw.
     fn drawn_by_gpu(&self) -> usize {
         self.logged("on_gpu=")
@@ -77,6 +93,20 @@ impl Machopo {
         let change = json!({ "expression": change, "awaitPromise": true });
         let done = self.browser.call(Some(session), "Runtime.evaluate", change);
         assert!(done.unwrap().get("exceptionDetails").is_none());
+    }
+
+    /// The pictures that the page at `url` comes to as it draws three times, once the GPU
+    /// process draws its tiles, if that `is_by_gpu`.
+    fn draws(&mut self, is_by_gpu: bool, url: &str) -> [Vec<u8>; 3] {
+        let session = self.browser.attach();
+        self.browser.navigate(&session, url);
+        if is_by_gpu {
+            self.capture_after(0);
+        }
+        [0, 1, 2].map(|n| {
+            self.change(&session, &format!("draw({n})"));
+            self.browser.capture().1
+        })
     }
 
     /// The GPU process ends, and there is another in its place.
@@ -404,15 +434,7 @@ const EFFECTS: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
 /// its tiles are drawn by whom they are to be, as it draws three times.
 fn drawn_with(name: &str, switches: &[&str], url: &str) -> (Machopo, [Vec<u8>; 3]) {
     let mut machopo = Machopo::start(name, switches);
-    let session = machopo.browser.attach();
-    machopo.browser.navigate(&session, url);
-    if !switches.contains(&"--gpu-raster=off") {
-        machopo.capture_after(0);
-    }
-    let pictures = [0, 1, 2].map(|n| {
-        machopo.change(&session, &format!("draw({n})"));
-        machopo.browser.capture().1
-    });
+    let pictures = machopo.draws(!switches.contains(&"--gpu-raster=off"), url);
     (machopo, pictures)
 }
 
@@ -473,6 +495,92 @@ fn canvases_are_drawn_on_others_where_they_are() {
     let others = [("/frame", IN_FRAME), ("/window", IN_WINDOW)];
     let gpu = draws_canvases_as_the_cpu_does("canvas-sources", SOURCES, &others);
     assert_eq!(gpu.logged("canvases_read="), 0);
+    assert!(gpu.browser.end().success());
+}
+
+/// A canvas that is drawn with what a video shows at one time after another: as it is, some of
+/// it larger, smaller, and as a pattern that was made before it went on.
+const VIDEOS: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
+    body { margin: 8px; background: #eef; }\
+    video { width: 64px; }\
+    </style><p>Sphinx of black quartz<p>\
+    <video preload=auto muted src=/video></video>\
+    <canvas width=760 height=450></canvas>\
+    <script>\
+    const video = document.querySelector('video');\
+    const context = document.querySelector('canvas').getContext('2d');\
+    let pattern = '#07c8';\
+    async function draw(n) {\
+        if (!video.readyState) await new Promise(done => { video.onloadedmetadata = done; });\
+        await new Promise(done => {\
+            video.onseeked = done;\
+            video.currentTime = ([0, 13, 5][n] + 0.5) / 24;\
+        });\
+        context.globalAlpha = 1;\
+        context.drawImage(video, 0, 0);\
+        context.globalAlpha = 0.8;\
+        context.drawImage(video, 100, 60, 80, 90, 20 + 180 * n, 20, 160, 180);\
+        context.drawImage(video, 650, 10 + 70 * n, 100, 56);\
+        context.fillStyle = pattern;\
+        context.fillRect(10, 370, 700, 70);\
+        pattern = context.createPattern(video, 'repeat');\
+    }\
+    </script>";
+
+/// Has one that `start` starts draw canvases with a video on the GPU, and one that does all
+/// of it on the CPU: what the windows of the two have, each time that they are drawn.
+fn videos_drawn_by_both(
+    name: &str,
+    start: fn(&str, &[&str]) -> Machopo,
+) -> (Machopo, [[Vec<u8>; 3]; 2]) {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data");
+    let video = std::fs::read(data.join("moving.webm")).unwrap();
+    let server = server(&[
+        ("/", Route::ok("text/html", VIDEOS)),
+        ("/video", Route::ok("video/webm", video)),
+    ]);
+    let url = server.url("/");
+    let cpu = format!("{name}-off");
+    let (cpu, by_cpu) = drawn_with(&cpu, &["--gpu-raster=off"], &url);
+    assert!(by_cpu.windows(2).all(|two| two[0] != two[1]));
+    assert!(cpu.browser.end().success());
+    let mut gpu = start(
+        &format!("{name}-any"),
+        &["--gpu-raster=any", "--gpu-canvas"],
+    );
+    let by_gpu = gpu.draws(true, &url);
+    assert!(gpu.logged("canvases_on_gpu=") >= by_gpu.len());
+    assert_eq!(gpu.logged("canvases_read="), 0);
+    (gpu, [by_gpu, by_cpu])
+}
+
+/// Canvases that the GPU process draws are drawn with videos that the page's own decodes.
+#[test]
+fn canvases_are_drawn_with_videos() {
+    let (gpu, [by_gpu, by_cpu]) = videos_drawn_by_both("canvas-videos", Machopo::start);
+    for (n, (by_gpu, by_cpu)) in by_gpu.iter().zip(&by_cpu).enumerate() {
+        let off = farthest(by_gpu, by_cpu);
+        assert!(off <= 8, "{n}: {off}");
+    }
+    assert!(gpu.browser.end().success());
+}
+
+/// And with those that the GPU decodes, where they are: none of their pictures is read back.
+/// Four pixels have one color, which the GPU has go over into the next, as a `<video>` is
+/// shown, and the CPU doesn't: so the pictures are the same but where a color ends. Were one
+/// a pixel aside, they would be further apart than this.
+#[test]
+#[ignore = "the GPU's driver decodes: run by hand"]
+fn canvases_are_drawn_with_the_gpus_videos_where_they_are() {
+    let (gpu, [by_gpu, by_cpu]) =
+        videos_drawn_by_both("canvas-gpu-videos", Machopo::start_decoding);
+    for (n, (by_gpu, by_cpu)) in by_gpu.iter().zip(&by_cpu).enumerate() {
+        let off = by_gpu.iter().zip(by_cpu).map(|(a, b)| a.abs_diff(*b));
+        let mean = off.map(f64::from).sum::<f64>() / by_gpu.len() as f64;
+        assert!(mean <= 1.0, "{n}: {mean}");
+    }
+    assert_eq!(gpu.logged("a video isn't decoded by the GPU process"), 0);
+    assert_eq!(gpu.logged("videos_read="), 0);
     assert!(gpu.browser.end().success());
 }
 

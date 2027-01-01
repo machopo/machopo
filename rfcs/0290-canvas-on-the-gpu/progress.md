@@ -20,7 +20,7 @@
 | 1h　收尾：效果的測試、`bench.py canvas`、重新量、整個階段的檢查 | ✅ | 2027-01-01 |
 | 2 來源：都不讀回來 | 🚧 | |
 | 2a　另一個畫布；畫布的圖片改成屬於整個 renderer process | ✅ | 2027-01-01 |
-| 2b　硬體解碼的影片 | | |
+| 2b　硬體解碼的影片 | ✅ | 2027-01-01 |
 | 2c　WebGL 畫到 2D 的畫布 | | |
 | 2d　2D 的畫布當 WebGL 的 texture | | |
 | 2e　小的畫布畫了 GPU 上的東西時，改用 GPU | | |
@@ -36,6 +36,7 @@
 | 讀回來的和 CPU 畫的一樣：`getImageData()` 一次和很多次、比一塊大的、`toDataURL()`、`toBlob()`、`createImageBitmap()`、畫到別的畫布（大的、小的、當圖案）、頁面一載入就畫的 | `cargo test -p shell --test it gpu_raster::pages_read_the_canvases_that_the_gpu_process_draws` |
 | 網頁的效果蓋到 GPU 畫的畫布，和蓋到 CPU 畫的一樣：`opacity`、`filter`、`mask`、混色、`clip-path`、圓角、捲動、透視、上面有 `backdrop-filter` | `cargo test -p shell --test it gpu_raster::effects_are_on_the_canvases_that_the_gpu_process_draws` |
 | 畫布畫到別的畫布，和 CPU 畫的一樣，一次都不讀回來：原樣、一部分、縮很小、當圖案、畫到自己、不在頁面上的、同源 `<iframe>` 裡的，還有已經關掉的視窗的（用 `ImageBitmap` 和圖案留著） | `cargo test -p shell --test it gpu_raster::canvases_are_drawn_on_others_where_they_are` |
+| 影片畫到用 GPU 的畫布：CPU 解碼的和 CPU 畫的一樣；顯示卡解碼的也一樣（顏色的邊緣除外），而且一次都不讀回來 | `cargo test -p shell --test it gpu_raster::canvases_are_drawn_with_videos`；顯示卡解碼的要手動跑：`cargo test -p shell --test it gpu_raster::canvases_are_drawn_with_the_gpus_videos_where_they_are -- --ignored` |
 | GPU process 當掉時，它畫的畫布清空，網頁聽到 `contextlost` 和 `contextrestored`，重畫後和原來一樣；CPU 畫的還在 | `cargo test -p shell --test it gpu_raster::canvases_are_lost_with_the_gpu_process` |
 
 ## 做過的檢查
@@ -148,3 +149,14 @@
 - 和 CPU 畫的比，最多差 5/255，一次都沒有讀回來：原樣、一部分、縮得很小、當圖案、畫到自己、不在頁面上的、同源 `<iframe>` 裡的，還有已經關掉的視窗的。
 - `gfx` 52、`canvas` 34、`compositor_paint` 15、`protocol` 157 + 28、`raster` 189、`compositor` 362、`viz` 532 + 1 + 8、`renderer` 541、`dom` 46 + 566、`dom_api` 91 + 333、`dom_js` 11 + 1,332 + 1 個測試都過，`browser` 名字有 `fuzz` 的 23 個和 `shell` 的 `gpu_raster` 6 個也過；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。
 - mutation test 72 個都抓到（`mutants-sources.toml`），其中 2 個是自己等自己，靠逾時發現。第一輪 71 個漏掉 7 個：5 個補了測試（縮小的圖層從哪一張做、借來的圖片叫什麼、frame 裡寫是誰的圖片、畫布的圖片不是 compositor 的、snapshot 留在 GPU 上）；2 個其實等價，是多餘的程式，拿掉了（另外數畫布有幾個、改由 CPU 畫時清掉借來的清單）。
+
+**2b，顯示卡解碼的影片**（2027-01-01）。一樣要 `--gpu-canvas`：
+
+- 怎麼做在 `docs/architecture.md` 的同一段，理由在 `details.md` 的「顯示卡解碼的影片」。
+- Linux 上用真的顯示卡解 VP9（手動跑），畫到畫布、縮小、只畫一部分、當圖案，一次都沒有讀回來。和 CPU 畫的平均差 0.49、0.70、0.62（滿分 255），最多的一點差 94，都在顏色的邊緣：CPU 取最近的顏色，GPU 平均。同一張畫面故意移一個像素來比是 1.34 到 1.99，所以測試的界線是 1.0。CPU 解碼的最多差 8 以內。
+- 在 Viz 裡，四種旋轉、四種色彩和每一種解碼器的 texture，和 CPU 算的最多差 3。
+- `canvas` 34、`paint` 23 + 570、`protocol` 157 + 28、`raster` 190、`compositor` 365、`viz` 537 + 1、`renderer` 542、`browser` 425 + 605、`shell` 26 + 225 + 1,354 + 1 個測試，除了下面兩個都過；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。
+- `raster` 的 `a_patterns_tile_is_drawn_once` 在很多程式同時用 GPU 時失敗，是第 1 段記過的驅動錯誤，避開它（`RADV_DEBUG=novrsflatshading`）就過。
+- `browser` 的 `video_element::a_flash_is_seen_as_its_beep_is_heard` 在九個測試程式同時跑時失敗過一次：兩個 MP4 各數到 5 次閃光，應該是 4。它沒有畫布，也不用顯示卡解碼，走不到這一步改的程式。之後單獨跑 6 次、把 CPU 占滿跑 150 次都過，沒有重現。讀程式的推測：renderer 收回一張已經告訴 Viz、還沒到時間的畫面，之後再說一次時會複製成新的圖（`video_output.rs` 的 `show`），而測試數的是白色的圖有幾張，把收回的也算進去。
+- mutation test 34 個都抓到（`mutants-videos.toml`）。第一輪漏掉 1 個：轉換用的 texture 從池子拿出來卻沒有用，補了測試。
+- `browser` 的 `made_messages_have_tiles_drawn` 用亂數做訊息，一批多了「影片」之後，64 個 byte 做出來的幾乎沒有一批全對，要看的情況一次都沒有出現。改成長短不一的輸入（沒有的部分是空的），一萬次裡各出現二三十次。

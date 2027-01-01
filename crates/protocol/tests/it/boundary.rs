@@ -15,8 +15,8 @@ use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostReq
 use protocol::gpu_channel::{GpuInit, ToClient, ToGpu, VSyncTick};
 use protocol::gpu_raster::{
     BatchImage, BatchTile, CanvasRead, CanvasRows, DrawnOver, GpuRasterClientMsg, GpuRasterMsg,
-    LentPicture, MAX_BATCH_IMAGES, MAX_BATCH_LENT, MAX_BATCH_TILES, MAX_IMAGES, MAX_READ_BYTES,
-    RasterRecorder, TileBatch, TilePart, ToGpuRaster,
+    LentPicture, LentVideo, MAX_BATCH_IMAGES, MAX_BATCH_LENT, MAX_BATCH_TILES, MAX_BATCH_VIDEOS,
+    MAX_IMAGES, MAX_READ_BYTES, RasterRecorder, TileBatch, TilePart, ToGpuRaster,
 };
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
@@ -39,11 +39,12 @@ use protocol::video_decoder::{
 use protocol::viz::{
     AggregatedHitTestRegion, AggregatedHitTestRegions, BeginFrameArgs,
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, CopyOutputResult,
-    DecodedPictureId, DisplayMsg, FrameSinkClient, FrameSinkId, GpuInfo, HitTestFlags, I420Layout,
-    LocalSurfaceId, MAX_AGGREGATED_HIT_TEST_REGIONS, MAX_COPY_OUTPUT_BYTES, MAX_GPU_TEXT_BYTES,
-    MAX_VIDEO_IMAGE_BYTES, Mailbox, PlaneLayout, SharedImageFormat, SharedImageLimits,
-    ShownVideoFrame, ToSink, VideoDecoderId, VideoFramesShown, VideoStreamId, VizHostMsg, VizInit,
-    VizMsg, YuvColorSpace, YuvMatrix, YuvRange, gpu_text,
+    DecodedPictureId, DisplayMsg, FrameSinkClient, FrameSinkId, GpuInfo, HeldForBatch,
+    HitTestFlags, I420Layout, LocalSurfaceId, MAX_AGGREGATED_HIT_TEST_REGIONS,
+    MAX_COPY_OUTPUT_BYTES, MAX_GPU_TEXT_BYTES, MAX_VIDEO_IMAGE_BYTES, Mailbox, PlaneLayout,
+    SharedImageFormat, SharedImageLimits, ShownVideoFrame, ToSink, VideoDecoderId,
+    VideoFramesShown, VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace, YuvMatrix,
+    YuvRange, gpu_text,
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::webgl::{
@@ -501,6 +502,22 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
             image: u64::MAX - 1,
         }])
         .unwrap(),
+        videos: BoundedVec::try_new(vec![LentVideo {
+            picture: DecodedPictureId {
+                decoder: VideoDecoderId(5),
+                number: u64::MAX,
+            },
+            conversion: VideoConversion {
+                color_space: YuvColorSpace {
+                    matrix: YuvMatrix::Bt601,
+                    range: YuvRange::Full,
+                },
+                rotation: gfx::VideoRotation::Half,
+                is_flipped: true,
+            },
+            image: u64::MAX - 2,
+        }])
+        .unwrap(),
         words: 7,
         // Those go in regions, which only a channel has.
         commands: Default::default(),
@@ -512,6 +529,7 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
     assert_eq!(came.tiles, batch.tiles);
     assert_eq!(came.images, batch.images);
     assert_eq!(came.lent, batch.lent);
+    assert_eq!(came.videos, batch.videos);
     let gone = BoundedVec::try_new(vec![3, u64::MAX]).unwrap();
     let GpuRasterMsg::LetGoOfImages(came) = round_trip(&GpuRasterMsg::LetGoOfImages(gone.clone()))
     else {
@@ -586,6 +604,7 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
             tiles: Vec<BatchTile>,
             images: Vec<BatchImage>,
             lent: Vec<LentPicture>,
+            videos: Vec<LentVideo>,
             words: u32,
             commands: Vec<Vec<u8>>,
         },
@@ -594,18 +613,21 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
         let tiles = vec![batch.tiles[0]; MAX_BATCH_TILES + extra];
         let images = vec![batch.images[0]; MAX_BATCH_IMAGES + extra];
         let lent = vec![batch.lent[0]; MAX_BATCH_LENT + extra];
-        let draw = |tiles, images, lent| Unchecked::Draw {
+        let videos = vec![batch.videos[0]; MAX_BATCH_VIDEOS + extra];
+        let draw = |tiles, images, lent, videos| Unchecked::Draw {
             sink: batch.sink,
             tiles,
             images,
             lent,
+            videos,
             words: 0,
             commands: Vec::new(),
         };
         for msg in [
-            draw(tiles, Vec::new(), Vec::new()),
-            draw(Vec::new(), images, Vec::new()),
-            draw(Vec::new(), Vec::new(), lent),
+            draw(tiles, Vec::new(), Vec::new(), Vec::new()),
+            draw(Vec::new(), images, Vec::new(), Vec::new()),
+            draw(Vec::new(), Vec::new(), lent, Vec::new()),
+            draw(Vec::new(), Vec::new(), Vec::new(), videos),
             Unchecked::LetGoOfImages(vec![7; MAX_IMAGES + extra]),
         ] {
             let taken = decode::<GpuRasterMsg>(&encode(&msg));
@@ -922,6 +944,7 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
                 recorder: RasterRecorder::Canvases,
                 msg: GpuRasterMsg::LetGo,
             },
+            HeldForBatch::default(),
         ),
         VizMsg::GpuRasterClient(process, None),
     ] {

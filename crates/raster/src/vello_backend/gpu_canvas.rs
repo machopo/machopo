@@ -39,6 +39,9 @@ pub struct CanvasDrawing<'a> {
     /// once: it isn't sent them. What it is to have them as comes with the
     /// batch ([`ImageChanges::lent`](crate::ImageChanges::lent)).
     pub on_gpu: &'a [ImageData],
+    /// As those, of videos: it has something to do for each that a batch is drawn with,
+    /// which are fewer ([`ImageChanges::videos`](crate::ImageChanges::videos)).
+    pub videos: &'a [ImageData],
 }
 
 impl CanvasDrawing<'_> {

@@ -20,13 +20,13 @@ use std::time::Duration;
 
 use base::SequenceNumber;
 use bytes::Bytes;
-use compositor::{ClientSharedImage, NoVideoImage, SharedImages, VideoMemory};
+use compositor::{ClientSharedImage, NoVideoImage, SharedImages, VideoMemory, VideoOnGpu};
 use crossbeam_channel::{Sender, bounded};
-use gfx::Size;
+use gfx::{ImageData, Size};
 use ipc::endpoint::Platform;
 use media::{
-    DecodedInfo, NoDecoder, PictureOnGpu, VideoConfig, VideoDecoderError, VideoFrame, VideoPacket,
-    VideoPixels,
+    DecodedInfo, LeftPixels, NoDecoder, PictureOnGpu, VideoConfig, VideoDecoderError, VideoFrame,
+    VideoPacket, VideoPixels, left_picture,
 };
 pub use media::{Sent, Wake};
 use protocol::BoundedBigBuffer;
@@ -38,6 +38,7 @@ use protocol::video_decoder::{
     VideoDecoderClientMsg, VideoDecoderConfig, VideoDecoderMsg,
 };
 use protocol::viz::{DecodedPictureId, VideoDecoderId, YuvColorSpace};
+use protocol::webgl::VideoConversion;
 
 /// How often it is seen to that the decoders answer.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -186,6 +187,25 @@ impl GpuVideoDecoders {
             state: Mutex::default(),
             reads: Mutex::default(),
         }))
+    }
+
+    /// What the GPU process has `image` as, if that is a picture that one of these left
+    /// there, for canvases to be drawn with it: one that isn't there is read from memory.
+    pub(crate) fn on_gpu(&self, image: &ImageData) -> Option<VideoOnGpu> {
+        let left = left_picture(image)?;
+        let LeftPixels::OnGpu(picture) = left.pixels else {
+            return None;
+        };
+        let channel = self.0.channel.open_channel()?;
+        Some(VideoOnGpu {
+            picture: picture.downcast_ref::<TrackPicture>()?.id_by(channel)?,
+            conversion: VideoConversion {
+                color_space: left.color_space,
+                rotation: left.rotation,
+                is_flipped: false,
+            },
+            held: Box::new(picture),
+        })
     }
 
     /// What makes the decoders of a `<video>`'s tracks, in the order that they are to
@@ -388,6 +408,7 @@ impl InProcess {
             });
         }
         let _span = trace_event::trace_event!("GpuVideoDecoders::Read");
+        tracing::debug!(videos_read = 1, ?picture, "a video's picture read back");
         let msg = ToVideoDecoder {
             decoder: picture.decoder,
             msg: VideoDecoderMsg::Read {

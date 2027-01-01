@@ -16,12 +16,12 @@ use std::time::Duration;
 use gfx::{PredefinedColorSpace, Rect, Size};
 use protocol::BoundedBigBuffer;
 use protocol::gpu_raster::{CanvasRead, CanvasRows, GpuRasterClient, MAX_READ_BYTES};
-use protocol::viz::chroma_size;
+use protocol::viz::{YuvColorSpace, chroma_size};
 
 use crate::decoded_pictures::DecodingDevice;
 use crate::display::SharedImageHandle;
 use crate::gpu_context::GpuContext;
-use crate::video::PictureArea;
+use crate::video::{PictureArea, PlaneConfig, VideoPicture};
 use crate::wgpu_renderer::{AlphaType, SurfaceOrigin, VideoImageBacking, uploaded};
 
 /// How often it is seen whether the GPU is done: it takes a millisecond or
@@ -456,6 +456,7 @@ fn rows_of(size: Size) -> Option<([PlaneRows; 3], u64)> {
 
 /// A picture that a decoder left on the GPU, which the decoder doesn't have back
 /// while this is there.
+#[derive(Clone)]
 pub(crate) struct PictureToRead {
     /// The device it is on.
     pub(crate) gpu: Weak<GpuContext>,
@@ -465,6 +466,7 @@ pub(crate) struct PictureToRead {
 }
 
 /// What a decoder doesn't have a picture back for.
+#[derive(Clone)]
 pub(crate) enum HeldPicture {
     /// It has it back as soon as nobody holds this.
     ByItself(Arc<dyn Any + Send + Sync>),
@@ -473,6 +475,17 @@ pub(crate) enum HeldPicture {
 }
 
 impl PictureToRead {
+    /// What it is drawn by on `gpu`, if it is there: its samples stand for what `color_space`
+    /// says.
+    pub(crate) fn on(&self, gpu: &GpuContext, color_space: YuvColorSpace) -> Option<VideoPicture> {
+        std::ptr::eq(self.gpu.as_ptr(), gpu).then(|| VideoPicture {
+            config: PlaneConfig::Nv12,
+            bind_group: self.bind_group.clone(),
+            area: self.area,
+            color_space,
+        })
+    }
+
     /// Lets go of it: the decoder has it back once `gpu`, which it is on, has done all that was
     /// submitted till now.
     pub(crate) fn drop_once_read(self, gpu: &GpuContext) {

@@ -3,6 +3,8 @@
 //! a tile can be. A sample is a byte and U and V weigh up to 2.1 of one, so
 //! colors are compared within 2.
 
+use protocol::webgl::VideoConversion;
+
 use super::*;
 
 pub(crate) mod decoded;
@@ -136,6 +138,29 @@ impl Picture {
             v_plane.bilinear(x / 2.0, y / 2.0),
         );
         rgb(self.color_space, [luma, u, v])
+    }
+
+    /// What it is once it is made RGB so, its first row first.
+    pub(crate) fn converted(&self, conversion: &VideoConversion) -> Vec<[u8; 4]> {
+        let its = self.size();
+        let size = conversion.rotation.turned(its);
+        let turn = SizeF::new(size.width as f32, size.height as f32);
+        let turn = conversion.rotation.to_fill(turn);
+        let mut pixels = vec![[0; 4]; (size.width * size.height) as usize];
+        for (x, y) in (0..its.height).flat_map(|y| (0..its.width).map(move |x| (x, y))) {
+            let from = PointF::new(x as f32 + 0.5, y as f32 + 0.5);
+            let to = turn.map_point_2d(from).unwrap();
+            let (column, row) = (to.x as u32, to.y as u32);
+            let row = if conversion.is_flipped {
+                size.height - 1 - row
+            } else {
+                row
+            };
+            let color = self.color_at(f64::from(from.x), f64::from(from.y));
+            pixels[(row * size.width + column) as usize] = color;
+        }
+        assert!(pixels.iter().all(|pixel| pixel[3] == 255));
+        pixels
     }
 }
 

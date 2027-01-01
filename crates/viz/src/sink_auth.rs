@@ -351,7 +351,7 @@ impl SinkGrants {
                     Err(bad) => refuse(auth, process, bad),
                 }
             }
-            VizMsg::GpuRasterFrom(process, to_raster) => {
+            VizMsg::GpuRasterFrom(process, to_raster, held) => {
                 let auth = self.processes.entry(process).or_default();
                 if auth.refused {
                     return Checked::Drop;
@@ -366,7 +366,7 @@ impl SinkGrants {
                     _ => true,
                 };
                 if are_its_own {
-                    Checked::Take(VizMsg::GpuRasterFrom(process, to_raster))
+                    Checked::Take(VizMsg::GpuRasterFrom(process, to_raster, held))
                 } else {
                     refuse(auth, process, FrameSinkBadMessage::UnknownFrameSink)
                 }
@@ -389,9 +389,9 @@ mod tests {
     use super::*;
     use protocol::gpu_raster::{RasterRecorder, ToGpuRaster};
     use protocol::viz::{
-        CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, HitTestFlags,
-        HitTestRegion, HitTestRegionList, LocalSurfaceId, Material, RenderPassId, SharedQuadState,
-        SurfaceId, SurfaceRange,
+        CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, HeldForBatch,
+        HitTestFlags, HitTestRegion, HitTestRegionList, LocalSurfaceId, Material, RenderPassId,
+        SharedQuadState, SurfaceId, SurfaceRange,
     };
 
     const PROCESS: ChildProcessId = ChildProcessId(4);
@@ -1116,6 +1116,7 @@ mod tests {
                 tiles: Default::default(),
                 images: Default::default(),
                 lent: Default::default(),
+                videos: Default::default(),
                 words: 0,
                 commands: Default::default(),
             })
@@ -1124,9 +1125,13 @@ mod tests {
         let send = |grants: &mut SinkGrants, process, msg| {
             // Whichever of its recorders it is.
             let recorder = RasterRecorder::Canvases;
-            let msg = VizMsg::GpuRasterFrom(process, ToGpuRaster { recorder, msg });
+            let msg = VizMsg::GpuRasterFrom(
+                process,
+                ToGpuRaster { recorder, msg },
+                HeldForBatch::default(),
+            );
             match grants.check(msg) {
-                Checked::Take(VizMsg::GpuRasterFrom(of, msg)) if of == process => {
+                Checked::Take(VizMsg::GpuRasterFrom(of, msg, _)) if of == process => {
                     assert_eq!(msg.recorder, recorder);
                     Done::Taken
                 }

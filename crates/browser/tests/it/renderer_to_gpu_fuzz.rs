@@ -333,7 +333,7 @@ impl Gpu {
                 );
                 self.outcome.taken += 1;
             }
-            Checked::Take(VizMsg::GpuRasterFrom(process, msg)) => {
+            Checked::Take(VizMsg::GpuRasterFrom(process, msg, _)) => {
                 assert_eq!(process, TAKEN_OVER, "another's: {msg:?}");
                 assert_eq!(msg.check(), Ok(()), "Viz took {msg:?}");
                 if let GpuRasterMsg::Draw(batch) = &msg.msg {
@@ -439,7 +439,7 @@ impl Gpu {
             }
             msg @ (VizMsg::FrameSinkFrom(process, ..)
             | VizMsg::RetiredAckFrom(process, _)
-            | VizMsg::GpuRasterFrom(process, _)) => {
+            | VizMsg::GpuRasterFrom(process, ..)) => {
                 assert_eq!(process, TAKEN_OVER, "posted Viz as another's: {msg:?}");
                 self.viz_takes(msg);
             }
@@ -854,12 +854,13 @@ fn made_messages_have_webgl_contexts_made() {
 fn made_messages_have_tiles_drawn() {
     let mut taken = 0;
     let mut refused = HashSet::new();
-    // Few of so many parts are all right.
+    // Few of so many parts are all right: what is past the bytes isn't there, which is.
     for seed in 0..10_000 {
         let mut input = step(2, &[]);
         input.extend(step(3, &[]));
         for n in 0..4 {
-            input.extend(step(12, &crate::message_generator::bytes(seed * 4 + n, 64)));
+            let bytes = crate::message_generator::bytes(seed * 4 + n, 16 * (n as usize + 1));
+            input.extend(step(12, &bytes));
         }
         let outcome = run(&input);
         taken += outcome.tiles_taken;

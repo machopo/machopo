@@ -15,7 +15,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::frame_sink_channel::TILE_REGION_LEN;
-use crate::viz::{FrameSinkId, MAX_TEXTURE_SIZE, Mailbox};
+use crate::viz::{DecodedPictureId, FrameSinkId, MAX_TEXTURE_SIZE, Mailbox};
+use crate::webgl::VideoConversion;
 use crate::{BoundedBigBuffer, BoundedVec, MaxWireLen, RegionBuffer};
 
 /// The largest tile there is, whatever the screen's size. Each costs the GPU
@@ -63,6 +64,10 @@ pub const MAX_BATCH_IMAGES: usize = 64;
 /// The most pictures that are lent to a batch ([`LentPicture`]): more than the canvases
 /// that a page draws on another at once. What draws more is for the next.
 pub const MAX_BATCH_LENT: usize = 256;
+
+/// The most videos' pictures that are lent to a batch ([`LentVideo`]): the GPU has memory
+/// for all of each, made RGB, however little the commands draw of it.
+pub const MAX_BATCH_VIDEOS: usize = 4;
 
 /// How many bytes they are at most, on a machine with memory enough
 /// (`SharedImageLimits::raster_image_bytes_per_client`): apart from the tiles, as
@@ -222,6 +227,17 @@ pub struct LentPicture {
     pub image: u64,
 }
 
+/// A video's picture that canvases are drawn with, as [`LentPicture`]: one that a decoder of
+/// the process's left on the GPU, which the renderer may be done with once it has said this.
+/// It is made RGB for the batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct LentVideo {
+    pub picture: DecodedPictureId,
+    pub conversion: VideoConversion,
+    /// As [`LentPicture::image`].
+    pub image: u64,
+}
+
 /// Tiles to draw, each as a shared image, which a frame sent after shows by
 /// its mailbox as it does one that came with its pixels
 /// (`CompositorFrameSinkMsg::CreateSharedImage`).
@@ -237,6 +253,8 @@ pub struct TileBatch {
     pub images: BoundedVec<BatchImage, MAX_BATCH_IMAGES>,
     /// Canvases are drawn with others' pictures, and tiles with none.
     pub lent: BoundedVec<LentPicture, MAX_BATCH_LENT>,
+    /// And with videos'.
+    pub videos: BoundedVec<LentVideo, MAX_BATCH_VIDEOS>,
     /// How many words the commands are, one after another in the regions:
     /// what the last region has after them is nothing.
     pub words: u32,
@@ -358,7 +376,9 @@ impl TileBatch {
             RasterRecorder::Canvases => pixels.is_some_and(|pixels| pixels <= MAX_CANVAS_PIXELS),
         };
         let are_whose_they_say = match recorder {
-            RasterRecorder::Tiles => self.sink.is_some() && self.lent.is_empty(),
+            RasterRecorder::Tiles => {
+                self.sink.is_some() && self.lent.is_empty() && self.videos.is_empty()
+            }
             RasterRecorder::Canvases => self.sink.is_none(),
         };
         if words.saturating_mul(size_of::<u32>()) <= len
@@ -448,6 +468,7 @@ mod tests {
     use gfx::Size;
 
     use super::*;
+    use crate::viz::{VideoDecoderId, YuvColorSpace, YuvMatrix, YuvRange};
 
     impl GpuRasterMsg {
         /// Whether it can be right as one of the tiles' recorder.
@@ -476,6 +497,7 @@ mod tests {
             tiles: BoundedVec::try_new((0..).zip(tiles).map(tile).collect()).unwrap(),
             images: BoundedVec::new(),
             lent: BoundedVec::new(),
+            videos: BoundedVec::new(),
             words,
             commands: BoundedVec::try_new(commands.iter().map(buffer).collect()).unwrap(),
         })
@@ -641,12 +663,28 @@ mod tests {
             image: 1,
         };
         let (canvases, tiles) = (RasterRecorder::Canvases, RasterRecorder::Tiles);
-        for (recorder, of_a_sink, lent, checked) in [
-            (canvases, false, &[lent][..], Ok(())),
-            (canvases, true, &[], Err(InvalidGpuRasterMsg)),
-            (tiles, true, &[], Ok(())),
-            (tiles, true, &[lent], Err(InvalidGpuRasterMsg)),
-            (tiles, false, &[], Err(InvalidGpuRasterMsg)),
+        let video = LentVideo {
+            picture: DecodedPictureId {
+                decoder: VideoDecoderId(1),
+                number: 2,
+            },
+            conversion: VideoConversion {
+                color_space: YuvColorSpace {
+                    matrix: YuvMatrix::Bt709,
+                    range: YuvRange::Limited,
+                },
+                rotation: gfx::VideoRotation::None,
+                is_flipped: false,
+            },
+            image: 2,
+        };
+        for (recorder, of_a_sink, lent, videos, checked) in [
+            (canvases, false, &[lent][..], &[video][..], Ok(())),
+            (canvases, true, &[], &[], Err(InvalidGpuRasterMsg)),
+            (tiles, true, &[], &[], Ok(())),
+            (tiles, true, &[lent], &[], Err(InvalidGpuRasterMsg)),
+            (tiles, true, &[], &[video], Err(InvalidGpuRasterMsg)),
+            (tiles, false, &[], &[], Err(InvalidGpuRasterMsg)),
         ] {
             let mut msg = batch(&[Size::new(256, 256)], &[], 0);
             let GpuRasterMsg::Draw(batch) = &mut msg else {
@@ -654,6 +692,7 @@ mod tests {
             };
             batch.sink.take_if(|_| !of_a_sink);
             batch.lent = BoundedVec::try_new(lent.to_vec()).unwrap();
+            batch.videos = BoundedVec::try_new(videos.to_vec()).unwrap();
             let is_right = msg.check_as(recorder);
             assert_eq!(is_right, checked, "{recorder:?}, {of_a_sink}, {lent:?}");
         }

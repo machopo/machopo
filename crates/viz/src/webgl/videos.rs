@@ -14,7 +14,7 @@ use super::context::{Over, lost};
 use super::pictures::{LentTexture, Maker, draw};
 use crate::gpu_context::GpuContext;
 use crate::picture_reader::PictureToRead;
-use crate::video::{PlaneConfig, UploadedVideo, VideoPicture};
+use crate::video::{UploadedVideo, VideoPicture};
 use crate::wgpu_renderer::GpuSharedImages;
 
 /// One context's.
@@ -169,15 +169,7 @@ impl Videos {
         let gpu = self.gpu()?;
         let color_space = conversion.color_space;
         let picture = match left {
-            Left::OnGpu(picture) => {
-                let picture = picture.as_ref()?;
-                is_same(&picture.gpu, &gpu).then(|| VideoPicture {
-                    config: PlaneConfig::Nv12,
-                    bind_group: picture.bind_group.clone(),
-                    area: picture.area,
-                    color_space,
-                })?
-            }
+            Left::OnGpu(picture) => picture.as_ref()?.on(&gpu, color_space)?,
             Left::InPlanes => VideoPicture::uploaded(self.planes.as_ref()?, color_space),
         };
         Some((picture, gpu))
@@ -298,12 +290,10 @@ fn pixels(size: Size) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::thread::JoinHandle;
     use std::time::Duration;
 
     use crossbeam_channel::{TryRecvError, bounded};
-    use gfx::{PointF, Rect, SizeF, VideoRotation};
+    use gfx::{Rect, VideoRotation};
     use gl_angle::gl;
     use protocol::viz::{ChildProcessId, DecodedPictureId, VideoDecoderId};
     use protocol::webgl::{
@@ -311,11 +301,7 @@ mod tests {
     };
 
     #[cfg(target_os = "linux")]
-    use viz_platform::linux::test_decoder::{HeldQueue, SlowWork};
-    #[cfg(target_os = "macos")]
-    use viz_platform::macos::test_decoder::HeldQueue;
-    #[cfg(windows)]
-    use viz_platform::windows::test_decoder::HeldQueue;
+    use viz_platform::linux::test_decoder::SlowWork;
 
     use super::super::context::Context;
     use super::super::drawing_buffer::tests::{error, new, run};
@@ -323,9 +309,10 @@ mod tests {
     use super::super::tests::with_angle;
     use super::super::textures::{own, read_all, read_one};
     use super::*;
-    use crate::DecodingDevice;
     use crate::wgpu_renderer::drawing_tests;
-    use crate::wgpu_renderer::drawing_tests::video::decoded::{Textures, surrounded};
+    use crate::wgpu_renderer::drawing_tests::video::decoded::{
+        Later, Textures, on_gpu_till, surrounded,
+    };
     use crate::wgpu_renderer::drawing_tests::video::{
         ALL_COLOR_SPACES, HD, Picture, assert_within,
     };
@@ -348,68 +335,9 @@ mod tests {
         number: 1,
     };
 
-    /// What a device is given next it does later. Too early, and nothing is seen here.
-    struct Later {
-        is_now: Box<dyn Fn() -> bool>,
-        goes_on: Option<JoinHandle<()>>,
-    }
-
-    impl Later {
-        fn new(gpu: &GpuContext) -> Self {
-            // A queue that is held holds as well who has another driver wait for it.
-            #[cfg(target_os = "linux")]
-            if let Some(slow) = SlowWork::new(&gpu.adapter).unwrap() {
-                slow.holds(&gpu.device, &gpu.queue).unwrap();
-                return Self {
-                    is_now: Box::new(move || slow.is_done()),
-                    goes_on: None,
-                };
-            }
-            let held = HeldQueue::new(&gpu.queue).unwrap();
-            let is_now = Arc::new(AtomicBool::new(false));
-            let its = Arc::clone(&is_now);
-            let goes_on = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                its.store(true, Ordering::Release);
-                drop(held);
-            });
-            Self {
-                is_now: Box::new(move || is_now.load(Ordering::Acquire)),
-                goes_on: Some(goes_on),
-            }
-        }
-
-        fn is_now(&self) -> bool {
-            (self.is_now)()
-        }
-    }
-
-    impl Drop for Later {
-        fn drop(&mut self) {
-            if let Some(goes_on) = self.goes_on.take() {
-                goes_on.join().unwrap();
-            }
-        }
-    }
-
     /// The part `visible` of what a decoder left on the GPU in `textures`.
     fn on_gpu(images: &GpuSharedImages, textures: &Textures, visible: Rect) -> PictureToRead {
         on_gpu_till(images, textures, visible, ())
-    }
-
-    /// The same, which the decoder has back once `held` is dropped.
-    fn on_gpu_till(
-        images: &GpuSharedImages,
-        textures: &Textures,
-        visible: Rect,
-        held: impl Send + Sync + 'static,
-    ) -> PictureToRead {
-        let device: DecodingDevice = images.decoding_device().unwrap();
-        let picture = device.picture(textures.planes(), visible, held).unwrap();
-        images.add_decoded_picture(PROCESS, PICTURE, picture);
-        let picture = images.decoded_picture_to_read(PROCESS, PICTURE).unwrap();
-        images.release_decoded_picture(PROCESS, PICTURE);
-        picture
     }
 
     /// All rows of `picture`'s planes, so many of each at a time.
@@ -462,29 +390,6 @@ mod tests {
 
     fn sides(size: Size) -> [i32; 2] {
         [size.width, size.height].map(u32::cast_signed)
-    }
-
-    /// What a texture has of `picture`, its first row first.
-    fn expected(picture: &Picture, conversion: &VideoConversion) -> Vec<[u8; 4]> {
-        let size = conversion.rotation.turned(picture.size());
-        let turn = SizeF::new(size.width as f32, size.height as f32);
-        let turn = conversion.rotation.to_fill(turn);
-        let mut pixels = vec![[0; 4]; (size.width * size.height) as usize];
-        let its = picture.size();
-        for (x, y) in (0..its.height).flat_map(|y| (0..its.width).map(move |x| (x, y))) {
-            let from = PointF::new(x as f32 + 0.5, y as f32 + 0.5);
-            let to = turn.map_point_2d(from).unwrap();
-            let (column, row) = (to.x as u32, to.y as u32);
-            let row = if conversion.is_flipped {
-                size.height - 1 - row
-            } else {
-                row
-            };
-            let color = picture.color_at(f64::from(from.x), f64::from(from.y));
-            pixels[(row * size.width + column) as usize] = color;
-        }
-        assert!(pixels.iter().all(|pixel| pixel[3] == 255));
-        pixels
     }
 
     #[track_caller]
@@ -546,7 +451,7 @@ mod tests {
                         let has = read_all(display, context, size);
                         let what = (version, left, conversion);
                         assert_eq!(error(display, context), gl::GL_NO_ERROR, "{what:?}");
-                        assert_all(&has, &expected(&picture, &conversion), what);
+                        assert_all(&has, &picture.converted(&conversion), what);
                     }
                 }
             });
@@ -558,7 +463,7 @@ mod tests {
         let _gpu = drawing_tests::gpu();
         with_context(WebGlVersion::Two, |display, context, _| {
             let picture = Picture::varied(Size::new(6, 4), HD, 1);
-            let all = expected(&picture, &UPRIGHT);
+            let all = picture.converted(&UPRIGHT);
             let mut commands = rows(&picture, 4);
             commands.push(Command::Video(UPRIGHT));
             run(display, context, &commands);
@@ -683,8 +588,7 @@ mod tests {
                     assert_eq!(error(display, context), gl::GL_NO_ERROR, "{format:#x}");
                     let has = read_all(display, context, [12, 8]);
                     let of_format = if format == gl::GL_RGBA4 { 17 } else { 2 };
-                    for (at, (has, is)) in has.iter().zip(expected(&picture, &UPRIGHT)).enumerate()
-                    {
+                    for (at, (has, is)) in has.iter().zip(picture.converted(&UPRIGHT)).enumerate() {
                         assert_within(of_format, *has, is, (format, salt, at));
                     }
                 }

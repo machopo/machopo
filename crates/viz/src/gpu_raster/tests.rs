@@ -10,14 +10,16 @@ use compositor_paint::{
 };
 use gfx::{
     Affine, Color, FontData, ImageData, PointF, RectF, Size, SizeF, TextureBacking, Vector2dF,
+    VideoRotation,
 };
 use protocol::SharedBuffer;
 use protocol::frame_sink_channel::TILE_REGION_LEN;
 use protocol::gpu_raster::{
     CanvasRead, GpuRasterClient, IMAGE_MEMORY_PER_CLIENT, LentPicture, MAX_BATCH_IMAGES,
-    MAX_BATCH_LENT, MAX_IMAGES, MAX_READ_BYTES, TilePart,
+    MAX_BATCH_LENT, MAX_BATCH_VIDEOS, MAX_IMAGES, MAX_READ_BYTES, TilePart,
 };
 use protocol::viz::{MAX_TEXTURE_SIZE, Mailbox};
+use protocol::webgl::VideoConversion;
 use raster::{
     CanvasDrawing, DrawnImage, GpuRasterLimits, ImageChanges, LentImage, NewImage, PlaybackOptions,
     PlaybackParams, RasterCache, TileRecorder,
@@ -25,7 +27,12 @@ use raster::{
 
 use super::*;
 use crate::display::DirectRenderer;
+use crate::picture_reader::PictureToRead;
 use crate::wgpu_renderer::drawing_tests;
+use crate::wgpu_renderer::drawing_tests::video::decoded::{
+    Later, Textures, on_gpu_till, surrounded,
+};
+use crate::wgpu_renderer::drawing_tests::video::{ALL_COLOR_SPACES, HD, Picture};
 use crate::{CanvasReading, GpuSharedImages, WgpuRenderer};
 
 static LATO: &[u8] = include_bytes!("../../../../resources/test_fonts/Lato-Medium.ttf");
@@ -58,6 +65,7 @@ fn limits(recorder: RasterRecorder) -> GpuRasterLimits {
         images: MAX_IMAGES,
         batch_images: MAX_BATCH_IMAGES,
         batch_lent: MAX_BATCH_LENT,
+        batch_videos: MAX_BATCH_VIDEOS,
     }
 }
 
@@ -231,6 +239,7 @@ fn draw_images(
         tiles: &sizes.iter().copied().map(whole).collect::<Vec<_>>(),
         images,
         lent: &[],
+        videos: Vec::new(),
         words: words.len().try_into().unwrap(),
         commands: regions(words),
     })
@@ -248,6 +257,7 @@ fn draw_parts(
         tiles,
         images: &[],
         lent: &[],
+        videos: Vec::new(),
         words: words.len().try_into().unwrap(),
         commands: regions(words),
     })
@@ -283,11 +293,17 @@ fn compiled(renderer: &mut WgpuRenderer) {
 
 /// Whether `drawn` is what the CPU drew, but for how each rounds.
 fn assert_is(images: &GpuSharedImages, drawn: &SharedImageHandle, expected: &[u8]) {
+    let off = off(images, drawn, expected);
+    assert!(off <= 2, "{off}");
+}
+
+/// The most that `drawn` differs from `expected`.
+fn off(images: &GpuSharedImages, drawn: &SharedImageHandle, expected: &[u8]) -> u8 {
     let rows = crate::picture_reader::read_rows(&images.gpu().unwrap(), drawn, 0, usize::MAX);
     let bytes = rows.unwrap().bytes;
     assert_eq!(bytes.len(), expected.len());
     let off = bytes.iter().zip(expected).map(|(a, b)| a.abs_diff(*b));
-    assert!(off.max().unwrap() <= 2);
+    off.max().unwrap()
 }
 
 fn params(x: f32, y: f32, width: f32, height: f32) -> PlaybackParams {
@@ -822,6 +838,7 @@ fn words_of_no_recorder_are_refused() {
         tiles: &[whole(size)],
         images: &[],
         lent: &[],
+        videos: Vec::new(),
         words: words.len().try_into().unwrap(),
         commands: Vec::new(),
     });
@@ -1016,6 +1033,7 @@ impl Canvas {
             opaque: false,
             has_picture: true,
             on_gpu: &snapshots(ops),
+            videos: &[],
         };
         let recorded = process.recorder.record_canvas(0, &drawing, &process.cache);
         let mut words = Vec::new();
@@ -1043,6 +1061,7 @@ impl Canvas {
             tiles: &[tile],
             images: &its_own(&changes),
             lent: &lent(&changes),
+            videos: Vec::new(),
             words: words.len().try_into().unwrap(),
             commands: regions(&words),
         });
@@ -1196,6 +1215,7 @@ fn only_pictures_are_lent() {
                 &[]
             },
             lent: &[Lent { image: id, picture }],
+            videos: Vec::new(),
             words: words.len().try_into().unwrap(),
             commands: regions(&words),
         });
@@ -1209,6 +1229,211 @@ fn only_pictures_are_lent() {
         }
     }
     assert_ne!(with.pixels, without.pixels);
+}
+
+/// What a canvas of 64 by 64 is drawn with, a video's picture: as it is and smaller, under
+/// other things; and the batch of it, in which it is `video`.
+fn with_video(
+    process: &mut Process,
+    picture: &Picture,
+    conversion: VideoConversion,
+    video: Option<PictureToRead>,
+) -> (Vec<u32>, ImageChanges, Vec<VideoToLend>, Vec<u8>) {
+    let (size, pixels) = (Size::new(64, 64), picture.converted(&conversion).concat());
+    let image = ImageData::decoded(conversion.rotation.turned(picture.size()), pixels);
+    let mut smaller = shown(&image, 30.0, 34.0);
+    if let PaintOp::DrawImage { dst, filter, .. } = &mut smaller {
+        (dst.width, dst.height) = (dst.width / 2.0, dst.height / 2.0);
+        *filter = FilterQuality::Medium;
+    }
+    let ops = [
+        shown(&image, 3.0, 2.0),
+        half(8.0, Color::rgb(0, 90, 200)),
+        smaller,
+    ];
+    let drawing = CanvasDrawing {
+        ops: &ops,
+        part: 0..ops.len(),
+        size,
+        opaque: false,
+        has_picture: false,
+        on_gpu: &[],
+        videos: std::slice::from_ref(&image),
+    };
+    let recorded = process.recorder.record_canvas(0, &drawing, &process.cache);
+    assert_eq!(recorded, Ok(None));
+    let mut words = Vec::new();
+    let changes = process.recorder.finish(&mut words);
+    assert!(changes.new.is_empty() && changes.lent.is_empty());
+    let [LentImage { id, .. }] = changes.videos[..] else {
+        panic!("{:?}", changes.videos);
+    };
+    let video = VideoToLend {
+        image: id,
+        conversion,
+        picture: video.map(Arc::new),
+    };
+    let mut on_cpu = vec![0; size.checked_byte_size().unwrap()];
+    let all = list(ops.to_vec());
+    raster::draw_into(&all, &process.cache, size, false, &mut on_cpu);
+    (words, changes, vec![video], on_cpu)
+}
+
+/// Has a canvas of 64 by 64 be drawn as [`with_video`] says.
+fn draw_with_video(
+    renderer: &mut WgpuRenderer,
+    of: RecorderId,
+    words: &[u32],
+    changes: &ImageChanges,
+    videos: Vec<VideoToLend>,
+) -> Result<SharedImageHandle, TilesNotDrawn> {
+    let drawn = renderer.draw_tiles(Tiles {
+        of,
+        tiles: &[whole(Size::new(64, 64))],
+        images: &its_own(changes),
+        lent: &[],
+        videos,
+        words: words.len().try_into().unwrap(),
+        commands: regions(words),
+    })?;
+    Ok(drawn.into_iter().next().flatten().unwrap())
+}
+
+/// What that is with no picture.
+fn without_video() -> Vec<u8> {
+    let mut canvas = Canvas::new(Size::new(64, 64));
+    let over = half(8.0, Color::rgb(0, 90, 200));
+    canvas.batch(&mut Process::new(CANVASES), &[over]);
+    canvas.pixels
+}
+
+const UPRIGHT: VideoConversion = VideoConversion {
+    color_space: HD,
+    rotation: VideoRotation::None,
+    is_flipped: false,
+};
+
+/// Canvases are drawn with what decoders left on the GPU, whichever way, as if that had been
+/// made RGB and sent: turned upright, and smaller. One that isn't there is an empty picture.
+#[test]
+fn a_canvas_is_drawn_with_a_videos_picture() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let device = images.decoding_device().unwrap();
+    let mut process = Process::new(CANVASES);
+    assert!(renderer.before_tiles(CANVASES, BeforeTiles::Begin));
+    let rotations = [
+        VideoRotation::None,
+        VideoRotation::Quarter,
+        VideoRotation::Half,
+        VideoRotation::ThreeQuarters,
+    ];
+    for (salt, (rotation, color_space)) in (0..).zip(rotations.into_iter().zip(ALL_COLOR_SPACES)) {
+        let conversion = VideoConversion {
+            color_space,
+            rotation,
+            is_flipped: false,
+        };
+        let picture = Picture::varied(Size::new(24, 16), color_space, salt);
+        let (coded, visible) = surrounded(&picture);
+        for textures in &Textures::each(&device, &coded) {
+            let left = on_gpu_till(&images, textures, visible, ());
+            let (words, changes, videos, on_cpu) =
+                with_video(&mut process, &picture, conversion, Some(left));
+            process.send(&mut renderer, &changes);
+            let drawn = draw_with_video(&mut renderer, CANVASES, &words, &changes, videos);
+            let off = off(&images, &drawn.unwrap(), &on_cpu);
+            assert!(off <= 3, "{off}: {conversion:?}");
+        }
+    }
+    // What it was made RGB on is for the next.
+    let gpu = images.gpu().unwrap();
+    let its = |size| {
+        let sizes = gpu.pool.sizes();
+        sizes.into_iter().filter(|&it| it == size).count()
+    };
+    assert_eq!((its(Size::new(24, 16)), its(Size::new(16, 24))), (1, 1));
+    let made_on = || {
+        let made_on = gpu.converted(Size::new(24, 16));
+        gpu.pool.put(made_on.clone());
+        made_on.texture
+    };
+    let picture = Picture::solid(Size::new(24, 16), HD, [126, 128, 128]);
+    let textures = &Textures::each(&device, &picture)[0];
+    let left = on_gpu_till(&images, textures, gfx::Rect::new(0, 0, 24, 16), ());
+    let before = made_on();
+    let (words, changes, videos, _) = with_video(&mut process, &picture, UPRIGHT, Some(left));
+    process.send(&mut renderer, &changes);
+    draw_with_video(&mut renderer, CANVASES, &words, &changes, videos).unwrap();
+    assert_eq!(made_on(), before);
+
+    let (words, changes, videos, _) = with_video(&mut process, &picture, UPRIGHT, None);
+    process.send(&mut renderer, &changes);
+    let drawn = draw_with_video(&mut renderer, CANVASES, &words, &changes, videos).unwrap();
+    assert_is(&images, &drawn, &without_video());
+}
+
+/// Its decoder has it back once the GPU has drawn with it, and has nothing else written to
+/// it till then; and if nothing is drawn.
+#[test]
+fn a_decoder_has_its_picture_back_once_canvases_are_drawn() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let device = images.decoding_device().unwrap();
+    let gpu = images.gpu().unwrap();
+    let picture = Picture::solid(Size::new(24, 16), HD, [126, 128, 128]);
+    let textures = &Textures::each(&device, &picture)[0];
+    let visible = gfx::Rect::new(0, 0, 24, 16);
+    for is_right in [true, false] {
+        let mut process = Process::new(CANVASES);
+        assert!(renderer.before_tiles(CANVASES, BeforeTiles::Begin));
+        let (give_back, given_back) = crossbeam_channel::bounded::<()>(0);
+        let is_back =
+            || given_back.try_recv() == Err(crossbeam_channel::TryRecvError::Disconnected);
+        let left = on_gpu_till(&images, textures, visible, give_back);
+        let (mut words, changes, videos, _) =
+            with_video(&mut process, &picture, UPRIGHT, Some(left));
+        process.send(&mut renderer, &changes);
+        if !is_right {
+            words.truncate(words.len() / 2);
+        }
+        gpu.finish();
+        assert!(!is_back());
+        let later = Later::new(&gpu);
+        let drawn = draw_with_video(&mut renderer, CANVASES, &words, &changes, videos);
+        assert!(!is_back() || later.is_now());
+        assert_eq!(drawn.is_ok(), is_right);
+        gpu.finish();
+        assert!(!gpu.still_reads());
+        assert!(is_back());
+    }
+}
+
+/// A picture that was left on the device before is none on the next.
+#[test]
+fn a_video_of_a_lost_device_is_an_empty_picture() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut display = crate::Display::new(renderer(&images), drawing_tests::SINK);
+    display.add_frame_sink(drawing_tests::SINK, ChildProcessId::BROWSER);
+    let picture = Picture::solid(Size::new(24, 16), HD, [126, 128, 128]);
+    let textures = &Textures::each(&images.decoding_device().unwrap(), &picture)[0];
+    let visible = gfx::Rect::new(0, 0, 24, 16);
+    let left = on_gpu_till(&images, textures, visible, ());
+    display.lose_context();
+    let frame = drawing_tests::frame(Size::new(8, 8), Default::default(), Vec::new());
+    display.submit_compositor_frame(drawing_tests::SINK, Default::default(), frame);
+    assert!(display.draw_and_swap());
+    let renderer = display.renderer_mut();
+    compiled(renderer);
+    let mut process = Process::new(CANVASES);
+    assert!(renderer.before_tiles(CANVASES, BeforeTiles::Begin));
+    let (words, changes, videos, _) = with_video(&mut process, &picture, UPRIGHT, Some(left));
+    process.send(renderer, &changes);
+    let drawn = draw_with_video(renderer, CANVASES, &words, &changes, videos).unwrap();
+    assert_is(&images, &drawn, &without_video());
 }
 
 /// A process is given the pixels of what was drawn, as many rows as go into an answer at a
@@ -1353,6 +1578,7 @@ fn a_picture_that_isnt_the_canvass_is_refused() {
             tiles: &[picture_over(size, image, Some(was))],
             images: &its_own,
             lent: &[],
+            videos: Vec::new(),
             words: words.len().try_into().unwrap(),
             commands: regions(&words),
         });

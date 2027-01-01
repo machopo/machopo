@@ -365,6 +365,17 @@ Chromium 的 shared image 也屬於 process 的 GPU 通道，不屬於哪個 fra
 - **兩個視窗各有一條畫布的 thread**：要畫別條 thread 還沒送出去的圖時，先等它送，再輪到自己錄。等的方向跟著 script 的先後，不會互相等。
 - **留著的圖**：快照另外算一張圖的記憶體，放不下時照舊讀像素。錄的指令裡留著超過 32 MiB 就先畫掉，不等這一格結束（Blink 的 `kMaxPinnedImageBytes`）。
 
+### 顯示卡解碼的影片
+
+解碼器把畫面留在 GPU process 裡，renderer 手上只有編號。畫到用 GPU 的畫布時把編號跟著那一批送去，轉成 RGB 也在那裡做，和 WebGL 的 texture 用同一段程式（`video_converter`）。Chromium 也是在 GPU 上轉（`PaintCanvasVideoRenderer`）。
+
+- **誰拿著那一張**：renderer 送出那一批就可能馬上說「這張用完了」，這句話由 GPU process 的 IO thread 當場處理，比 Viz 的 thread 畫到那一批還早。所以 IO thread 讀到那一批時就先拿著，跟著訊息排進 Viz 的佇列。另一種做法是 renderer 等 Viz 畫完才還，但解碼器只有 8 張可以用，多等一趟會讓它停下來。
+- **什麼時候還**：要等 GPU 真的讀完，不然解碼器會把下一張寫在上面。
+- **轉好的不留著**：同一張通常只畫一次；留著的話，每部影片要多一張 RGB，4K 的一張 32 MiB。
+- **一批最多 4 張**：不管畫多小，轉換都要一整張的記憶體。
+- **顏色的邊緣和 CPU 畫的不一樣**：影片每四個像素才有一個顏色，GPU 從旁邊平均過去，和 `<video>` 自己顯示的一樣，CPU 取最近的。所以測試比的是平均差：樣本的影片差 0.5 到 0.7（滿分 255），畫歪一個像素會超過 1.3。
+- **還是走 CPU 的**：CPU 解碼的影片轉好再送過去；`createImageBitmap(video)` 要像素，照舊讀回來。
+
 ## 三家的做法
 
 2026-12-31 讀的，都是各自的 `main`。Chromium 是 `f7fea509a2b8`，其他兩家沒有記 commit。

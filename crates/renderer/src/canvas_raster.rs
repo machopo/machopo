@@ -887,7 +887,7 @@ pub(crate) mod tests {
             },
             |_| Err(NoRegion::Gone),
         );
-        let canvases = GpuCanvases::new(link, read, || ());
+        let canvases = GpuCanvases::new(link, read, |_| None, || ());
         canvases.told(ON);
         (CanvasRaster::new(Some(canvases.clone())), canvases, sent)
     }

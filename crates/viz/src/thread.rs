@@ -18,6 +18,7 @@
 //! has for the browser (a copy, the GPU it draws with, that it can't draw)
 //! goes by Viz's way to the browser itself.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,23 +32,23 @@ use ipc::TimeTicks;
 use protocol::SharedBuffer;
 use protocol::gpu_raster::{
     BatchImage, BatchTile, CanvasRead, DrawnOver, GpuRasterClient, GpuRasterClientMsg,
-    GpuRasterMsg, ImagePixels, LentPicture, TileBatch, TilePart, ToGpuRaster,
+    GpuRasterMsg, ImagePixels, LentPicture, LentVideo, TileBatch, TilePart, ToGpuRaster,
 };
 use protocol::message_name::Named;
 use protocol::viz::{
     AggregatedHitTestRegions, ChildProcessId, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
     CopyOutputRequestId, DecodedPictureId, DisplayMsg, FrameSinkBadMessage, FrameSinkClient,
-    FrameSinkId, Mailbox, ResourceId, SharedImageFormat, SharedImageLimits, TransferableResource,
-    VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace, gpu_text,
+    FrameSinkId, HeldForBatch, Mailbox, ResourceId, SharedImageFormat, SharedImageLimits,
+    TransferableResource, VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace, gpu_text,
 };
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
 use crate::display::{
     BeforeTiles, DisplayCore, ImageOwner, Lent, NoMoreTiles, Pixels, RecorderId,
-    SharedImageFailure, SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn,
+    SharedImageFailure, SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn, VideoToLend,
 };
 use crate::gpu_watchdog::WatchedThread;
-use crate::picture_reader::CanvasReading;
+use crate::picture_reader::{CanvasReading, PictureToRead};
 use crate::raster_images::ImagesRefused;
 use crate::sink_auth::{Checked, SinkGrants};
 use crate::video_streams::Refresh;
@@ -231,6 +232,7 @@ enum VizToGpu {
         /// What the commands call each picture that is lent them, and the image that
         /// it is, if there is that: as [`TileToMake::was`].
         lent: Vec<(u64, Option<SharedImageId>)>,
+        videos: Vec<VideoToLend>,
         words: u32,
         commands: Vec<SharedBuffer>,
     },
@@ -421,6 +423,17 @@ fn take(grants: &mut SinkGrants, msg: VizMsg, host: &FrameSinkManagerClient) -> 
 /// Viz's queue is closed: the browser is gone.
 struct Closed;
 
+/// `videos` as a batch is drawn with them, which has the pictures `held` for it.
+fn videos_to_lend(videos: &[LentVideo], held: HeldForBatch) -> Vec<VideoToLend> {
+    let held = held.0.into_iter().chain(std::iter::repeat(None));
+    let to_lend = |(video, held): (&LentVideo, Option<Arc<dyn Any + Send + Sync>>)| VideoToLend {
+        image: video.image,
+        conversion: video.conversion,
+        picture: held.and_then(|held| held.downcast::<PictureToRead>().ok()),
+    };
+    videos.iter().zip(held).map(to_lend).collect()
+}
+
 /// What a [`GpuRasterMsg`] has done.
 enum RasterTask {
     Draw(TileBatch),
@@ -593,6 +606,7 @@ fn run_gpu_main<R: DirectRenderer>(
                 tiles,
                 images,
                 lent,
+                videos,
                 words,
                 commands,
             } => {
@@ -610,6 +624,7 @@ fn run_gpu_main<R: DirectRenderer>(
                     tiles: &tiles.iter().map(to_draw).collect::<Vec<_>>(),
                     images: &images,
                     lent: &lent.iter().map(to_lend).collect::<Vec<_>>(),
+                    videos,
                     words,
                     commands,
                 });
@@ -1297,6 +1312,7 @@ where
                         VizMsg::GpuRasterFrom(
                             process,
                             ToGpuRaster { recorder, msg },
+                            held,
                         ) => match msg.into() {
                             RasterTask::Draw(batch) => {
                                 let of = RecorderId { process, recorder };
@@ -1305,6 +1321,7 @@ where
                                     tiles,
                                     images,
                                     lent,
+                                    videos,
                                     words,
                                     commands,
                                 } = batch;
@@ -1366,6 +1383,7 @@ where
                                     tiles: to_make,
                                     images: images.into_inner(),
                                     lent,
+                                    videos: videos_to_lend(&videos, held),
                                     words,
                                     commands: commands.into_iter().map(Into::into).collect(),
                                 };
