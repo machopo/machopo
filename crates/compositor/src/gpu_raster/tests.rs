@@ -3,6 +3,7 @@
 //! those of a recorder that is given the same tiles.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,7 @@ use ipc::core::frame::BadMessage;
 use ipc::endpoint::{Handler, IoLoop, Received};
 use ipc::local::{self, Local};
 use protocol::frame_sink_channel::{self, VizChannel, to_gpu};
-use protocol::gpu_raster::TilePart;
+use protocol::gpu_raster::{LentPicture, TilePart};
 use protocol::renderer::CompositorMsg;
 use protocol::viz::{
     BeginFrameArgs, CompositorFrame, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
@@ -92,6 +93,8 @@ pub(crate) struct Gpu {
     before_refused: Arc<AtomicUsize>,
     /// The channel is over: there are no regions.
     pub(crate) over: Arc<AtomicBool>,
+    /// The canvases' pictures that were let go of, as [`Gpu::take`] came on that.
+    destroyed: Arc<Mutex<Vec<Mailbox>>>,
 }
 
 impl Gpu {
@@ -126,6 +129,7 @@ impl Gpu {
             refused: Arc::default(),
             before_refused: Arc::default(),
             over: Arc::default(),
+            destroyed: Arc::default(),
         }
     }
 
@@ -159,7 +163,8 @@ impl Gpu {
         self.refused.store(1, Ordering::Relaxed);
     }
 
-    /// What was sent since last asked.
+    /// What was sent since last asked, but for which canvases' pictures were let go of:
+    /// nothing was drawn with one after that.
     pub(crate) fn take(&self) -> Vec<GpuRasterMsg> {
         let to_sink = ToSink {
             frame_sink_id: SINK,
@@ -167,7 +172,34 @@ impl Gpu {
         };
         self.viz.send_sink(to_sink).unwrap();
         let next = || self.received.recv_timeout(TIMEOUT).unwrap();
-        std::iter::from_fn(next).collect()
+        let mut destroyed = self.destroyed.lock().unwrap();
+        let keep = |msg: &GpuRasterMsg| {
+            match msg {
+                GpuRasterMsg::DestroyPicture(picture) => {
+                    destroyed.push(*picture);
+                    return false;
+                }
+                GpuRasterMsg::Draw(batch) => {
+                    let under = batch.tiles.iter().filter_map(|tile| match tile.over {
+                        DrawnOver::Picture(under) => Some(under),
+                        _ => None,
+                    });
+                    for LentPicture { picture, .. } in under.chain(batch.lent.iter().copied()) {
+                        assert!(!destroyed.contains(&picture), "{picture:?} is gone");
+                    }
+                }
+                _ => {}
+            }
+            true
+        };
+        std::iter::from_fn(next).filter(keep).collect()
+    }
+
+    /// The pictures of canvases that were let go of since last asked.
+    pub(crate) fn destroyed(&self) -> Vec<Mailbox> {
+        let others = self.take();
+        assert!(others.is_empty(), "{others:?}");
+        std::mem::take(&mut self.destroyed.lock().unwrap())
     }
 
     /// The batches sent since last asked, and nothing else was.
@@ -213,6 +245,16 @@ impl Gpu {
     /// Since last asked, all it was told is that what it has is let go of.
     pub(crate) fn lets_go(&self) -> bool {
         matches!(self.take()[..], [GpuRasterMsg::LetGo])
+    }
+
+    /// And so are all the pictures of its canvases, as they were lost: perhaps again.
+    pub(crate) fn loses_all(&self) -> bool {
+        let sent = self.take();
+        let [GpuRasterMsg::LetGo, lost @ ..] = &sent[..] else {
+            return false;
+        };
+        let is_it = |msg| matches!(msg, &GpuRasterMsg::DestroyPictures);
+        !lost.is_empty() && lost.iter().all(is_it)
     }
 }
 
@@ -398,7 +440,9 @@ impl Kept {
                     }
                     self.count();
                 }
-                GpuRasterMsg::Read(read) => panic!("{read:?} of tiles"),
+                msg @ (GpuRasterMsg::Read(_)
+                | GpuRasterMsg::DestroyPicture(_)
+                | GpuRasterMsg::DestroyPictures) => panic!("{msg:?} of tiles"),
             }
         }
         (regions, batches)
@@ -576,7 +620,7 @@ fn a_batch_is_what_its_tiles_are_recorded_as() {
         let [batch] = &batches[..] else {
             panic!("{batches:?}");
         };
-        assert_eq!((batch.sink, batch.first), (SINK, first));
+        assert_eq!((batch.sink, batch.first), (Some(SINK), first));
         let tiles: Vec<_> = images
             .iter()
             .zip(&jobs)
@@ -1773,7 +1817,7 @@ fn a_page_is_drawn_again_at_once_as_the_gpu_process_begins_to() {
     let by_gpu = process.draws_again(0);
     let batches = process.gpu.batches();
     assert!(batches.len() == 1 && batches[0].first);
-    assert_eq!(batches[0].sink, process.pages[0].sink);
+    assert_eq!(batches[0].sink, Some(process.pages[0].sink));
     assert_eq!(mailboxes(&batches), by_gpu);
     // As wide as the page, and one row of each beside the next's.
     let sizes: Vec<_> = batches[0].tiles.iter().map(|tile| tile.size).collect();
@@ -1925,7 +1969,7 @@ fn the_pages_of_a_process_share_its_glyph_cache_while_one_is_shown() {
         .map(|batch| (batch.sink, batch.first))
         .collect();
     let sinks = [process.pages[0].sink, process.pages[1].sink];
-    assert_eq!(of, [(sinks[0], true), (sinks[1], false)]);
+    assert_eq!(of, [(Some(sinks[0]), true), (Some(sinks[1]), false)]);
 
     let lost = CompositorFrameSinkClientMsg::ContextLost;
     process

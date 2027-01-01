@@ -322,7 +322,7 @@ impl std::fmt::Debug for RasterCache {
 pub use animation::{AnimationInfo, RepetitionCount, decode_frame_rgba8, image_animation_info};
 pub use encode::{encode_jpeg, encode_png, encode_webp};
 pub use gpu::{GpuRasterLimits, NotRecorded, TilePixels, TileRecorder};
-pub use gpu_images::{DrawnImage, ImageChanges, NewImage};
+pub use gpu_images::{DrawnImage, ImageChanges, LentImage, NewImage};
 pub use image_decode::{ResizeFilter, decode_rgba8, image_size, resize_rgba8};
 pub use vello_backend::gpu_canvas::CanvasDrawing;
 

@@ -337,17 +337,12 @@ impl Gpu {
                 assert_eq!(process, TAKEN_OVER, "another's: {msg:?}");
                 assert_eq!(msg.check(), Ok(()), "Viz took {msg:?}");
                 if let GpuRasterMsg::Draw(batch) = &msg.msg {
+                    // Canvases' pictures are the process's own.
                     assert!(
-                        self.owned_ever.contains(&batch.sink),
+                        batch.sink.is_none_or(|it| self.owned_ever.contains(&it)),
                         "Viz took tiles for a sink the renderer was never given: {batch:?}"
                     );
                     self.outcome.tiles_taken += 1;
-                }
-                if let GpuRasterMsg::Read(read) = &msg.msg {
-                    assert!(
-                        self.owned_ever.contains(&read.sink),
-                        "Viz reads a canvas of a sink the renderer was never given: {read:?}"
-                    );
                 }
             }
             Checked::Take(msg) => panic!("Viz took what no renderer's message is: {msg:?}"),

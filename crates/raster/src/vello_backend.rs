@@ -1870,12 +1870,67 @@ impl<'a, C: Context> Player<'a, C> {
         whole: (u16, u16),
         target: MipmapTarget,
     ) -> Option<Level> {
-        let level = level_for_target(whole, target);
+        self.level(image, whole, level_for_target(whole, target))
+    }
+
+    fn level(&mut self, image: &ImageData, whole: (u16, u16), level: u32) -> Option<Level> {
         let pixels = || self.cache.image_at(image, level);
         let Some(textures) = C::textures(self.resources) else {
             return pixels().map(Level::Here);
         };
-        let (id, size) = textures.texture(image, whole, level, pixels)?;
+        let (id, size) = match (textures.lends(image), level) {
+            (None, _) => textures.texture(image, whole, level, pixels)?,
+            (Some(_), 0) => textures.lent(image)?,
+            (Some(_), _) => return self.drawn_level(image, whole, level),
+        };
+        Some(Level::OnGpu(id, size))
+    }
+
+    /// As [`level`](Self::level), of an image whose pixels aren't here: the GPU draws it, of
+    /// the one before, each pixel sampled between four of that's (as Skia makes a texture's
+    /// mipmaps). Of sides that halve evenly it is what the CPU makes.
+    fn drawn_level(&mut self, image: &ImageData, whole: (u16, u16), level: u32) -> Option<Level> {
+        let size = (level_side(whole.0, level), level_side(whole.1, level));
+        let sides = (f64::from(size.0), f64::from(size.1));
+        // No pattern has one of its own of an image with no gaps: that is an image.
+        let tiled = TiledShader {
+            image: ShaderImage::Image(image.clone()),
+            tile: RectF::new(0.0, 0.0, size.0.into(), size.1.into()),
+            spacing: SizeF::new(0.0, 0.0),
+            repeat_x: false,
+            repeat_y: false,
+            transform: gfx::Affine::IDENTITY,
+            filter: FilterQuality::Low,
+            decal: false,
+        };
+        let shader = Arc::new(PaintShader::Tiled(tiled.clone()));
+        let cell = CellOf {
+            shader: &shader,
+            tiled: &tiled,
+            size,
+        };
+        let cache = self.cache;
+        let drawn = C::cell(self.resources, &cell, |context, resources| {
+            let mut player = Player::new(context, resources, cache, Affine::IDENTITY);
+            let larger = player.level(image, whole, level.saturating_sub(1));
+            if let Some(larger) = larger {
+                let (width, height) = larger.size();
+                let scale = (sides.0 / f64::from(width), sides.1 / f64::from(height));
+                let mut paint = paint_in_place(larger.whole());
+                paint.sampler.quality = ImageQuality::Medium;
+                let paint =
+                    Paint::from(paint).with_transform(Affine::scale_non_uniform(scale.0, scale.1));
+                let all = Rect::new(0.0, 0.0, sides.0, sides.1);
+                player
+                    .context
+                    .fill(FillDraw::new(&all.to_path(0.1), &paint));
+            }
+            player.finish();
+            true
+        })?;
+        let ImageSource::ExternalTexture { id, .. } = drawn else {
+            return None;
+        };
         Some(Level::OnGpu(id, size))
     }
 

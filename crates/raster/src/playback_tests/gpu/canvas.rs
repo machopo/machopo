@@ -1,7 +1,5 @@
 //! Canvases' pictures drawn by the GPU, held to those the CPU draws.
 
-use vello_gpu::TextureId;
-
 use super::*;
 use crate::CanvasDrawing;
 
@@ -13,6 +11,8 @@ struct Canvas {
     halves: Halves,
     opaque: bool,
     picture: Option<wgpu::Texture>,
+    /// The images that the GPU has without being sent them.
+    on_gpu: Vec<ImageData>,
     by_cpu: Vec<u8>,
     /// How many batches its pictures were drawn in, and over the one before.
     drawn: usize,
@@ -26,6 +26,7 @@ impl Canvas {
             halves: Halves::new(gpu, limits),
             opaque,
             picture: None,
+            on_gpu: Vec::new(),
             by_cpu: nothing.repeat((SIDE * SIDE) as usize),
             drawn: 0,
             over: 0,
@@ -44,6 +45,7 @@ impl Canvas {
                 size: SIZE,
                 opaque: self.opaque,
                 has_picture: self.picture.is_some(),
+                on_gpu: &self.on_gpu,
             };
             let recorder = &mut self.halves.recorder;
             match recorder.record_canvas(0, &drawing, &self.halves.cache) {
@@ -58,9 +60,6 @@ impl Canvas {
                     start = end;
                     ends.pop();
                     self.over += over.len();
-                    for (id, _) in over {
-                        self.halves.player.forget(&[TextureId(id)]);
-                    }
                 }
                 Err(NotRecorded::TooLarge) => {
                     ends.push(drawing.middle().ok_or(NotRecorded::TooLarge)?);
@@ -546,6 +545,90 @@ fn much() -> Vec<PaintOp> {
     ops
 }
 
+/// What the GPU has of another canvas: its pixels, and how often they were read.
+struct OfAnother {
+    pixels: Vec<u8>,
+    reads: Arc<Mutex<usize>>,
+}
+
+impl gfx::TextureBacking for OfAnother {
+    fn read(&self) -> Option<Vec<u8>> {
+        *self.reads.lock().unwrap() += 1;
+        Some(self.pixels.clone())
+    }
+}
+
+/// An image that the GPU has is drawn as if it had been sent, however it is drawn: smaller
+/// ones are made of it there too. None of it is read, nor sent.
+#[test]
+fn what_the_gpu_has_is_drawn_without_its_pixels() {
+    let gpu = gpu();
+    let reads = Arc::new(Mutex::new(0));
+    let mut canvas = Canvas::new(&gpu, &LIMITS, false);
+    let mut of_another = |size, pixels: Vec<u8>| {
+        let texture = gpu.upload(size, &pixels);
+        let reads = Arc::clone(&reads);
+        let image = ImageData::on_gpu(size, OfAnother { pixels, reads });
+        canvas.halves.to_lend.insert(image.id, texture);
+        canvas.on_gpu.push(image.clone());
+        image
+    };
+    let even = of_another(Size::new(40, 24), mosaic().pixels().unwrap().into_owned());
+    // No whole number of its pixels are one of a smaller one's.
+    let odd = Size::new(41, 23);
+    let faded = (0..41 * 23).flat_map(|n| [(n % 41 * 6) as u8, (n / 41 * 10) as u8, 90, 255]);
+    let odd = of_another(odd, faded.collect());
+    // A fourth of it is grey, unless only the middle of every four pixels is looked at.
+    let side = Size::new(40, 40);
+    let stripes = (0..40 * 40).flat_map(|n| match n % 4 {
+        0 | 3 => [0, 0, 0, 255],
+        _ => [255; 4],
+    });
+    let stripes = of_another(side, stripes.collect());
+    let mut draws = draws_of(&even);
+    for (width, height) in [
+        (41.0, 23.0),
+        (20.0, 11.0),
+        (9.0, 5.0),
+        (5.0, 3.0),
+        (2.0, 1.0),
+    ] {
+        let dst = RectF::new(7.0, 6.0, width, height);
+        draws.push(vec![picture(&odd, None, dst, FilterQuality::Medium)]);
+    }
+    let fourth = RectF::new(7.0, 6.0, 10.0, 10.0);
+    draws.push(vec![picture(&stripes, None, fourth, FilterQuality::Medium)]);
+    let clear = PaintOp::ClearRect {
+        rect: RectF::new(0.0, 0.0, 64.0, 64.0),
+    };
+
+    let (mut recorder, cache) = (TileRecorder::new(&LIMITS), RasterCache::default());
+    for ops in &draws {
+        let drawing = CanvasDrawing {
+            ops,
+            part: 0..ops.len(),
+            size: SIZE,
+            opaque: false,
+            has_picture: false,
+            on_gpu: &canvas.on_gpu,
+        };
+        recorder.record_canvas(0, &drawing, &cache).unwrap();
+        assert!(recorder.finish(&mut Vec::new()).new.is_empty());
+    }
+    assert_eq!(*reads.lock().unwrap(), 0);
+    for ops in draws {
+        let name = format!("{ops:?}");
+        canvas
+            .draw(&gpu, &[vec![clear.clone()], ops].concat())
+            .unwrap();
+        let off = pixels_off(&canvas.pixels(&gpu), &canvas.by_cpu);
+        let most = if name.contains("filter: None") { 15 } else { 0 };
+        assert!(off <= most, "{off} pixels, {}: {name}", canvas.off(&gpu));
+        assert!(name.contains("x: 50.0") || canvas.by_cpu.iter().any(|&c| c != 0));
+    }
+    assert_eq!(*reads.lock().unwrap(), 3, "once each, for the CPU");
+}
+
 /// More than a batch has room for is drawn in parts, each over the last, and is
 /// what it would be drawn at once.
 #[test]
@@ -610,6 +693,7 @@ fn a_part_of_a_canvas_is_drawn_by_the_cpu() {
             size: SIZE,
             opaque,
             has_picture: true,
+            on_gpu: &[],
         };
         let nothing = [0, 0, 0, if opaque { 255 } else { 0 }].repeat((SIDE * SIDE) as usize);
         let mut whole = nothing.clone();
@@ -647,6 +731,7 @@ fn a_canvas_is_cut_between_its_draws() {
             size: SIZE,
             opaque: false,
             has_picture: false,
+            on_gpu: &[],
         };
         drawing.middle()
     };
@@ -713,6 +798,7 @@ fn draws_that_dont_meet_share_a_layer() {
             size: SIZE,
             opaque: false,
             has_picture: true,
+            on_gpu: &[],
         };
         let Halves {
             recorder, cache, ..

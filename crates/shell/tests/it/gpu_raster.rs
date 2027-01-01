@@ -293,6 +293,68 @@ const READS: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
     }\
     </script>";
 
+/// What pages draw canvases on others with: one as it was, whatever it comes to after; a part
+/// of it, paler; all of it, much smaller; repeated; on itself; one that is on no page; one of
+/// a frame; and those of windows that are closed since, which bitmaps and patterns keep.
+const SOURCES: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
+    body { margin: 8px; background: #eef; }\
+    canvas, iframe { margin: 3px; vertical-align: top; border: 0; }\
+    </style><p>Sphinx of black quartz<p>\
+    <canvas id=source width=160 height=140></canvas>\
+    <canvas id=itself width=200 height=150></canvas>\
+    <iframe src='/frame' width=160 height=140></iframe>\
+    <canvas id=copies width=700 height=330></canvas>\
+    <script>\
+    const [source, itself, copies] = ['source', 'itself', 'copies']\
+        .map(id => document.getElementById(id).getContext('2d'));\
+    const nowhere = document.createElement('canvas').getContext('2d');\
+    nowhere.canvas.width = 150; nowhere.canvas.height = 130;\
+    const kept = [];\
+    var opened;\
+    function shapes(context, n) {\
+        context.fillStyle = `rgba(${70 * n}, 120, 200, 0.5)`;\
+        context.fillRect(10 + 20 * n, 10, 90, 90);\
+        context.beginPath(); context.arc(100, 90 - 15 * n, 30, 0, 5);\
+        context.fillStyle = '#c37a'; context.fill();\
+    }\
+    async function draw(n) {\
+        const framed = frames[0].context;\
+        for (const context of [source, itself, nowhere, framed]) shapes(context, n);\
+        copies.drawImage(source.canvas, 170 * n, 0);\
+        shapes(source, n + 1);\
+        copies.globalAlpha = 0.7;\
+        copies.drawImage(source.canvas, 20, 20, 100, 90, 5 + 55 * n, 145, 50, 45);\
+        copies.globalAlpha = 1;\
+        copies.drawImage(source.canvas, 5 + 45 * n, 195, 40, 35);\
+        copies.fillStyle = copies.createPattern(source.canvas, 'repeat');\
+        copies.fillRect(520, 110 * n, 170, 100);\
+        itself.drawImage(itself.canvas, 60, 20, 100, 75);\
+        copies.drawImage(nowhere.canvas, 5 + 80 * n, 235, 75, 65);\
+        copies.drawImage(framed.canvas, 255 + 70 * n, 145, 65, 56);\
+        const other = await new Promise(done => { opened = done; open('/window'); });\
+        shapes(other, n);\
+        kept.push(await createImageBitmap(other.canvas));\
+        kept.push(copies.createPattern(other.canvas, 'no-repeat'));\
+        const { defaultView } = other.canvas.ownerDocument;\
+        defaultView.close();\
+        while (!defaultView.closed) await new Promise(done => setTimeout(done, 5));\
+        for (let i = 0; i < kept.length; i += 2) {\
+            copies.drawImage(kept[i], 255 + 85 * i, 205, 80, 60);\
+            copies.save();\
+            copies.translate(255 + 85 * i, 268); copies.fillStyle = kept[i + 1];\
+            copies.fillRect(0, 0, 160, 60);\
+            copies.restore();\
+        }\
+    }\
+    </script>";
+
+/// The one in its frame, and the one of each window that it opens.
+const IN_FRAME: &str = "<!DOCTYPE html><style>body { margin: 0; }</style>\
+    <canvas width=150 height=130></canvas>\
+    <script>var context = document.querySelector('canvas').getContext('2d');</script>";
+const IN_WINDOW: &str = "<!DOCTYPE html><canvas width=160 height=130></canvas>\
+    <script>opener.opened(document.querySelector('canvas').getContext('2d'));</script>";
+
 /// Canvases in all that a page does to what is in an element, or under one: made paler, both
 /// that are in a group at once; blurred and recolored; masked; mixed with what is behind, by
 /// itself or in an element that is; cut by a path, by rounded corners and by a box that is
@@ -355,9 +417,15 @@ fn drawn_with(name: &str, switches: &[&str], url: &str) -> (Machopo, [Vec<u8>; 3
 }
 
 /// What the GPU process draws of `page`, which draws three times, as its own process does.
-fn draws_canvases_as_the_cpu_does(name: &str, page: &str) -> Machopo {
+/// What `others` are, it has at their addresses.
+fn draws_canvases_as_the_cpu_does(name: &str, page: &str, others: &[(&str, &str)]) -> Machopo {
     // One for both: the window shows its address.
-    let server = server(&[("/", Route::ok("text/html", page))]);
+    let pages = [&[("/", page)], others].concat();
+    let pages: Vec<_> = pages
+        .iter()
+        .map(|(at, page)| (*at, Route::ok("text/html", *page)))
+        .collect();
+    let server = server(&pages);
     let url = server.url("/");
     let cpu = format!("{name}-off");
     let (cpu, by_cpu) = drawn_with(&cpu, &["--gpu-raster=off", "--gpu-canvas"], &url);
@@ -378,7 +446,7 @@ fn draws_canvases_as_the_cpu_does(name: &str, page: &str) -> Machopo {
 /// to begin with, each over what it was, and what it does with no other changes.
 #[test]
 fn the_gpu_process_draws_canvases_as_the_cpu_does() {
-    let gpu = draws_canvases_as_the_cpu_does("canvas", CANVASES);
+    let gpu = draws_canvases_as_the_cpu_does("canvas", CANVASES, &[]);
     assert!(gpu.browser.end().success());
 }
 
@@ -386,14 +454,25 @@ fn the_gpu_process_draws_canvases_as_the_cpu_does() {
 /// the element it is in is done to it as to what the page paints.
 #[test]
 fn effects_are_on_the_canvases_that_the_gpu_process_draws() {
-    let gpu = draws_canvases_as_the_cpu_does("canvas-effects", EFFECTS);
+    let gpu = draws_canvases_as_the_cpu_does("canvas-effects", EFFECTS, &[]);
     assert!(gpu.browser.end().success());
 }
 
 /// A page has what the GPU process drew on its canvases, as if its own had.
 #[test]
 fn pages_read_the_canvases_that_the_gpu_process_draws() {
-    let gpu = draws_canvases_as_the_cpu_does("canvas-read", READS);
+    let gpu = draws_canvases_as_the_cpu_does("canvas-read", READS, &[]);
+    assert!(gpu.logged("canvases_read=") > 0);
+    assert!(gpu.browser.end().success());
+}
+
+/// Canvases are drawn on others, and on themselves, where they are: none is read back. One
+/// of a window that is closed is there for those that it is to be drawn on yet.
+#[test]
+fn canvases_are_drawn_on_others_where_they_are() {
+    let others = [("/frame", IN_FRAME), ("/window", IN_WINDOW)];
+    let gpu = draws_canvases_as_the_cpu_does("canvas-sources", SOURCES, &others);
+    assert_eq!(gpu.logged("canvases_read="), 0);
     assert!(gpu.browser.end().success());
 }
 

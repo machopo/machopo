@@ -326,7 +326,7 @@ MotionMark 裡用 2D 畫布的四項（版本和跑法同 [RFC 0282 量的](../0
 - **回答不經過 compositor thread**。GPU process 說的其他事（tile 畫不畫、context 還在不在）都先到 compositor thread，照那條路做的話會互相等：compositor thread 在等畫布的圖送出去，要送的那條 thread 在等 compositor thread 轉交像素。所以由 IO thread 直接交給等的那條。
 - **每次讀一定有一個回答**，不管圖在不在、GPU 還能不能畫。沒有時間上限：GPU process 卡住時由它的 watchdog 結束，通道斷掉就等於回答「沒有」。
 - **一次最多 8 MiB，一個 renderer process 同時只有一個在讀**。4K 的畫布是 33 MB，分成幾次要；沒有這個限制的話，renderer 可以叫 GPU process 同時準備很多份。
-- **只讀得到自己的**：圖要屬於那個 process 有過的 frame sink，和畫的時候同一個檢查。別的網站的畫布在別的 process 的 sink 裡。
+- **只讀得到自己的**：編號只在那個 process 自己的圖裡找。別的網站的畫布在別的 process。
 
 ### 字和圖片的快取
 
@@ -342,6 +342,28 @@ MotionMark 裡用 2D 畫布的四項（版本和跑法同 [RFC 0282 量的](../0
 - **Chromium** 的圖片分開。頁面的 tile 用 `SharedCompositorWorkerContextProvider` 那一份 `GpuImageDecodeCache`，畫布用 main thread 的 context 自己的那一份（`WebGraphicsContext3DProviderImpl::ImageDecodeCache`，正在用的最多 64 MiB）；GPU process 裡的 `ServiceTransferCache` 也用 `decoder_id` 分開找。字的 texture 是 Skia 的，所有人共用，最多 8 MiB；但每個 decoder 的 `SkStrikeClient` 給字型自己的編號，所以同一個字還是各放一份。
 - **Firefox** 全部分開：頁面由 WebRender 畫，畫布由 `SharedContextWebgl` 用自己的 texture 和 `GlyphCache` 畫，最多 256 MiB（`gfx.canvas.accelerated.cache-size`）。
 - **WebKit** 在 Mac 和 iPhone 上，一個網頁的 layer 和畫布走同一個 `RemoteRenderingBackendProxy`（`WebPage::ensureRemoteRenderingBackendProxy`），圖片和字型只送一次。WebKitGTK 沒有查。
+
+## 來源
+
+### 圖片是誰的
+
+第 1 段做的時候，畫布的圖片屬於畫它的那個 local root 的 frame sink，和 tile 一樣。2a 改成屬於整個 renderer process（`SharedImageOf::Canvases`），因為：
+
+- 視窗關掉時它的 sink 就收掉，圖也跟著不見。但同一個 process 的別的視窗可能還拿著它的 `ImageBitmap`、圖案，或已經錄好還沒畫的指令，用 CPU 畫時這些都還畫得出來。
+- 第 3 段的 worker 沒有 frame sink。
+
+什麼時候放掉：renderer 說沒有人要了（`DestroyPicture`）；context 不見了，script 手上還有的也不留（`DestroyPictures`）；process 的通道斷掉。後面那個不能省：網頁可以一直拿著不見了的快照，那些圖會一直占著記憶體，Viz 也不知道這個 process 已經放棄了舊的。
+
+Chromium 的 shared image 也屬於 process 的 GPU 通道，不屬於哪個 frame sink（`SharedImageInterface`）；Firefox 整個 GPU process 的畫布共用一個 context（`CanvasTranslator::sSharedContext`）；WebKit 跨網頁用的圖放在一個網頁 process 一份的 `RemoteSharedResourceCache`。
+
+### 一個畫布畫到另一個
+
+`drawImage()`、`createPattern()`、`createImageBitmap()` 拿到的快照是一個編號，指著 GPU process 裡那張圖；畫到用 GPU 的畫布上時，跟著那一批借給它當圖片（`TileBatch::lent`）。要像素的才讀，一張快照最多讀一次。
+
+- **不用另外複製**：每次 flush 都是一張新的圖，舊的不會再被寫。Chromium 是還有人在用時才換一張（`EnsureResourceReadyForDraw`）。
+- **縮得很小的**：CPU 先把圖片一級一級縮好再畫，這裡沒有像素，由 GPU 縮，每個像素是上一級四個的平均，和 Skia 做 mipmap 一樣。邊長每次都能對半時和 CPU 算的一樣，不能時差一點點。
+- **兩個視窗各有一條畫布的 thread**：要畫別條 thread 還沒送出去的圖時，先等它送，再輪到自己錄。等的方向跟著 script 的先後，不會互相等。
+- **留著的圖**：快照另外算一張圖的記憶體，放不下時照舊讀像素。錄的指令裡留著超過 32 MiB 就先畫掉，不等這一格結束（Blink 的 `kMaxPinnedImageBytes`）。
 
 ## 三家的做法
 

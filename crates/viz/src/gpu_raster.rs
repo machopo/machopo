@@ -6,9 +6,9 @@
 //!
 //! A batch is untrusted: whatever its words are, it draws nothing but its own
 //! tiles, its glyph cache and its layers, with nothing but its recorder's
-//! images, all of whose pixels have come, and the pictures that its tiles are
-//! drawn over. What goes wrong in drawing one is no one's but its process's: that
-//! draws all of its tiles itself from then on.
+//! images, all of whose pixels have come, the pictures that its tiles are
+//! drawn over, and those that it is lent. What goes wrong in drawing one is no one's
+//! but its process's: that draws all of its tiles itself from then on.
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -28,7 +28,7 @@ use vello_gpu::remote::{BatchLimits, PlayError, Player, PlayerPrograms};
 use vello_gpu::{MemorySettings, RenderSettings, SizeU16, TextureBindings, TextureId};
 
 use crate::display::{
-    BeforeTiles, NoMoreTiles, RecorderId, SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn,
+    BeforeTiles, Lent, NoMoreTiles, RecorderId, SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn,
 };
 use crate::gpu_context::{DRAWN_ON, GpuContext, GpuError, ImageRows, RENDER_PASS_FORMAT};
 use crate::wgpu_renderer::{
@@ -224,27 +224,21 @@ impl GpuRaster {
     pub(crate) fn draw(
         &mut self,
         gpu: &GpuContext,
-        tiles: Tiles<'_>,
+        mut tiles: Tiles<'_>,
     ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
-        let Tiles {
-            of,
-            tiles,
-            images,
-            words,
-            commands,
-        } = tiles;
+        let of = tiles.of;
         let (Programs::Compiled(programs), Some(client)) =
             (&self.programs, self.clients.get_mut(&of))
         else {
             // It was refused, or what it builds on is gone.
             return Err(TilesNotDrawn::Dropped);
         };
-        let _draw = trace_event::trace_event!("GpuRaster::Draw", tiles = tiles.len());
-        let copied = copy(&commands, words, &mut self.words);
+        let _draw = trace_event::trace_event!("GpuRaster::Draw", tiles = tiles.tiles.len());
+        let copied = copy(&tiles.commands, tiles.words, &mut self.words);
         // The renderer writes its next into them.
-        drop(commands);
+        tiles.commands.clear();
         let drawn = if copied {
-            client.draw(gpu, programs, of.recorder, &self.words, tiles, images)
+            client.draw(gpu, programs, &self.words, &tiles)
         } else {
             Err(TilesNotDrawn::Invalid)
         };
@@ -396,25 +390,28 @@ impl Drawn {
         views
     }
 
-    /// The pictures that `tiles` are drawn over are there to draw with, as the
-    /// commands call them: false, if one is called as another image that is there,
-    /// kept or the batch's own.
+    /// The pictures that `tiles` are drawn over, and those `lent`, are there to draw
+    /// with, as the commands call them: false, if one is called as another image that
+    /// is there, kept or the batch's own.
     fn add_pictures(
         &mut self,
         gpu: &GpuContext,
         tiles: &[TileToDraw<'_>],
+        lent: &[Lent<'_>],
         added: &mut Vec<TextureId>,
     ) -> bool {
-        for tile in tiles {
-            let DrawnOver::Picture(picture) = tile.over else {
-                continue;
-            };
-            let id = TextureId(picture.image);
+        let under = tiles.iter().filter_map(|tile| match tile.over {
+            DrawnOver::Picture(picture) => Some((picture.image, tile.was)),
+            DrawnOver::Nothing | DrawnOver::Part(_) => None,
+        });
+        let lent = lent.iter().map(|lent| (lent.image, lent.picture));
+        for (image, picture) in under.chain(lent) {
+            let id = TextureId(image);
             if self.images.contains(id) {
                 return false;
             }
-            let view = match tile.was.and_then(|was| uploaded(gpu, was)) {
-                Some(was) => was.view.clone(),
+            let view = match picture.and_then(|picture| uploaded(gpu, picture)) {
+                Some(picture) => picture.view.clone(),
                 // Whoever lost it hears of that. Nothing is empty, as none of it
                 // has been written.
                 None => {
@@ -428,19 +425,26 @@ impl Drawn {
         true
     }
 
-    /// Has the GPU draw what `words` say as `tiles`, and as `images`, which Viz
+    /// Has the GPU draw what `words` say as `tiles`, and as their images, which Viz
     /// has let in.
     fn draw(
         &mut self,
         gpu: &GpuContext,
         programs: &PlayerPrograms,
-        recorder: RasterRecorder,
         words: &[u32],
-        tiles: &[TileToDraw<'_>],
-        images: &[BatchImage],
+        tiles: &Tiles<'_>,
     ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
-        if !tiles.iter().all(|tile| is_over_a_tile(gpu, tile)) {
-            tracing::warn!("viz: drawn over what isn't such a tile");
+        let &Tiles {
+            of: RecorderId { recorder, .. },
+            tiles,
+            images,
+            lent,
+            ..
+        } = tiles;
+        if !tiles.iter().all(|tile| is_over_a_tile(gpu, tile))
+            || !lent.iter().all(|lent| is_drawn(gpu, lent))
+        {
+            tracing::warn!("viz: drawn over what isn't such a tile, or with what isn't a picture");
             return Err(TilesNotDrawn::Invalid);
         }
         let (played, error) = gpu.scoped("a batch of tiles", || {
@@ -452,7 +456,7 @@ impl Drawn {
             let drawn: Vec<_> = tiles.iter().map(drawn_on).collect();
             let views = self.views(gpu, &drawn, images);
             let mut pictures = Vec::new();
-            if !self.add_pictures(gpu, tiles, &mut pictures) {
+            if !self.add_pictures(gpu, tiles, lent, &mut pictures) {
                 return None;
             }
             let mut encoder = gpu
@@ -520,6 +524,12 @@ impl Drawn {
 fn is_over_a_tile(gpu: &GpuContext, tile: &TileToDraw<'_>) -> bool {
     let was = tile.was.and_then(|was| uploaded(gpu, was));
     was.is_none_or(|was| was.size == tile.size && was.texture.usage() == DRAWN_ON)
+}
+
+/// Whether what is `lent`, if that is on `gpu`, was drawn as a batch's tiles are.
+fn is_drawn(gpu: &GpuContext, lent: &Lent<'_>) -> bool {
+    let picture = lent.picture.and_then(|picture| uploaded(gpu, picture));
+    picture.is_none_or(|picture| picture.texture.usage() == DRAWN_ON)
 }
 
 /// What `of` is once `part` is what it is in `rect`, as another tile: a frame

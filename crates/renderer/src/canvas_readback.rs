@@ -79,6 +79,7 @@ impl CanvasReadback {
     /// long as it takes: a GPU process that hangs is ended.
     pub fn read(&self, first: CanvasRead, size: Size) -> Option<Vec<u8>> {
         let _span = trace_event::trace_event!("CanvasReadback::Read");
+        tracing::debug!(canvases_read = 1, ?size, "a canvas read back");
         let len = size.checked_byte_size()?;
         let row = Size::new(size.width, 1).checked_byte_size()?;
         let mut pixels = Vec::new();

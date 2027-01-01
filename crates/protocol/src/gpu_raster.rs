@@ -60,6 +60,10 @@ pub const MAX_IMAGES: usize = 2048;
 /// patterns that a page's tile had. A tile that needs more waits for the next.
 pub const MAX_BATCH_IMAGES: usize = 64;
 
+/// The most pictures that are lent to a batch ([`LentPicture`]): more than the canvases
+/// that a page draws on another at once. What draws more is for the next.
+pub const MAX_BATCH_LENT: usize = 256;
+
 /// How many bytes they are at most, on a machine with memory enough
 /// (`SharedImageLimits::raster_image_bytes_per_client`): apart from the tiles, as
 /// Chromium counts them (`ImageDecodeCacheUtils::GetWorkingSetBytesForImageDecode`).
@@ -126,8 +130,13 @@ pub enum GpuRasterMsg {
     Draw(TileBatch),
     /// Asks for rows of a canvas's picture, once what came before is drawn. Each is
     /// answered, whatever becomes of the picture, and there is no other till it is.
-    /// @boundary size=fixed; reply=CanvasRows; retain=none; auth=sink-grants
+    /// @boundary size=fixed; reply=CanvasRows; retain=none; auth=renderer->gpu
     Read(CanvasRead),
+    /// A canvas's picture is let go of (as `CompositorFrameSinkMsg::DestroySharedImage`):
+    /// nothing is drawn with it from now on, and no frame sent after shows it.
+    DestroyPicture(Mailbox),
+    /// As that, of all there are: what was drawn before is lost to the canvases.
+    DestroyPictures,
     /// The renderer keeps nothing of the glyph cache or of the images any more
     /// (none of its pages is on a screen, or what they were on is lost), and
     /// what the GPU process has of them may go.
@@ -138,8 +147,6 @@ pub enum GpuRasterMsg {
 /// into [`MAX_READ_BYTES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct CanvasRead {
-    /// Whose it is.
-    pub sink: FrameSinkId,
     pub picture: Mailbox,
     pub from: u32,
 }
@@ -204,17 +211,32 @@ pub struct BatchImage {
     pub after: u32,
 }
 
+/// A canvas's picture that canvases are drawn with as it is: no pixels of it are sent
+/// (Chromium's `PaintImage` with a mailbox's texture). If there isn't that picture, as it
+/// was lost, what is drawn of it is nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct LentPicture {
+    pub picture: Mailbox,
+    /// What the commands call it, as an image that is there for this batch alone,
+    /// and is none of those that are kept.
+    pub image: u64,
+}
+
 /// Tiles to draw, each as a shared image, which a frame sent after shows by
 /// its mailbox as it does one that came with its pixels
 /// (`CompositorFrameSinkMsg::CreateSharedImage`).
 #[derive(Debug, Clone, Serialize, Deserialize, MaxWireLen)]
 pub struct TileBatch {
-    /// Whose tiles they are.
-    pub sink: FrameSinkId,
+    /// Whose tiles they are. None for canvases' pictures, which are their process's
+    /// (`SharedImageOf::Canvases`): one page draws with another's, and has them when that is
+    /// gone.
+    pub sink: Option<FrameSinkId>,
     /// In the order the commands count them, with the images between.
     pub tiles: BoundedVec<BatchTile, MAX_BATCH_TILES>,
     /// In that order too.
     pub images: BoundedVec<BatchImage, MAX_BATCH_IMAGES>,
+    /// Canvases are drawn with others' pictures, and tiles with none.
+    pub lent: BoundedVec<LentPicture, MAX_BATCH_LENT>,
     /// How many words the commands are, one after another in the regions:
     /// what the last region has after them is nothing.
     pub words: u32,
@@ -230,14 +252,16 @@ pub struct BatchTile {
 }
 
 /// What there is of a [`BatchTile`] that the commands don't draw: another of the
-/// same sink's, from an earlier batch, as large. It stays as it is, as a frame may
-/// show it yet.
+/// same sink's, or of the canvases', from an earlier batch, as large. It stays as it
+/// is, as a frame may show it yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub enum DrawnOver {
     /// They draw all of it.
     Nothing,
     Part(TilePart),
-    Picture(PictureUnder),
+    /// The one that the canvas had, which its next is drawn with first: what is drawn
+    /// after blends with it.
+    Picture(LentPicture),
 }
 
 /// A part of a tile, which the commands draw as one of its size: the rest is as
@@ -248,16 +272,6 @@ pub struct TilePart {
     pub of: Mailbox,
     /// Where in the tile.
     pub rect: gfx::Rect,
-}
-
-/// The picture that a canvas had, which its next is drawn with first: what is
-/// drawn after blends with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
-pub struct PictureUnder {
-    pub of: Mailbox,
-    /// What the commands call it, as an image that is there for this batch alone,
-    /// and is none of those that are kept.
-    pub image: u64,
 }
 
 impl BatchTile {
@@ -298,8 +312,10 @@ impl ToGpuRaster {
             GpuRasterMsg::Begin | GpuRasterMsg::LetGoOfImages(_) | GpuRasterMsg::LetGo => Ok(()),
             GpuRasterMsg::Images(images) => images.check(),
             GpuRasterMsg::Draw(batch) => batch.check(self.recorder),
-            // Tiles aren't read.
-            GpuRasterMsg::Read(_) => match self.recorder {
+            // Tiles aren't read, and are let go of by their sinks.
+            GpuRasterMsg::Read(_)
+            | GpuRasterMsg::DestroyPicture(_)
+            | GpuRasterMsg::DestroyPictures => match self.recorder {
                 RasterRecorder::Canvases => Ok(()),
                 RasterRecorder::Tiles => Err(InvalidGpuRasterMsg),
             },
@@ -323,8 +339,8 @@ impl ImagePixels {
 }
 
 impl TileBatch {
-    /// Whether every tile is one that Viz can make, no larger than any of
-    /// `recorder`'s is, the images have a place among them, and the commands
+    /// Whether every tile is one that Viz can make, whosever `recorder`'s are and no
+    /// larger than any of them is, the images have a place among them, and the commands
     /// are all in the regions. What they say is the GPU process's to check, once
     /// it has copied them.
     fn check(&self, recorder: RasterRecorder) -> Result<(), InvalidGpuRasterMsg> {
@@ -341,9 +357,14 @@ impl TileBatch {
             RasterRecorder::Tiles => true,
             RasterRecorder::Canvases => pixels.is_some_and(|pixels| pixels <= MAX_CANVAS_PIXELS),
         };
+        let are_whose_they_say = match recorder {
+            RasterRecorder::Tiles => self.sink.is_some() && self.lent.is_empty(),
+            RasterRecorder::Canvases => self.sink.is_none(),
+        };
         if words.saturating_mul(size_of::<u32>()) <= len
             && lens().all(|len| len <= TILE_REGION_LEN)
             && fits
+            && are_whose_they_say
             && self.tiles.iter().all(|tile| tile.check(recorder))
             && images.iter().all(|image| is_texture(image.size))
             && images.iter().is_sorted_by_key(|image| image.after)
@@ -448,12 +469,13 @@ mod tests {
         };
         let buffer = |&len| ipc::local::writer(len).unwrap().into();
         GpuRasterMsg::Draw(TileBatch {
-            sink: FrameSinkId {
+            sink: Some(FrameSinkId {
                 client_id: 1,
                 sink_id: 1,
-            },
+            }),
             tiles: BoundedVec::try_new((0..).zip(tiles).map(tile).collect()).unwrap(),
             images: BoundedVec::new(),
+            lent: BoundedVec::new(),
             words,
             commands: BoundedVec::try_new(commands.iter().map(buffer).collect()).unwrap(),
         })
@@ -541,20 +563,21 @@ mod tests {
         }
     }
 
-    /// Canvases are read, and no tiles.
+    /// Canvases are read and let go of, and no tiles.
     #[test]
     fn what_is_read_is_a_canvas() {
         let read = CanvasRead {
-            sink: FrameSinkId {
-                client_id: 1,
-                sink_id: 1,
-            },
             picture: Mailbox(3),
             from: u32::MAX,
         };
         let read = || GpuRasterMsg::Read(read);
         assert_eq!(read().check_as(RasterRecorder::Canvases), Ok(()));
         assert_eq!(read().check(), Err(InvalidGpuRasterMsg));
+        let destroy = || GpuRasterMsg::DestroyPicture(Mailbox(3));
+        for msg in [destroy, || GpuRasterMsg::DestroyPictures] {
+            assert_eq!(msg().check_as(RasterRecorder::Canvases), Ok(()));
+            assert_eq!(msg().check(), Err(InvalidGpuRasterMsg));
+        }
     }
 
     /// A canvas is as large as a texture, those of a batch no larger together than
@@ -564,16 +587,22 @@ mod tests {
         let check = |sizes: &[(u32, u32)], over, recorder| {
             let sizes: Vec<_> = sizes.iter().map(|&(w, h)| Size::new(w, h)).collect();
             let mut msg = batch(&sizes, &[], 0);
-            let GpuRasterMsg::Draw(TileBatch { tiles, .. }) = &mut msg else {
+            let GpuRasterMsg::Draw(TileBatch { tiles, sink, .. }) = &mut msg else {
                 unreachable!("a batch");
             };
+            if recorder == RasterRecorder::Canvases {
+                *sink = None;
+            }
             let with = tiles.iter().map(|&tile| BatchTile { over, ..tile });
             *tiles = BoundedVec::try_new(with.collect()).unwrap();
             msg.check_as(recorder)
         };
         let most = MAX_TEXTURE_SIZE;
         let of = Mailbox(9);
-        let picture = DrawnOver::Picture(PictureUnder { of, image: 1 });
+        let picture = DrawnOver::Picture(LentPicture {
+            picture: of,
+            image: 1,
+        });
         let part = DrawnOver::Part(TilePart {
             of,
             rect: gfx::Rect::new(0, 0, 1, 1),
@@ -606,6 +635,28 @@ mod tests {
         let checked = |over| check(&tile, over, RasterRecorder::Tiles);
         assert_eq!(checked(part), Ok(()));
         assert_eq!(checked(picture), Err(InvalidGpuRasterMsg));
+        // Canvases are lent pictures, and are no sink's.
+        let lent = LentPicture {
+            picture: of,
+            image: 1,
+        };
+        let (canvases, tiles) = (RasterRecorder::Canvases, RasterRecorder::Tiles);
+        for (recorder, of_a_sink, lent, checked) in [
+            (canvases, false, &[lent][..], Ok(())),
+            (canvases, true, &[], Err(InvalidGpuRasterMsg)),
+            (tiles, true, &[], Ok(())),
+            (tiles, true, &[lent], Err(InvalidGpuRasterMsg)),
+            (tiles, false, &[], Err(InvalidGpuRasterMsg)),
+        ] {
+            let mut msg = batch(&[Size::new(256, 256)], &[], 0);
+            let GpuRasterMsg::Draw(batch) = &mut msg else {
+                unreachable!("a batch");
+            };
+            batch.sink.take_if(|_| !of_a_sink);
+            batch.lent = BoundedVec::try_new(lent.to_vec()).unwrap();
+            let is_right = msg.check_as(recorder);
+            assert_eq!(is_right, checked, "{recorder:?}, {of_a_sink}, {lent:?}");
+        }
         let tiles = [(MAX_TILE_SIZE.width, MAX_TILE_SIZE.height); MAX_BATCH_TILES];
         let checked = check(&tiles, DrawnOver::Nothing, RasterRecorder::Tiles);
         assert_eq!(checked, Ok(()));

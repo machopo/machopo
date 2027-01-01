@@ -7,7 +7,7 @@ use std::convert::Infallible;
 use gfx::Rect;
 use protocol::BoundedVec;
 use protocol::gpu_raster::{
-    BatchImage, CanvasRows, DrawnOver, ImagePart, PictureUnder, RasterRecorder, TilePart,
+    BatchImage, CanvasRows, DrawnOver, ImagePart, LentPicture, RasterRecorder, TilePart,
 };
 use protocol::viz::{SharedImageLimits, SinkGrant};
 
@@ -44,6 +44,9 @@ enum Did {
         parts: Vec<Option<u32>>,
         /// Those it draws itself.
         images: Vec<BatchImage>,
+        /// What it calls each picture that it is lent, and how wide that is, if it is
+        /// there.
+        lent: Vec<(u64, Option<u32>)>,
         words: u32,
         commands: Vec<Vec<u8>>,
     },
@@ -105,7 +108,9 @@ impl DirectRenderer for Tiling {
         &mut self,
         tiles: Tiles<'_>,
     ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
-        let was = |tile: &TileToDraw<'_>| Some(tile.was?.downcast_ref::<Tile>().unwrap().0);
+        let width = |picture: &SharedImageHandle| picture.downcast_ref::<Tile>().unwrap().0;
+        let was = |tile: &TileToDraw<'_>| tile.was.map(width);
+        let lent = |lent: &Lent<'_>| (lent.image, lent.picture.map(width));
         let is_over = |tile: &&TileToDraw<'_>| tile.over != DrawnOver::Nothing;
         let parts = tiles.tiles.iter().filter(is_over);
         let did = Did::Draw {
@@ -113,6 +118,7 @@ impl DirectRenderer for Tiling {
             widths: tiles.tiles.iter().map(|tile| tile.size.width).collect(),
             parts: parts.map(was).collect(),
             images: tiles.images.to_vec(),
+            lent: tiles.lent.iter().map(lent).collect(),
             words: tiles.words,
             commands: tiles.commands.iter().map(bytes_of).collect(),
         };
@@ -121,6 +127,9 @@ impl DirectRenderer for Tiling {
             let made = |tile: &TileToDraw<'_>| {
                 if let DrawnOver::Part(_) = tile.over {
                     tile.was?;
+                }
+                if tile.size.width == NOT_MADE {
+                    return None;
                 }
                 let made = Tile(tile.size.width, self.did.clone());
                 Some(Arc::new(made) as SharedImageHandle)
@@ -305,24 +314,47 @@ impl Viz {
         };
         self.batch_of(
             tiles_of(process),
-            sink,
+            Some(sink),
             tiles.iter().map(tile).collect(),
             images,
+            &[],
         );
+    }
+
+    /// Pictures of its canvases, each this wide, that are lent these.
+    fn pictures(&self, process: ChildProcessId, pictures: &[(u64, u32)], lent: &[(u64, u64)]) {
+        let picture = |&(mailbox, width)| BatchTile {
+            mailbox: Mailbox(mailbox),
+            size: Size::new(width, 1),
+            over: DrawnOver::Nothing,
+        };
+        let lend = |&(image, picture)| LentPicture {
+            picture: Mailbox(picture),
+            image,
+        };
+        let pictures = pictures.iter().map(picture).collect();
+        let lent: Vec<_> = lent.iter().map(lend).collect();
+        self.batch_of(canvases_of(process), None, pictures, &[], &lent);
+    }
+
+    fn drew_pictures(&self, process: ChildProcessId, widths: &[u32], lent: &[(u64, Option<u32>)]) {
+        self.drew_batch_of(canvases_of(process), widths, &[], &[], lent);
     }
 
     fn batch_of(
         &self,
         of: RecorderId,
-        sink: FrameSinkId,
+        sink: Option<FrameSinkId>,
         tiles: Vec<BatchTile>,
         images: &[BatchImage],
+        lent: &[LentPicture],
     ) {
         let region = |bytes: &'static [u8]| bytes::Bytes::from_static(bytes).into();
         let batch = TileBatch {
             sink,
             tiles: BoundedVec::try_new(tiles).unwrap(),
             images: BoundedVec::try_new(images.to_vec()).unwrap(),
+            lent: BoundedVec::try_new(lent.to_vec()).unwrap(),
             words: 3,
             commands: BoundedVec::try_new(vec![region(&[1; 8]), region(&[2; 4])]).unwrap(),
         };
@@ -351,7 +383,7 @@ impl Viz {
         parts: &[Option<u32>],
         images: &[(u64, u32)],
     ) {
-        self.drew_batch_of(tiles_of(process), widths, parts, images);
+        self.drew_batch_of(tiles_of(process), widths, parts, images, &[]);
     }
 
     fn drew_batch_of(
@@ -360,12 +392,14 @@ impl Viz {
         widths: &[u32],
         parts: &[Option<u32>],
         images: &[(u64, u32)],
+        lent: &[(u64, Option<u32>)],
     ) {
         let batch = Did::Draw {
             of,
             widths: widths.to_vec(),
             parts: parts.to_vec(),
             images: drawn(images),
+            lent: lent.to_vec(),
             words: 3,
             commands: vec![vec![1; 8], vec![2; 4]],
         };
@@ -384,11 +418,10 @@ impl Viz {
 
     /// It reads `read`.
     fn asks(&self, process: ChildProcessId, read: CanvasRead) {
-        let recorder = RasterRecorder::Canvases;
-        self.says_as(RecorderId { process, recorder }, GpuRasterMsg::Read(read));
+        self.says_as(canvases_of(process), GpuRasterMsg::Read(read));
     }
 
-    /// The renderer is to read for it a tile this wide.
+    /// The renderer is to read for it a picture this wide.
     fn reads(&self, width: u32) -> CanvasReading {
         let (read, reading) = self.reads.recv_timeout(BUSY).unwrap();
         assert_eq!(read, width);
@@ -465,6 +498,13 @@ impl Viz {
 const fn tiles_of(process: ChildProcessId) -> RecorderId {
     let recorder = RasterRecorder::Tiles;
     RecorderId { process, recorder }
+}
+
+fn canvases_of(process: ChildProcessId) -> RecorderId {
+    RecorderId {
+        process,
+        recorder: RasterRecorder::Canvases,
+    }
 }
 
 /// Images that a batch draws, each this wide.
@@ -578,44 +618,48 @@ fn a_part_is_of_what_its_sink_had() {
 }
 
 /// Rows of a picture.
-fn rows(sink: FrameSinkId, picture: u64, from: u32) -> CanvasRead {
+fn rows(picture: u64, from: u32) -> CanvasRead {
     let picture = Mailbox(picture);
-    CanvasRead {
-        sink,
-        picture,
-        from,
-    }
+    CanvasRead { picture, from }
 }
 
-/// A process reads what it had drawn, one after another, and hears of each: that there is
-/// nothing of one that isn't there, wasn't drawn, is another sink's, or that fails.
+/// A process reads what it had drawn of its canvases, one after another, and hears of each:
+/// that there is nothing of one that isn't there, wasn't drawn, is a tile or another
+/// process's, or that fails.
 #[test]
 fn a_process_hears_of_each_picture_that_it_reads() {
     let viz = Viz::new(true, SharedImageLimits::default(), []);
     viz.connect(ONE);
     viz.connect(OTHER);
-    viz.parts(ONE, TAB, &[(1, 10, None), (2, 20, Some(77))]);
-    viz.drew_parts(ONE, &[10, 20], &[None]);
+    viz.pictures(ONE, &[(1, 10), (2, NOT_MADE)], &[]);
+    viz.drew_pictures(ONE, &[10, NOT_MADE], &[]);
+    viz.tiles(ONE, TAB, &[(3, 20)]);
+    viz.drew(ONE, &[20]);
+    viz.pictures(OTHER, &[(4, 30)], &[]);
+    viz.drew_pictures(OTHER, &[30], &[]);
     for from in [0, 3] {
-        let read = rows(TAB, 1, from);
+        let read = rows(1, from);
         viz.asks(ONE, read);
         viz.reads(10).done(Some(vec![7; 40]));
         viz.told_rows(ONE, read, Some(&[7; 40]));
     }
-    let fails = rows(TAB, 1, 4);
+    let fails = rows(1, 4);
     viz.asks(ONE, fails);
     drop(viz.reads(10));
     viz.told_rows(ONE, fails, None);
-    for (sink, picture) in [(TAB, 2), (TAB, 77), (SUBFRAME, 1)] {
-        let read = rows(sink, picture, 0);
+    for picture in [2, 3, 4, 77] {
+        let read = rows(picture, 0);
         viz.asks(ONE, read);
         viz.told_rows(ONE, read, None);
     }
     // Nobody is there to hear of it, and then another.
     viz.send(VizMsg::GpuRasterClient(ONE, None));
+    viz.did(Did::Drop(10));
     viz.did(Did::NoMore(ONE, NoMoreTiles::Gone));
     viz.asks(ONE, fails);
     viz.connect(ONE);
+    viz.pictures(ONE, &[(1, 10)], &[]);
+    viz.drew_pictures(ONE, &[10], &[]);
     viz.asks(ONE, fails);
     viz.reads(10).done(Some(vec![1]));
     viz.told_rows(ONE, fails, Some(&[1]));
@@ -630,15 +674,15 @@ fn a_process_reads_one_at_a_time() {
     let viz = Viz::new(true, SharedImageLimits::default(), []);
     viz.connect(ONE);
     viz.connect(OTHER);
-    viz.tiles(ONE, TAB, &[(1, 10)]);
-    viz.drew(ONE, &[10]);
-    viz.tiles(OTHER, OTHERS, &[(1, 20)]);
-    viz.drew(OTHER, &[20]);
-    let (its, others) = (rows(TAB, 1, 0), rows(OTHERS, 1, 0));
+    for (process, width) in [(ONE, 10), (OTHER, 20)] {
+        viz.pictures(process, &[(1, width)], &[]);
+        viz.drew_pictures(process, &[width], &[]);
+    }
+    let (its, others) = (rows(1, 0), rows(1, 0));
     viz.asks(ONE, its);
     viz.asks(OTHER, others);
     let (reading, other) = (viz.reads(10), viz.reads(20));
-    viz.asks(ONE, rows(TAB, 1, 1));
+    viz.asks(ONE, rows(1, 1));
     viz.told(Told::BadMessage(ONE, FrameSinkBadMessage::GpuRaster));
     other.done(Some(vec![2]));
     viz.told_rows(OTHER, others, Some(&[2]));
@@ -664,8 +708,8 @@ fn a_process_that_failed_hears_of_what_it_reads() {
     // Once.
     viz.told(Told::GpuRaster(ONE, OFF));
     viz.told_of_lost([TAB, SUBFRAME]);
-    viz.asks(ONE, rows(TAB, 1, 0));
-    viz.told_rows(ONE, rows(TAB, 1, 0), None);
+    viz.asks(ONE, rows(1, 0));
+    viz.told_rows(ONE, rows(1, 0), None);
     viz.send(VizMsg::Display(DisplayMsg::LoseContext));
     draw(&viz);
     viz.told_of_lost([TAB, SUBFRAME, OTHERS]);
@@ -928,40 +972,111 @@ fn a_canvass_picture_is_drawn_over_the_one_it_had() {
         ..SharedImageLimits::default()
     };
     let viz = Viz::new(true, limits, []);
-    let canvases = RecorderId {
-        process: ONE,
-        recorder: RasterRecorder::Canvases,
-    };
+    let canvases = canvases_of(ONE);
     let picture = |mailbox, of: Option<u64>| BatchTile {
         mailbox: Mailbox(mailbox),
         size: Size::new(10, 1),
         over: of.map_or(DrawnOver::Nothing, |of| {
-            let of = Mailbox(of);
-            DrawnOver::Picture(PictureUnder { of, image: 3 })
+            let picture = Mailbox(of);
+            DrawnOver::Picture(LentPicture { picture, image: 3 })
         }),
     };
-    let draws = |pictures| viz.batch_of(canvases, TAB, pictures, &[]);
+    let draws = |pictures| viz.batch_of(canvases, None, pictures, &[], &[]);
     let destroy = |mailbox| {
-        let mailbox = Mailbox(mailbox);
-        let destroy = CompositorFrameSinkMsg::DestroySharedImage { mailbox };
-        viz.send(VizMsg::FrameSink(TAB, destroy));
+        viz.says_as(canvases, GpuRasterMsg::DestroyPicture(Mailbox(mailbox)));
     };
-    viz.tiles(ONE, TAB, &[(1, 10)]);
+    // Called as a picture is, which that isn't.
+    viz.tiles(ONE, TAB, &[(2, 10)]);
     viz.drew(ONE, &[10]);
     draws(vec![picture(2, None)]);
-    viz.drew_batch_of(canvases, &[10], &[], &[]);
+    viz.drew_batch_of(canvases, &[10], &[], &[], &[]);
     draws(vec![picture(3, Some(2))]);
     destroy(2);
-    viz.drew_batch_of(canvases, &[10], &[Some(10)], &[]);
+    viz.drew_batch_of(canvases, &[10], &[Some(10)], &[], &[]);
     viz.did(Did::Drop(10));
     draws(vec![picture(4, Some(2))]);
-    viz.drew_batch_of(canvases, &[10], &[None], &[]);
+    viz.drew_batch_of(canvases, &[10], &[None], &[], &[]);
     // It is there for the next, and one more is one too many.
     draws(vec![picture(5, Some(4))]);
-    viz.drew_batch_of(canvases, &[10], &[Some(10)], &[]);
+    viz.drew_batch_of(canvases, &[10], &[Some(10)], &[], &[]);
     viz.did(Did::Drop(10));
     let bad = FrameSinkBadMessage::SharedImagesPastLimit;
     viz.told(Told::BadMessage(ONE, bad));
+    viz.end();
+}
+
+/// A batch is lent the pictures of its process's canvases that are there by then, however
+/// soon after they are let go of: one that is gone, or is another process's or a tile, it
+/// draws without, and itself.
+#[test]
+fn a_batch_is_lent_its_processs_pictures() {
+    let viz = Viz::new(true, SharedImageLimits::default(), []);
+    for (process, mailbox, width) in [(ONE, 1, 10), (ONE, 2, 20), (OTHER, 3, 30)] {
+        viz.pictures(process, &[(mailbox, width)], &[]);
+        viz.drew_pictures(process, &[width], &[]);
+    }
+    viz.tiles(ONE, TAB, &[(4, 40)]);
+    viz.drew(ONE, &[40]);
+    let destroy = |picture| {
+        let destroy = GpuRasterMsg::DestroyPicture(Mailbox(picture));
+        viz.says_as(canvases_of(ONE), destroy);
+    };
+    viz.pictures(ONE, &[(5, 50)], &[(9, 2), (3, 1), (6, 3), (7, 4), (8, 5)]);
+    destroy(1);
+    let lent = [
+        (9, Some(20)),
+        (3, Some(10)),
+        (6, None),
+        (7, None),
+        (8, None),
+    ];
+    viz.drew_pictures(ONE, &[50], &lent);
+    viz.did(Did::Drop(10));
+    viz.pictures(ONE, &[(6, 60)], &[(9, 2), (3, 1)]);
+    viz.drew_pictures(ONE, &[60], &[(9, Some(20)), (3, None)]);
+    viz.end();
+}
+
+/// A process's canvases' pictures are there after its sinks are gone, till it says that they
+/// are all lost, or its channel is over: others' are there still.
+#[test]
+fn canvases_pictures_are_there_as_long_as_their_process() {
+    // Room for one of each.
+    let limits = SharedImageLimits {
+        canvas_bytes_per_client: 40,
+        ..SharedImageLimits::default()
+    };
+    let viz = Viz::new(true, limits, []);
+    let draws = |process| {
+        viz.pictures(process, &[(1, 10)], &[]);
+        viz.drew_pictures(process, &[10], &[]);
+    };
+    for process in [ONE, OTHER] {
+        viz.connect(process);
+        draws(process);
+    }
+    for sink in [TAB, SUBFRAME] {
+        viz.send(VizMsg::InvalidateFrameSinkId(sink));
+    }
+    let are_there = |process| {
+        viz.asks(process, rows(1, 0));
+        viz.reads(10).done(None);
+        viz.told_rows(process, rows(1, 0), None);
+    };
+    are_there(ONE);
+    viz.says_as(canvases_of(ONE), GpuRasterMsg::DestroyPictures);
+    viz.did(Did::Drop(10));
+    are_there(OTHER);
+    // There is its room again, both times.
+    draws(ONE);
+    are_there(ONE);
+    viz.send(VizMsg::GpuRasterClient(ONE, None));
+    viz.did(Did::Drop(10));
+    viz.did(Did::NoMore(ONE, NoMoreTiles::Gone));
+    are_there(OTHER);
+    viz.connect(ONE);
+    draws(ONE);
+    are_there(ONE);
     viz.end();
 }
 

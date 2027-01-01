@@ -5,23 +5,30 @@
 //!
 //! Whatever thread has a canvas records it. The canvases of a process share what
 //! they are recorded with, so that there is one glyph cache and one set of images of
-//! theirs in the GPU process, and one thread records at a time.
+//! theirs in the GPU process, and one thread records at a time. Their pictures are the
+//! process's too, and no local root's: what one of a page is drawn with may be another
+//! page's, and longer than that is there.
+//!
+//! One canvas is drawn on another by its picture there ([`GpuCanvas::snapshot`]), which
+//! the batch names: its pixels stay where they are. A thread that draws what another
+//! has drawn waits till that is sent, before it takes its turn to record.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
+use base::AtomicSequenceNumber;
 use compositor_paint::PaintOp;
-use gfx::Size;
+use gfx::{ImageData, Size, TextureBacking};
 use protocol::gpu_raster::{
-    BatchTile, CanvasRead, DrawnOver, GpuRasterClientMsg, MAX_BATCH_TILES, MAX_CANVAS_PIXELS,
-    PictureUnder, RasterRecorder,
+    BatchTile, CanvasRead, DrawnOver, GpuRasterClientMsg, GpuRasterMsg, LentPicture,
+    MAX_BATCH_TILES, MAX_CANVAS_PIXELS, RasterRecorder,
 };
-use protocol::viz::{CANVAS_PICTURES, CANVASES_PER_PROCESS, FrameSinkId, MAX_TEXTURE_SIZE};
-use raster::{CanvasDrawing, NotRecorded, RasterCache};
+use protocol::viz::{CANVAS_IMAGES_PER_PROCESS, CANVAS_PICTURES, MAX_TEXTURE_SIZE, Mailbox};
+use raster::{CanvasDrawing, LentImage, NotRecorded, RasterCache};
 
 use super::{GpuRasterLink, Recording};
+use crate::ClientSharedImage;
 use crate::shared_image::ToCome;
-use crate::{ClientSharedImage, SharedImages};
 
 #[cfg(test)]
 mod tests;
@@ -40,9 +47,10 @@ pub struct GpuCanvases {
     link: GpuRasterLink,
     read: Box<dyn Fn(CanvasRead, Size) -> Option<Vec<u8>> + Send + Sync>,
     on_lost: Box<dyn Fn() + Send + Sync>,
+    /// What their pictures are called there.
+    mailboxes: AtomicSequenceNumber<u64>,
     state: Mutex<State>,
-    /// What they are recorded with. None: the next batch begins anew there.
-    recording: Mutex<Option<Recorded>>,
+    there: Mutex<There>,
 }
 
 #[derive(Default)]
@@ -51,17 +59,30 @@ struct State {
     image_bytes: usize,
     /// How many bytes their pictures may take there: none, and it draws none.
     most_bytes: u64,
-    /// What the pictures of those that there are may take.
+    /// What the pictures of those that there are may take, and how many they may be.
     used_bytes: u64,
-    canvases: usize,
+    used_images: usize,
     /// How many times all that was there was lost.
     lost: u64,
 }
 
-struct Recorded {
-    recording: Recording,
-    /// [`State::lost`] as it began.
+/// What the GPU process has of them, for whoever records one.
+#[derive(Default)]
+struct There {
+    /// What they are recorded with. None: the next batch begins anew.
+    recording: Option<Recording>,
+    /// [`State::lost`] as all of it began, and [`State::image_bytes`] since.
     lost: u64,
+    image_bytes: usize,
+}
+
+impl There {
+    /// What they are recorded with goes.
+    fn let_go(&mut self, link: &GpuRasterLink) {
+        if let Some(recording) = self.recording.take() {
+            recording.let_go(link);
+        }
+    }
 }
 
 impl GpuCanvases {
@@ -78,8 +99,9 @@ impl GpuCanvases {
             link,
             read: Box::new(read),
             on_lost: Box::new(on_lost),
+            mailboxes: AtomicSequenceNumber::<u64>::starting_at(1),
             state: Mutex::default(),
-            recording: Mutex::default(),
+            there: Mutex::default(),
         })
     }
 
@@ -87,10 +109,67 @@ impl GpuCanvases {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn recording(&self) -> MutexGuard<'_, Option<Recorded>> {
-        self.recording
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// Room for `images` pictures of `size`, if there is: for a canvas, or for another
+    /// that holds one. What is lost by then is lost for it too, which is told with it.
+    fn room(self: &Arc<Self>, size: Size, images: usize) -> Option<(Room, u64)> {
+        let bytes = size.checked_byte_size()?.checked_mul(images)?;
+        let bytes = u64::try_from(bytes).ok()?;
+        let mut state = self.state();
+        let used_bytes = state.used_bytes.saturating_add(bytes);
+        let used_images = state.used_images.saturating_add(images);
+        if used_bytes > state.most_bytes || used_images > CANVAS_IMAGES_PER_PROCESS {
+            return None;
+        }
+        (state.used_bytes, state.used_images) = (used_bytes, used_images);
+        let room = Room {
+            bytes,
+            images,
+            canvases: self.clone(),
+        };
+        Some((room, state.lost))
+    }
+
+    fn there(&self) -> MutexGuard<'_, There> {
+        self.there.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What was lost by now goes from there, for nothing is to build on it: the pictures
+    /// too, which script may hold for long yet, of no use to it.
+    fn keep_up(&self, there: &mut There) {
+        let (lost, image_bytes, has_pictures) = {
+            let state = self.state();
+            (state.lost, state.image_bytes, state.used_images > 0)
+        };
+        if there.lost == lost {
+            return;
+        }
+        there.let_go(&self.link);
+        (there.lost, there.image_bytes) = (lost, image_bytes);
+        if has_pictures {
+            self.send_or_gone(GpuRasterMsg::DestroyPictures);
+        }
+    }
+
+    /// `picture` is let go of.
+    pub(crate) fn destroy(&self, picture: Mailbox) {
+        self.send_or_gone(GpuRasterMsg::DestroyPicture(picture));
+    }
+
+    /// Of what the GPU process is to let go of: gone, it has nothing.
+    fn send_or_gone(&self, msg: GpuRasterMsg) {
+        self.link.send(RasterRecorder::Canvases, msg).ok();
+    }
+
+    fn next_mailbox(&self) -> Mailbox {
+        Mailbox(self.mailboxes.get_next())
+    }
+
+    /// A picture to come, as [`ClientSharedImage::of_canvas_to_come`].
+    pub(crate) fn to_come(
+        self: &Arc<Self>,
+        held: impl Send + Sync + 'static,
+    ) -> (ClientSharedImage, ToCome) {
+        ClientSharedImage::of_canvas_to_come(self, self.next_mailbox(), held)
     }
 
     /// The GPU process says whether it draws canvases. It has none of those it had. The
@@ -118,7 +197,7 @@ impl GpuCanvases {
 
     fn lose_all(&self, mut state: MutexGuard<'_, State>) {
         state.lost = state.lost.saturating_add(1);
-        let are_any_lost = state.canvases > 0;
+        let are_any_lost = state.used_images > 0;
         drop(state);
         self.let_go_if_unused();
         if are_any_lost {
@@ -127,75 +206,44 @@ impl GpuCanvases {
     }
 
     /// What they are recorded with goes, here and in the GPU process, if there is no
-    /// canvas, or it was lost. Whoever changes either calls this after, and never waits:
+    /// canvas nor picture of one, or it was lost. Whoever changes either calls this after, and never waits:
     /// so does the one that has it now, once it doesn't.
     fn let_go_if_unused(&self) {
         let mut last = None;
         loop {
             let now = {
                 let state = self.state();
-                (state.lost, state.canvases == 0)
+                (state.lost, state.used_images == 0)
             };
             if last.replace(now) == Some(now) {
                 return;
             }
-            let mut recording = match self.recording.try_lock() {
-                Ok(recording) => recording,
+            let mut there = match self.there.try_lock() {
+                Ok(there) => there,
                 Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                 Err(TryLockError::WouldBlock) => return,
             };
-            let (lost, is_unused) = now;
-            let unused = recording.take_if(|recorded| is_unused || recorded.lost != lost);
-            if let Some(Recorded { recording, .. }) = unused {
-                recording.let_go(&self.link);
+            self.keep_up(&mut there);
+            let (_, is_unused) = now;
+            if is_unused {
+                there.let_go(&self.link);
             }
-        }
-    }
-}
-
-/// The way there for the canvases of one local root, whose pictures are images of
-/// its frames' sink.
-#[derive(Clone)]
-pub struct CanvasSink {
-    canvases: Arc<GpuCanvases>,
-    images: Arc<SharedImages>,
-    sink: FrameSinkId,
-}
-
-impl CanvasSink {
-    pub fn new(canvases: Arc<GpuCanvases>, images: Arc<SharedImages>, sink: FrameSinkId) -> Self {
-        Self {
-            canvases,
-            images,
-            sink,
         }
     }
 
     /// A canvas of `size` for the GPU process to draw. `None` if it is to be drawn on
     /// the CPU: the GPU process draws none, or none so small or so large, or there is
     /// no room for its pictures.
-    pub fn canvas(&self, size: Size) -> Option<GpuCanvas> {
+    pub fn canvas(self: &Arc<Self>, size: Size) -> Option<GpuCanvas> {
         let pixels = u64::from(size.width).saturating_mul(size.height.into());
         if pixels < LEAST_PIXELS || size.width.max(size.height) > MAX_TEXTURE_SIZE {
             return None;
         }
-        let bytes = size.checked_byte_size()?.checked_mul(CANVAS_PICTURES)?;
-        let bytes = u64::try_from(bytes).ok()?;
-        let mut state = self.canvases.state();
-        let used = state.used_bytes.saturating_add(bytes);
-        if used > state.most_bytes || state.canvases >= CANVASES_PER_PROCESS {
-            return None;
-        }
-        state.used_bytes = used;
-        state.canvases = state.canvases.saturating_add(1);
+        let (room, lost) = self.room(size, CANVAS_PICTURES)?;
         Some(GpuCanvas {
-            sink: self.clone(),
             size,
-            lost: state.lost,
-            room: Arc::new(Room {
-                bytes,
-                canvases: self.canvases.clone(),
-            }),
+            lost,
+            room: Arc::new(room),
         })
     }
 
@@ -203,56 +251,54 @@ impl CanvasSink {
     /// sent before the next is recorded. Those that can't be sent are left as nothing:
     /// they are lost, or soon will be. For the thread that has them drawn, in the order
     /// that they are to be.
-    pub fn draw(&self, canvases: Vec<CanvasToDraw>, cache: &RasterCache) {
+    pub fn draw(self: &Arc<Self>, canvases: Vec<CanvasToDraw>, cache: &RasterCache) {
         if canvases.is_empty() {
             return;
         }
-        let _span = trace_event::trace_event!("CanvasSink::Draw", canvases = canvases.len());
+        let _span = trace_event::trace_event!("GpuCanvases::Draw", canvases = canvases.len());
         tracing::debug!(canvases_on_gpu = canvases.len(), "canvases drawn");
-        self.draw_all(canvases.into_iter().map(Job::new).collect(), cache);
-        self.canvases.let_go_if_unused();
+        let jobs: VecDeque<_> = canvases.into_iter().map(Job::new).collect();
+        // What other threads have drawn is sent first. Once this one has its turn, they
+        // may wait for that.
+        for picture in jobs.iter().flat_map(|job| &job.pictures) {
+            if !jobs.iter().any(|job| job.picture.image == *picture) {
+                picture.wait_until_sent();
+            }
+        }
+        self.draw_all(jobs, cache);
+        self.let_go_if_unused();
     }
 
     /// The pixels of `picture`, which [`Self::draw`] had drawn with a size of `size`:
-    /// premultiplied RGBA8, tightly packed. `None` if it is lost. Waits for the GPU, so
-    /// it isn't for the main thread nor the compositor's.
+    /// premultiplied RGBA8, tightly packed. `None` if it is lost. Waits for the GPU.
     pub fn read(&self, picture: &ClientSharedImage, size: Size) -> Option<Vec<u8>> {
         let first = CanvasRead {
-            sink: self.sink,
             picture: picture.mailbox(),
             from: 0,
         };
-        (self.canvases.read)(first, size)
+        (self.read)(first, size)
     }
 
-    fn draw_all(&self, mut jobs: VecDeque<Job>, cache: &RasterCache) {
-        let mut recorded = self.canvases.recording();
+    fn draw_all(self: &Arc<Self>, mut jobs: VecDeque<Job>, cache: &RasterCache) {
+        let mut there = self.there();
         loop {
-            let (image_bytes, lost) = {
-                let state = self.canvases.state();
-                (state.image_bytes, state.lost)
-            };
-            // Nothing is to build on what was lost.
-            if let Some(last) = recorded.take_if(|last| last.lost != lost) {
-                last.recording.let_go(&self.canvases.link);
-            }
-            jobs.retain(|job| job.picture.lost == lost);
+            self.keep_up(&mut there);
+            let There {
+                recording,
+                lost,
+                image_bytes,
+            } = &mut *there;
+            jobs.retain(|job| job.picture.lost == *lost);
             if jobs.is_empty() {
                 return;
             }
-            let Recorded { recording, .. } = recorded.get_or_insert_with(|| Recorded {
-                recording: Recording::new(RasterRecorder::Canvases, image_bytes),
-                lost,
-            });
+            let recording = recording
+                .get_or_insert_with(|| Recording::new(RasterRecorder::Canvases, *image_bytes));
             match self.record(recording, &mut jobs, cache) {
                 Ok(()) => recording.recorder.let_go_of_sent(cache),
-                Err(Stopped::Broken) => {
-                    if let Some(broken) = recorded.take() {
-                        broken.recording.let_go(&self.canvases.link);
-                    }
-                }
+                Err(Stopped::Broken) => there.let_go(&self.link),
                 Err(Stopped::NotSent) => {
-                    *recorded = None;
+                    there.recording = None;
                     return;
                 }
             }
@@ -261,7 +307,7 @@ impl CanvasSink {
 
     /// Records `jobs`, and sends them: those that are done are gone from there.
     fn record(
-        &self,
+        self: &Arc<Self>,
         recording: &mut Recording,
         jobs: &mut VecDeque<Job>,
         cache: &RasterCache,
@@ -269,19 +315,12 @@ impl CanvasSink {
         // Of the first of them, in order.
         let mut batch = Batch::default();
         while let Some(job) = jobs.get_mut(batch.pictures.len()) {
-            // What it is drawn over is to be there first.
-            if job.over.as_ref().is_some_and(|over| batch.has(over)) {
+            // What it is drawn over and with is to be there first.
+            if job.over.iter().chain(&job.pictures).any(|it| batch.has(it)) {
                 self.send(recording, jobs, &mut batch)?;
                 continue;
             }
-            let end = job.end();
-            let drawing = CanvasDrawing {
-                ops: &job.ops,
-                part: job.start..end,
-                size: job.size,
-                opaque: job.opaque,
-                has_picture: job.over.is_some(),
-            };
+            let drawing = job.drawing(job.end());
             let recorded = match batch.next(job.size) {
                 Some(target) => recording.recorder.record_canvas(target, &drawing, cache),
                 None => Err(NotRecorded::BatchFull),
@@ -290,14 +329,14 @@ impl CanvasSink {
                 Ok(under) => {
                     let under = job.over.as_ref().zip(under);
                     let over = under.map_or(DrawnOver::Nothing, |(over, image)| {
-                        let of = over.mailbox();
-                        DrawnOver::Picture(PictureUnder { of, image })
+                        let picture = over.mailbox();
+                        DrawnOver::Picture(LentPicture { picture, image })
                     });
                     let is_last = job.ends.len() == 1;
                     let picture = if is_last {
                         job.picture.image.clone()
                     } else {
-                        self.images.drawn_in_viz(self.images.next_mailbox())
+                        ClientSharedImage::of_canvas(self, self.next_mailbox())
                     };
                     batch.push(picture, job.size, over);
                     if !is_last {
@@ -338,7 +377,7 @@ impl CanvasSink {
         if job.is_drawn_here {
             return false;
         }
-        let _span = trace_event::trace_event!("CanvasSink::DrawHere");
+        let _span = trace_event::trace_event!("GpuCanvases::DrawHere");
         let pixels = match &job.over {
             Some(over) => self.read(over, job.size),
             None => job.blank(),
@@ -346,16 +385,9 @@ impl CanvasSink {
         let Some(mut pixels) = pixels else {
             return false;
         };
-        let drawing = CanvasDrawing {
-            ops: &job.ops,
-            part: job.start..job.ops.len(),
-            size: job.size,
-            opaque: job.opaque,
-            has_picture: job.over.is_some(),
-        };
-        drawing.draw_into(cache, &mut pixels);
+        job.drawing(job.ops.len()).draw_into(cache, &mut pixels);
         // No larger than an image may be there.
-        let image_bytes = self.canvases.state().image_bytes;
+        let image_bytes = self.state().image_bytes;
         job.begin_with(&pixels, image_bytes.min(MAX_WRITTEN_BYTES));
         true
     }
@@ -372,7 +404,7 @@ impl CanvasSink {
             tiles, pictures, ..
         } = std::mem::take(batch);
         recording
-            .send_batch(&self.canvases.link, self.sink, tiles)
+            .send_batch(&self.link, None, tiles)
             .map_err(|_| Stopped::NotSent)?;
         for (job, picture) in jobs.iter_mut().zip(pictures) {
             job.start = job.ends.pop().unwrap_or(job.start);
@@ -446,6 +478,10 @@ struct Job {
     ends: Vec<usize>,
     /// What is recorded are the pixels that the CPU drew.
     is_drawn_here: bool,
+    /// The images among `ops` that the GPU process has, each once, and what it has each
+    /// as: but for those it lost.
+    on_gpu: Vec<ImageData>,
+    pictures: Vec<ClientSharedImage>,
 }
 
 impl Job {
@@ -456,7 +492,23 @@ impl Job {
             ops,
             opaque,
         } = canvas;
+        let mut on_gpu = HashMap::new();
+        for op in &ops {
+            compositor_paint::images_of(op, &mut |image| {
+                if image.backing::<Picture>().is_some() {
+                    on_gpu.entry(image.id).or_insert_with(|| image.clone());
+                }
+            });
+        }
+        let pictures = on_gpu.values().filter_map(ImageData::backing::<Picture>);
+        let pictures = pictures.map(|it| it.image.clone()).collect();
+        let is_there = |image: &ImageData| {
+            let backing = image.backing::<Picture>();
+            backing.is_some_and(|it| it.lost == picture.lost)
+        };
         Self {
+            pictures,
+            on_gpu: on_gpu.into_values().filter(is_there).collect(),
             size: picture.size,
             picture,
             opaque,
@@ -465,6 +517,18 @@ impl Job {
             ends: vec![ops.len()],
             ops,
             is_drawn_here: false,
+        }
+    }
+
+    /// What is left of it up to `end`, to be recorded or drawn.
+    fn drawing(&self, end: usize) -> CanvasDrawing<'_> {
+        CanvasDrawing {
+            ops: &self.ops,
+            part: self.start..end,
+            size: self.size,
+            opaque: self.opaque,
+            has_picture: self.over.is_some(),
+            on_gpu: &self.on_gpu,
         }
     }
 
@@ -524,7 +588,6 @@ impl Job {
 
 /// A 2D canvas that the GPU process draws: what its next pictures are made by.
 pub struct GpuCanvas {
-    sink: CanvasSink,
     size: Size,
     /// [`State::lost`] as it began.
     lost: u64,
@@ -534,13 +597,13 @@ pub struct GpuCanvas {
 impl GpuCanvas {
     /// Whether what it had is lost: no other picture is to be made by this.
     pub fn is_lost(&self) -> bool {
-        self.sink.canvases.state().lost != self.lost
+        self.room.canvases.state().lost != self.lost
     }
 
     /// Its next picture, to be shown from now on, for the thread that has the canvas
     /// to have drawn: a frame that shows it waits till that is sent.
     pub fn next_picture(&self) -> (ClientSharedImage, PictureToCome) {
-        let (image, to_come) = self.sink.images.to_come(self.room.clone());
+        let (image, to_come) = self.room.canvases.to_come(self.room.clone());
         let picture = PictureToCome {
             image: image.clone(),
             size: self.size,
@@ -549,12 +612,61 @@ impl GpuCanvas {
         };
         (image, picture)
     }
+
+    /// `picture`, one of its own, as an image to draw, which has the GPU process keep it
+    /// (Blink's `AcceleratedStaticBitmapImage`). `None` if there is no room for it to, or
+    /// it is lost.
+    pub fn snapshot(&self, picture: &ClientSharedImage) -> Option<ImageData> {
+        let (room, lost) = self.room.canvases.room(self.size, 1)?;
+        (lost == self.lost).then(|| {
+            let picture = Picture {
+                image: picture.clone(),
+                size: self.size,
+                lost,
+                room,
+            };
+            ImageData::on_gpu(self.size, picture)
+        })
+    }
 }
 
-/// What a canvas's pictures may take in the GPU process, given back with the last that
-/// holds it: the canvas, or a picture that is shown after it is gone.
+/// What the GPU process has the pixels of a canvas's snapshot as.
+struct Picture {
+    image: ClientSharedImage,
+    size: Size,
+    /// [`State::lost`] as its canvas began.
+    lost: u64,
+    // Given back after Viz is told that the image is let go of, as the canvas has its own.
+    room: Room,
+}
+
+impl TextureBacking for Picture {
+    fn read(&self) -> Option<Vec<u8>> {
+        self.image.wait_until_sent();
+        let canvases = &self.room.canvases;
+        let is_lost = canvases.state().lost != self.lost;
+        (!is_lost).then(|| canvases.read(&self.image, self.size))?
+    }
+}
+
+/// The pictures that a batch is drawn with, as the GPU process has them.
+pub(super) fn lent_pictures(lent: &[LentImage]) -> Vec<LentPicture> {
+    let picture = |LentImage { id, image }: &LentImage| {
+        let Picture { image, .. } = image.backing()?;
+        Some(LentPicture {
+            picture: image.mailbox(),
+            image: *id,
+        })
+    };
+    lent.iter().filter_map(picture).collect()
+}
+
+/// What pictures may take in the GPU process: a canvas's, given back with the last that
+/// holds it, the canvas or a picture that is shown after it is gone; or one that another
+/// holds ([`GpuCanvas::snapshot`]).
 struct Room {
     bytes: u64,
+    images: usize,
     canvases: Arc<GpuCanvases>,
 }
 
@@ -562,7 +674,7 @@ impl Drop for Room {
     fn drop(&mut self) {
         let mut state = self.canvases.state();
         state.used_bytes = state.used_bytes.saturating_sub(self.bytes);
-        state.canvases = state.canvases.saturating_sub(1);
+        state.used_images = state.used_images.saturating_sub(self.images);
         drop(state);
         self.canvases.let_go_if_unused();
     }

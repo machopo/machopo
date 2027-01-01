@@ -17,7 +17,7 @@
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
 | `VideoDecoderMsg` | Renderer -> GPU process (video) | 7 | 3 | 0 |
 | `VideoDecoderClientMsg` | GPU process -> Renderer (video) | 4 | 0 | 0 |
-| `GpuRasterMsg` | Renderer -> GPU process (tiles) | 6 | 4 | 0 |
+| `GpuRasterMsg` | Renderer -> GPU process (tiles) | 8 | 4 | 0 |
 | `GpuRasterClientMsg` | GPU process -> Renderer (tiles) | 2 | 0 | 0 |
 | `WebGlMsg` | Renderer -> GPU process (WebGL) | 10 | 8 | 0 |
 | `WebGlClientMsg` | GPU process -> Renderer (WebGL) | 5 | 2 | 0 |
@@ -356,7 +356,9 @@
 | `LetGoOfImages` | `bounded(20KiB)` | — | none | renderer->gpu |
 | `Images` | `region(256KiB)` | — | raster-images | renderer->gpu |
 | `Draw` | `region(16MiB)` | — | viz-surface | sink-grants |
-| `Read` | `fixed` | CanvasRows | none | sink-grants |
+| `Read` | `fixed` | CanvasRows | none | renderer->gpu |
+| `DestroyPicture` | `fixed` | — | — | — |
+| `DestroyPictures` | `fixed` | — | — | — |
 | `LetGo` | `fixed` | — | — | — |
 
 ## `GpuRasterClientMsg`（GPU process -> Renderer (tiles)）

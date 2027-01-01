@@ -247,9 +247,8 @@ pub fn put_region(
 pub enum Put {
     /// Into the bitmap's pixels here.
     Written,
-    /// Recorded as an op (the bitmap is another thread's), this many
-    /// recorded now.
-    Recorded(usize),
+    /// Recorded as an op (the bitmap is another thread's).
+    Recorded,
     /// Not at all: no memory for the pixels.
     NoMemory,
 }
@@ -318,7 +317,7 @@ pub fn put_pixels(
             size,
             pixels: pixels.into(),
         });
-        return Put::Recorded(data.ops.len());
+        return Put::Recorded;
     }
     let bitmap_width = data.size.0;
     let Some(target_pixels) = data.pixels_mut(background) else {

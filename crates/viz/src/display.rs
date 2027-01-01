@@ -12,9 +12,9 @@ use protocol::gpu_raster::{BatchImage, DrawnOver, ImagePart, RasterRecorder};
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameSinkClientMsg,
     CopyOutputRequestId, CopyOutputResult, DecodedPictureId, FrameSinkBadMessage, FrameSinkClient,
-    FrameSinkId, GpuInfo, LocalSurfaceId, Mailbox, SharedImageFormat, SharedImageLimits,
-    ShownVideoFrame, VideoFrame, VideoFramesShown, VideoStreamId, VizHostMsg, YuvColorSpace,
-    is_shared_image,
+    FrameSinkId, GpuInfo, LocalSurfaceId, Mailbox, SharedImage, SharedImageFormat,
+    SharedImageLimits, SharedImageOf, ShownVideoFrame, VideoFrame, VideoFramesShown, VideoStreamId,
+    VizHostMsg, YuvColorSpace, is_shared_image,
 };
 use protocol::webgl::WebGlPictureId;
 use protocol::{BoundedVec, SharedBuffer};
@@ -84,6 +84,7 @@ pub struct Tiles<'a> {
     /// What the commands draw between them, for these and later ones to be
     /// drawn with: [`BeforeTiles::LetGoOfImages`] lets go of them too.
     pub images: &'a [BatchImage],
+    pub lent: &'a [Lent<'a>],
     /// How many words the commands are, in the buffers one after another.
     pub words: u32,
     pub commands: Vec<SharedBuffer>,
@@ -95,6 +96,14 @@ pub struct TileToDraw<'a> {
     pub over: DrawnOver,
     /// What it is drawn over, if that is there.
     pub was: Option<&'a SharedImageHandle>,
+}
+
+/// A picture that [`Tiles`] are drawn with.
+pub struct Lent<'a> {
+    /// What the commands call it.
+    pub image: u64,
+    /// If it is there.
+    pub picture: Option<&'a SharedImageHandle>,
 }
 
 /// Why none of a batch's tiles are drawn.
@@ -355,6 +364,16 @@ pub(crate) enum NotMade {
     NoMemory(ChildProcessId),
 }
 
+/// Whose a shared image is, each with numbers of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ImageOwner {
+    /// A frame sink's, which it goes with.
+    Sink(FrameSinkId),
+    /// A process's canvases', which go with its channel (Chromium's are all the
+    /// channel's: `SharedImageInterface`): one page has those of another that is gone.
+    Canvases(ChildProcessId),
+}
+
 /// What a client's shared image is, of the kinds that are counted apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImageKind {
@@ -516,7 +535,7 @@ pub(crate) struct DisplayCore {
     /// own alone. A frame holds those it draws too, so one destroyed is
     /// still drawn until its client's next frame.
     /// With what each is counted as.
-    shared_images: HashMap<(FrameSinkId, Mailbox), (SharedImageHandle, SharedImageCharge)>,
+    shared_images: HashMap<(ImageOwner, Mailbox), (SharedImageHandle, SharedImageCharge)>,
     /// What those take, a client process's and all of them (Chromium's
     /// `MemoryTracker`s, and the GPU process's `GpuPeakMemoryMonitor`),
     /// within `limits`.
@@ -694,12 +713,17 @@ impl DisplayCore {
         // What the frame draws of its client's shared images, held with
         // it. A mailbox the client made no image for (one of a lost GPU,
         // or a bad one) has none, and its quads draw nothing.
+        let process = self.surfaces.processes.get(&sink).copied();
         let images = frame
             .resource_list
             .iter()
             .filter_map(|resource| {
-                let mailbox = resource.shared_image.mailbox;
-                let (image, _) = self.shared_images.get(&(sink, mailbox))?;
+                let SharedImage { mailbox, of } = resource.shared_image;
+                let owner = match of {
+                    SharedImageOf::Sink => ImageOwner::Sink(sink),
+                    SharedImageOf::Canvases => ImageOwner::Canvases(process?),
+                };
+                let (image, _) = self.shared_images.get(&(owner, mailbox))?;
                 Some((resource.id, image.clone()))
             })
             .collect();
@@ -724,31 +748,30 @@ impl DisplayCore {
             SharedImageFormat::I420(_) => ImageKind::Video,
             _ => ImageKind::Tile,
         };
-        self.validate_as(kind, sink, mailbox, size, format, pixel_bytes)
+        let owner = ImageOwner::Sink(sink);
+        self.validate_as(kind, owner, mailbox, size, format, pixel_bytes)
     }
 
-    /// As [`Self::validate_shared_image`], for one that `recorder` has the GPU
-    /// draw.
+    /// As [`Self::validate_shared_image`], for one that the GPU is to draw.
     pub(crate) fn validate_drawn_image(
         &self,
-        recorder: RasterRecorder,
-        sink: FrameSinkId,
+        owner: ImageOwner,
         mailbox: Mailbox,
         size: Size,
     ) -> Result<SharedImageCharge, NotMade> {
-        let kind = match recorder {
-            RasterRecorder::Tiles => ImageKind::Tile,
-            RasterRecorder::Canvases => ImageKind::Canvas,
+        let kind = match owner {
+            ImageOwner::Sink(_) => ImageKind::Tile,
+            ImageOwner::Canvases(_) => ImageKind::Canvas,
         };
         let format = SharedImageFormat::Rgba8Premul;
         let bytes = size.checked_byte_size().unwrap_or(usize::MAX);
-        self.validate_as(kind, sink, mailbox, size, format, bytes)
+        self.validate_as(kind, owner, mailbox, size, format, bytes)
     }
 
     fn validate_as(
         &self,
         kind: ImageKind,
-        sink: FrameSinkId,
+        owner: ImageOwner,
         mailbox: Mailbox,
         size: Size,
         format: SharedImageFormat,
@@ -756,7 +779,7 @@ impl DisplayCore {
     ) -> Result<SharedImageCharge, NotMade> {
         if !is_shared_image(size, format, pixel_bytes) {
             tracing::error!(
-                ?sink,
+                ?owner,
                 ?size,
                 ?format,
                 bytes = pixel_bytes,
@@ -765,7 +788,7 @@ impl DisplayCore {
             return Err(NotMade::Invalid);
         }
         let bytes = format.texture_bytes(size).unwrap_or(u64::MAX);
-        self.room_for(sink, mailbox, bytes, kind)
+        self.room_for(owner, mailbox, bytes, kind)
     }
 
     /// As [`Self::validate_shared_image`], for `CreateDecodedImage`. The
@@ -776,25 +799,25 @@ impl DisplayCore {
         sink: FrameSinkId,
         mailbox: Mailbox,
     ) -> Result<SharedImageCharge, NotMade> {
-        self.room_for(sink, mailbox, 0, ImageKind::Video)
+        self.room_for(ImageOwner::Sink(sink), mailbox, 0, ImageKind::Video)
     }
 
-    /// What one more image of `sink`'s, `mailbox`, of `bytes`, is counted as, if
-    /// the sink may have it.
+    /// What one more image of `owner`'s, `mailbox`, of `bytes`, is counted as, if
+    /// it may have it.
     fn room_for(
         &self,
-        sink: FrameSinkId,
+        owner: ImageOwner,
         mailbox: Mailbox,
         bytes: u64,
         kind: ImageKind,
     ) -> Result<SharedImageCharge, NotMade> {
         // The root's too: its images are counted with its process's.
-        let Some(&process) = self.surfaces.processes.get(&sink) else {
-            tracing::debug!(?sink, "viz: no shared image for a sink it doesn't know");
+        let Some(process) = self.process_of(owner) else {
+            tracing::debug!(?owner, "viz: no shared image for a sink it doesn't know");
             return Err(NotMade::Invalid);
         };
-        if self.shared_images.contains_key(&(sink, mailbox)) {
-            tracing::error!(?sink, ?mailbox, "viz: a shared image made twice");
+        if self.shared_images.contains_key(&(owner, mailbox)) {
+            tracing::error!(?owner, ?mailbox, "viz: a shared image made twice");
             return Err(NotMade::Invalid);
         }
         let charge = SharedImageCharge {
@@ -807,8 +830,7 @@ impl DisplayCore {
             None => Ok(charge),
             Some(Past::Process(past)) => {
                 tracing::error!(
-                    ?sink,
-                    ?process,
+                    ?owner,
                     bytes,
                     past,
                     "viz: a shared image past its client process's limit: a bad message"
@@ -817,8 +839,7 @@ impl DisplayCore {
             }
             Some(Past::All) => {
                 tracing::warn!(
-                    ?sink,
-                    ?process,
+                    ?owner,
                     bytes,
                     all = self.usage.bytes,
                     "viz: every client's shared images at the limit: this one isn't made"
@@ -840,12 +861,13 @@ impl DisplayCore {
         let process = self.surfaces.processes.get(&sink);
         let image = process.and_then(|&process| self.webgl_images.take(process, picture));
         let lease = image.map(|image| PromisedImageLease::new(image, Arc::clone(&self.let_go)));
-        let charge = match self.room_for(sink, mailbox, 0, ImageKind::Tile) {
+        let owner = ImageOwner::Sink(sink);
+        let charge = match self.room_for(owner, mailbox, 0, ImageKind::Tile) {
             Ok(charge) => charge,
             Err(not_made) => return self.refuse(not_made),
         };
         match lease {
-            Some(lease) => self.insert_shared_image(sink, mailbox, Arc::new(lease), charge),
+            Some(lease) => self.insert_shared_image(owner, mailbox, Arc::new(lease), charge),
             None => tracing::debug!(?sink, ?picture, "viz: no such picture of WebGL's"),
         }
         TellClient::Nothing
@@ -989,25 +1011,33 @@ impl DisplayCore {
         self.refuse(NotMade::NoMemory(process))
     }
 
-    /// `sink`'s image `mailbox`, if there is one.
+    /// The process that `owner` is of, if Viz knows it.
+    pub(crate) fn process_of(&self, owner: ImageOwner) -> Option<ChildProcessId> {
+        match owner {
+            ImageOwner::Sink(sink) => self.surfaces.processes.get(&sink).copied(),
+            ImageOwner::Canvases(process) => Some(process),
+        }
+    }
+
+    /// `owner`'s image `mailbox`, if there is one.
     pub(crate) fn shared_image(
         &self,
-        sink: FrameSinkId,
+        owner: ImageOwner,
         mailbox: Mailbox,
     ) -> Option<&SharedImageHandle> {
-        let (image, _) = self.shared_images.get(&(sink, mailbox))?;
+        let (image, _) = self.shared_images.get(&(owner, mailbox))?;
         Some(image)
     }
 
     pub(crate) fn insert_shared_image(
         &mut self,
-        sink: FrameSinkId,
+        owner: ImageOwner,
         mailbox: Mailbox,
         image: SharedImageHandle,
         mut charge: SharedImageCharge,
     ) {
         let most_yet = self.usage.add(&mut charge);
-        self.shared_images.insert((sink, mailbox), (image, charge));
+        self.shared_images.insert((owner, mailbox), (image, charge));
         if let Some((bytes, images)) = most_yet {
             tracing::debug!(
                 process = charge.process.0,
@@ -1024,7 +1054,7 @@ impl DisplayCore {
     /// handle; what its client is told of it.
     pub(crate) fn shared_image_failed(
         &mut self,
-        sink: FrameSinkId,
+        owner: ImageOwner,
         mailbox: Mailbox,
         matches: impl FnOnce(&SharedImageHandle) -> bool,
         failure: SharedImageFailure,
@@ -1032,14 +1062,14 @@ impl DisplayCore {
         // Not if the client destroyed it, and made another of that number.
         let matched = self
             .shared_images
-            .get(&(sink, mailbox))
+            .get(&(owner, mailbox))
             .is_some_and(|(handle, _)| matches(handle));
         if !matched {
             return TellClient::Nothing;
         }
-        match self.shared_images.remove(&(sink, mailbox)) {
+        match self.shared_images.remove(&(owner, mailbox)) {
             Some((_, charge)) => {
-                self.no_video_shows(sink, mailbox, charge);
+                self.no_video_shows(owner, mailbox, charge);
                 self.failed(charge, failure)
             }
             None => TellClient::Nothing,
@@ -1066,23 +1096,36 @@ impl DisplayCore {
         }
     }
 
-    /// The client's `DestroySharedImage`. It is the client's answer to a
-    /// context lost too, once it has destroyed all of them (those not
-    /// made with them).
-    pub(crate) fn destroy_shared_image(&mut self, sink: FrameSinkId, mailbox: Mailbox) {
-        if let Some((_, charge)) = self.shared_images.remove(&(sink, mailbox)) {
+    /// The client's `DestroySharedImage`, or a `DestroyPicture` of its canvases'. It
+    /// is the client's answer to a context lost too, once it has destroyed all of them
+    /// (those not made with them).
+    pub(crate) fn destroy_shared_image(&mut self, owner: ImageOwner, mailbox: Mailbox) {
+        if let Some((_, charge)) = self.shared_images.remove(&(owner, mailbox)) {
             self.usage.remove(charge);
-            self.no_video_shows(sink, mailbox, charge);
+            self.no_video_shows(owner, mailbox, charge);
         }
-        if let Some(&process) = self.surfaces.processes.get(&sink) {
+        if let Some(process) = self.process_of(owner) {
             self.usage.destroyed(process);
+        }
+    }
+
+    /// As [`Self::destroy_shared_image`], of all the pictures of `process`'s canvases.
+    pub(crate) fn destroy_canvases(&mut self, process: ChildProcessId) {
+        self.destroy_all_of(ImageOwner::Canvases(process));
+        self.usage.destroyed(process);
+    }
+
+    fn destroy_all_of(&mut self, owner: ImageOwner) {
+        let gone = self.shared_images.extract_if(|(of, _), _| *of == owner);
+        for (_, (_, charge)) in gone {
+            self.usage.remove(charge);
         }
     }
 
     /// `mailbox`, counted as `charge`, is the client's no more: no video of
     /// its shows it, or comes to it.
-    fn no_video_shows(&mut self, sink: FrameSinkId, mailbox: Mailbox, charge: SharedImageCharge) {
-        if charge.kind == ImageKind::Video {
+    fn no_video_shows(&mut self, owner: ImageOwner, mailbox: Mailbox, charge: SharedImageCharge) {
+        if let (ImageKind::Video, ImageOwner::Sink(sink)) = (charge.kind, owner) {
             self.surfaces.videos.image_gone(sink, mailbox);
         }
     }
@@ -1104,7 +1147,7 @@ impl DisplayCore {
         let images = &self.shared_images;
         let next = frames.iter().filter_map(|frame| {
             let mailbox = frame.image;
-            match images.get(&(sink, mailbox)) {
+            match images.get(&(ImageOwner::Sink(sink), mailbox)) {
                 Some((image, charge)) if charge.kind == ImageKind::Video => Some(Picture {
                     mailbox,
                     image: image.clone(),
@@ -1211,7 +1254,7 @@ impl DisplayCore {
     pub(crate) fn shared_image_count(&self, sink: FrameSinkId) -> usize {
         self.shared_images
             .keys()
-            .filter(|(owner, _)| *owner == sink)
+            .filter(|(owner, _)| *owner == ImageOwner::Sink(sink))
             .count()
     }
 
@@ -1256,14 +1299,7 @@ impl DisplayCore {
         }
         let activated = self.surfaces.remove(sink);
         // Its shared images go with it (its channel to the GPU closed).
-        let usage = &mut self.usage;
-        self.shared_images.retain(|(owner, _), (_, charge)| {
-            let keep = *owner != sink;
-            if !keep {
-                usage.remove(*charge);
-            }
-            keep
-        });
+        self.destroy_all_of(ImageOwner::Sink(sink));
         self.embedded.remove(&sink);
         self.needs_draw = true;
         self.told(activated)
@@ -1510,7 +1546,8 @@ impl<R: DirectRenderer> Display<R> {
         };
         match self.renderer.create_shared_image(size, pixels) {
             Ok(image) => {
-                self.core.insert_shared_image(sink, mailbox, image, charge);
+                let owner = ImageOwner::Sink(sink);
+                self.core.insert_shared_image(owner, mailbox, image, charge);
                 self.shared_images_made = true;
                 TellClient::Nothing
             }
@@ -1539,7 +1576,8 @@ impl<R: DirectRenderer> Display<R> {
             .create_decoded_image(charge.process, picture, color_space)
         {
             Ok(image) => {
-                self.core.insert_shared_image(sink, mailbox, image, charge);
+                let owner = ImageOwner::Sink(sink);
+                self.core.insert_shared_image(owner, mailbox, image, charge);
                 TellClient::Nothing
             }
             Err(failure) => self.core.not_created(charge, failure),
@@ -1550,7 +1588,8 @@ impl<R: DirectRenderer> Display<R> {
     /// more. A frame that draws it holds it until it is replaced; a video
     /// that shows it shows nothing.
     pub fn destroy_shared_image(&mut self, sink: FrameSinkId, mailbox: Mailbox) {
-        self.core.destroy_shared_image(sink, mailbox);
+        self.core
+            .destroy_shared_image(ImageOwner::Sink(sink), mailbox);
     }
 
     /// `sink`'s `SetVideoFrames`: its video `stream` shows `frames`,
@@ -2309,6 +2348,37 @@ mod tests {
         frame
     }
 
+    /// A frame draws its process's canvases' pictures where it says that it does: not
+    /// another process's, nor what else has the same number.
+    #[test]
+    fn a_frame_draws_its_processs_canvases() {
+        let mut display = Display::new(Images::default(), ROOT);
+        display.add_frame_sink(ROOT, ChildProcessId(1));
+        let mut add = |process, mailbox, image: u32| {
+            let (owner, mailbox) = (ImageOwner::Canvases(process), Mailbox(mailbox));
+            let core = &mut display.core;
+            let charge = core.validate_drawn_image(owner, mailbox, PIXEL).unwrap();
+            core.insert_shared_image(owner, mailbox, Arc::new(image), charge);
+        };
+        add(ChildProcessId(1), 1, 10);
+        add(ChildProcessId(1), 2, 20);
+        add(ChildProcessId(2), 2, 30);
+        add(ChildProcessId(2), 3, 40);
+        display.create_shared_image(ROOT, Mailbox(2), PIXEL, &[0; 4]);
+        for (of, drawn) in [
+            (SharedImageOf::Canvases, vec![10, 20]),
+            (SharedImageOf::Sink, vec![1]),
+        ] {
+            let mut frame = frame_of(&[1, 2, 3]);
+            for resource in &mut frame.resource_list {
+                resource.shared_image.of = of;
+            }
+            display.submit_compositor_frame(ROOT, LocalSurfaceId::default(), frame);
+            display.draw_and_swap();
+            assert_eq!(display.renderer_mut().drawn.pop(), Some(drawn));
+        }
+    }
+
     /// A frame draws the shared images its client made, by the client's
     /// numbers for them: not one the client made none for, nor another
     /// client's of the same number.
@@ -3043,7 +3113,7 @@ mod tests {
             Some(vec![(1, 3), (2, 4), (3, 5)])
         );
         assert!(!display.core.awaits_picture());
-        display.core.destroy_shared_image(ROOT, Mailbox(3));
+        display.destroy_shared_image(ROOT, Mailbox(3));
         assert!(display.core.pick_pictures(at(5)));
         assert_eq!(core(&mut display, at(5)), None, "shows nothing");
         assert!(!display.core.pick_pictures(at(6)));
@@ -3185,7 +3255,7 @@ mod tests {
         display.draw_and_swap();
         assert_eq!(display.renderer().videos, [vec![1]]);
         let told = display.core.shared_image_failed(
-            ROOT,
+            ImageOwner::Sink(ROOT),
             Mailbox(1),
             |_| true,
             SharedImageFailure::OutOfMemory,
@@ -3249,7 +3319,7 @@ mod tests {
             |n: u32| move |handle: &SharedImageHandle| *handle.downcast_ref::<u32>().unwrap() == n;
         assert_eq!(
             display.core.shared_image_failed(
-                TAB,
+                ImageOwner::Sink(TAB),
                 Mailbox(1),
                 made(1),
                 SharedImageFailure::OutOfMemory
@@ -3259,7 +3329,7 @@ mod tests {
         assert_eq!(display.shared_image_count(TAB), 1);
         assert_eq!(
             display.core.shared_image_failed(
-                TAB,
+                ImageOwner::Sink(TAB),
                 Mailbox(1),
                 made(2),
                 SharedImageFailure::OutOfMemory
@@ -3360,6 +3430,25 @@ mod tests {
             TellClient::ContextLost,
             "anew"
         );
+
+        // Its canvases' pictures are its images too, till it loses them all.
+        let canvases = ImageOwner::Canvases(ChildProcessId(2));
+        for mailbox in [1, 2].map(Mailbox) {
+            let bytes = 0;
+            let charge = display
+                .core
+                .room_for(canvases, mailbox, bytes, ImageKind::Canvas);
+            let image = Arc::new(0u32);
+            display
+                .core
+                .insert_shared_image(canvases, mailbox, image, charge.unwrap());
+        }
+        display.destroy_shared_image(OTHER, Mailbox(4));
+        assert_eq!(made(&mut display, OTHER, 5), TellClient::ContextLost);
+        display.core.destroy_shared_image(canvases, Mailbox(1));
+        assert_eq!(made(&mut display, OTHER, 6), TellClient::Nothing, "stands");
+        display.core.destroy_canvases(ChildProcessId(2));
+        assert_eq!(made(&mut display, OTHER, 7), TellClient::ContextLost);
 
         // The GPU out of memory: its room given back, told once.
         let mut display = Display::new(

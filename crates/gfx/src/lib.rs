@@ -1526,7 +1526,8 @@ impl fmt::Debug for FontData {
 /// canvas may fill in later (`pending`): what reads them waits for them
 /// first (`wait_ready`), as Chromium waits on a shared image's sync token.
 /// A video's picture makes them each time they are asked for (`generated`),
-/// and raster caches them as it does what it decodes.
+/// and raster caches them as it does what it decodes. Those that only the GPU
+/// process has (`on_gpu`) are read back for who needs them here.
 ///
 /// Not serializable, like [`FontData`]: a renderer process would need
 /// images sent across another way.
@@ -1570,6 +1571,28 @@ enum ImageSource {
     Bytes(Arc<dyn AsRef<[u8]> + Send + Sync>),
     Pending(Arc<PendingPixels>),
     Generated(Arc<dyn ImageGenerator>),
+    OnGpu(Arc<PixelsOnGpu>),
+}
+
+/// What the GPU process has an image's pixels as (cc's `TextureBacking`), for
+/// whoever has it draw the image.
+pub trait TextureBacking: Any + Send + Sync {
+    /// All of them, as [`ImageData::decoded`] has them: `None` if they are lost, or
+    /// there is no memory for them. Waits for the GPU.
+    fn read(&self) -> Option<Vec<u8>>;
+}
+
+struct PixelsOnGpu {
+    backing: Box<dyn TextureBacking>,
+    /// What came of reading them: once, whoever needs them.
+    read: std::sync::OnceLock<Option<Vec<u8>>>,
+}
+
+impl PixelsOnGpu {
+    fn read(&self) -> Option<&[u8]> {
+        let read = self.read.get_or_init(|| self.backing.read());
+        read.as_deref()
+    }
 }
 
 /// Makes an image's pixels from what else they are kept as (cc's
@@ -1595,6 +1618,7 @@ enum WeakSource {
     Bytes(Weak<dyn AsRef<[u8]> + Send + Sync>),
     Pending(Weak<PendingPixels>),
     Generated(Weak<dyn ImageGenerator>),
+    OnGpu(Weak<PixelsOnGpu>),
 }
 
 impl WeakImageData {
@@ -1603,6 +1627,7 @@ impl WeakImageData {
             WeakSource::Bytes(bytes) => bytes.strong_count(),
             WeakSource::Pending(pending) => pending.strong_count(),
             WeakSource::Generated(generator) => generator.strong_count(),
+            WeakSource::OnGpu(pixels) => pixels.strong_count(),
         };
         count == 0
     }
@@ -1678,6 +1703,23 @@ impl ImageData {
         (image, filler)
     }
 
+    /// Pixels of `size` that only the GPU process has, as `backing` (cc's
+    /// texture-backed `PaintImage`): read back the first time that they are needed
+    /// here, by who needs them.
+    pub fn on_gpu(size: Size, backing: impl TextureBacking) -> Self {
+        let source = ImageSource::OnGpu(Arc::new(PixelsOnGpu {
+            backing: Box::new(backing),
+            read: std::sync::OnceLock::new(),
+        }));
+        Self::with_source(source, Some(size), Self::next_id())
+    }
+
+    /// Whether the GPU process has the pixels ([`Self::on_gpu`]), and keeps them while
+    /// there is a clone of this.
+    pub fn is_on_gpu(&self) -> bool {
+        matches!(self.source, ImageSource::OnGpu(_))
+    }
+
     /// Returns a cheap clone sharing the same encoded bytes and `id` but
     /// selecting `frame_index` for raster playback (cc's
     /// `PaintImageBuilder::set_frame_index`).
@@ -1688,13 +1730,14 @@ impl ImageData {
         cloned
     }
 
-    /// Waits until the pixels can be read, if they are pending: whether
-    /// there are any (`false` for a snapshot whose pixels never came: the
-    /// thread drawing it had no memory for them, or is gone). Anything
-    /// that reads a snapshot's pixels calls it first.
+    /// Waits until the pixels can be read, if they are pending or the GPU
+    /// process has them: whether there are any (`false` for a snapshot whose
+    /// pixels never came: the thread drawing it had no memory for them, or is
+    /// gone). Anything that reads a snapshot's pixels calls it first.
     pub fn wait_ready(&self) -> bool {
         match &self.source {
             ImageSource::Pending(pending) => pending.wait().is_some(),
+            ImageSource::OnGpu(pixels) => pixels.read().is_some(),
             ImageSource::Bytes(_) | ImageSource::Generated(_) => true,
         }
     }
@@ -1703,12 +1746,16 @@ impl ImageData {
     ///
     /// # Panics
     ///
-    /// If they are pending and `wait_ready` didn't say they came, or if they
-    /// are nowhere, but made each time ([`pixels`](Self::pixels)).
+    /// If they are pending or the GPU process's and `wait_ready` didn't say they
+    /// came, or if they are nowhere, but made each time ([`pixels`](Self::pixels)).
     pub fn as_bytes(&self) -> &[u8] {
         match &self.source {
             ImageSource::Bytes(bytes) => (**bytes).as_ref(),
             ImageSource::Pending(pending) => pending.as_slice(),
+            ImageSource::OnGpu(pixels) => match pixels.read.get() {
+                Some(read) => read.as_deref().unwrap_or_default(),
+                None => panic!("the GPU process's pixels are read before `wait_ready`"),
+            },
             ImageSource::Generated(_) => panic!("generated pixels are made by `pixels`"),
         }
     }
@@ -1728,7 +1775,18 @@ impl ImageData {
     pub fn generator(&self) -> Option<&dyn ImageGenerator> {
         match &self.source {
             ImageSource::Generated(generator) => Some(&**generator),
-            ImageSource::Bytes(_) | ImageSource::Pending(_) => None,
+            ImageSource::Bytes(_) | ImageSource::Pending(_) | ImageSource::OnGpu(_) => None,
+        }
+    }
+
+    /// What the GPU process has them as, if that is a `T`.
+    pub fn backing<T: TextureBacking>(&self) -> Option<&T> {
+        match &self.source {
+            ImageSource::OnGpu(pixels) => {
+                let backing: &dyn Any = &*pixels.backing;
+                backing.downcast_ref()
+            }
+            _ => None,
         }
     }
 
@@ -1745,6 +1803,7 @@ impl ImageData {
             ImageSource::Bytes(bytes) => WeakSource::Bytes(Arc::downgrade(bytes)),
             ImageSource::Pending(pending) => WeakSource::Pending(Arc::downgrade(pending)),
             ImageSource::Generated(generator) => WeakSource::Generated(Arc::downgrade(generator)),
+            ImageSource::OnGpu(pixels) => WeakSource::OnGpu(Arc::downgrade(pixels)),
         })
     }
 }
@@ -2031,6 +2090,58 @@ mod tests {
         let file = ImageData::new(&b"png"[..]);
         assert!(file.pixels().is_none());
         assert_eq!((**file.file().unwrap()).as_ref(), b"png");
+    }
+
+    /// What only the GPU process has is read once, by the first who needs it, and not by
+    /// who has it drawn there.
+    #[test]
+    fn pixels_on_the_gpu_are_read_once_somebody_needs_them() {
+        struct OnGpu(Arc<std::sync::Mutex<u8>>, Option<Vec<u8>>);
+        impl TextureBacking for OnGpu {
+            fn read(&self) -> Option<Vec<u8>> {
+                *self.0.lock().unwrap() += 1;
+                self.1.clone()
+            }
+        }
+        struct Other;
+        impl TextureBacking for Other {
+            fn read(&self) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        let size = Size::new(1, 1);
+        for pixels in [Some(vec![1, 2, 3, 4]), None] {
+            let times = Arc::default();
+            let image = ImageData::on_gpu(size, OnGpu(Arc::clone(&times), pixels.clone()));
+            assert_eq!(image.decoded, Some(size));
+            assert!(image.file().is_none() && image.generator().is_none());
+            assert!(image.backing::<OnGpu>().unwrap().1 == pixels);
+            assert!(image.backing::<Other>().is_none());
+            assert_eq!(*times.lock().unwrap(), 0);
+            for _ in 0..2 {
+                assert_eq!(image.clone().wait_ready(), pixels.is_some());
+                assert_eq!(image.pixels().as_deref(), pixels.as_deref());
+                assert_eq!(image.as_bytes(), pixels.as_deref().unwrap_or_default());
+            }
+            assert_eq!(*times.lock().unwrap(), 1);
+            let weak = image.downgrade();
+            assert!(!weak.is_gone());
+            drop(image);
+            assert!(weak.is_gone());
+        }
+        assert!(ImageData::new(&b"png"[..]).backing::<OnGpu>().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "read before `wait_ready`")]
+    fn pixels_on_the_gpu_are_not_read_before_waiting() {
+        struct OnGpu;
+        impl TextureBacking for OnGpu {
+            fn read(&self) -> Option<Vec<u8>> {
+                Some(vec![0; 4])
+            }
+        }
+        ImageData::on_gpu(Size::new(1, 1), OnGpu).as_bytes();
     }
 
     /// The area and the bytes of a size, and `None` where the bytes don't

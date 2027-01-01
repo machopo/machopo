@@ -18,7 +18,13 @@
 | 1f　GPU process 換掉：清空、`contextlost` 和 `contextrestored` | ✅ | 2027-01-01 |
 | 1g　很多重疊的 `multiply` 這類 | ✅ | 2027-01-01 |
 | 1h　收尾：效果的測試、`bench.py canvas`、重新量、整個階段的檢查 | ✅ | 2027-01-01 |
-| 2 來源：圖片、另一個畫布、影片、WebGL | | |
+| 2 來源：都不讀回來 | 🚧 | |
+| 2a　另一個畫布；畫布的圖片改成屬於整個 renderer process | ✅ | 2027-01-01 |
+| 2b　硬體解碼的影片 | | |
+| 2c　WebGL 畫到 2D 的畫布 | | |
+| 2d　2D 的畫布當 WebGL 的 texture | | |
+| 2e　小的畫布畫了 GPU 上的東西時，改用 GPU | | |
+| 2f　收尾：`bench.py canvas`、整個階段的檢查 | | |
 | 3 worker 的 `OffscreenCanvas` | | |
 | 4 記憶體和三個平台 | | |
 
@@ -29,6 +35,7 @@
 | 頁面裡的畫布用 GPU 畫，和用 CPU 畫的一樣：漸層、文字、圖片、混色、沒有 alpha 的、放大的、一次畫幾萬筆的、每格重來的 | `cargo test -p shell --test it gpu_raster::the_gpu_process_draws_canvases_as_the_cpu_does` |
 | 讀回來的和 CPU 畫的一樣：`getImageData()` 一次和很多次、比一塊大的、`toDataURL()`、`toBlob()`、`createImageBitmap()`、畫到別的畫布（大的、小的、當圖案）、頁面一載入就畫的 | `cargo test -p shell --test it gpu_raster::pages_read_the_canvases_that_the_gpu_process_draws` |
 | 網頁的效果蓋到 GPU 畫的畫布，和蓋到 CPU 畫的一樣：`opacity`、`filter`、`mask`、混色、`clip-path`、圓角、捲動、透視、上面有 `backdrop-filter` | `cargo test -p shell --test it gpu_raster::effects_are_on_the_canvases_that_the_gpu_process_draws` |
+| 畫布畫到別的畫布，和 CPU 畫的一樣，一次都不讀回來：原樣、一部分、縮很小、當圖案、畫到自己、不在頁面上的、同源 `<iframe>` 裡的，還有已經關掉的視窗的（用 `ImageBitmap` 和圖案留著） | `cargo test -p shell --test it gpu_raster::canvases_are_drawn_on_others_where_they_are` |
 | GPU process 當掉時，它畫的畫布清空，網頁聽到 `contextlost` 和 `contextrestored`，重畫後和原來一樣；CPU 畫的還在 | `cargo test -p shell --test it gpu_raster::canvases_are_lost_with_the_gpu_process` |
 
 ## 做過的檢查
@@ -132,3 +139,12 @@
   - 有畫布的五個資料夾的 reftest 53 個，在 Radeon 和 lavapipe 上都過。
   - 在 lavapipe 上跑 WPT 的 `css/compositing` 和畫布的混色，457 項有 2 個不過：文字那一行有一個像素差 1/255，那兩頁沒有畫布，單獨重跑三次都過。是網頁的字由 GPU 畫時已知的差別（`docs/testing.md`）。
 - 整個階段的檢查：`cargo test --workspace` 12,645 個都過（13 個平常就略過）；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過；`test.py boundary` 84 個情境和 20 個新的 seed 都和預期一樣；`test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗。
+
+### 第 2 段
+
+**2a，另一個畫布**（2027-01-01）。一樣要 `--gpu-canvas`：
+
+- 怎麼做在 `docs/architecture.md` 的「2D 的 canvas 也可以由 GPU process 上色」，理由在 `details.md` 的「來源」。
+- 和 CPU 畫的比，最多差 5/255，一次都沒有讀回來：原樣、一部分、縮得很小、當圖案、畫到自己、不在頁面上的、同源 `<iframe>` 裡的，還有已經關掉的視窗的。
+- `gfx` 52、`canvas` 34、`compositor_paint` 15、`protocol` 157 + 28、`raster` 189、`compositor` 362、`viz` 532 + 1 + 8、`renderer` 541、`dom` 46 + 566、`dom_api` 91 + 333、`dom_js` 11 + 1,332 + 1 個測試都過，`browser` 名字有 `fuzz` 的 23 個和 `shell` 的 `gpu_raster` 6 個也過；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。
+- mutation test 72 個都抓到（`mutants-sources.toml`），其中 2 個是自己等自己，靠逾時發現。第一輪 71 個漏掉 7 個：5 個補了測試（縮小的圖層從哪一張做、借來的圖片叫什麼、frame 裡寫是誰的圖片、畫布的圖片不是 compositor 的、snapshot 留在 GPU 上）；2 個其實等價，是多餘的程式，拿掉了（另外數畫布有幾個、改由 CPU 畫時清掉借來的清單）。

@@ -2438,9 +2438,6 @@ impl RenderThread {
                         move |len| regions.wait_region(len),
                     )
                 };
-                let canvas_sink = self.thread.gpu_canvases.clone().map(|canvases| {
-                    compositor::CanvasSink::new(canvases, shared_images.clone(), frame_sink_id)
-                });
                 let frame_sink = ChannelLayerTreeFrameSink::new(viz);
                 let defaults = LayerTreeSettings::default();
                 let to_main = self.thread.scheduler.clone();
@@ -2490,7 +2487,7 @@ impl RenderThread {
                     },
                     bound.clone(),
                 );
-                FrameWidget::new(layer_tree_host, canvas_sink)
+                FrameWidget::new(layer_tree_host, self.thread.gpu_canvases.clone())
             })
     }
 

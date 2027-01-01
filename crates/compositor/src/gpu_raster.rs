@@ -19,8 +19,8 @@ use protocol::frame_sink_channel::TILE_REGION_LEN;
 use protocol::gpu_raster::{
     BatchImage, BatchTile, DrawnOver, GLYPH_PAGE_SIDE, GLYPH_PAGES, GpuRasterClientMsg,
     GpuRasterMsg, ImagePart, ImagePixels, LAYER_TEXTURES, MAX_BATCH_BYTES, MAX_BATCH_COMMANDS,
-    MAX_BATCH_IMAGES, MAX_BATCH_REGIONS, MAX_BATCH_TILES, MAX_IMAGE_PARTS, MAX_IMAGES,
-    RasterRecorder, TileBatch, ToGpuRaster,
+    MAX_BATCH_IMAGES, MAX_BATCH_LENT, MAX_BATCH_REGIONS, MAX_BATCH_TILES, MAX_IMAGE_PARTS,
+    MAX_IMAGES, RasterRecorder, TileBatch, ToGpuRaster,
 };
 use protocol::viz::{FrameSinkId, MAX_TEXTURE_SIZE, NoRegion};
 use protocol::{BoundedVec, RegionBuffer, SharedBufferWriter};
@@ -29,7 +29,7 @@ use raster::{
     PlaybackOptions, RasterCache, TileRecorder,
 };
 
-use self::canvases::GpuCanvases;
+use self::canvases::{GpuCanvases, lent_pictures};
 use crate::SharedImages;
 use crate::layer_tree_host_impl::{DrawnHere, PartOfTile, RasterJob, Rastered, scan};
 
@@ -61,6 +61,7 @@ fn limits(recorder: RasterRecorder, image_bytes: usize) -> GpuRasterLimits {
         image_bytes,
         images: MAX_IMAGES,
         batch_images: MAX_BATCH_IMAGES,
+        batch_lent: MAX_BATCH_LENT,
     }
 }
 
@@ -175,16 +176,22 @@ impl Recording {
         }
     }
 
-    /// Ends the batch, and sends it by `link` as `tiles` of `sink`'s, after what has
-    /// to be done before it is drawn. If it can't, there is nothing to build on.
+    /// Ends the batch, and sends it by `link` as `tiles` of `sink`'s, or as canvases'
+    /// pictures, after what has to be done before it is drawn. If it can't, there is nothing to build on.
     fn send_batch(
         &mut self,
         link: &GpuRasterLink,
-        sink: FrameSinkId,
+        sink: Option<FrameSinkId>,
         tiles: Vec<BatchTile>,
     ) -> Result<(), NotSent> {
         self.words.clear();
-        let ImageChanges { gone, new, drawn } = self.recorder.finish(&mut self.words);
+        let changes = self.recorder.finish(&mut self.words);
+        let ImageChanges {
+            gone,
+            new,
+            drawn,
+            lent,
+        } = changes;
         if !std::mem::replace(&mut self.begun, true) {
             link.send(self.of, GpuRasterMsg::Begin)?;
         }
@@ -205,6 +212,7 @@ impl Recording {
             sink,
             tiles: BoundedVec::try_new(tiles).expect("no more than a batch has"),
             images: BoundedVec::try_new(drawn).expect("no more than a batch draws"),
+            lent: BoundedVec::try_new(lent_pictures(&lent)).expect("no more than are lent to one"),
             words: words.expect("a recorder's batch is no longer than its limit"),
             commands,
         };
@@ -540,7 +548,7 @@ impl GpuRaster {
     ) -> Result<(), NotRecorded> {
         let tiles = recorded.iter().map(|recorded| recorded.tile).collect();
         let sent = match (&mut self.recording, &self.link) {
-            (Some(recording), Some(link)) => recording.send_batch(link, sink, tiles),
+            (Some(recording), Some(link)) => recording.send_batch(link, Some(sink), tiles),
             _ => Ok(()),
         };
         match sent {

@@ -143,6 +143,8 @@ pub struct GpuRasterLimits {
     pub batch_bytes: usize,
     /// How many images it may draw itself.
     pub batch_images: usize,
+    /// How many others may be lent to it.
+    pub batch_lent: usize,
 }
 
 impl GpuRasterLimits {
@@ -335,6 +337,7 @@ impl TileRecorder {
         );
         let result = crate::caught(cache, || {
             self.reset_scene(of_scene);
+            self.on_gpu.images.lend(drawing.on_gpu);
             let picture = drawing
                 .shows_picture()
                 .then(|| self.on_gpu.images.picture(of_scene));

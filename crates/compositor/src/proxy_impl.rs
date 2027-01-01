@@ -4285,11 +4285,13 @@ pub(crate) mod tests {
     /// have sent.
     fn show_canvases_to_come(
         s: &mut Setup,
-        images: &Arc<crate::SharedImages>,
         page: PictureLayer,
         count: u64,
     ) -> Vec<crate::shared_image::ToCome> {
-        let (textures, to_come): (Vec<_>, Vec<_>) = (0..count).map(|_| images.to_come(())).unzip();
+        let link = crate::GpuRasterLink::new(|_| Ok(()), |_| Err(protocol::viz::NoRegion::Gone));
+        let canvases = crate::GpuCanvases::new(link, |_, _| None, || ());
+        let to_come = (0..count).map(|_| canvases.to_come(()));
+        let (textures, to_come): (Vec<_>, Vec<_>) = to_come.unzip();
         let canvas = |(id, image)| {
             Layer::Texture(TextureLayer {
                 id: LayerId(id),
@@ -4320,7 +4322,6 @@ pub(crate) mod tests {
     #[test]
     fn a_commit_waits_for_its_canvases_while_the_page_scrolls() {
         let (mut s, scheduler, notified) = setup_async_decode(false, None);
-        let images = crate::fake_gpu::FakeGpu::default().images;
         let now = Instant::now();
         s.host.set_viewport_scroll_node(Some(viewport_node()));
         s.proxy.send_begin_main_frame(args(0));
@@ -4333,7 +4334,7 @@ pub(crate) mod tests {
             large_test_png(1),
             RectF::new(0.0, 0.0, 64.0, 64.0),
         ));
-        let mut to_come = show_canvases_to_come(&mut s, &images, page, 2);
+        let mut to_come = show_canvases_to_come(&mut s, page, 2);
         let next_told = |s: &mut Setup| {
             let told = std::mem::take(&mut *notified.lock().unwrap());
             let [(DecodeKind::PendingCommit, generation)] = told[..] else {
@@ -4368,10 +4369,9 @@ pub(crate) mod tests {
     #[test]
     fn a_hidden_pages_commit_waits_for_no_canvas() {
         let (mut s, _, notified) = setup_async_decode(false, None);
-        let images = crate::fake_gpu::FakeGpu::default().images;
         let page = || layer(display_list(Color::rgb(0, 200, 0)));
         let now = Instant::now();
-        let to_come = show_canvases_to_come(&mut s, &images, page(), 1);
+        let to_come = show_canvases_to_come(&mut s, page(), 1);
         s.proxy.send_begin_main_frame(args(0));
         s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);
         assert!(s.proxy.pending_commit.is_some());
@@ -4383,7 +4383,7 @@ pub(crate) mod tests {
             s.proxy.on_image_decode_finished_at(kind, generation, now);
         }
 
-        let _to_come = show_canvases_to_come(&mut s, &images, page(), 1);
+        let _to_come = show_canvases_to_come(&mut s, page(), 1);
         s.proxy.send_begin_main_frame(args(0));
         s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);
         assert!(s.proxy.pending_commit.is_none());
@@ -4395,9 +4395,8 @@ pub(crate) mod tests {
     #[test]
     fn a_frame_is_sent_after_its_canvases() {
         let (mut s, _, notified) = setup_async_decode(true, None);
-        let images = crate::fake_gpu::FakeGpu::default().images;
         let page = layer(display_list(Color::rgb(0, 200, 0)));
-        let to_come = show_canvases_to_come(&mut s, &images, page, 1);
+        let to_come = show_canvases_to_come(&mut s, page, 1);
         let committed = commit(&mut s.host, Vec::new());
         let texture = committed.layers.iter().find_map(|layer| match layer {
             Layer::Texture(layer) => layer.texture.clone(),

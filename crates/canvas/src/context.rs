@@ -17,12 +17,16 @@ use gfx::{Affine, Color, FillRule, Path, PointF, RectF};
 
 use crate::{
     CanvasColorStop, CanvasData, CanvasDrawingState, CanvasGradientKind, CanvasStyleTarget,
+    KeptImages,
 };
 
-/// How many ops a context records before they are drawn without waiting
-/// for the next frame (Blink's `FlushIfRecordingLimitExceeded`), so a
-/// script drawing without end doesn't grow the recording without end.
+/// How many ops a context records before they are drawn
+/// ([`CanvasData::is_recording_full`]).
 pub const MAX_RECORDED_OPS: usize = 10_000;
+
+/// As [`MAX_RECORDED_OPS`]: how many bytes of other canvases' pictures, which the GPU process
+/// keeps till they are drawn (Blink's `kMaxPinnedImageBytes`).
+pub const MAX_KEPT_IMAGE_BYTES: u64 = 32 << 20;
 
 /// `a` after `b`: maps a point through `b`, then `a` (CSS's `matrix()`
 /// order, in doubles).
@@ -182,6 +186,7 @@ pub fn begin_recording(data: &mut CanvasData) {
     if !data.ops.is_empty() {
         return;
     }
+    data.kept_images = KeptImages::default();
     let mut ops = Vec::new();
     for (level, state) in data.states.iter().enumerate() {
         if level > 0 {
@@ -216,6 +221,7 @@ pub fn record_op_under(data: &mut CanvasData, matrix: [f64; 6], op: PaintOp) {
         data.ops.push(PaintOp::SetMatrix { transform: matrix });
         data.matrix = Some(matrix);
     }
+    compositor_paint::images_of(&op, &mut |image| data.kept_images.add(image));
     data.ops.push(op);
 }
 
@@ -367,10 +373,10 @@ pub fn has_nan(rect: &RectF) -> bool {
 /// Records the draw `ops` under the current transform times `local`
 /// (applied first): composited and with a shadow as the state says
 /// (`composite`), or (not `composited`: `clearRect`'s) as they are. The
-/// count of ops recorded since the bitmap was last drawn onto, which at
-/// `MAX_RECORDED_OPS` has them drawn now; `None` (nothing recorded) for no
-/// ops, a canvas whose size can have no pixels, or a transform that can't
-/// be inverted, which draw nothing (Blink's `Draw`). An `opaque` canvas
+/// recording's end is the caller's to see to ([`CanvasData::is_recording_full`]).
+/// `false` (nothing recorded) for no ops, a canvas whose size can have no
+/// pixels, or a transform that can't be inverted, which draw nothing (Blink's
+/// `Draw`). An `opaque` canvas
 /// (no alpha) gets its alpha back after a mode that lowers it.
 pub fn record_ops_into(
     data: &mut CanvasData,
@@ -378,13 +384,13 @@ pub fn record_ops_into(
     local: [f64; 6],
     ops: Vec<PaintOp>,
     composited: bool,
-) -> Option<usize> {
+) -> bool {
     if ops.is_empty() {
-        return None;
+        return false;
     }
     let transform = data.state().transform;
     if !data.has_valid_size() || !invertible(transform) {
-        return None;
+        return false;
     }
     let matrix = multiply(transform, local);
     if composited {
@@ -394,7 +400,7 @@ pub fn record_ops_into(
             record_op_under(data, matrix, op);
         }
     }
-    Some(data.ops.len())
+    true
 }
 
 /// How the state draws with its `target` style: `color` (a gradient's or
@@ -887,6 +893,9 @@ pub fn point_in_stroke(data: &CanvasData, path: &Path, x: f64, y: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use compositor_paint::FilterQuality;
+    use gfx::{ImageData, Size};
+
     use super::*;
 
     /// A point is mapped by the transform's inverse; one that isn't
@@ -940,5 +949,53 @@ mod tests {
             [1.0, 0.0, 0.0, 1.0, 10.0, 0.0],
         );
         assert_eq!(m, [2.0, 0.0, 0.0, 2.0, 20.0, 0.0]);
+    }
+
+    /// A recording is full once it has so many ops, or draws so much that the GPU process
+    /// keeps, each of which counts once: what is here doesn't. The next is empty again.
+    #[test]
+    fn a_recording_is_full_of_ops_or_of_what_is_kept_for_it() {
+        struct Kept;
+        impl gfx::TextureBacking for Kept {
+            fn read(&self) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        let drawn = |image: &ImageData| PaintOp::DrawImage {
+            image: image.clone(),
+            src: None,
+            dst: RectF::new(0.0, 0.0, 1.0, 1.0),
+            filter: FilterQuality::Low,
+            flags: None,
+        };
+        let mut data = CanvasData::new((10, 10));
+        let draw = |data: &mut CanvasData, image: &ImageData| {
+            begin_recording(data);
+            record_op_under(data, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], drawn(image));
+        };
+        let on_gpu = |side| ImageData::on_gpu(Size::new(side, side), Kept);
+        for _ in 0..2 {
+            let here = ImageData::decoded(Size::new(4096, 4096), vec![0; 4096 * 4096 * 4]);
+            draw(&mut data, &here);
+            for _ in 0..8 {
+                let image = on_gpu(1024);
+                draw(&mut data, &image);
+                draw(&mut data, &image);
+                assert!(!data.is_recording_full());
+            }
+            draw(&mut data, &on_gpu(1));
+            assert!(data.is_recording_full());
+            data.ops.clear();
+            assert!(data.ops.len() < MAX_RECORDED_OPS);
+            draw(&mut data, &on_gpu(1));
+            assert!(!data.is_recording_full());
+            data.ops.clear();
+        }
+        draw(&mut data, &on_gpu(1));
+        let save = || PaintOp::Save;
+        data.ops.resize_with(MAX_RECORDED_OPS - 1, save);
+        assert!(!data.is_recording_full());
+        data.ops.push(save());
+        assert!(data.is_recording_full());
     }
 }

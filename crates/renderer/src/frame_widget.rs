@@ -8,14 +8,14 @@
 
 use std::sync::Arc;
 
-use compositor::{CanvasSink, LayerTreeHost, PictureLayer, ProxyMain, SwapPromise};
+use compositor::{GpuCanvases, LayerTreeHost, PictureLayer, ProxyMain, SwapPromise};
 
 use crate::frame_view::PaintOutput;
 
 pub(crate) struct FrameWidget {
     pub(crate) layer_tree_host: LayerTreeHost<ProxyMain>,
     /// The GPU process's way of drawing its canvases, which are images of its frames'.
-    pub(crate) canvas_sink: Option<CanvasSink>,
+    pub(crate) gpu_canvases: Option<Arc<GpuCanvases>>,
     /// The paint the layers are from: a frame that only scrolled keeps it,
     /// so its commit keeps the tiles.
     pub(crate) painted: Option<Arc<PaintOutput>>,
@@ -45,11 +45,11 @@ pub(crate) struct FrameWidget {
 impl FrameWidget {
     pub(crate) fn new(
         layer_tree_host: LayerTreeHost<ProxyMain>,
-        canvas_sink: Option<CanvasSink>,
+        gpu_canvases: Option<Arc<GpuCanvases>>,
     ) -> Self {
         Self {
             layer_tree_host,
-            canvas_sink,
+            gpu_canvases,
             painted: None,
             overlay_layer: None,
             overlay_version: 0,
