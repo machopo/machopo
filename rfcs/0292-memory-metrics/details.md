@@ -133,7 +133,7 @@
 **macOS 的 `committed`**：不能用。獨立的小程式配置 100 MB 再放掉，重複三輪，總量從 100 回到 2.4 MB，`committed` 停在 118 MB。改問系統：走訪自己的記憶體區段，加起 mimalloc 標籤的那些（`mach_vm_region_recurse`），在小程式裡跟著總量上下，在瀏覽器的三個 process 裡和 `footprint` 說的一致（55、6.3、138 MB），sandbox 也沒有擋。問一次約 25 ms。
 
 - mimalloc 預設的標籤（100）和顯示卡驅動的（`VM_MEMORY_IOACCELERATOR`）是同一個號碼，GPU process 的兩種會混在一起；要先換成自己的（`mi_option_os_tag`）。
-- 讀 mimalloc 的程式，Linux 的正式組態也一樣不減少，Windows 會減少。Windows 在裝置上看過，真的會（`progress.md` 的 1c）；Linux 還沒試。Linux 可以看 `/proc/<pid>/smaps` 裡名字是 `mimalloc` 的區段，要核心支援替匿名記憶體取名。
+- 讀 mimalloc 的程式，Linux 的正式組態也一樣不減少，Windows 會減少。Windows 在裝置上看過，真的會（`progress.md` 的 1c）；Linux 也看過，不減少；`/proc/<pid>/smaps` 裡區段的名字要核心開了 `CONFIG_ANON_VMA_NAME` 才有，所以改問 mimalloc 哪些區段是它的（`README.md` 第 10 項決定）。
 
 ## 已經看到的
 
@@ -144,6 +144,7 @@
 - brotli 的解壓縮一次用到兩塊 16 MB 的緩衝區（`net` 的 `content_encoding`）。
 - texture 的池子沒有閒置逾時（`docs/limitations.md` 的「Viz、GPU 和記憶體」）。
 - V8 的 heap 在 YouTube 上要的是用的兩倍多。
+- Linux 上 mimalloc 要 huge page（`MADV_HUGEPAGE`），碰到一個 byte 就佔 2 MB：空白頁的三個 process 各握著 20 到 30 MB，在用的不到 2 MB。關掉時（`MIMALLOC_ALLOW_THP=0`）三個 process 的總量從 113.7 降到 53.8 MB（2027-01-01，Fedora 45，`perf` profile，各量一次）。速度的影響還沒量。
 
 ## 三種做法
 
@@ -198,11 +199,11 @@
 | | macOS | Linux | Windows |
 | --- | --- | --- | --- |
 | 總量 | `proc_pid_rusage` | `/proc/<pid>/status` | `GetProcessMemoryInfo` |
-| 握著的：Rust、C 的 malloc、共用記憶體、程式自己的 | 走一遍自己的區段（`mach_vm_region_recurse`），照名字分，只算寫過的頁 | `/proc/self/smaps` | Rust 是 mimalloc 的 `committed`，C 的 malloc 是 `HeapSummary`，程式自己的是走一遍自己的區段（`VirtualQuery`）；共用記憶體沒有 |
+| 握著的：Rust、C 的 malloc、共用記憶體、程式自己的 | 走一遍自己的區段（`mach_vm_region_recurse`），照名字分，只算寫過的頁 | `/proc/self/smaps`，沒有名字的問 mimalloc 是不是它的；C 的 malloc 是 `mallinfo2` | Rust 是 mimalloc 的 `committed`，C 的 malloc 是 `HeapSummary`，程式自己的是走一遍自己的區段（`VirtualQuery`）；共用記憶體沒有 |
 | C 的 malloc 在用的 | `malloc_zone_statistics` | `mallinfo2`（glibc 2.33 起） | `HeapSummary` |
-| 顯示卡 | 握著的 `task_info`（`TASK_VM_INFO`）；在用的 `MTLDevice.currentAllocatedSize` | `VK_EXT_memory_budget`；沒有就不說 | 握著的是同一次走訪裡 write-combined 的區段；在用的 `IDXGIAdapter3::QueryVideoMemoryInfo` |
+| 顯示卡 | 握著的 `task_info`（`TASK_VM_INFO`）；在用的 `MTLDevice.currentAllocatedSize` | `VK_EXT_memory_budget`；沒有就不說，AMD 的 RADV 上 `wgpu-hal` 把它藏起來，也不說 | 握著的是同一次走訪裡 write-combined 的區段；在用的 `IDXGIAdapter3::QueryVideoMemoryInfo` |
 
-- 總量的最高值，`scripts/bench/common.py` 的 `peak_memory` 已經在三個平台上讀。現在的量和其他幾列還沒有在 Linux 上試過。
+- 總量的最高值，`scripts/bench/common.py` 的 `peak_memory` 已經在三個平台上讀。
 - Windows 的區段沒有名字，只能看它怎麼來的：執行檔的（`MEM_IMAGE`）、保護是什麼、有沒有 guard page。write-combined 的頁只有要給顯示卡讀的才用得到。
 - wgpu 的 `generate_allocator_report` 在 Vulkan 和 DirectX 12 有，在 Metal 沒有；它的計數（`counters` feature）在 Metal 也沒有實作。所以 macOS 要向 `MTLDevice` 問。
 - macOS 的 malloc 裡也有 Metal 自己配的，例如每批工作的資源清單，GPU process 的那一類因此不只是我們的 C++。

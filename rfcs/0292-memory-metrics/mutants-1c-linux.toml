@@ -1,0 +1,137 @@
+# What Linux's mappings are for, its two allocators, the driver's memory and a
+# process's total, and that nothing is opened before the pipe is taken. They
+# need Linux.
+test = ["cargo", "test", "-q", "--offline", "-p", "allocator"]
+timeout = 240
+
+[[mutant]]
+name = "no address is mimalloc's"
+file = "crates/allocator/src/usage.rs"
+from = '''libmimalloc_sys::mi_is_in_heap_region(std::ptr::without_provenance(address))'''
+to = '''libmimalloc_sys::mi_is_in_heap_region(std::ptr::without_provenance(address & 1))'''
+
+[[mutant]]
+name = "every address is mimalloc's"
+file = "crates/allocator/src/usage.rs"
+from = '''libmimalloc_sys::mi_is_in_heap_region(std::ptr::without_provenance(address))'''
+to = '''libmimalloc_sys::mi_is_in_heap_region(std::ptr::without_provenance(address)) || true'''
+
+[[mutant]]
+name = "only a mapping's first address is asked of"
+file = "crates/allocator/src/usage.rs"
+from = '''addresses.step_by(SLICE).any('''
+to = '''addresses.step_by(SLICE).take(1).any('''
+
+[[mutant]]
+name = "what the kernel keeps a name of is nobody's"
+file = "crates/allocator/src/usage.rs"
+from = '''name.is_empty() || name.starts_with("[anon:")'''
+to = '''name.is_empty()'''
+
+[[mutant]]
+name = "what has no name is nobody's"
+file = "crates/allocator/src/usage.rs"
+from = '''name.is_empty() || name.starts_with("[anon:")'''
+to = '''name.starts_with("[anon:")'''
+
+[[mutant]]
+name = "a named stack isn't the program's"
+file = "crates/allocator/src/usage.rs"
+from = '''name.starts_with("[anon: glibc: pthread stack")'''
+to = '''name.starts_with("[anon: glibc: pthread stak")'''
+
+[[mutant]]
+name = "addresses end where they start"
+file = "crates/allocator/src/usage.rs"
+from = '''Some(Self::Unnamed(address(start)?..address(end)?))'''
+to = '''Some(Self::Unnamed(address(start)?..address(start).or(address(end))?))'''
+
+[[mutant]]
+name = "what has nothing in memory is asked of"
+file = "crates/allocator/src/usage.rs"
+from = '''            if kib == 0 {
+'''
+to = '''            if kib == u64::MAX {
+'''
+
+[[mutant]]
+name = "smaps is read from where it was left"
+file = "crates/allocator/src/usage.rs"
+from = '''smaps.rewind().ok()?;'''
+to = ''''''
+
+[[mutant]]
+name = "malloc: the large blocks aren't in use"
+file = "crates/allocator/src/usage.rs"
+from = '''in_use: sum(info.uordblks, info.hblkhd)'''
+to = '''in_use: sum(info.uordblks, 0 * info.hblkhd)'''
+
+[[mutant]]
+name = "malloc: the small blocks aren't in use"
+file = "crates/allocator/src/usage.rs"
+from = '''in_use: sum(info.uordblks, info.hblkhd)'''
+to = '''in_use: sum(0 * info.uordblks, info.hblkhd)'''
+
+[[mutant]]
+name = "malloc: the large blocks aren't held"
+file = "crates/allocator/src/usage.rs"
+from = '''held: sum(info.arena, info.hblkhd)'''
+to = '''held: sum(info.arena, 0 * info.hblkhd)'''
+
+[[mutant]]
+name = "malloc: the arenas aren't held"
+file = "crates/allocator/src/usage.rs"
+from = '''held: sum(info.arena, info.hblkhd)'''
+to = '''held: sum(0 * info.arena, info.hblkhd)'''
+
+[[mutant]]
+name = "the driver has nothing"
+file = "crates/viz_platform/src/linux/vulkan.rs"
+from = '''budget.heap_usage.into_iter()'''
+to = '''budget.heap_usage.into_iter().take(0)'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz_platform", "--lib", "what_is_made"]
+
+[[mutant]]
+name = "the total is without what was swapped out"
+file = "crates/ipc/src/platform/process_memory.rs"
+from = '''field("RssAnon")?.checked_add(field("VmSwap")?)?'''
+to = '''field("RssAnon")?.checked_add(0 * field("VmSwap")?)?'''
+test = ["cargo", "test", "-q", "--offline", "-p", "ipc", "--", "process_memory", "a_status"]
+
+[[mutant]]
+name = "the total is of files too"
+file = "crates/ipc/src/platform/process_memory.rs"
+from = '''field("RssAnon")?'''
+to = '''field("VmRSS")?'''
+test = ["cargo", "test", "-q", "--offline", "-p", "ipc", "--", "process_memory", "a_status"]
+
+[[mutant]]
+name = "the total is this process's"
+file = "crates/ipc/src/platform/process_memory.rs"
+from = '''format!("/proc/{pid}/status")'''
+to = '''format!("/proc/{}/status", if pid == 0 { pid } else { std::process::id() })'''
+test = ["cargo", "test", "-q", "--offline", "-p", "ipc", "--", "process_memory", "a_status"]
+
+[[mutant]]
+name = "the file is opened before the pipe is taken"
+file = "crates/shell/src/main.rs"
+from = '''    let pipe = match args.pipe.as_ref().map(take_pipe).transpose() {
+'''
+to = '''    let _before = allocator::register_memory_dump_provider();
+    let pipe = match args.pipe.as_ref().map(take_pipe).transpose() {
+'''
+test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "without_its_pipe"]
+
+[[mutant]]
+name = "shared memory is in Linux's total"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''Source::SharedMemory => cfg!(target_os = "macos")'''
+to = '''Source::SharedMemory => cfg!(any(target_os = "macos", target_os = "linux"))'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "the GPU's is in Linux's total"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''Source::Gpu => cfg!(any(target_os = "macos", windows))'''
+to = '''Source::Gpu => cfg!(any(target_os = "macos", windows, target_os = "linux"))'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]

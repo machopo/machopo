@@ -10,8 +10,8 @@
 | --- | --- | --- |
 | 1a. 記帳的 allocator：`allocator`、`base::memory`，准許 `unsafe` 的 crate 從六個變七個 | ✅ macOS | 2027-01-01 |
 | 1b. 總量和大類、收集的路、`about:memory`、`bench.py memory` | ✅ macOS | 2027-01-01 |
-| 1c. 第 1 段在另外兩個平台上跑，照「1c」的步驟 | 🚧 | |
-| 　1c-1 Linux | ⬜ | |
+| 1c. 第 1 段在另外兩個平台上跑，照「1c」的步驟 | ✅ | 2027-01-01 |
+| 　1c-1 Linux | ✅ | 2027-01-01 |
 | 　1c-2 Windows | ✅ | 2027-01-01 |
 | 2. 總帳的標，所有 process | ⬜ | |
 | 3. 細查最大的幾個部分 | ⬜ | |
@@ -205,5 +205,47 @@
   - 打開總帳跑 `cargo test -p allocator` 時，`a_block_is_its_parts_until_it_is_freed` 有時失敗（150 次裡 11 次），哪個平台都可能：從外面打開時，要總帳的測試不另外開 process，全部在同一個裡同時跑，讀到別的測試的配置。那條捷徑是給 Miri 的（它一次跑一個），改成只有 Miri 走；之後 400 次都過。只改了測試，Miri 那一邊走的路沒有變，但沒有重跑。
   - `bench.py memory` 說「問一次要多久」只會是 0 或 16 ms：Python 的 `time.monotonic()` 在 Windows 上一格就是 16 ms。改用 `perf_counter`。
   - 只說得出「在用」的那一類（Windows 的共用記憶體）在報告裡沒有自己的一列，它的「in use」看起來像是上一列的。
+
+**Linux**（2027-01-01，Fedora 45，kernel 7.3.9-300.fc45，glibc 2.44，Ryzen AI 9 HX 370 的 Radeon 890M，Mesa 26.3.2；YouTube 用這台 2026-12-29 自己錄的那一份）。六步都做完了。
+
+- **先修的**：`without_its_pipe_machopo_says_so`，見下面「找到的 bug」。
+- **第 1 步**：clippy 沒有警告，平台的程式不用改就編得過。
+- **第 2 步**：`cargo test --workspace` 第一次 12,730 個過、3 個失敗、13 個略過；失敗的三個是同一個原因，見下面「找到的 bug」，改好之後 12,733 個過、0 個失敗、13 個略過。打開總帳的 `allocator` 都過。
+- **第 3 步**（`perf`，MB，20 秒；「沒算到的」是負的，表示有一類說得比總量裡的多）：
+
+| | 總量 | 沒算到的 |
+| --- | --- | --- |
+| 空白頁，browser | 28.9 | −0.9（3%） |
+| 空白頁，GPU | 45.0 | −1.9（4%） |
+| 空白頁，renderer | 34.0 | −2.9（9%） |
+| YouTube，browser | 64.7 | −0.5（1%） |
+| YouTube，GPU | 54.2 | −2.1（4%） |
+| YouTube，renderer | 394.9 | −3.2（1%） |
+| YouTube 裡 google.com 的 renderer | 35.3 | −3.8（11%） |
+
+  - 超過一成的只有 google.com 的 renderer，說得出大部分是什麼，所以算過（第 9 項決定）：DOM 的 heap 一開始就要 3 MB，這種幾乎空的頁面只寫過 0.05 MB（空白頁的 renderer 上從 `smaps` 看到的）。Linux 的總量只算寫過的頁，V8、DOM 的 heap 和 glibc 說的握著是要了的，所以小的 process 都差 1 到 4 MB，是負的；頁面大了就不到一成。
+  - 60 秒的那兩次（第 5 步）每一秒也都看過：YouTube 上其他 process 最多 9%。`busy.html` 的 57 秒裡有一秒 renderer 差 −75.2 MB（434.7 的 17%），另一秒 GPU process 差 12%，是歸還剛好落在讀兩個數字之間，Windows 上也有：GPU process 那一次總量先降了 2.8 MB，Rust 握著的下一秒才降 3.0；renderer 那一次 Rust 在用的比前一秒少 84 MB，總量已經降了，握著的還沒有。下一秒都回到一成以內。
+- **第 4 步**：
+  - `grep -c anon:mimalloc` 是 0：Fedora 的 kernel 沒有開 `CONFIG_ANON_VMA_NAME`。原本這時用 mimalloc 的 `committed`，行不通，改成問 mimalloc 哪些區段是它的（第 10 項決定）。離開 YouTube 的兩秒後，renderer 的 Rust 從 178.2 降到 155.9 MB，總量一起從 394.9 降到 373.5。
+  - 每個 process 都有 Shared memory 和 Program，sandbox 裡的 renderer 和 GPU process 也有。
+  - 空白頁上 mimalloc 握著的 18 到 30 MB 大半是空的 huge page（在用的不到 2 MB），記在 `details.md` 的「已經看到的」。
+  - 沒有顯示卡那一列。驅動有 `VK_EXT_memory_budget`，但 `wgpu-hal` 在 RADV 上把它藏起來（Mesa 的 issue 15725，匯入的 dmabuf 算錯）。不在總量裡，不影響上面的表；寫進 `docs/limitations.md`。
+- **第 5 步**（「Busy threads」都沒有出現）：
+
+| | 次數 | 中位數 | 95% | 最慢 |
+| --- | --- | --- | --- | --- |
+| YouTube | 73 | 8 ms | 10 ms | 11 ms |
+| `busy.html` | 70 | 58 ms | 91 ms | 108 ms |
+
+- **第 6 步**（使用者操作視窗，從 `about:memory` 開 YouTube 再回來，兩次，看到的都正常）：56 秒每秒都有記到，中位數 9 ms，最慢 70 ms，關掉視窗後有 `watch.md`。離開網站後它的 renderer 就不在了，總量從 542 MB 降到 184。沒算到的：browser 最多 8%，GPU process 4%，YouTube 的 renderer 2%，google.com 的 11%（和第 3 步一樣，差 3.9 MB），`about:memory` 的有一秒 11%（54.0 MB 裡差 5.9），其他時候不到一成。browser process 從 45 MB 漲到 102 MB 沒有降回來：Rust 握著 86.5 MB，在用的 7.5，是 `details.md` 已經記著的空頁沒有歸還。
+- **mutation test**：`python3 scripts/test.py mutate rfcs/0292-memory-metrics/mutants-1c-linux.toml`，20 個都抓到。1b 的 mutant 有 5 個對不上現在的程式（2 個是 Windows 那一段改到的），更新之後和改到的那幾個一起重跑，9 個抓到 8 個；沒抓到的是「共用記憶體不在 macOS 的總量裡」，要在 macOS 上才有差別。
+- **Miri**：`python3 scripts/test.py allocator miri`，兩種模型都過。
+- **改完之後**：`cargo test --workspace`、clippy、`cargo fmt --check` 和 `sanity.py` 都過，測試裡也沒有 process 再被 seccomp 結束。
+- **沒有驗證的**：記名字的 kernel（例如 Ubuntu 的）上只由 CI 跑測試，沒有量過；Intel 和 NVIDIA 的顯示卡。
+- **找到的 bug**，修好了：
+  - `--remote-debugging-pipe` 沒有給 pipe 時，說的是「3 號不是 pipe」而不是「沒有打開」：`main` 的第一行打開 `/proc/self/smaps`，拿到 3 號。改成 browser 拿走 pipe 之後才登記，子 process 各自在進 sandbox 之前登記。
+  - kernel 不記名字時，renderer 和 GPU process 一被問就被 seccomp 結束：mimalloc 算 `committed` 時叫 `getrusage`，sandbox 不准。Ubuntu 的 kernel 記名字，所以 CI 走不到這裡。改了作法之後不再問它，有名字的 kernel 也走同一條路。
+  - `allocator` 的 `what_is_held_follows_what_is_used` 偶爾失敗（600 次裡 1 次），哪個平台都可能：mimalloc 一次只准一條 thread 歸還，別的 thread 剛好在做時，這次的 `mi_collect` 什麼都不做。改成沒歸還就再要一次，之後 2,000 次都過。只改了測試。
+  - `smaps` 整份讀進一個 `String`，讀的途中 mimalloc 自己就多佔了幾 MB。改成一行一行讀。
 
 做完時更新這幾處：上面的步驟表，`docs/limitations.md` 裡 `about:memory` 和 `bench.py memory` 看不到的那幾條，`details.md` 的「各平台的資料從哪裡來」，和改了的 crate 的 README 和 `soundness.md`。

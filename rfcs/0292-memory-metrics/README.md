@@ -91,7 +91,7 @@ renderer  https://www.youtube.com            總量 372 MB（最高 372）
 | --- | --- | --- |
 | V8 | `Isolate::GetHeapStatistics()`，每個 isolate（worker 也是） | 一樣 |
 | `ArrayBuffer` | `bindings` 自己的配置器（`sandbox_allocator`）。它直接向系統要頁，不在 V8 的 heap，也不經過 mimalloc | 一樣 |
-| Rust（mimalloc） | 握著的：macOS 問系統 mimalloc 標籤的區段，Windows 用它的 `committed`，Linux 看 `smaps` 裡的名字（Linux 還沒試）；在用的是第三層總帳的總和，總帳沒開時沒有這個數字 | 握著的各寫一份 |
+| Rust（mimalloc） | 握著的：macOS 問系統 mimalloc 標籤的區段，Windows 用它的 `committed`，Linux 看 `smaps` 裡哪些區段 mimalloc 說是它的（第 10 項決定）；在用的是第三層總帳的總和，總帳沒開時沒有這個數字 | 握著的各寫一份 |
 | DOM 的 heap（elise） | `elise::Heap::stats()` 的 `used_bytes`、`committed_bytes`。它自己向系統要頁，不經過 mimalloc，所以是另一類 | 一樣 |
 | C 的 `malloc`（C++ 也走它） | 在用的：macOS 的 `malloc_zone_statistics`、glibc 的 `mallinfo2`、Windows 的 `HeapSummary`。握著的：macOS 問系統，其餘兩個同一個呼叫就有 | 各寫一份 |
 | 顯示卡 | macOS：握著的是系統替這個 process 記的（`task_info`），在用的是 `MTLDevice.currentAllocatedSize`。Windows：握著的是自己的區段裡 write-combined 的那些，在用的是 `IDXGIAdapter3::QueryVideoMemoryInfo`。Linux 的 `VK_EXT_memory_budget` 算握著的 | 各寫一份，驅動的放 `viz_platform`，和現有的 `gpu_memory` 一起 |
@@ -248,17 +248,18 @@ GPU 的 texture 和 buffer、共用記憶體不經過 mimalloc。建立它們的
 1. **記到各部分**，不是只分大類，也不是記每次配置的呼叫堆疊。理由見「理由和其他做法」。
 2. **macOS、Linux 和 Windows 從第 1 段就一起做**。平台的差異幾乎都在前兩層，先解決掉，之後各部分的記帳就是共用的。
 3. **`about:memory` 和 `bench.py memory` 都做，共用同一份資料**。頁面讓人在任何平台上隨時看得到，工具才能自動量、比較兩個版本。不只做頁面：比不了版本。不只做工具：平常瀏覽時看不到。
-4. **標工作當總帳，加上細查最大的幾個部分**。要的是最嚴謹、算得正確的做法：總帳的每一塊只屬於一個部分，加起來一定等於 Rust 的總量，細查再被總帳檢查。不標型別：要標約 1,500 個，加起來還是不一定對。不只標工作：看不到是哪個結構。原型在真的瀏覽器或三個平台上行不通時，重新討論。（2027-01-01 的原型在 macOS 上行得通；正式版的總帳在 Windows 上也對得起來，Linux 還沒試。）
+4. **標工作當總帳，加上細查最大的幾個部分**。要的是最嚴謹、算得正確的做法：總帳的每一塊只屬於一個部分，加起來一定等於 Rust 的總量，細查再被總帳檢查。不標型別：要標約 1,500 個，加起來還是不一定對。不只標工作：看不到是哪個結構。原型在真的瀏覽器或三個平台上行不通時，重新討論。（2027-01-01 的原型在 macOS 上行得通；正式版的總帳在 Windows 和 Linux 上也對得起來。）
 5. **每次配置和釋放都記一筆，「是誰的」寫在塊尾**。量過三種寫法，時間分不出差別，塊尾在三個平台上都一樣，也不會弄大要量的總量。不用另一張表：Windows 上要另外處理。不用分開的 heap：多佔最多。代價是細查時要連大小一起給，才問得到是誰的。
 6. **總帳預設關著，啟動時用環境變數打開；`bench.py memory` 自己會打開**。開著時真的網頁上最多慢 3.5%、記憶體多 2% 到 5%，超過原本想的 2%；關著時量不出差別。不一直開著：平常瀏覽的人也要付這個成本，卻很少看。不讓 debug build 一直開著：debug build 慢多少沒有量，總帳由自己的測試打開來檢查。
 7. **記帳的 allocator 放在新的小 crate `allocator`**，准許 `unsafe` 的 crate 從六個變七個。這段 `unsafe` 單獨一處，容易審。不放進 `ipc`：和訊息傳遞無關，會混進它的安全論證。不做成獨立專案：它和 machopo 的分類綁在一起，每次改都要先發版。
 8. **Windows 上走一遍自己的記憶體區段來分類**（`VirtualQuery`）：write-combined 的是顯示卡的，算進總量；執行檔裡可以寫的和 stack 是程式自己的。這是 macOS 的做法，也是 Firefox 的 `about:memory` 在 Windows 上的做法；它看的是 process 裡真的有什麼，換顯示卡不用猜。不直接把驅動說的數字算進總量：別的顯示卡不一定把全部都放進 process 裡，那時會變成負的，程式自己的也還是分不出來。不維持原狀：YouTube 上 GPU process 有 74% 說不出用在哪裡。Chromium 在 Windows 上沒有這樣分，WebKit 走一遍只為了算總量。process 自己那個以外的 C heap 不算（第 9 項）。
 9. **Windows 上 C 的 `malloc` 只算 process 自己的那一個 heap**。GPU process 裡另外有十個，共 20 MB，幾乎都是顯示卡的驅動開的，留在「沒算到的」。不算進去：別人的 heap 隨時可能被它的主人刪掉，那時去問它的大小，GPU process 可能當掉；Firefox 也因為這樣只算預設的那一個。這 20 MB 空白頁和 YouTube 上一樣大，我們也省不掉。所以「沒算到的」不到一成的驗收，改成超過時要說得出剩下的是什麼。
+10. **Linux 上問 mimalloc 哪些區段是它的**（`mi_is_in_heap_region`），再加起 `smaps` 裡寫過的頁。原本看 `smaps` 裡的名字，kernel 不記名字時用 mimalloc 的 `committed`；Fedora 45 的 kernel 就不記，而 `committed` 不會減少（YouTube 的 browser process 說 103.9 MB，實際 55.8），算它時叫的 `getrusage` 還會讓 sandbox 裡的 process 被結束。不看區段有沒有 huge page 的標記：現在只有 mimalloc 有，但關掉 huge page 就認不出來。不留著 `committed` 讓 sandbox 准 `getrusage`：數字還是錯的。不在這種 kernel 上不說：空白頁的 browser 有一半以上沒算到。有名字的 kernel 也走同一條路，不然 Ubuntu 的 CI 測不到 Fedora 走的那一條。Chromium 和 Firefox 都用自己的 allocator 記的數字，mimalloc 的在 Linux 上不準，所以只問它位址是誰的；WebKit 在 Linux 上沒有分出這一類。
 
 ## 待決定
 
-1. **收集的時限**。先做成 1 秒和 1.5 秒，macOS 上最慢的一次是 109 ms，Windows 上是 95 ms（`progress.md` 的 1b 和 1c）；Linux 還沒量。
-2. **「握著」的來源**，Linux 還要在裝置上確認（1c）。macOS 已經有答案：`committed` 不會減少，改問系統，和 `footprint` 說的一致。Windows 也有：`committed` 會減少，和系統看到的差不到 1 MB，照用。
+1. **收集的時限**。先做成 1 秒和 1.5 秒，三個平台上最慢的一次是 109 ms（macOS）、108 ms（Linux）和 95 ms（Windows，`progress.md` 的 1b 和 1c），每一次都有回答。
+2. **「握著」的來源**，三個平台都有答案了。Linux：第 10 項決定。macOS：`committed` 不會減少，改問系統，和 `footprint` 說的一致。Windows：`committed` 會減少，和系統看到的差不到 1 MB，照用。
 
 之後的段落：
 

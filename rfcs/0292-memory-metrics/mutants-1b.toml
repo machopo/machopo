@@ -62,20 +62,20 @@ to = '''let bytes = pages.saturating_mul(4096);'''
 [[mutant]]
 name = "smaps: swapped out is gone"
 file = "crates/allocator/src/usage.rs"
-from = '''if key == of_memory || key == "Swap"'''
-to = '''if key == of_memory'''
+from = '''if key != of_memory && key != "Swap"'''
+to = '''if key != of_memory'''
 
 [[mutant]]
 name = "smaps: shared memory by what is private"
 file = "crates/allocator/src/usage.rs"
-from = '''if is_shared { "Rss" } else { "Anonymous" }'''
-to = '''if is_shared { "Anonymous" } else { "Anonymous" }'''
+from = '''Mapping::SharedMemory => "Rss",'''
+to = '''Mapping::SharedMemory => "Anonymous",'''
 
 [[mutant]]
 name = "smaps: a name at the end of another"
 file = "crates/allocator/src/usage.rs"
-from = '''} else if name == "[anon:mimalloc]" {'''
-to = '''} else if name.ends_with("[anon:mimalloc].so") || name == "[anon:mimalloc]" {'''
+from = '''name.starts_with('/')'''
+to = '''name.starts_with('/') && !name.ends_with("[anon:mimalloc].so")'''
 
 [[mutant]]
 name = "smaps: the stack is nobody's"
@@ -224,8 +224,8 @@ test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "what
 [[mutant]]
 name = "shared memory isn't in macOS's total"
 file = "crates/browser/src/memory_instrumentation.rs"
-from = '''Source::SharedMemory | Source::Gpu => cfg!(target_os = "macos")'''
-to = '''Source::SharedMemory | Source::Gpu => cfg!(target_os = "ios")'''
+from = '''Source::SharedMemory => cfg!(target_os = "macos")'''
+to = '''Source::SharedMemory => cfg!(target_os = "ios")'''
 test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
 
 [[mutant]]
@@ -363,10 +363,40 @@ to = '''base::memory_dump::Amount::new(stats.used_bytes as u64 & 0, stats.commit
 test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "what_each_process"]
 
 [[mutant]]
-name = "the allocator isn't asked"
+name = "the browser's allocator isn't asked"
 file = "crates/shell/src/main.rs"
-from = '''let _allocator = allocator::register_memory_dump_provider();'''
-to = '''drop(allocator::register_memory_dump_provider());'''
+from = '''
+    // processes it starts do.
+    let _allocator = allocator::register_memory_dump_provider();'''
+to = '''
+    // processes it starts do.
+    drop(allocator::register_memory_dump_provider());'''
+test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "what_each_process"]
+
+[[mutant]]
+name = "the GPU process's allocator isn't asked"
+file = "crates/shell/src/main.rs"
+from = '''
+fn gpu_process() -> ExitCode {
+    // Before its sandbox, which may not let it look then.
+    let _allocator = allocator::register_memory_dump_provider();'''
+to = '''
+fn gpu_process() -> ExitCode {
+    // Before its sandbox, which may not let it look then.
+    drop(allocator::register_memory_dump_provider());'''
+test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "what_each_process"]
+
+[[mutant]]
+name = "the renderer's allocator isn't asked"
+file = "crates/shell/src/main.rs"
+from = '''
+fn renderer_process() -> ExitCode {
+    // Before its sandbox, which may not let it look then.
+    let _allocator = allocator::register_memory_dump_provider();'''
+to = '''
+fn renderer_process() -> ExitCode {
+    // Before its sandbox, which may not let it look then.
+    drop(allocator::register_memory_dump_provider());'''
 test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "what_each_process"]
 
 [[mutant]]
@@ -587,8 +617,8 @@ test = ["python3", "scripts/bench/memory/memory_test.py"]
 [[mutant]]
 name = "an answer's time is from the start"
 file = "scripts/bench/memory/memory.py"
-from = '''(answered - asked) * 1000'''
-to = '''(answered - started_at) * 1000'''
+from = '''time.perf_counter() - asked'''
+to = '''time.perf_counter() - started_at'''
 test = ["python3", "scripts/bench/memory/memory_test.py"]
 
 [[mutant]]
