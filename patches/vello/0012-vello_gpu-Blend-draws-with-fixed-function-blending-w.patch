@@ -1,0 +1,1520 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wu <yuweiwu@pm.me>
+Date: Fri, 1 Jan 2027 11:24:25 +0900
+Subject: [PATCH] vello_gpu: Blend draws with fixed-function blending where it
+ can
+
+A draw with a blend mode of its own got a layer and a blend pass, each
+waiting for the one before: 500 circles drawn with `Plus` took 23 ms to
+encode. `Plus`, `DestOver`, `DestOut`, `SrcAtop`, `Xor`, `Screen`,
+`Multiply` and `Exclusion` are now drawn in the draw's own pass, in a run of
+strips with a pipeline of that blend state, which gives the same as lerping
+by the coverage. The same circles take 0.3 ms.
+
+`Multiply` is drawn twice, as its three terms take two blend states: the
+second adds what of the source there is no backdrop for.
+
+What the target begins with, a color that it is cleared to or what it
+had, is no backdrop of such a draw: it is behind the scene, as it is
+behind one with a blend pass at its root. So the scene is drawn into a
+layer first, unless the target begins transparent.
+---
+ vello_gpu/src/draw.rs                         | 168 ++++++++++++--
+ vello_gpu/src/lib.rs                          |   1 +
+ vello_gpu/src/remote/player.rs                |   4 +-
+ vello_gpu/src/remote/recorder.rs              |  11 +-
+ vello_gpu/src/render/common/mod.rs            |   9 +-
+ vello_gpu/src/render/common/scene_preparer.rs |   9 +-
+ vello_gpu/src/render/webgl/mod.rs             |   1 +
+ vello_gpu/src/render/webgl/passes/strip.rs    |   6 +
+ vello_gpu/src/render/wgpu/mod.rs              |   1 +
+ vello_gpu/src/render/wgpu/passes/strip.rs     | 205 +++++++++++++-----
+ vello_gpu/src/scene.rs                        | 111 +++++++++-
+ vello_gpu/src/schedule/mod.rs                 |  12 +-
+ vello_gpu/src/schedule/test_support.rs        |   6 +-
+ vello_gpu/src/strip_blend.rs                  | 129 +++++++++++
+ ...lear_background_isolates_blended_draws.png |   3 +
+ .../src_over_isolates_blended_draws.png       |   3 +
+ vello_tests/tests/target.rs                   |  50 ++++-
+ vello_tests/tests/wgpu_remote.rs              |  18 +-
+ 18 files changed, 645 insertions(+), 102 deletions(-)
+ create mode 100644 vello_gpu/src/strip_blend.rs
+ create mode 100644 vello_tests/snapshots/clear_background_isolates_blended_draws.png
+ create mode 100644 vello_tests/snapshots/src_over_isolates_blended_draws.png
+
+diff --git a/vello_gpu/src/draw.rs b/vello_gpu/src/draw.rs
+index dd35aaef4290529fc7ac89d47f18910e38b9b551..ac345dfc5aacc4d829ba7b9d39ac8ae272548074 100644
+--- a/vello_gpu/src/draw.rs
++++ b/vello_gpu/src/draw.rs
+@@ -9,7 +9,8 @@ use crate::paint::{
+     TextureSourceId,
+ };
+ use crate::rect::{RectPart, split_rect};
+-use crate::scene::{RecordedDraw, RecordedPath};
++use crate::scene::{RecordedDraw, RecordedPath, RecordedRect};
++use crate::strip_blend::StripBlend;
+ use crate::target::{DrawTarget, LayerTextureRegion};
+ use crate::util::{Ranges, VecExt, pack_opacity, pack_u16_pair};
+ use alloc::vec::Vec;
+@@ -40,11 +41,13 @@ impl Draw {
+         strips: &mut Vec<GpuStrip>,
+         mut gpu_strip: GpuStrip,
+         texture_source: Option<TextureSourceId>,
++        blend: StripBlend,
+     ) {
+         if let Some(slot) = assign_external_texture_slot(
+             &mut self.external_texture_runs,
+             self.strip_ranges.len(),
+             texture_source,
++            blend,
+         ) {
+             gpu_strip.paint_and_rect_flag |= u32::from(slot) << EXTERNAL_TEXTURE_SLOT_SHIFT;
+         }
+@@ -74,6 +77,7 @@ impl OpaqueDraw {
+             &mut self.external_texture_runs,
+             self.strips.len(),
+             texture_source,
++            StripBlend::SrcOver,
+         ) {
+             strip.paint_and_rect_flag |= u32::from(slot) << EXTERNAL_TEXTURE_SLOT_SHIFT;
+         }
+@@ -148,10 +152,17 @@ impl<'a, T: DrawTarget> DrawBuilder<'a, T> {
+         strip_storage: &StripStorage,
+         paint_resolver: PaintResolver<'_>,
+     ) {
+-        match draw {
+-            RecordedDraw::Path(path) => self.push_path(path, strip_storage, paint_resolver),
+-            RecordedDraw::Rect(rect) => {
+-                self.push_rect(&rect.rect, &rect.paint, paint_resolver);
++        let (RecordedDraw::Path(RecordedPath { blend, .. })
++        | RecordedDraw::Rect(RecordedRect { blend, .. })) = draw;
++        // machopo: some modes are blended in two steps, each over all of the draw.
++        for blend in [Some(*blend), blend.then()].into_iter().flatten() {
++            match draw {
++                RecordedDraw::Path(path) => {
++                    self.push_path(path, blend, strip_storage, paint_resolver);
++                }
++                RecordedDraw::Rect(rect) => {
++                    self.push_rect(&rect.rect, &rect.paint, blend, paint_resolver);
++                }
+             }
+         }
+     }
+@@ -168,16 +179,19 @@ impl<'a, T: DrawTarget> DrawBuilder<'a, T> {
+     fn push_path(
+         &mut self,
+         path: &RecordedPath,
++        blend: StripBlend,
+         strip_storage: &StripStorage,
+         paint_resolver: PaintResolver<'_>,
+     ) {
+         let strips = &strip_storage.strips[path.strips.clone()];
+ 
+         let paint = paint_resolver.pack(&path.paint);
++        // machopo: only source-over hides what is below.
++        let opaque = paint.opaque && blend == StripBlend::SrcOver;
+         // Note: This will also advance the depth index for layer root draws even though
+         // those _currently_ never use the depth buffer, but it's better to keep the
+         // condition simple, and it's not incorrect to do so.
+-        let depth_index = self.state.depth_counter.next(paint.opaque);
++        let depth_index = self.state.depth_counter.next(opaque);
+         let tile_bounds = self.state.target_bbox.to_tile_bounds();
+         let geometry_shift = self.state.target.geometry_shift();
+ 
+@@ -202,7 +216,7 @@ impl<'a, T: DrawTarget> DrawBuilder<'a, T> {
+ 
+                 builder
+                     .draw
+-                    .push(builder.strips, strip, paint.texture_source);
++                    .push(builder.strips, strip, paint.texture_source, blend);
+             },
+             |builder, segment| {
+                 let shifted = segment.shift(geometry_shift);
+@@ -216,16 +230,22 @@ impl<'a, T: DrawTarget> DrawBuilder<'a, T> {
+                     depth_index,
+                 );
+ 
+-                if !paint.opaque || !builder.push_opaque(strip, paint.texture_source) {
++                if !opaque || !builder.push_opaque(strip, paint.texture_source) {
+                     builder
+                         .draw
+-                        .push(builder.strips, strip, paint.texture_source);
++                        .push(builder.strips, strip, paint.texture_source, blend);
+                 }
+             },
+         );
+     }
+ 
+-    fn push_rect(&mut self, rect: &Rect, paint: &PaintHandle, paint_resolver: PaintResolver<'_>) {
++    fn push_rect(
++        &mut self,
++        rect: &Rect,
++        paint: &PaintHandle,
++        blend: StripBlend,
++        paint_resolver: PaintResolver<'_>,
++    ) {
+         // Recordings might contain geometry that exceeds the actual layer
+         // bounding box. This can happen when a clip path is associated with the layer.
+         // Recordings will not cull those for us, so we need to do this manually here.
+@@ -237,7 +257,8 @@ impl<'a, T: DrawTarget> DrawBuilder<'a, T> {
+         }
+ 
+         let paint = paint_resolver.pack(paint);
+-        let depth_index = self.state.depth_counter.next(paint.opaque);
++        let opaque = paint.opaque && blend == StripBlend::SrcOver;
++        let depth_index = self.state.depth_counter.next(opaque);
+ 
+         let split = split_rect(&clipped_rect);
+ 
+@@ -261,8 +282,9 @@ impl<'a, T: DrawTarget> DrawBuilder<'a, T> {
+                 depth_index,
+             );
+ 
+-            if !(paint.opaque && part.frac == 0 && self.push_opaque(strip, paint.texture_source)) {
+-                self.draw.push(self.strips, strip, paint.texture_source);
++            if !(opaque && part.frac == 0 && self.push_opaque(strip, paint.texture_source)) {
++                self.draw
++                    .push(self.strips, strip, paint.texture_source, blend);
+             }
+         }
+     }
+@@ -327,6 +349,7 @@ impl<'a, T: DrawTarget> DrawBuilder<'a, T> {
+                     depth_index,
+                 ),
+                 None,
++                StripBlend::SrcOver,
+             );
+         }
+     }
+@@ -345,7 +368,8 @@ impl<'a, T: DrawTarget> DrawBuilder<'a, T> {
+         let shifted = segment.shift(self.state.target.geometry_shift());
+         let strip = GpuStrip::from_fill_segment(shifted, col_idx, payload, paint, depth_index);
+ 
+-        self.draw.push(self.strips, strip, None);
++        self.draw
++            .push(self.strips, strip, None, StripBlend::SrcOver);
+     }
+ }
+ 
+@@ -495,11 +519,13 @@ impl ExternalTextureBindings {
+     }
+ }
+ 
+-/// Specifies a run of strips that can be drawn with the same external texture bindings.
++/// Specifies a run of strips that can be drawn with the same external texture bindings and blend.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub(crate) struct ExternalTextureRun {
+     /// External textures bound for the run.
+     pub(crate) bindings: ExternalTextureBindings,
++    /// How the run is blended with what is there.
++    pub(crate) blend: StripBlend,
+     /// Start index of the strip range for this run. The end is implicitly the start of the next
+     /// run, or, for the last run, the total number of strips in the pass.
+     pub(crate) strips_start: usize,
+@@ -509,7 +535,25 @@ fn assign_external_texture_slot(
+     runs: &mut Vec<ExternalTextureRun>,
+     strips_len: usize,
+     texture_source: Option<TextureSourceId>,
++    blend: StripBlend,
+ ) -> Option<u8> {
++    // machopo: another blend mode begins a run too, and the strips before the first run, if any,
++    // get one.
++    let runs_begin = runs.is_empty();
++    if blend != runs.last().map_or(StripBlend::SrcOver, |run| run.blend) {
++        let mut push = |blend, strips_start| {
++            runs.push(ExternalTextureRun {
++                bindings: ExternalTextureBindings::EMPTY,
++                blend,
++                strips_start,
++            });
++        };
++        if runs_begin && strips_len > 0 {
++            push(StripBlend::SrcOver, 0);
++        }
++        push(blend, strips_len);
++    }
++
+     let texture_source = texture_source?;
+ 
+     if let Some(slot) = runs
+@@ -524,6 +568,7 @@ fn assign_external_texture_slot(
+     let strips_start = if runs.is_empty() { 0 } else { strips_len };
+     runs.push(ExternalTextureRun {
+         bindings,
++        blend,
+         strips_start,
+     });
+ 
+@@ -591,7 +636,8 @@ mod tests {
+     use crate::render::common::paint::{
+         GpuEncodedImage, GpuEncodedPaint, encode_native_image_paint,
+     };
+-    use crate::scene::{RecordedDraw, RecordedRect};
++    use crate::scene::{RecordedDraw, RecordedPath, RecordedRect};
++    use crate::strip_blend::StripBlend;
+     use crate::target::{
+         DrawTarget, LayerTextureId, LayerTextureRegion, RootTarget, TextureParity, TextureRegion,
+     };
+@@ -610,6 +656,7 @@ mod tests {
+     };
+     use vello_common::peniko::color::palette::css::BLUE;
+     use vello_common::peniko::{Extend, ImageQuality, ImageSampler};
++    use vello_common::strip::Strip;
+     use vello_common::strip_generator::StripStorage;
+     use vello_common::util::Clear;
+ 
+@@ -617,6 +664,7 @@ mod tests {
+         buffers: DrawBuffers,
+         state: DrawState<T>,
+         strip_storage: StripStorage,
++        blend: StripBlend,
+     }
+ 
+     impl<T: DrawTarget> DrawCase<T> {
+@@ -625,6 +673,7 @@ mod tests {
+                 buffers: DrawBuffers::default(),
+                 state: DrawState::new(target, bbox, true),
+                 strip_storage: StripStorage::default(),
++                blend: StripBlend::SrcOver,
+             }
+         }
+ 
+@@ -635,7 +684,11 @@ mod tests {
+             paint: PaintHandle,
+             paint_resolver: PaintResolver<'_>,
+         ) {
+-            let recorded = RecordedDraw::Rect(RecordedRect { rect, paint });
++            let recorded = RecordedDraw::Rect(RecordedRect {
++                rect,
++                paint,
++                blend: self.blend,
++            });
+             DrawBuilder::new(draw, &mut self.buffers, &mut self.state).push_draw(
+                 &recorded,
+                 &self.strip_storage,
+@@ -818,6 +871,87 @@ mod tests {
+         );
+     }
+ 
++    /// Another blend mode begins a run, the strips before the first have one of their own, what
++    /// isn't drawn source-over isn't opaque, and what multiplies is drawn twice.
++    #[test]
++    fn a_blend_mode_begins_a_run() {
++        let mut case = DrawCase::new(RootTarget::UserSurface, RectU16::new(0, 0, 64, 8));
++        let mut draw = Draw::default();
++        for (index, (alpha, blend)) in [
++            (0.5, StripBlend::SrcOver),
++            (1.0, StripBlend::Plus),
++            (0.5, StripBlend::Plus),
++            (1.0, StripBlend::SrcOver),
++            (0.5, StripBlend::SrcOver),
++            (1.0, StripBlend::DestOut),
++            (1.0, StripBlend::Multiply),
++            (1.0, StripBlend::Multiply),
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            case.blend = blend;
++            case.rect(
++                &mut draw,
++                rect(index as f64 * 8.0),
++                solid(alpha),
++                no_paints(),
++            );
++        }
++
++        let runs: Vec<_> = draw
++            .external_texture_runs
++            .iter()
++            .map(|run| (run.strips_start, run.blend))
++            .collect();
++        assert_eq!(
++            runs,
++            [
++                (0, StripBlend::SrcOver),
++                (1, StripBlend::Plus),
++                (3, StripBlend::SrcOver),
++                (4, StripBlend::DestOut),
++                (5, StripBlend::Multiply),
++                (6, StripBlend::DestOver),
++                (7, StripBlend::Multiply),
++                (8, StripBlend::DestOver),
++            ]
++        );
++        assert_eq!(strip_xs(&case.buffers.opaque), [24]);
++        // What is blended after the opaque one is over it, and what is before under it.
++        let depths: Vec<_> = case.buffers.strips.iter().map(|s| s.depth_index).collect();
++        assert_eq!(depths, [0, 0, 0, 1, 1, 1, 1, 1, 1]);
++    }
++
++    /// The inside of a path is opaque only if it is drawn source-over.
++    #[test]
++    fn a_blended_path_has_no_opaque_inside() {
++        let mut case = DrawCase::new(RootTarget::UserSurface, RectU16::new(0, 0, 32, 4));
++        // Edges at 0 and 16, and what is between them.
++        case.strip_storage.strips = alloc::vec![
++            Strip::new(0, 0, 0, false),
++            Strip::new(16, 0, 16, true),
++            Strip::sentinel(0, 32),
++        ];
++        let mut draw = Draw::default();
++        for blend in [StripBlend::SrcOver, StripBlend::Plus] {
++            let path = RecordedDraw::Path(RecordedPath {
++                strips: 0..3,
++                paint: solid(1.0),
++                blend,
++            });
++            DrawBuilder::new(&mut draw, &mut case.buffers, &mut case.state).push_draw(
++                &path,
++                &case.strip_storage,
++                no_paints(),
++            );
++        }
++
++        assert_eq!(strip_xs(&case.buffers.opaque), [4]);
++        let xs: Vec<_> = case.buffers.strips.iter().map(|strip| strip.x).collect();
++        assert_eq!(xs, [0, 16, 0, 4, 16]);
++    }
++
+     #[test]
+     fn fifth_external_texture_starts_a_fresh_run() {
+         let textures: [TextureId; 5] = texture_ids();
+diff --git a/vello_gpu/src/lib.rs b/vello_gpu/src/lib.rs
+index 3fefcb5b481ad73f99da143369a267609291eae0..9882451987dbc997e27e73b036f9a806209a2bc8 100644
+--- a/vello_gpu/src/lib.rs
++++ b/vello_gpu/src/lib.rs
+@@ -120,6 +120,7 @@ mod render;
+ mod resources;
+ mod scene;
+ mod schedule;
++mod strip_blend;
+ mod target;
+ #[cfg(feature = "text")]
+ mod text;
+diff --git a/vello_gpu/src/remote/player.rs b/vello_gpu/src/remote/player.rs
+index b0c19c30856b69166a797f5adc432495adcec850..47fb754d34063ba48fb4453a6d63a525c029d19b 100644
+--- a/vello_gpu/src/remote/player.rs
++++ b/vello_gpu/src/remote/player.rs
+@@ -24,6 +24,7 @@ use crate::render::wgpu::passes::strip::StripTargetKind;
+ use crate::render::wgpu::passes::{Programs, RendererContext};
+ use crate::render::wgpu::resources::GpuResources;
+ use crate::schedule::{IntermediateTextureAllocations, IntermediateTextureRequirements};
++use crate::strip_blend::StripBlend;
+ use crate::target::{
+     BlendPassBindings, DrawPassTarget, FilterPassBindings, LayerTextureId, RootTarget,
+     TextureParity,
+@@ -725,7 +726,7 @@ fn external_texture_run(
+     reader: &mut Reader<'_>,
+     atlas: Option<AtlasId>,
+ ) -> Result<ExternalTextureRun, PlayError> {
+-    let [strips_start, kind, low, high] = reader.array::<u32, 4>()?;
++    let [strips_start, kind, low, high, blend] = reader.array::<u32, 5>()?;
+     let source = match kind & 0xff {
+         0 => None,
+         1 => {
+@@ -766,6 +767,7 @@ fn external_texture_run(
+     };
+     Ok(ExternalTextureRun {
+         bindings: ExternalTextureBindings::new([source]),
++        blend: StripBlend::from_u32(blend).ok_or(PlayError::Unknown("blend mode"))?,
+         strips_start: strips_start as usize,
+     })
+ }
+diff --git a/vello_gpu/src/remote/recorder.rs b/vello_gpu/src/remote/recorder.rs
+index c514d77e06dd61ebcbca60ecf2cef56c85f338bb..d4c6bb2f065593057dac88fa94b83f821554dd78 100644
+--- a/vello_gpu/src/remote/recorder.rs
++++ b/vello_gpu/src/remote/recorder.rs
+@@ -23,7 +23,9 @@ use crate::target::{
+     RootTarget,
+ };
+ use crate::util::RangedSlice;
+-use crate::{GpuStrip, RenderError, RenderSettings, RenderSize, Resources, Scene};
++use crate::{
++    ClearSettings, GpuStrip, RenderError, RenderSettings, RenderSize, Resources, Scene, TargetInit,
++};
+ use alloc::boxed::Box;
+ use alloc::vec::Vec;
+ use core::convert::Infallible;
+@@ -263,6 +265,7 @@ impl Recorder {
+                     RenderSize { width, height },
+                     &dummy,
+                     None,
++                    TargetInit::SrcOver,
+                     RootTarget::AtlasLayer,
+                     &texture_size,
+                 );
+@@ -310,6 +313,7 @@ impl Recorder {
+             size,
+             &resources.image_cache,
+             Some(&resources.pixmap_images),
++            TargetInit::Clear(ClearSettings::Viewport { color: clear }),
+             RootTarget::UserSurface,
+             &texture_size,
+         );
+@@ -368,6 +372,7 @@ impl Recorder {
+         size: RenderSize,
+         image_cache: &ImageCache,
+         pixmap_images: Option<&PixmapImages>,
++        target_init: TargetInit<'_>,
+         root: RootTarget,
+         texture_size: &impl Fn(TextureId) -> Option<(u16, u16)>,
+     ) -> Result<(), RenderError> {
+@@ -376,6 +381,7 @@ impl Recorder {
+             scene,
+             image_cache,
+             pixmap_images,
++            target_init,
+             root,
+             RectU16::visible_scene_bounds(
+                 scene.recorder.scene_size,
+@@ -517,7 +523,8 @@ impl Backend for PassWriter<'_> {
+                     (kind, id as u32, (id >> 32) as u32)
+                 }
+             };
+-            self.words.extend([len(run.strips_start), kind, low, high]);
++            self.words
++                .extend([len(run.strips_start), kind, low, high, run.blend as u32]);
+         }
+         let Bases { alphas, paints, .. } = self.bases;
+         for strips in strips.slices() {
+diff --git a/vello_gpu/src/render/common/mod.rs b/vello_gpu/src/render/common/mod.rs
+index 0e60be751c2d9f4f759256b95828f852927089db..6fd3baf31c673a7314868d096f1b6f67b4ca70cb 100644
+--- a/vello_gpu/src/render/common/mod.rs
++++ b/vello_gpu/src/render/common/mod.rs
+@@ -173,6 +173,7 @@ impl LayersConfig {
+     pub(crate) fn required_intermediate_texture_size(
+         self,
+         recorder: &CommandRecorder<RecordedDraw>,
++        isolates_root: bool,
+     ) -> Result<SizeU16, IntermediateTextureError> {
+         let min_size = self.min_texture_size;
+         let max_size = self.max_texture_size;
+@@ -208,10 +209,10 @@ impl LayersConfig {
+             .unwrap_or(SizeU16::ZERO)
+             .max(filter_size);
+ 
+-        // If we are blending into the root we will render the whole root into an
++        // If the root is isolated we will render the whole root into an
+         // layer texture. Since we don't track the bbox of root draw commands, we need
+         // to reserve space for the full size of the scene.
+-        if recorder.root_is_blend_target {
++        if isolates_root {
+             layer_size = layer_size.max(recorder.scene_size);
+         }
+ 
+@@ -498,7 +499,7 @@ mod tests {
+         };
+ 
+         assert!(matches!(
+-            config.required_intermediate_texture_size(&recorder),
++            config.required_intermediate_texture_size(&recorder, false),
+             Err(IntermediateTextureError::TooLarge {
+                 width: 513,
+                 height: 10,
+@@ -521,7 +522,7 @@ mod tests {
+ 
+         let padding = u32::from(crate::filter::FILTER_ATLAS_PADDING) * 2;
+         let error = config
+-            .required_intermediate_texture_size(&recorder)
++            .required_intermediate_texture_size(&recorder, false)
+             .unwrap_err();
+ 
+         match error {
+diff --git a/vello_gpu/src/render/common/scene_preparer.rs b/vello_gpu/src/render/common/scene_preparer.rs
+index fc17e9b40418be599f4ae81fddffd84102904bff..0e8e44fb34ea408b0046bb1a293f110e0660cb84 100644
+--- a/vello_gpu/src/render/common/scene_preparer.rs
++++ b/vello_gpu/src/render/common/scene_preparer.rs
+@@ -7,7 +7,7 @@ use super::paint::{
+     GpuEncodedPaint, encode_atlas_image_paint, encode_blurred_rounded_rect_paint,
+     encode_gradient_paint,
+ };
+-use super::{DeviceLimits, ScratchBuffers};
++use super::{DeviceLimits, ScratchBuffers, TargetInit};
+ use crate::{
+     LayersConfig, RenderError, RenderSettings, Resources,
+     gradient_cache::GradientRampCache,
+@@ -95,6 +95,7 @@ impl ScenePreparer {
+         scene: &Scene,
+         image_cache: &ImageCache,
+         pixmap_images: Option<&PixmapImages>,
++        target_init: TargetInit<'_>,
+         root_output_target: RootTarget,
+         visible_scene_area: Option<RectU16>,
+         use_depth_buffer: bool,
+@@ -116,6 +117,7 @@ impl ScenePreparer {
+             scene,
+             image_cache,
+             pixmap_images,
++            target_init,
+             root_output_target,
+             visible_scene_area,
+             use_depth_buffer,
+@@ -184,15 +186,17 @@ impl ScenePreparer {
+         scene: &Scene,
+         image_cache: &ImageCache,
+         pixmap_images: Option<&PixmapImages>,
++        target_init: TargetInit<'_>,
+         root_output_target: RootTarget,
+         visible_scene_area: Option<RectU16>,
+         use_depth_buffer: bool,
+         current_texture_size: SizeU16,
+         current_allocations: IntermediateTextureAllocations,
+     ) -> Result<Schedule, RenderError> {
++        let isolates_root = scene.isolates_root(target_init);
+         let required_texture_size = self
+             .layers_config
+-            .required_intermediate_texture_size(&scene.recorder)?;
++            .required_intermediate_texture_size(&scene.recorder, isolates_root)?;
+         // We currently only grow and never shrink textures, so max it with whatever
+         // we had in the previous run.
+         let texture_size = current_texture_size.max(required_texture_size);
+@@ -206,6 +210,7 @@ impl ScenePreparer {
+         Schedule::try_new(
+             &mut self.schedule_storage,
+             scene,
++            isolates_root,
+             root_output_target,
+             visible_scene_area,
+             use_depth_buffer,
+diff --git a/vello_gpu/src/render/webgl/mod.rs b/vello_gpu/src/render/webgl/mod.rs
+index d6d984e4d45906bd9d7b06addf812c1c22219455..9b2715ba3cee1f2f610fee223bcd29592123e269 100644
+--- a/vello_gpu/src/render/webgl/mod.rs
++++ b/vello_gpu/src/render/webgl/mod.rs
+@@ -371,6 +371,7 @@ impl WebGlRenderer {
+             scene,
+             image_cache,
+             pixmap_images,
++            target_init,
+             root_output_target,
+             RectU16::visible_scene_bounds(
+                 scene.recorder.scene_size,
+diff --git a/vello_gpu/src/render/webgl/passes/strip.rs b/vello_gpu/src/render/webgl/passes/strip.rs
+index 1b744f306f1280c824986acb6609c4d2f99877e9..5113ee98958c777003faf4b16e485c402817ac29 100644
+--- a/vello_gpu/src/render/webgl/passes/strip.rs
++++ b/vello_gpu/src/render/webgl/passes/strip.rs
+@@ -10,6 +10,7 @@ use crate::render::webgl::passes::{
+ };
+ use crate::render::webgl::resources::{WebGlResources, create_external_sampler};
+ use crate::render::webgl::{WebGlError, WebGlOperation, WebGlShaderInterfaceOperation};
++use crate::strip_blend::StripBlend;
+ use crate::util::RangedSlice;
+ use crate::{
+     GpuStrip, RenderError,
+@@ -227,9 +228,14 @@ impl WebGlRendererContext<'_> {
+                     .get(i + 1)
+                     .map_or(count, |next| i32::try_from(next.strips_start).unwrap());
+                 self.bind_external_textures(&run.bindings)?;
++                let [source, target, source_alpha, target_alpha] = run.blend.factors();
++                self.gl
++                    .blend_func_separate(source, target, source_alpha, target_alpha);
+                 self.draw_strip_range(first_instance + start, end - start);
+             }
+             self.bind_external_textures(&ExternalTextureBindings::EMPTY)?;
++            let [source, target, _, _] = StripBlend::SrcOver.factors();
++            self.gl.blend_func(source, target);
+         }
+ 
+         self.set_strip_attrib_offset(0);
+diff --git a/vello_gpu/src/render/wgpu/mod.rs b/vello_gpu/src/render/wgpu/mod.rs
+index 28ea284fb55a530160c0268d42207923d562055c..1ff7edb6fc2dafea3d93bdf730b7b0995259d205 100644
+--- a/vello_gpu/src/render/wgpu/mod.rs
++++ b/vello_gpu/src/render/wgpu/mod.rs
+@@ -431,6 +431,7 @@ impl Renderer {
+             scene,
+             image_cache,
+             pixmap_images,
++            target_init,
+             root_output_target,
+             RectU16::visible_scene_bounds(
+                 scene.recorder.scene_size,
+diff --git a/vello_gpu/src/render/wgpu/passes/strip.rs b/vello_gpu/src/render/wgpu/passes/strip.rs
+index c6f2fda9b6f577ea483b8da75ca4763b9513bcbc..82b0958997d9464c4b7142b0f0d0bf86585d5bdc 100644
+--- a/vello_gpu/src/render/wgpu/passes/strip.rs
++++ b/vello_gpu/src/render/wgpu/passes/strip.rs
+@@ -8,6 +8,7 @@ use crate::render::wgpu::RenderTargetConfig;
+ use crate::render::wgpu::bindings::TextureBinding;
+ use crate::render::wgpu::passes::{Programs, RendererContext};
+ use crate::render::wgpu::resources::GpuResources;
++use crate::strip_blend::StripBlend;
+ use crate::util::RangedSlice;
+ use crate::{
+     GpuStrip,
+@@ -15,7 +16,7 @@ use crate::{
+     target::{DrawPassTarget, LayerTextureId, RootTarget},
+ };
+ use alloc::vec;
+-use core::{fmt::Debug, num::NonZeroU64, ops::Range};
++use core::{cell::OnceCell, fmt::Debug, num::NonZeroU64, ops::Range};
+ use hashbrown::hash_map::Entry;
+ use wgpu::{
+     BindGroup, BindGroupLayout, BlendState, Buffer, ColorTargetState, ColorWrites, CommandEncoder,
+@@ -40,6 +41,82 @@ pub(crate) struct StripPipelines {
+     pub(crate) depth_alpha: RenderPipeline,
+     /// Root opaque-strip pipeline.
+     pub(crate) opaque: RenderPipeline,
++    /// machopo: the alpha-blended pipelines above with other blend modes, made when first drawn
++    /// with: few scenes have one, and none has them all.
++    blended: [[OnceCell<RenderPipeline>; StripBlend::COUNT]; 3],
++    /// What those are made of.
++    parts: StripPipelineParts,
++}
++
++/// Which alpha-blended pipeline a pass draws with.
++#[derive(Debug, Clone, Copy)]
++enum AlphaPipeline {
++    Intermediate,
++    Root,
++    RootWithDepth,
++}
++
++/// What every strip pipeline shares.
++#[derive(Debug)]
++struct StripPipelineParts {
++    shader: wgpu::ShaderModule,
++    layout: wgpu::PipelineLayout,
++    root_format: wgpu::TextureFormat,
++    cache: Option<wgpu::PipelineCache>,
++}
++
++impl StripPipelineParts {
++    fn pipeline(
++        &self,
++        device: &Device,
++        label: &str,
++        format: wgpu::TextureFormat,
++        blend: Option<BlendState>,
++        depth_stencil: Option<wgpu::DepthStencilState>,
++    ) -> RenderPipeline {
++        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
++            label: Some(label),
++            layout: Some(&self.layout),
++            vertex: wgpu::VertexState {
++                module: &self.shader,
++                entry_point: Some("vs_main"),
++                buffers: &[Some(wgpu::VertexBufferLayout {
++                    array_stride: size_of::<GpuStrip>() as u64,
++                    step_mode: wgpu::VertexStepMode::Instance,
++                    attributes: &GpuStrip::vertex_attributes(),
++                })],
++                compilation_options: PipelineCompilationOptions::default(),
++            },
++            fragment: Some(wgpu::FragmentState {
++                module: &self.shader,
++                entry_point: Some("fs_main"),
++                targets: &[Some(ColorTargetState {
++                    format,
++                    blend,
++                    write_mask: ColorWrites::ALL,
++                })],
++                compilation_options: PipelineCompilationOptions::default(),
++            }),
++            primitive: wgpu::PrimitiveState {
++                topology: wgpu::PrimitiveTopology::TriangleStrip,
++                ..Default::default()
++            },
++            depth_stencil,
++            multisample: wgpu::MultisampleState::default(),
++            multiview_mask: None,
++            cache: self.cache.as_ref(),
++        })
++    }
++}
++
++fn depth_stencil(depth_write_enabled: bool) -> wgpu::DepthStencilState {
++    wgpu::DepthStencilState {
++        format: wgpu::TextureFormat::Depth24Plus,
++        depth_write_enabled: Some(depth_write_enabled),
++        depth_compare: Some(wgpu::CompareFunction::LessEqual),
++        stencil: wgpu::StencilState::default(),
++        bias: wgpu::DepthBiasState::default(),
++    }
+ }
+ 
+ impl StripPipelines {
+@@ -150,52 +227,14 @@ impl StripPipelines {
+                 immediate_size: 0,
+             });
+ 
+-        let depth_format = wgpu::TextureFormat::Depth24Plus;
+-
+-        let strip_vertex_state = wgpu::VertexBufferLayout {
+-            array_stride: size_of::<GpuStrip>() as u64,
+-            step_mode: wgpu::VertexStepMode::Instance,
+-            attributes: &GpuStrip::vertex_attributes(),
++        let parts = StripPipelineParts {
++            shader: strip_shader,
++            layout: strip_pipeline_layout,
++            root_format: render_target_config.format,
++            cache: pipeline_cache.cloned(),
+         };
+-
+-        let create_strip_pipeline =
+-            |label, format, blend, depth_stencil: Option<wgpu::DepthStencilState>| {
+-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+-                    label: Some(label),
+-                    layout: Some(&strip_pipeline_layout),
+-                    vertex: wgpu::VertexState {
+-                        module: &strip_shader,
+-                        entry_point: Some("vs_main"),
+-                        buffers: &[Some(strip_vertex_state.clone())],
+-                        compilation_options: PipelineCompilationOptions::default(),
+-                    },
+-                    fragment: Some(wgpu::FragmentState {
+-                        module: &strip_shader,
+-                        entry_point: Some("fs_main"),
+-                        targets: &[Some(ColorTargetState {
+-                            format,
+-                            blend,
+-                            write_mask: ColorWrites::ALL,
+-                        })],
+-                        compilation_options: PipelineCompilationOptions::default(),
+-                    }),
+-                    primitive: wgpu::PrimitiveState {
+-                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+-                        ..Default::default()
+-                    },
+-                    depth_stencil,
+-                    multisample: wgpu::MultisampleState::default(),
+-                    multiview_mask: None,
+-                    cache: pipeline_cache,
+-                })
+-            };
+-
+-        let depth_stencil = |depth_write_enabled| wgpu::DepthStencilState {
+-            format: depth_format,
+-            depth_write_enabled: Some(depth_write_enabled),
+-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+-            stencil: wgpu::StencilState::default(),
+-            bias: wgpu::DepthBiasState::default(),
++        let create_strip_pipeline = |label, format, blend, depth_stencil| {
++            parts.pipeline(device, label, format, blend, depth_stencil)
+         };
+ 
+         let intermediate_strip_pipeline = create_strip_pipeline(
+@@ -234,8 +273,42 @@ impl StripPipelines {
+             alpha: alpha_strip_pipeline,
+             depth_alpha: depth_alpha_strip_pipeline,
+             opaque: opaque_strip_pipeline,
++            blended: Default::default(),
++            parts,
+         }
+     }
++
++    /// The pipeline that draws `kind` with `blend`.
++    fn alpha_blended(
++        &self,
++        device: &Device,
++        kind: AlphaPipeline,
++        blend: StripBlend,
++    ) -> &RenderPipeline {
++        let (source_over, format, depth) = match kind {
++            AlphaPipeline::Intermediate => {
++                (&self.intermediate, wgpu::TextureFormat::Rgba8Unorm, None)
++            }
++            AlphaPipeline::Root => (&self.alpha, self.parts.root_format, None),
++            AlphaPipeline::RootWithDepth => (
++                &self.depth_alpha,
++                self.parts.root_format,
++                Some(depth_stencil(false)),
++            ),
++        };
++        if blend == StripBlend::SrcOver {
++            return source_over;
++        }
++        self.blended[kind as usize][blend as usize].get_or_init(|| {
++            self.parts.pipeline(
++                device,
++                "Strip Blended Pipeline",
++                format,
++                Some(blend.state()),
++                depth,
++            )
++        })
++    }
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+@@ -571,7 +644,13 @@ impl RendererContext<'_> {
+         render_pass.set_bind_group(3, &resources.gradient_texture.texture().bind_group, &[]);
+         render_pass.set_vertex_buffer(0, resources.strips_arena.buffer.slice(strips_range.clone()));
+ 
+-        let draw_strip_runs = |render_pass: &mut wgpu::RenderPass<'_>, first_instance, count| {
++        let device = self.device;
++        let strip_pipelines = &self.programs.strip;
++        // `kind` is the alpha pass's.
++        let draw_strip_runs = |render_pass: &mut wgpu::RenderPass<'_>,
++                               first_instance,
++                               count,
++                               kind: Option<AlphaPipeline>| {
+             if external_texture_runs.is_empty() {
+                 render_pass.set_bind_group(1, &resources.empty_external_texture_bind_group, &[]);
+                 render_pass.draw(0..4, first_instance..first_instance + count);
+@@ -582,12 +661,20 @@ impl RendererContext<'_> {
+             // Each run is drawn with different external texture bindings. Runs go from
+             // `run.strips_start` to the next run's `strips_start`; the last run goes to the end of
+             // the strips buffer.
++            let mut drawn_with = StripBlend::SrcOver;
+             for (i, run) in external_texture_runs.iter().enumerate() {
+                 let external_texture_bind_group = self
+                     .external_texture_bind_groups
+                     .get(&run.bindings)
+                     .unwrap();
+                 render_pass.set_bind_group(1, external_texture_bind_group, &[]);
++                if let Some(kind) = kind
++                    && drawn_with != run.blend
++                {
++                    drawn_with = run.blend;
++                    render_pass
++                        .set_pipeline(strip_pipelines.alpha_blended(device, kind, run.blend));
++                }
+                 let start = u32::try_from(run.strips_start).unwrap();
+                 let end = external_texture_runs
+                     .get(i + 1)
+@@ -603,23 +690,27 @@ impl RendererContext<'_> {
+                 "opaque strips require the final view depth attachment"
+             );
+             render_pass.set_pipeline(&self.programs.strip.opaque);
+-            draw_strip_runs(&mut render_pass, 0, opaque_count);
++            draw_strip_runs(&mut render_pass, 0, opaque_count, None);
+         }
+ 
+         if alpha_count > 0 {
+             // Alpha pass
+-            if matches!(target, DrawPassTarget::Root(RootTarget::UserSurface)) {
+-                let pipeline = if enable_opaque {
+-                    &self.programs.strip.depth_alpha
++            let kind = if matches!(target, DrawPassTarget::Root(RootTarget::UserSurface)) {
++                if enable_opaque {
++                    AlphaPipeline::RootWithDepth
+                 } else {
+-                    &self.programs.strip.alpha
+-                };
+-                render_pass.set_pipeline(pipeline);
++                    AlphaPipeline::Root
++                }
+             } else {
+-                render_pass.set_pipeline(&self.programs.strip.intermediate);
+-            }
++                AlphaPipeline::Intermediate
++            };
++            render_pass.set_pipeline(strip_pipelines.alpha_blended(
++                device,
++                kind,
++                StripBlend::SrcOver,
++            ));
+ 
+-            draw_strip_runs(&mut render_pass, opaque_count, alpha_count);
++            draw_strip_runs(&mut render_pass, opaque_count, alpha_count, Some(kind));
+         }
+     }
+ }
+diff --git a/vello_gpu/src/scene.rs b/vello_gpu/src/scene.rs
+index 71e0e13946e2483a02abd73ba05a06963b0dfbd6..7e02945fdda183e9cbaba4d19c95dc94bf85e6ea 100644
+--- a/vello_gpu/src/scene.rs
++++ b/vello_gpu/src/scene.rs
+@@ -34,6 +34,9 @@ use vello_common::strip_generator::{GenerationMode, StripGenerator, StripStorage
+ use vello_common::util::{RectExt, into_fast_path_rect, strip_bbox};
+ use vello_common::viewport::ViewportState;
+ 
++use crate::render::{ClearSettings, TargetInit};
++use crate::strip_blend::StripBlend;
++
+ /// Default tolerance for curve flattening
+ pub(crate) const DEFAULT_TOLERANCE: f64 = 0.1;
+ 
+@@ -53,6 +56,8 @@ pub(crate) struct RecordedPath {
+     pub(crate) strips: Range<usize>,
+     /// Paint applied to the path.
+     pub(crate) paint: PaintHandle,
++    /// How the path is blended with what is there.
++    pub(crate) blend: StripBlend,
+ }
+ 
+ /// Recorded rectangle and its paint.
+@@ -62,15 +67,21 @@ pub(crate) struct RecordedRect {
+     pub(crate) rect: Rect,
+     /// Paint applied to the rectangle.
+     pub(crate) paint: PaintHandle,
++    /// How the rectangle is blended with what is there.
++    pub(crate) blend: StripBlend,
+ }
+ 
+ impl RecordedDraw {
+-    fn new_path(strips: Range<usize>, paint: PaintHandle) -> Self {
+-        Self::Path(RecordedPath { strips, paint })
++    fn new_path(strips: Range<usize>, paint: PaintHandle, blend: StripBlend) -> Self {
++        Self::Path(RecordedPath {
++            strips,
++            paint,
++            blend,
++        })
+     }
+ 
+-    fn new_rect(rect: Rect, paint: PaintHandle) -> Self {
+-        Self::Rect(RecordedRect { rect, paint })
++    fn new_rect(rect: Rect, paint: PaintHandle, blend: StripBlend) -> Self {
++        Self::Rect(RecordedRect { rect, paint, blend })
+     }
+ }
+ 
+@@ -285,6 +296,10 @@ pub struct Scene {
+     pub(crate) strip_storage: RefCell<StripStorage>,
+     /// The command recorder.
+     pub(crate) recorder: CommandRecorder<RecordedDraw>,
++    /// How the draw being recorded is blended with what is there.
++    strip_blend: StripBlend,
++    /// Whether a draw outside of all layers was recorded with another blend than source-over.
++    blends_strips_with_root: bool,
+     /// SIMD level used for strip generation.
+     level: Level,
+ }
+@@ -308,6 +323,8 @@ impl Scene {
+             encoded_paints: vec![],
+             strip_storage: RefCell::new(StripStorage::new(GenerationMode::Append)),
+             recorder: CommandRecorder::new(width, height),
++            strip_blend: StripBlend::default(),
++            blends_strips_with_root: false,
+             level,
+         }
+     }
+@@ -531,8 +548,10 @@ impl Scene {
+ 
+         self.with_optional_blend_layer(paint.blend_mode, |ctx| {
+             if let Some(bounds) = ctx.fast_rect_bounds(rect, transform, aliasing_threshold) {
+-                ctx.recorder
+-                    .push_draw(RecordedDraw::new_rect(bounds, encoded), &[]);
++                ctx.recorder.push_draw(
++                    RecordedDraw::new_rect(bounds, encoded, ctx.strip_blend),
++                    &[],
++                );
+ 
+                 return;
+             }
+@@ -578,7 +597,7 @@ impl Scene {
+             return;
+         }
+ 
+-        let draw = RecordedDraw::new_path(strips.clone(), paint);
++        let draw = RecordedDraw::new_path(strips.clone(), paint, self.strip_blend);
+         let strip_storage = self.strip_storage.borrow();
+         self.recorder.push_draw(draw, &strip_storage.strips[strips]);
+     }
+@@ -639,8 +658,10 @@ impl Scene {
+             let inflated_rect = painted_rect(shape.rect, shape.std_dev);
+ 
+             if let Some(bounds) = ctx.fast_rect_bounds(&inflated_rect, transform, None) {
+-                ctx.recorder
+-                    .push_draw(RecordedDraw::new_rect(bounds, encoded), &[]);
++                ctx.recorder.push_draw(
++                    RecordedDraw::new_rect(bounds, encoded, ctx.strip_blend),
++                    &[],
++                );
+                 return;
+             }
+ 
+@@ -768,6 +789,14 @@ impl Scene {
+             !blend_mode.is_destructive(),
+             "destructive blend modes are currently not supported"
+         );
++        // machopo: these need no layer.
++        if let Some(blend) = StripBlend::of(blend_mode) {
++            self.blends_strips_with_root |= !self.recorder.has_layers();
++            self.strip_blend = blend;
++            let result = f(self);
++            self.strip_blend = StripBlend::default();
++            return result;
++        }
+         let layer = Layer::default().with_blend_mode(blend_mode);
+         self.push_layer(layer, Affine::IDENTITY);
+         let result = f(self);
+@@ -775,6 +804,19 @@ impl Scene {
+         result
+     }
+ 
++    /// Whether what is drawn outside of all layers is drawn in a layer of its own, to be put on the
++    /// target after: a draw is only blended with the other draws, not with what `target_init` has
++    /// there.
++    pub(crate) fn isolates_root(&self, target_init: TargetInit<'_>) -> bool {
++        // machopo: a target that begins transparent is such a layer itself, unless a blend pass has
++        // to read it.
++        let is_transparent = matches!(
++            target_init,
++            TargetInit::Clear(ClearSettings::Viewport { color }) if color.components[3] == 0.0
++        );
++        self.recorder.root_is_blend_target || (self.blends_strips_with_root && !is_transparent)
++    }
++
+     /// Reset scene to default values.
+     pub fn reset(&mut self) {
+         self.viewport_state.reset(self.width, self.height);
+@@ -785,6 +827,7 @@ impl Scene {
+         self.encoded_paints.clear();
+ 
+         self.recorder.reset(self.width, self.height);
++        self.blends_strips_with_root = false;
+     }
+ 
+     /// Reset the scene according to `options`.
+@@ -867,6 +910,8 @@ mod tests {
+     use super::{FillDraw, Layer, RecordedDraw, ResetOptions, Scene};
+     #[cfg(all(feature = "text", feature = "full_image_support"))]
+     use crate::resources::Resources;
++    use crate::strip_blend::StripBlend;
++    use crate::{ClearSettings, TargetInit};
+     #[cfg(all(feature = "text", feature = "full_image_support"))]
+     use alloc::sync::Arc;
+     #[cfg(all(feature = "text", feature = "full_image_support"))]
+@@ -874,9 +919,11 @@ mod tests {
+     use vello_common::TextureId;
+     use vello_common::geometry::RectU16;
+     use vello_common::kurbo::{Affine, BezPath, Rect};
+-    use vello_common::paint::{Image, ImageSource, PaintHandle, PremulColor, TextureRegion};
+-    use vello_common::peniko::ImageSampler;
++    use vello_common::paint::{
++        Image, ImageSource, PaintHandle, PaintRef, PremulColor, TextureRegion,
++    };
+     use vello_common::peniko::color::palette::css::{BLACK, BLUE};
++    use vello_common::peniko::{BlendMode, Compose, ImageSampler, Mix};
+     #[cfg(all(feature = "text", feature = "full_image_support"))]
+     use vello_common::peniko::{Blob, FontData};
+     use vello_common::record::Drawable;
+@@ -901,11 +948,53 @@ mod tests {
+         scene.pop_layer();
+     }
+ 
++    /// A draw that the GPU blends itself has the root isolated from what the target begins with, if
++    /// that is anything; one in a layer doesn't, and neither does what was there before a reset.
++    #[test]
++    fn a_blended_draw_isolates_the_root() {
++        let clear = |color| TargetInit::Clear(ClearSettings::Viewport { color });
++        let transparent = clear(BLUE.with_alpha(0.0));
++        let others = [
++            clear(BLUE.with_alpha(0.1)),
++            TargetInit::SrcOver,
++            TargetInit::Clear(ClearSettings::Rects {
++                color: BLUE.with_alpha(0.0),
++                rects: &[],
++            }),
++        ];
++        let draw = |scene: &mut Scene, compose| {
++            let paint = PaintRef::from(BLUE).with_blend_mode(BlendMode::new(Mix::Normal, compose));
++            scene.fill(FillDraw::new(Rect::new(0.0, 0.0, 5.0, 5.0), paint));
++        };
++        let mut scene = Scene::new(10, 10);
++
++        draw(&mut scene, Compose::SrcOver);
++        scene.push_layer(Layer::default(), Affine::IDENTITY);
++        draw(&mut scene, Compose::Plus);
++        scene.pop_layer();
++        assert!(others.iter().all(|&init| !scene.isolates_root(init)));
++
++        draw(&mut scene, Compose::Plus);
++        assert!(others.iter().all(|&init| scene.isolates_root(init)));
++        assert!(!scene.isolates_root(transparent));
++        assert!(!scene.recorder.root_is_blend_target);
++
++        scene.reset();
++        assert!(others.iter().all(|&init| !scene.isolates_root(init)));
++
++        // One that needs a blend pass has the root read, whatever it begins with.
++        let darken = BlendMode::new(Mix::Darken, Compose::SrcOver);
++        let paint = PaintRef::from(BLUE).with_blend_mode(darken);
++        scene.fill(FillDraw::new(Rect::new(0.0, 0.0, 5.0, 5.0), paint));
++        assert!(scene.isolates_root(transparent));
++    }
++
+     #[test]
+     fn recorded_rect_bbox_rounds_fractional_outward() {
+         let draw = RecordedDraw::new_rect(
+             Rect::new(0.0, 0.0, 4.5, 4.5),
+             PaintHandle::Solid(PremulColor::from_alpha_color(BLUE)),
++            StripBlend::default(),
+         );
+ 
+         assert_eq!(draw.bbox(&[]), Some(RectU16::new(0, 0, 8, 8)));
+diff --git a/vello_gpu/src/schedule/mod.rs b/vello_gpu/src/schedule/mod.rs
+index aa2d39b222f395ffc467cdec1f0f77807bcd91ac..bca416ffd201a82f4cc0365582fd8eacd6953e6a 100644
+--- a/vello_gpu/src/schedule/mod.rs
++++ b/vello_gpu/src/schedule/mod.rs
+@@ -167,6 +167,7 @@ impl Schedule {
+     pub(crate) fn try_new(
+         storage: &mut ScheduleStorage,
+         scene: &Scene,
++        isolates_root: bool,
+         root_output_target: RootTarget,
+         visible_scene_area: Option<RectU16>,
+         use_depth_buffer: bool,
+@@ -182,6 +183,7 @@ impl Schedule {
+ 
+         let scheduler = Scheduler::new(
+             &scene.recorder,
++            isolates_root,
+             scene_bbox,
+             &strip_storage,
+             root_output_target,
+@@ -269,6 +271,8 @@ impl IntermediateTextureRequirements {
+ struct Scheduler<'a, 'p> {
+     /// Recorded scene graph and draws being scheduled.
+     recorder: &'a CommandRecorder<RecordedDraw>,
++    /// Whether the root is rendered into a layer first.
++    isolates_root: bool,
+     /// Tile-aligned bounds of the scene that are visible in the root target, if any.
+     scene_bbox: Option<RectU16>,
+     /// Strip data referenced by recorded path draws and clips.
+@@ -291,6 +295,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
+     /// Create a scheduler.
+     fn new(
+         recorder: &'a CommandRecorder<RecordedDraw>,
++        isolates_root: bool,
+         scene_bbox: Option<RectU16>,
+         strip_storage: &'a StripStorage,
+         root_render_target: RootTarget,
+@@ -301,6 +306,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
+     ) -> Self {
+         Self {
+             recorder,
++            isolates_root,
+             scene_bbox,
+             strip_storage,
+             root_render_target,
+@@ -351,7 +357,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
+             self.use_depth_buffer,
+         );
+ 
+-        if self.recorder.root_is_blend_target {
++        if self.isolates_root {
+             // If the layer is a target of a non-default blending operation, we need to be able to
+             // sample from it. However, this is not possible if we render directly into the
+             // user-provided view. Therefore, we need to simulate a layer push, do all the rendering
+@@ -386,7 +392,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
+                 let child = self.schedule_child_layer(cmd, state.draw_state.target_bbox, rounds)?;
+ 
+                 // Finally, we also schedule the layer sampling operation. It's guaranteed to be
+-                // a simple layer, since we know for sure that the root isn't a blend target.
++                // a simple layer, since we know for sure that the root isn't isolated.
+                 if let Some(child) = child {
+                     self.compose_simple_layer(child.props, child.layer, &mut state, rounds);
+                 }
+@@ -568,7 +574,7 @@ impl<'a, 'p> Scheduler<'a, 'p> {
+ 
+     /// Select the texture group for a recorded layer depth.
+     fn layer_texture_parity(&self, layer_depth: usize) -> TextureParity {
+-        TextureParity::from_parity(layer_depth + usize::from(self.recorder.root_is_blend_target))
++        TextureParity::from_parity(layer_depth + usize::from(self.isolates_root))
+     }
+ 
+     /// Append a recorded draw range to the next compatible draw pass for the target.
+diff --git a/vello_gpu/src/schedule/test_support.rs b/vello_gpu/src/schedule/test_support.rs
+index 4d9ef1ffbb030524e3f602d77ca67dc65698f5f9..c0644b76de432d9d70a9f727dc21a926f7d9ce09 100644
+--- a/vello_gpu/src/schedule/test_support.rs
++++ b/vello_gpu/src/schedule/test_support.rs
+@@ -7,7 +7,7 @@ use super::{Backend, IntermediateTextureAllocations, Schedule, ScheduleStorage};
+ use crate::paint::PaintResolver;
+ use crate::schedule::round::DrawPass;
+ use crate::target::RootTarget;
+-use crate::{Layer, RenderError, Scene};
++use crate::{ClearSettings, Layer, RenderError, Scene, TargetInit};
+ use alloc::vec;
+ use alloc::vec::Vec;
+ use vello_common::draw::{Clip, FillDraw};
+@@ -74,6 +74,8 @@ impl SceneCase {
+         let schedule = Schedule::try_new(
+             &mut storage,
+             &self.scene,
++            self.scene
++                .isolates_root(TargetInit::Clear(ClearSettings::default())),
+             root_target,
+             self.visible_scene_area,
+             use_depth_buffer,
+@@ -103,6 +105,8 @@ impl SceneCase {
+         Schedule::try_new(
+             storage,
+             &self.scene,
++            self.scene
++                .isolates_root(TargetInit::Clear(ClearSettings::default())),
+             root_target,
+             self.visible_scene_area,
+             use_depth_buffer,
+diff --git a/vello_gpu/src/strip_blend.rs b/vello_gpu/src/strip_blend.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cebe05e887f10412bf6d6c6e05420e9eb4911a82
+--- /dev/null
++++ b/vello_gpu/src/strip_blend.rs
+@@ -0,0 +1,129 @@
++// Copyright 2026 the Vello Authors
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! Blend modes that the GPU's fixed-function blending draws.
++
++use vello_common::peniko::{BlendMode, Compose, Mix};
++
++/// How a run of strips is blended with what its target has.
++///
++/// These are the modes `src * a + dst * b` can do whose result with the source scaled by the
++/// coverage is the one lerped by it, so a strip's coverage only has to be multiplied into its
++/// premultiplied color, as for source-over. They are drawn in the draw's own pass, multiplying
++/// once more (see [`Self::then`]). The others need a layer and a blend pass.
++#[repr(u8)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
++pub(crate) enum StripBlend {
++    #[default]
++    SrcOver = 0,
++    Plus = 1,
++    DestOver = 2,
++    DestOut = 3,
++    SrcAtop = 4,
++    Xor = 5,
++    Screen = 6,
++    Multiply = 7,
++    Exclusion = 8,
++}
++
++impl StripBlend {
++    #[cfg(feature = "wgpu")]
++    pub(crate) const COUNT: usize = 9;
++
++    #[cfg(feature = "wgpu")]
++    const ALL: [Self; Self::COUNT] = [
++        Self::SrcOver,
++        Self::Plus,
++        Self::DestOver,
++        Self::DestOut,
++        Self::SrcAtop,
++        Self::Xor,
++        Self::Screen,
++        Self::Multiply,
++        Self::Exclusion,
++    ];
++
++    /// `None` if `mode` needs a layer.
++    pub(crate) fn of(mode: BlendMode) -> Option<Self> {
++        Some(match (mode.mix, mode.compose) {
++            (Mix::Normal, Compose::SrcOver) => Self::SrcOver,
++            (Mix::Normal, Compose::Plus) => Self::Plus,
++            (Mix::Normal, Compose::DestOver) => Self::DestOver,
++            (Mix::Normal, Compose::DestOut) => Self::DestOut,
++            (Mix::Normal, Compose::SrcAtop) => Self::SrcAtop,
++            (Mix::Normal, Compose::Xor) => Self::Xor,
++            (Mix::Screen, Compose::SrcOver) => Self::Screen,
++            (Mix::Multiply, Compose::SrcOver) => Self::Multiply,
++            (Mix::Exclusion, Compose::SrcOver) => Self::Exclusion,
++            _ => return None,
++        })
++    }
++
++    /// What a draw is blended with once more, right after.
++    ///
++    /// Multiplying is three terms, `src * dst + dst * (1 - src_alpha) + src * (1 - dst_alpha)`: the
++    /// first two are blended at once, and leave the alpha there is, and the last is destination-over.
++    pub(crate) fn then(self) -> Option<Self> {
++        (self == Self::Multiply).then_some(Self::DestOver)
++    }
++
++    #[cfg(feature = "wgpu")]
++    pub(crate) fn from_u32(value: u32) -> Option<Self> {
++        Self::ALL.get(value as usize).copied()
++    }
++
++    /// What the premultiplied source and what is there are multiplied by.
++    #[cfg(feature = "wgpu")]
++    pub(crate) fn state(self) -> wgpu::BlendState {
++        use wgpu::BlendFactor::{
++            Dst, DstAlpha, One, OneMinusDst, OneMinusDstAlpha, OneMinusSrc, OneMinusSrcAlpha, Zero,
++        };
++
++        let (src_factor, dst_factor) = match self {
++            Self::SrcOver => (One, OneMinusSrcAlpha),
++            Self::Plus => (One, One),
++            Self::DestOver => (OneMinusDstAlpha, One),
++            Self::DestOut => (Zero, OneMinusSrcAlpha),
++            Self::SrcAtop => (DstAlpha, OneMinusSrcAlpha),
++            Self::Xor => (OneMinusDstAlpha, OneMinusSrcAlpha),
++            Self::Screen => (One, OneMinusSrc),
++            Self::Multiply => (Dst, OneMinusSrcAlpha),
++            Self::Exclusion => (OneMinusDst, OneMinusSrc),
++        };
++        let color = wgpu::BlendComponent {
++            src_factor,
++            dst_factor,
++            operation: wgpu::BlendOperation::Add,
++        };
++        let alpha = if self == Self::Exclusion {
++            wgpu::BlendComponent::OVER
++        } else {
++            color
++        };
++        wgpu::BlendState { color, alpha }
++    }
++
++    /// The same as `blendFuncSeparate`'s arguments.
++    #[cfg(all(target_arch = "wasm32", feature = "webgl"))]
++    pub(crate) fn factors(self) -> [u32; 4] {
++        use web_sys::WebGl2RenderingContext as Gl;
++
++        let (source, target) = match self {
++            Self::SrcOver => (Gl::ONE, Gl::ONE_MINUS_SRC_ALPHA),
++            Self::Plus => (Gl::ONE, Gl::ONE),
++            Self::DestOver => (Gl::ONE_MINUS_DST_ALPHA, Gl::ONE),
++            Self::DestOut => (Gl::ZERO, Gl::ONE_MINUS_SRC_ALPHA),
++            Self::SrcAtop => (Gl::DST_ALPHA, Gl::ONE_MINUS_SRC_ALPHA),
++            Self::Xor => (Gl::ONE_MINUS_DST_ALPHA, Gl::ONE_MINUS_SRC_ALPHA),
++            Self::Screen => (Gl::ONE, Gl::ONE_MINUS_SRC_COLOR),
++            Self::Multiply => (Gl::DST_COLOR, Gl::ONE_MINUS_SRC_ALPHA),
++            Self::Exclusion => (Gl::ONE_MINUS_DST_COLOR, Gl::ONE_MINUS_SRC_COLOR),
++        };
++        let (source_alpha, target_alpha) = if self == Self::Exclusion {
++            (Gl::ONE, Gl::ONE_MINUS_SRC_ALPHA)
++        } else {
++            (source, target)
++        };
++        [source, target, source_alpha, target_alpha]
++    }
++}
+diff --git a/vello_tests/snapshots/clear_background_isolates_blended_draws.png b/vello_tests/snapshots/clear_background_isolates_blended_draws.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f7b70e518649beb4ce82eeedd682efa14a88e9e
+--- /dev/null
++++ b/vello_tests/snapshots/clear_background_isolates_blended_draws.png
+@@ -0,0 +1,3 @@
++version https://git-lfs.github.com/spec/v1
++oid sha256:10a93af85cd2579f9938a817e79e12ad6f1a93ef2657eda3cbed24658ba22ddc
++size 306
+diff --git a/vello_tests/snapshots/src_over_isolates_blended_draws.png b/vello_tests/snapshots/src_over_isolates_blended_draws.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f7b70e518649beb4ce82eeedd682efa14a88e9e
+--- /dev/null
++++ b/vello_tests/snapshots/src_over_isolates_blended_draws.png
+@@ -0,0 +1,3 @@
++version https://git-lfs.github.com/spec/v1
++oid sha256:10a93af85cd2579f9938a817e79e12ad6f1a93ef2657eda3cbed24658ba22ddc
++size 306
+diff --git a/vello_tests/tests/target.rs b/vello_tests/tests/target.rs
+index 42d2550049ab65c49da75221d5606d9363953b93..bdc3fa3645d51806676214ce62a5316f325aa26a 100644
+--- a/vello_tests/tests/target.rs
++++ b/vello_tests/tests/target.rs
+@@ -5,9 +5,10 @@
+ 
+ use crate::renderer::{Layer, Renderer};
+ use vello_common::color::AlphaColor;
+-use vello_common::color::palette::css::{BLUE, LIME};
++use vello_common::color::palette::css::{BLUE, LIME, ORANGE};
+ use vello_common::draw::FillDraw;
+ use vello_common::kurbo::{Affine, Rect, Shape};
++use vello_common::paint::PaintRef;
+ use vello_common::peniko::{BlendMode, Compose, Mix};
+ use vello_dev_macros::vello_test;
+ use vello_gpu::{ClearSettings, RectU16, TargetInit};
+@@ -43,6 +44,37 @@ fn draw_destructive_root_blend(ctx: &mut impl Renderer) {
+     ctx.pop_layer();
+ }
+ 
++/// Draws that blend by themselves, each partly over the one before and partly over the target.
++/// No two add up to more than all: how much of the sum an edge then has isn't the same everywhere.
++fn draw_blended_on_root(ctx: &mut impl Renderer) {
++    for (index, (mix, compose)) in [
++        (Mix::Normal, Compose::Plus),
++        (Mix::Normal, Compose::DestOver),
++        (Mix::Normal, Compose::DestOut),
++        (Mix::Normal, Compose::SrcAtop),
++        (Mix::Normal, Compose::Xor),
++        (Mix::Screen, Compose::SrcOver),
++        (Mix::Multiply, Compose::SrcOver),
++        (Mix::Exclusion, Compose::SrcOver),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let x = 2.0 + (index % 4) as f64 * 24.0;
++        let y = 10.0 + (index / 4) as f64 * 44.0;
++        ctx.fill(FillDraw::new(
++            Rect::new(x, y, x + 14.0, y + 24.0),
++            LIME.with_alpha(0.5),
++        ));
++        let blended =
++            PaintRef::from(ORANGE.with_alpha(0.4)).with_blend_mode(BlendMode::new(mix, compose));
++        ctx.fill(FillDraw::new(
++            Rect::new(x + 6.5, y + 8.5, x + 21.5, y + 32.5),
++            blended,
++        ));
++    }
++}
++
+ #[vello_test]
+ fn clear_area_viewport_uses_requested_color(ctx: &mut impl Renderer) {
+     prepare_clear_test(ctx);
+@@ -77,6 +109,22 @@ fn clear_background_isolates_root_blend(ctx: &mut impl Renderer) {
+     draw_destructive_root_blend(ctx);
+ }
+ 
++#[vello_test]
++fn clear_background_isolates_blended_draws(ctx: &mut impl Renderer) {
++    prepare_clear_test(ctx);
++    ctx.set_target_init(TargetInit::Clear(ClearSettings::Viewport { color: BLUE }));
++    draw_blended_on_root(ctx);
++}
++
++#[vello_test(skip_webgl)]
++fn src_over_isolates_blended_draws(ctx: &mut impl Renderer) {
++    ctx.fill(FillDraw::new(Rect::new(0.0, 0.0, 100.0, 100.0), BLUE));
++    prepare_clear_test(ctx);
++
++    ctx.set_target_init(TargetInit::SrcOver);
++    draw_blended_on_root(ctx);
++}
++
+ #[vello_test(skip_webgl)]
+ fn src_over_isolates_root_blend(ctx: &mut impl Renderer) {
+     ctx.fill(FillDraw::new(Rect::new(0.0, 0.0, 100.0, 100.0), BLUE));
+diff --git a/vello_tests/tests/wgpu_remote.rs b/vello_tests/tests/wgpu_remote.rs
+index f9adbe3b15dd200945bb1714a77bf98a07a69f42..42caf20109827a6ff8fe0f2f7775b1059375c59f 100644
+--- a/vello_tests/tests/wgpu_remote.rs
++++ b/vello_tests/tests/wgpu_remote.rs
+@@ -765,11 +765,13 @@ fn remote_player_refuses_what_is_wrong() {
+     let gpu = Gpu::new();
+     let batch = || Batch::default().strips();
+     // A draw of both strips with one run of them.
+-    let run = |run: [u32; 4]| {
++    let blended_run = |run: [u32; 4], blend: u32| {
+         let mut words = vec![DRAW, NONE, NONE, 1, 0, 2];
+         words.extend(run);
++        words.push(blend);
+         words
+     };
++    let run = |run| blended_run(run, 0);
+     let atlas_scene = |pages, page, passes: &[u32]| {
+         let side = pair(ATLAS_SIDE, ATLAS_SIDE);
+         let layer = pair(LAYER_SIDE, LAYER_SIDE);
+@@ -807,6 +809,16 @@ fn remote_player_refuses_what_is_wrong() {
+             Ok(()),
+         ),
+         ("a texture", batch().scene(&run([0, 2, texture, 0])), Ok(())),
++        (
++            "the last blend mode",
++            batch().scene(&blended_run([0, 0, 0, 0], 8)),
++            Ok(()),
++        ),
++        (
++            "a blend mode there isn't",
++            batch().scene(&blended_run([0, 0, 0, 0], 9)),
++            Err(Unknown("blend mode")),
++        ),
+         (
+             "an atlas page",
+             atlas_scene(2, 1, &run([0, 1, 0, 0])),
+@@ -1067,13 +1079,13 @@ fn remote_player_refuses_what_is_wrong() {
+         (
+             "runs out of order",
+             batch().scene(&[
+-                DRAW, NONE, NONE, 3, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0,
++                DRAW, NONE, NONE, 3, 0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+             ]),
+             wrong("a run of strips"),
+         ),
+         (
+             "a run past the strips",
+-            batch().scene(&[DRAW, NONE, NONE, 2, 0, 2, 0, 0, 0, 0, 3, 0, 0, 0]),
++            batch().scene(&[DRAW, NONE, NONE, 2, 0, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0]),
+             wrong("a run of strips"),
+         ),
+         (
