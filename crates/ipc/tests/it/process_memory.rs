@@ -39,6 +39,7 @@ fn another_process_memory_is_told_as_it_goes_up_and_down() {
     assert!(with.now >= before.now + TAKES, "{before:?} {with:?}");
     assert!(after.now < before.now + TAKES / 2, "{before:?} {after:?}");
     assert!(after.peak >= with.now, "{with:?} {after:?}");
+    // (`child` still has it open, which on Windows leaves something to ask.)
     assert_eq!(process_memory(pid), None, "it has ended");
 }
 

@@ -49,13 +49,17 @@ pub fn process_memory(pid: u32) -> Option<ProcessMemory> {
 pub fn process_memory(pid: u32) -> Option<ProcessMemory> {
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
 
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
     // SAFETY: it takes no memory of this process's.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let process = unsafe { OpenProcess(access, 0, pid) };
     if process.is_null() {
         return None;
     }
@@ -67,7 +71,12 @@ pub fn process_memory(pid: u32) -> Option<ProcessMemory> {
     // `size` long, by which the call knows which of its two forms it is.
     let done =
         unsafe { GetProcessMemoryInfo(process.as_raw_handle(), (&raw mut counters).cast(), size) };
-    if done == 0 {
+    // One that has ended can be opened, and has a little, for as long as anyone
+    // has a handle of it, as who started it does. Looked at last: it may end
+    // meanwhile.
+    // SAFETY: `process` is open for the call, which waits for nothing.
+    let runs = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT;
+    if done == 0 || !runs {
         return None;
     }
     Some(ProcessMemory {
