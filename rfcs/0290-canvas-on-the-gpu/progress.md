@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 0 原型（不合併） | ✅ | 2027-01-01 |
-| 1 頁面裡的畫布 | | |
+| 1 頁面裡的畫布 | ✅ | 2027-01-01 |
 | 1a　fork：內建的混色，每種底都對 | ✅ | 2027-01-01 |
 | 1b　`raster`：把畫布錄下來的指令算成 GPU 的形狀 | ✅ | 2027-01-01 |
 | 1c　`protocol` 和 `viz`：送過去、檢查、畫在畫布上、算記憶體 | ✅ | 2027-01-01 |
@@ -17,7 +17,7 @@
 | 1e　讀回，兩邊搬來搬去 | ✅ | 2027-01-01 |
 | 1f　GPU process 換掉：清空、`contextlost` 和 `contextrestored` | ✅ | 2027-01-01 |
 | 1g　很多重疊的 `multiply` 這類 | ✅ | 2027-01-01 |
-| 1h　收尾：reftest、重新量、文件 | | |
+| 1h　收尾：效果的測試、`bench.py canvas`、重新量、整個階段的檢查 | ✅ | 2027-01-01 |
 | 2 來源：圖片、另一個畫布、影片、WebGL | | |
 | 3 worker 的 `OffscreenCanvas` | | |
 | 4 記憶體和三個平台 | | |
@@ -28,6 +28,7 @@
 | --- | --- |
 | 頁面裡的畫布用 GPU 畫，和用 CPU 畫的一樣：漸層、文字、圖片、混色、沒有 alpha 的、放大的、一次畫幾萬筆的、每格重來的 | `cargo test -p shell --test it gpu_raster::the_gpu_process_draws_canvases_as_the_cpu_does` |
 | 讀回來的和 CPU 畫的一樣：`getImageData()` 一次和很多次、比一塊大的、`toDataURL()`、`toBlob()`、`createImageBitmap()`、畫到別的畫布（大的、小的、當圖案）、頁面一載入就畫的 | `cargo test -p shell --test it gpu_raster::pages_read_the_canvases_that_the_gpu_process_draws` |
+| 網頁的效果蓋到 GPU 畫的畫布，和蓋到 CPU 畫的一樣：`opacity`、`filter`、`mask`、混色、`clip-path`、圓角、捲動、透視、上面有 `backdrop-filter` | `cargo test -p shell --test it gpu_raster::effects_are_on_the_canvases_that_the_gpu_process_draws` |
 | GPU process 當掉時，它畫的畫布清空，網頁聽到 `contextlost` 和 `contextrestored`，重畫後和原來一樣；CPU 畫的還在 | `cargo test -p shell --test it gpu_raster::canvases_are_lost_with_the_gpu_process` |
 
 ## 做過的檢查
@@ -58,9 +59,9 @@
 
 ### 第 1 段
 
-在同一台機器上，`0290` 這個 branch。做完之前要先 push fork、換 `Cargo.toml` 的 `rev`，再把換 `rev` 的 commit 排到用到它的前面；在那之前，這個 branch 要接上本機的 fork 才能過測試（`python3 scripts/ci.py fork vello`）。
+在同一台機器上，`0290` 這個 branch。fork 的改動在 `machopo` 分支（2027-01-01 push，`rev` 是 `5bd3bfa9`，之前的位置留在 tag `machopo-2027-01-01`）；換 `rev` 的 commit 排在用到它的前面。
 
-**1a，fork**（2027-01-01，本機的 branch `canvas-blend`，沒有 push）：
+**1a，fork**（2027-01-01）：
 
 - 底不是透明時，有用到內建混色的那一張先畫進一個圖層，再貼回去；底是透明的（畫布都是）直接畫，不多花時間。
 - `vello_gpu` 160 個測試、`vello_common`、`vello_cpu` 和 `glifo` 都過。`vello_tests` 在 lavapipe 上 7,204 個都過，直接畫和拆成兩半畫各一次。給瀏覽器用的 WebGL 那一版編得過，沒有跑。
@@ -87,7 +88,7 @@
 
 - 哪些用 GPU、圖怎麼送、commit 怎麼等，寫在 `docs/architecture.md` 的「2D 的 canvas 也可以由 GPU process 上色」。頁面怎麼等，和 README 原本寫的不同，理由在 `details.md` 的「頁面怎麼等畫布」。
 - 一個 canvas 照四張圖算記憶體，這個數字夠：Viz 收到 `DestroySharedImage` 就把帳還回來，同時活著的最多是畫面上的、等著換上的 commit 的、最後畫好的和正在畫的各一張，而有 commit 在等時不會開始下一個 main frame。
-- 2560×1452、放大 2 倍，每一格的 CPU 時間和原型差不多，都是 60 fps：空白的 1.5 ms、折線和字 3.8、圓 8.0、小圖 2.2、漸層 4.0、`lighter` 5.9（原型是 1.5、3.6、7.7、1.9、4.3、5.5）。這是各量 4 秒的一次，正式的在 1h 量。
+- 2560×1452、放大 2 倍，每一格的 CPU 時間和原型差不多，都是 60 fps：空白的 1.5 ms、折線和字 3.8、圓 8.0、小圖 2.2、漸層 4.0、`lighter` 5.9（原型是 1.5、3.6、7.7、1.9、4.3、5.5）。這是各量 4 秒的一次，正式的是 1h 量的（`details.md` 的「第 1 段做完量到的」）。
 - 和 CPU 畫的比：上面六種加上 `multiply`，各在同一格停下來比整個畫面。大部分最多差 2%；超過的，`lighter` 有 203 個像素，最多 8%（1b 說的邊緣）；漸層有 3 個，最多 17%，在矩形的角上，座標不是整數，那個像素只蓋到一點點。
 - `compositor` 347、`renderer` 529、`paint` 23 + 570、`viz` 523、`protocol` 156 + 28、`browser` 425 + 604、`raster` 186、`shell` 的 `--lib --bins` 225 + 26 個測試都過；格式、clippy、八項 `sanity.py` 都過。`test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗。`shell` 的那個比較測試在 lavapipe 上也過。
 - 沒有打開開關時：reftest 的 `canvas`、`effects`、`images` 43 個都過；WPT 的 `html/canvas/element`、`html/canvas/offscreen` 和 `the-canvas-element` 3,439 項都和預期一樣。
@@ -115,8 +116,19 @@
 **1g**（2027-01-01）：
 
 - `multiply` 和 `exclusion` 用顯示卡內建的混色，其他 12 種照重疊的深度分層。怎麼做和量到的數字在 `details.md` 的「要先讀底色的模式」。
-- fork：併進原本的「Blend draws with fixed-function blending where it can」，還沒 push，釘的 `rev` 也還沒換。`vello_gpu` 160 個測試都過。`vello_tests` 在 lavapipe 上 7,204 個，直接畫和拆成兩半畫各一次，只有檢查壞訊息的那一個失敗（它拿新的模式的編號當成不存在的）；改好之後和混色有關的 889 個都過。給瀏覽器用的 WebGL 那一版編得過，沒有跑。5 個 mutant 都抓到。
+- fork：併進原本的「Blend draws with fixed-function blending where it can」。`vello_gpu` 160 個測試都過。`vello_tests` 在 lavapipe 上 7,204 個，直接畫和拆成兩半畫各一次，只有檢查壞訊息的那一個失敗（它拿新的模式的編號當成不存在的）；改好之後和混色有關的 889 個都過。給瀏覽器用的 WebGL 那一版編得過，沒有跑。5 個 mutant 都抓到。
 - 27 種模式和 CPU 畫的比，還是都過。`raster` 187、`compositor` 352、`renderer` 539、`viz` 527、`protocol` 157 + 28、`canvas` 33、`browser` 425 + 605、`shell` 的 `gpu_raster` 4 個都過；`browser` 的 `audio_element::what_an_element_plays_is_heard_to_its_end` 在好幾個測試程式同時跑時失敗過一次，單獨跑過，和這一步無關。
 - 沒有打開開關時，reftest 和 WPT 的結果和 1e 一樣；網頁的混色也走同一段 fork，所以加跑 WPT 的 `css/compositing`，248 項都和預期一樣。
 - mutation test 20 個都抓到（`mutants-overlap.toml`）。第一輪漏掉兩個，補了測試；有一個其實等價，是多餘的一行，拿掉了。
 - **`raster` 的測試在 Radeon 上偶爾失敗，是顯示卡的驅動畫錯**，不是這份改出來的，不畫畫布的測試也會。同一個測試開 12 個 process 一起畫，約一成會有一到三個像素取到隔壁的顏色；一次只開一個，300 次都沒有；lavapipe 上沒有。`RADV_DEBUG=novrsflatshading` 關掉驅動的一個加速之後，1,500 次都沒有：那個加速讓單色的地方一次算 2×2 個像素，看起來會漏到下一筆。還沒有在別的顯示卡上試，也還沒回報 Mesa。
+
+**1h，收尾**（2027-01-01）：
+
+- 新的工具 `bench.py canvas`，量到的數字和 MotionMark 在 `details.md` 的「第 1 段做完量到的」。CPU 時間的中位數是現在的 0.24（2560×1452）和 0.12（3840×2178），3840×2178 上八種都有 60 fps。工具的 4 個測試過；讀數字的部分弄壞 12 處，都抓到。
+- 網頁的效果蓋到畫布上，和 CPU 畫的一樣，在 Radeon 和 lavapipe 上都過。`clip-path` 是圓形時，邊緣那一圈最多差 25/255：CPU 畫的直接裁進 tile，自己一層的由 Viz 的 shader 裁，兩邊算邊緣的方法不同。影片和 WebGL 的畫布本來就是這樣，所以測試改用邊在整數像素上的多邊形。
+- `test.py reftest --gpu-raster`（每天的 CI 跑）連畫布也用 GPU 畫，不過 reftest 的畫布大多比 128×128 小，只有三張真的是 GPU 畫的。
+- **WPT 和 reftest 的畫布太小，平常測不到 GPU 這條路**（WPT 的幾乎都是 100×50），所以把下限暫時改成 1 跑了一次，跑完還原：
+  - WPT 的 `html/canvas/element`、`html/canvas/offscreen` 和 `the-canvas-element` 3,439 項都和預期一樣，log 裡有 948 次由 GPU 畫。
+  - 有畫布的五個資料夾的 reftest 53 個，在 Radeon 和 lavapipe 上都過。
+  - 在 lavapipe 上跑 WPT 的 `css/compositing` 和畫布的混色，457 項有 2 個不過：文字那一行有一個像素差 1/255，那兩頁沒有畫布，單獨重跑三次都過。是網頁的字由 GPU 畫時已知的差別（`docs/testing.md`）。
+- 整個階段的檢查：`cargo test --workspace` 12,645 個都過（13 個平常就略過）；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過；`test.py boundary` 84 個情境和 20 個新的 seed 都和預期一樣；`test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗。

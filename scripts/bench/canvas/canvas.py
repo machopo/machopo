@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""`bench.py canvas`: what 2D canvases cost, drawn by a CPU and by the GPU,
+and in Chrome.
+
+A page (`page.html`) has one canvas as large as the window and draws on it
+anew each frame, one kind of thing (`KINDS`) a run: nearly nothing; lines and
+labels, as a chart; 1,500 small circles; 800 small pictures; 30 large
+gradients; and 500 circles that overlap, by `lighter`, `multiply` and
+`darken`. Each browser (`BROWSERS`) runs it headless, one after the other,
+`--runs` times over: machopo with its canvases drawn by its renderer's CPU and
+by its GPU process, and Chrome for Testing, with the GPU. After `SETTLE`
+seconds the tool looks for `--seconds` at the frames the page drew, the CPU
+time of all of the browser's processes (Linux and Windows), and how busy they
+kept the GPU and what memory of it they have (Linux, where the driver tells:
+`drm-engine-*` in `/proc/PID/fdinfo`).
+
+The report (`target/bench/canvas/canvas.md`, and `canvas.json`) has each
+number a frame, the runs' median, for each of `--scales`, the device scale
+factor: 2 is a high-DPI laptop's screen (2560×1452), 3 a 4K one. A run fails
+if the canvas isn't drawn by what it is to be (machopo's log, Chrome's
+`SystemInfo`), as its numbers would be the other's.
+
+It needs a machine that does nothing else, and its power plugged in.
+
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import common  # noqa: E402
+
+RESULTS = common.ROOT / "target" / "bench" / "canvas"
+PAGE = Path(__file__).resolve().parent / "page.html"
+KINDS = ("blank", "chart", "shapes", "sprites", "fills", "lighter", "multiply", "darken")
+
+# machopo's window, CSS px, and Chrome's, whose page is as large: what is above it is higher.
+WINDOW = (1280, 800)
+CHROME_WINDOW = (1280, 869)
+# Before a page is measured, s: its shaders are compiled by then, and its canvas is the GPU's.
+SETTLE = 2.5
+
+# What machopo says each time the GPU process was given some canvases to draw.
+ON_GPU = re.compile(r"canvases_on_gpu=[1-9]")
+SWITCHES = {
+    "machopo, CPU": ["--gpu-raster=gpu"],
+    "machopo, GPU": ["--gpu-raster=gpu", "--gpu-canvas"],
+}
+CHROME = "Chrome"
+BROWSERS = (*SWITCHES, CHROME)
+# Chrome leaves the GPU alone on many Linux machines unless told not to.
+CHROME_SWITCHES = ["--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-extensions",
+                   "--enable-gpu", "--ignore-gpu-blocklist",
+                   *(["--use-angle=vulkan", "--enable-features=Vulkan"] if sys.platform.startswith("linux") else [])]
+
+
+def descendants(root: int, proc: Path) -> list[int]:
+    """`root`, and every process under it."""
+    found = [root]
+    for children in (proc / str(root) / "task").glob("*/children"):
+        try:
+            found += [each for child in children.read_text().split() for each in descendants(int(child), proc)]
+        except OSError:
+            # It ended meanwhile.
+            continue
+    return found
+
+
+def gpu_use(root: int, proc: Path = Path("/proc")) -> tuple[float, int] | None:
+    """How long the GPU worked for `root` and the processes under it so far, s,
+    and the memory they have there, bytes; `None` where no driver tells."""
+    clients: dict[tuple[str | None, str], tuple[int, int]] = {}
+    for pid in descendants(root, proc):
+        for info in (proc / str(pid) / "fdinfo").glob("*"):
+            try:
+                text = info.read_text()
+            except OSError:
+                continue
+            fields = dict(line.split(":", 1) for line in text.splitlines() if ":" in line)
+            client = fields.get("drm-client-id")
+            if client is None:
+                continue
+
+            def total(pattern: str) -> int:
+                units = {"KiB": 1 << 10, "MiB": 1 << 20}
+                each = [value.split() for name, value in fields.items() if re.fullmatch(pattern, name)]
+                return sum(int(value[0]) * units.get(value[-1], 1) for value in each)
+
+            # One that is open more than once says the same each time.
+            clients[fields.get("drm-pdev"), client] = (
+                total(r"drm-engine-(?!capacity).*"), total(r"drm-resident-(vram|gtt|system).*"))
+    if not clients:
+        return None
+    return sum(busy for busy, _ in clients.values()) / 1e9, sum(memory for _, memory in clients.values())
+
+
+def measure(browser: str, binary: Path, kind: str, scale: float, seconds: float) -> dict:
+    """`kind` in a new `browser`: its frames a second, and what one took."""
+    env = {**os.environ, "RUST_LOG": "error,compositor::gpu_raster=debug", "NO_COLOR": "1"}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as made, \
+            tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
+        if browser == CHROME:
+            arguments = [*CHROME_SWITCHES, f"--user-data-dir={made}", f"--force-device-scale-factor={scale:g}",
+                         f"--window-size={CHROME_WINDOW[0]},{CHROME_WINDOW[1]}"]
+        else:
+            arguments = ["--headless", "--gpu-process", "--scale", f"{scale:g}", *SWITCHES[browser]]
+        process, to_browser, from_browser = common.start_with_pipe(
+            [str(binary), "--remote-debugging-pipe", *arguments],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
+        pipe = common.CdpPipe(process, to_browser, from_browser)
+        pipe.name = browser
+        try:
+            if browser != CHROME:
+                bounds = {"width": WINDOW[0], "height": WINDOW[1]}
+                pipe.call("Browser.setWindowBounds", {"windowId": 1, "bounds": bounds})
+            session = pipe.navigate(f"{PAGE.as_uri()}#{kind}")
+            time.sleep(SETTLE)
+
+            def now() -> tuple:
+                return (time.monotonic(), pipe.evaluate("frames", session), common.process_tree_cpu(process.pid),
+                        gpu_use(process.pid))
+
+            before = now()
+            time.sleep(seconds)
+            after = now()
+            size = pipe.evaluate("`${canvas.width}×${canvas.height}`", session)
+            if browser == CHROME:
+                status = pipe.call("SystemInfo.getInfo")["gpu"]["featureStatus"]["2d_canvas"]
+                on_gpu, should_be = status.startswith("enabled"), True
+            else:
+                log.seek(0)
+                on_gpu, should_be = ON_GPU.search(log.read()) is not None, "--gpu-canvas" in arguments
+        finally:
+            pipe.close()
+    if on_gpu != should_be:
+        raise SystemExit(f"{browser}: the {'GPU' if on_gpu else 'CPU'} drew the canvas of {kind}")
+    return {"size": size, **per_frame(before, after)}
+
+
+def per_frame(before: tuple, after: tuple) -> dict:
+    """What a frame took, ms, between two looks at the time, s, the frames, the
+    CPU time and the GPU's: `None` for what isn't told."""
+    (start, first, cpu, gpu), (end, last, cpu_after, gpu_after) = before, after
+    frames = last - first
+    if frames <= 0:
+        raise SystemExit("the page drew nothing")
+    return {
+        "fps": frames / (end - start),
+        "cpu": None if cpu is None or cpu_after is None else (cpu_after - cpu) * 1000 / frames,
+        "gpu": None if gpu is None or gpu_after is None else (gpu_after[0] - gpu[0]) * 1000 / frames,
+        "memory": gpu_after and gpu_after[1] / (1 << 20),
+    }
+
+
+def together(runs: list[dict]) -> dict:
+    """The median of each number."""
+    def median(name: str) -> float | None:
+        values = [run[name] for run in runs if run[name] is not None]
+        return statistics.median(values) if values else None
+
+    return {"size": runs[0]["size"], **{name: median(name) for name in ("fps", "cpu", "gpu", "memory")}}
+
+
+def report(results: dict[str, dict[str, dict]], env: dict, runs: int, seconds: float) -> str:
+    """`results`, by what was drawn and at what scale, then by browser."""
+    browsers = list(next(iter(results.values())))
+
+    def each(row: dict[str, dict], name: str, digits: int) -> str:
+        return " / ".join("—" if row[browser][name] is None else f"{row[browser][name]:.{digits}f}"
+                          for browser in browsers)
+
+    lines = [
+        f"# 2D canvases ({env['date']})",
+        "",
+        f"machopo {env['machopo']} ({env['profile']}), Chrome {env['chrome']}; {env['os']}, {env['cpu']}, "
+        f"power: {env['power']}. The median of {runs} runs of {seconds:g} s. In each cell: {' / '.join(browsers)}.",
+        "",
+        "| Canvas | Size | CPU a frame, ms | GPU a frame, ms | GPU's memory, MiB | Frames a second |",
+        "| --- | --- | ---: | ---: | ---: | ---: |",
+    ]
+    for name, row in results.items():
+        lines.append(f"| {name.split(' ')[0]} | {row[browsers[0]]['size']} | {each(row, 'cpu', 1)} | "
+                     f"{each(row, 'gpu', 1)} | {each(row, 'memory', 0)} | {each(row, 'fps', 0)} |")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_canvas(args) -> int:
+    kinds = args.kinds.split(",") if args.kinds else KINDS
+    browsers = [browser for browser in BROWSERS if browser != CHROME or not args.no_chrome]
+    for kind in kinds:
+        if kind not in KINDS:
+            print(f"no {kind}; there are: {', '.join(KINDS)}")
+            return 2
+    env = common.environment(args.profile)
+    if env["power"] == "battery":
+        print("warning: on battery power, the times may not be comparable")
+    machopo = Path(args.binary) if args.binary else common.machopo_binary(args.profile)
+    if args.binary:
+        env["machopo"], env["profile"] = str(machopo), "as built"
+    binaries = {browser: common.chrome_binary() if browser == CHROME else machopo for browser in browsers}
+    scales = [float(scale) for scale in args.scales.split(",")]
+    cases = [(kind, scale) for scale in scales for kind in kinds]
+    found = {f"{kind} {scale:g}": {browser: [] for browser in browsers} for kind, scale in cases}
+    # In turn, each once a round: what drifts drifts alike for all.
+    for run in range(1, args.runs + 1):
+        for kind, scale in cases:
+            for browser in browsers:
+                got = measure(browser, binaries[browser], kind, scale, args.seconds)
+                row = found[f"{kind} {scale:g}"]
+                row[browser].append(got)
+                if got["size"] != row[browsers[0]][0]["size"]:
+                    raise SystemExit(f"{browser}'s canvas is {got['size']}, not {row[browsers[0]][0]['size']}")
+                print(f"{run}/{args.runs} {kind} {scale:g} {browser}: {got}", flush=True)
+    results = {case: {browser: together(runs) for browser, runs in row.items()} for case, row in found.items()}
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    (RESULTS / "canvas.json").write_text(json.dumps({"env": env, "runs": found}, indent=2, ensure_ascii=False),
+                                         encoding="utf-8", newline="\n")
+    text = report(results, env, args.runs, args.seconds)
+    (RESULTS / "canvas.md").write_text(text, encoding="utf-8", newline="\n")
+    print(text)
+    return 0

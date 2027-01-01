@@ -5,6 +5,7 @@ its results in `target/bench/<name>/`.
 
     python scripts/bench.py speedometer [--inventory]  # Speedometer 3.1 in Chrome and machopo; what its suites need that machopo lacks
     python scripts/bench.py raster [--window | --record]  # machopo's tile raster while pages scroll and its window is resized; record the real sites among them
+    python scripts/bench.py canvas [--kinds chart,...]  # 2D canvases, drawn by machopo's CPU and by its GPU process, against Chrome: what a frame takes
     python scripts/bench.py video [--cases 1080p60-still-main,...]  # a video on a page that scrolls or stops: the pictures nobody sees, and its CPU time
     python scripts/bench.py blink-perf [dom/ ...] [--against REV | --gc]  # Blink's perf tests in Chrome and machopo (or two machopos; or their GC, from traces): the list, or part of it
     python scripts/bench.py calls [--cases firstChild,...]  # what one DOM call costs from JS, in instructions
@@ -126,6 +127,22 @@ def main() -> int:
     raster.add_argument("--binary", help="measure this machopo (another commit's build), not this tree's")
     raster.add_argument("--name", help="keep the results in target/bench/raster/NAME/, to compare runs")
     raster.set_defaults(func=cmd_raster)
+
+    canvas = sub.add_parser(
+        "canvas",
+        help="2D canvases as large as the window, drawn anew each frame by machopo's CPU and by its GPU process, and "
+        "in Chrome for Testing: the CPU's and the GPU's time a frame (target/bench/canvas/canvas.md)",
+    )
+    canvas.add_argument("--kinds", help="only these (comma-separated): blank, chart, shapes, sprites, fills, lighter, "
+                        "multiply, darken")
+    canvas.add_argument("--scales", default="2,3", help="the device scale factors (default 2,3: a high-DPI laptop's "
+                        "screen and a 4K one)")
+    canvas.add_argument("--runs", type=int, default=3, help="runs of each, the median taken (default 3)")
+    canvas.add_argument("--seconds", type=float, default=5, help="how long each is looked at, s (default 5)")
+    canvas.add_argument("--no-chrome", action="store_true", help="only machopo")
+    canvas.add_argument("--binary", help="measure this machopo (another commit's build), not this tree's")
+    canvas.add_argument("--profile", default="perf", help="the cargo profile (default perf: machopo's, measured)")
+    canvas.set_defaults(func=cmd_canvas)
 
     video = sub.add_parser(
         "video",
@@ -312,6 +329,13 @@ def cmd_raster(args: argparse.Namespace) -> int:
     import raster
 
     return raster.cmd_raster(args)
+
+
+def cmd_canvas(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(BENCH / "canvas"))
+    import canvas
+
+    return canvas.cmd_canvas(args)
 
 
 def cmd_video(args: argparse.Namespace) -> int:
