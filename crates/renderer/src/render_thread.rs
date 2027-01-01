@@ -2412,6 +2412,7 @@ impl RenderThread {
             let compositor = compositor
                 .draw_tiles_by(link())
                 .draw_canvases_by(canvases.clone());
+            self.thread.scheduler.set_gpu_canvases(&canvases);
             self.thread.gpu_canvases = Some(canvases);
             match CompositorHandle::spawn(compositor, num_raster_threads, num_image_decode_threads)
             {

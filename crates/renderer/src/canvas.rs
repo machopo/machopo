@@ -8,26 +8,26 @@
 //! accelerated canvas is in the GPU process; one made with
 //! `willReadFrequently` stays on the main thread, drawn there (Blink's
 //! `kPreferCPU`). Or that thread has the GPU process draw it, once that does, if it is of
-//! some size or drawn with what that process has.
+//! some size or drawn with what that process has. A worker draws what the GPU process
+//! doesn't itself: nobody waits for it.
 
 use canvas::{CanvasData, CanvasFlush};
 use compositor_paint::{DisplayItemList, PaintOp};
-use dom::NodeId;
 use gfx::Size;
 
-use crate::canvas_raster::{BitmapInfo, CanvasRaster, Item, Shown};
+use crate::canvas_raster::{BitmapInfo, CanvasOf, CanvasRaster, Item, Wanted};
 
 /// Draws what a context made with `settings` recorded in its `data` onto
 /// its bitmap, or adds it to `items` for the thread that has the bitmap,
 /// the recording gone after; for `Read`, with a snapshot of what it draws,
 /// which that thread fills in. A bitmap whose size can have no pixels (or
 /// that can't get the memory for them) draws nothing, and so does a context that is
-/// lost. The GPU process only draws those that are `shown_by` an element.
+/// lost. It is the context of `of`.
 pub(crate) fn flush_data(
     data: &mut CanvasData,
     settings: canvas::CanvasSettings,
     flush: CanvasFlush,
-    shown_by: Option<NodeId>,
+    of: CanvasOf,
     raster: &mut CanvasRaster,
     items: &mut Vec<Item>,
 ) {
@@ -42,7 +42,7 @@ pub(crate) fn flush_data(
     // Read often, as script says or as it did: drawn here, where reading
     // waits for nothing (Blink's CPU canvas).
     if settings.will_read_frequently || data.drawn_here {
-        draw_here(data, ops, !settings.alpha, background, raster);
+        draw_here(data, ops, !settings.alpha, background, raster.cache());
         return;
     }
     let info = BitmapInfo {
@@ -56,17 +56,21 @@ pub(crate) fn flush_data(
         data.resource = None;
         data.snapshot = None;
     }
-    let shown = shown_by.map(|by| Shown {
-        by,
+    let wanted = Wanted {
+        by: of,
         with_its_images: !data.kept_images.is_empty(),
-    });
+    };
     let id = match &data.resource {
         Some(resource) => resource.id(),
         None if ops.is_empty() || !data.has_valid_size() => return,
         // Moved to the thread or the GPU process, with the pixels it had here, if any.
         None => {
             let size = info.size;
-            let on_gpu = shown.and_then(|it| raster.new_resource_on_gpu(it, size));
+            let on_gpu = raster.new_resource_on_gpu(wanted, size);
+            if on_gpu.is_none() && !raster.has_bitmaps() {
+                draw_here(data, ops, info.opaque, background, raster.cache());
+                return;
+            }
             let pixels = data.pixels.take();
             let resource = match on_gpu {
                 Some(resource) => {
@@ -97,7 +101,7 @@ pub(crate) fn flush_data(
     };
     if !ops.is_empty() {
         data.snapshot = None;
-        raster.draw(id, ops, info, shown, items);
+        raster.draw(id, ops, info, wanted, items);
     }
     if flush == CanvasFlush::Read && data.snapshot.is_none() {
         data.snapshot = Some(raster.snapshot(id, info, items));
@@ -111,7 +115,7 @@ fn size(data: &CanvasData) -> Size {
 
 /// Draws `ops` onto the bitmap on this thread using `cache`, allocating the
 /// backing pixels the first time.
-pub(crate) fn draw_here_with_cache(
+fn draw_here(
     data: &mut CanvasData,
     ops: Vec<compositor_paint::PaintOp>,
     opaque: bool,
@@ -133,18 +137,6 @@ pub(crate) fn draw_here_with_cache(
     raster::draw_into(&list, cache, size, opaque, pixels);
 }
 
-/// Draws `ops` onto the bitmap on this thread, the pixels made the first
-/// time.
-fn draw_here(
-    data: &mut CanvasData,
-    ops: Vec<compositor_paint::PaintOp>,
-    opaque: bool,
-    background: [u8; 4],
-    raster: &CanvasRaster,
-) {
-    draw_here_with_cache(data, ops, opaque, background, raster.cache());
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -158,6 +150,8 @@ mod tests {
 
     use super::*;
     use crate::canvas_raster::tests::{ELEMENT, on_gpu, on_gpu_that_has};
+
+    const OF: CanvasOf = CanvasOf::Element(ELEMENT);
 
     /// A 2×1 canvas's context's data.
     fn data() -> CanvasData {
@@ -184,7 +178,7 @@ mod tests {
         raster: &mut CanvasRaster,
     ) {
         let mut items = Vec::new();
-        flush_data(data, settings, flush, Some(ELEMENT), raster, &mut items);
+        flush_data(data, settings, flush, OF, raster, &mut items);
         raster.send(items, false);
     }
 
@@ -236,7 +230,7 @@ mod tests {
             let ops = std::mem::take(&mut data.ops);
             data.matrix = None;
             let cache = raster::RasterCache::default();
-            draw_here_with_cache(data, ops, false, [0; 4], &cache);
+            draw_here(data, ops, false, [0; 4], &cache);
         };
         draw(&mut data, vec![blue]);
         *data.state_mut() = state;
@@ -304,12 +298,11 @@ mod tests {
     fn flushed(
         data: &mut CanvasData,
         settings: CanvasSettings,
-        shown_by: Option<NodeId>,
         raster: &mut CanvasRaster,
     ) -> Vec<Item> {
         let mut items = Vec::new();
         let draw = CanvasFlush::Draw;
-        flush_data(data, settings, draw, shown_by, raster, &mut items);
+        flush_data(data, settings, draw, OF, raster, &mut items);
         items
     }
 
@@ -341,20 +334,20 @@ mod tests {
         let (mut raster, _, _) = on_gpu();
         let settings = CanvasSettings::default();
         let mut data = CanvasData::new((200, 100));
-        assert!(flushed(&mut data, settings, Some(ELEMENT), &mut raster).is_empty());
+        assert!(flushed(&mut data, settings, &mut raster).is_empty());
         assert!(data.resource.is_none());
         record_red(&mut data);
         let ops = data.ops.clone();
-        let canvas = drawn_on_gpu(flushed(&mut data, settings, Some(ELEMENT), &mut raster));
+        let canvas = drawn_on_gpu(flushed(&mut data, settings, &mut raster));
         assert!(canvas.over.is_none() && !canvas.opaque);
         assert_eq!(canvas.ops, ops);
         let first = picture(&data, &raster);
         assert!(first.is_some() && data.pixels.is_none());
 
-        assert!(flushed(&mut data, settings, Some(ELEMENT), &mut raster).is_empty());
+        assert!(flushed(&mut data, settings, &mut raster).is_empty());
         assert_eq!(picture(&data, &raster), first);
         record_red(&mut data);
-        let canvas = drawn_on_gpu(flushed(&mut data, settings, Some(ELEMENT), &mut raster));
+        let canvas = drawn_on_gpu(flushed(&mut data, settings, &mut raster));
         assert_eq!(canvas.over, first);
         assert_ne!(picture(&data, &raster), first);
 
@@ -364,25 +357,22 @@ mod tests {
         };
         let mut data = CanvasData::new((200, 100));
         record_red(&mut data);
-        assert!(drawn_on_gpu(flushed(&mut data, opaque, Some(ELEMENT), &mut raster)).opaque);
+        assert!(drawn_on_gpu(flushed(&mut data, opaque, &mut raster)).opaque);
 
-        for (size, shown_by) in [((200, 10), Some(ELEMENT)), ((200, 100), None)] {
-            let mut data = CanvasData::new(size);
-            record_red(&mut data);
-            let items = flushed(&mut data, settings, shown_by, &mut raster);
-            assert!(matches!(
-                items[..],
-                [Item::Create { .. }, Item::Draw { .. }]
-            ));
-            assert!(picture(&data, &raster).is_none());
-        }
+        let mut data = CanvasData::new((200, 10));
+        record_red(&mut data);
+        assert!(matches!(
+            flushed(&mut data, settings, &mut raster)[..],
+            [Item::Create { .. }, Item::Draw { .. }]
+        ));
+        assert!(picture(&data, &raster).is_none());
         let read_often = CanvasSettings {
             will_read_frequently: true,
             ..settings
         };
         let mut data = CanvasData::new((200, 100));
         record_red(&mut data);
-        assert!(flushed(&mut data, read_often, Some(ELEMENT), &mut raster).is_empty());
+        assert!(flushed(&mut data, read_often, &mut raster).is_empty());
         assert!(data.pixels.is_some() && data.resource.is_none());
     }
 
@@ -414,7 +404,7 @@ mod tests {
         let here = image_of(&ImageData::decoded(Size::new(1, 1), vec![0; 4]));
         let drawn = |data: &mut CanvasData, settings, image: &PaintOp, raster: &mut _| {
             canvas::context::record_op(data, image.clone());
-            flushed(data, settings, Some(ELEMENT), raster)
+            flushed(data, settings, raster)
         };
 
         let mut data = data();
@@ -448,7 +438,7 @@ mod tests {
         data.pixels = Some(had.clone());
         record_red(&mut data);
         let settings = CanvasSettings::default();
-        let canvas = drawn_on_gpu(flushed(&mut data, settings, Some(ELEMENT), &mut raster));
+        let canvas = drawn_on_gpu(flushed(&mut data, settings, &mut raster));
         let [
             PaintOp::WritePixels {
                 x: 0,
@@ -504,7 +494,7 @@ mod tests {
         let (mut data, mut other) = (CanvasData::new((200, 100)), CanvasData::new((200, 100)));
         let draw = |raster: &mut _, data: &mut _| {
             record_red(data);
-            flushed(data, settings, Some(ELEMENT), raster)
+            flushed(data, settings, raster)
         };
         // With no room for two.
         let on = GpuRasterClientMsg::On {
@@ -520,7 +510,7 @@ mod tests {
 
         canvases.told(on);
         let bitmap = data.resource.clone().unwrap();
-        assert!(matches!(&raster.lost()[..], [(ELEMENT, lost)] if Arc::ptr_eq(lost, &bitmap)));
+        assert!(matches!(&raster.lost()[..], [(OF, lost)] if Arc::ptr_eq(lost, &bitmap)));
         assert!(draw(&mut raster, &mut data).is_empty());
         assert!(data.ops.is_empty());
         flush(&mut data, settings, CanvasFlush::Read, &mut raster);
@@ -571,7 +561,7 @@ mod tests {
         let settings = CanvasSettings::default();
         let mut data = CanvasData::new((200, 100));
         record_red(&mut data);
-        drawn_on_gpu(flushed(&mut data, settings, Some(ELEMENT), &mut raster));
+        drawn_on_gpu(flushed(&mut data, settings, &mut raster));
         for is_last in [false, true] {
             let pixels = read_back(&mut data, settings, &mut raster);
             assert_eq!(pixels[..4], [0, 255, 0, 255]);
@@ -583,11 +573,64 @@ mod tests {
             assert_eq!(picture(&data, &raster).is_none(), is_last);
         }
         record_red(&mut data);
-        assert!(flushed(&mut data, settings, Some(ELEMENT), &mut raster).is_empty());
+        assert!(flushed(&mut data, settings, &mut raster).is_empty());
         assert_eq!(
             data.pixels.unwrap()[..8],
             [128, 127, 0, 255, 0, 255, 0, 255]
         );
+    }
+
+    /// A worker draws what the GPU process doesn't, with no thread, and gives a canvas to
+    /// that with its pixels once it takes it. What is read often comes back for good.
+    #[test]
+    fn a_worker_draws_itself_what_the_gpu_process_does_not() {
+        let (_, canvases, _) = on_gpu_that_has(|_, size| {
+            Some([0, 255, 0, 255].repeat(size.checked_byte_size().unwrap() / 4))
+        });
+        let draws = raster::draws_into_for_testing().map(|n| n + 2);
+        let mut raster = CanvasRaster::of_worker();
+        let settings = CanvasSettings::default();
+        let drawn_here = |data: &CanvasData| {
+            assert!(data.resource.is_none());
+            data.pixels.as_ref().map(|pixels| pixels[..8].to_vec())
+        };
+        let red = Some(vec![128, 0, 0, 128, 0, 0, 0, 0]);
+
+        let (mut small, mut data) = (data(), CanvasData::new((200, 100)));
+        for data in [&mut small, &mut data] {
+            record_red(data);
+            flush(data, settings, CanvasFlush::Read, &mut raster);
+            assert_eq!(drawn_here(data), red);
+        }
+        assert_eq!(raster::draws_into_for_testing(), draws);
+        raster.draw_by(|| Some(canvases.clone()));
+        raster.draw_by(|| unreachable!("it has them"));
+        record_red(&mut small);
+        assert!(flushed(&mut small, settings, &mut raster).is_empty());
+        assert!(drawn_here(&small).is_some_and(|pixels| Some(pixels) != red));
+        assert_eq!(raster.batches_sent_for_testing(), 0);
+
+        record_red(&mut data);
+        let canvas = drawn_on_gpu(flushed(&mut data, settings, &mut raster));
+        assert!(canvas.over.is_none());
+        assert!(
+            matches!(&canvas.ops[..], [PaintOp::WritePixels { pixels, .. }, _, _]
+                if Some(pixels[..8].to_vec()) == red)
+        );
+        // Who reads it waits for who has yet to draw it.
+        drop(canvas);
+        assert!(picture(&data, &raster).is_some() && data.pixels.is_none());
+        for _ in 0..2 {
+            let pixels = read_back(&mut data, settings, &mut raster);
+            assert_eq!(pixels[..4], [0, 255, 0, 255]);
+            if let Some(snapshot) = canvas::pixels::count_readback(&mut data) {
+                canvas::pixels::take_back(&mut data, &snapshot);
+            }
+        }
+        record_red(&mut data);
+        assert!(flushed(&mut data, settings, &mut raster).is_empty());
+        let over_green = vec![128, 127, 0, 255, 0, 255, 0, 255];
+        assert_eq!(drawn_here(&data), Some(over_green));
     }
 
     #[test]

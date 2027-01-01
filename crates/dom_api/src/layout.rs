@@ -849,8 +849,8 @@ pub trait FrameLayout: Any {
     }
 
     /// Draws what an `OffscreenCanvas` 2D context recorded in `data` onto its
-    /// bitmap (via `CanvasRaster` on a window thread, or directly on CPU in a
-    /// worker thread). Nothing by default.
+    /// bitmap, or sends it to the thread that has the bitmap or has the GPU process
+    /// draw it. Nothing by default.
     fn flush_canvas_data(
         &mut self,
         data: &mut canvas::CanvasData,
@@ -859,6 +859,15 @@ pub trait FrameLayout: Any {
     ) {
         let _ = (data, settings, flush);
     }
+
+    /// The bitmaps of `OffscreenCanvas`es that the GPU process had and lost. None by
+    /// default.
+    fn lost_canvases(&self) -> Vec<Arc<canvas::CanvasResource>> {
+        Vec::new()
+    }
+
+    /// Lets go of the bitmaps that no context has any more. Nothing by default.
+    fn release_canvases(&mut self) {}
 
     /// A canvas's bitmap (`canvas::export::ExportBitmap`) as an image file
     /// of `encoding`, for `toDataURL`, on this thread, its pixels waited

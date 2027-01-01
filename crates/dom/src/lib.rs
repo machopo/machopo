@@ -1506,6 +1506,8 @@ struct Changes {
     used_webgl: Cell<Option<Persistent<HeapVector<WebGlRenderingContext>>>>,
     /// All of them that there are.
     webgl_contexts: Cell<Option<Persistent<HeapVector<webgl::WebGlContextRef>>>>,
+    /// The 2D contexts that there are of `OffscreenCanvas`es.
+    offscreen_contexts: Cell<Option<Persistent<HeapVector<canvas::OffscreenContextRef>>>>,
     /// Cross-thread inbox of `<canvas>` placeholder node ids whose linked
     /// `OffscreenCanvas` committed a newer frame (`Arc` shared with each
     /// placeholder's [`PlaceholderSink`], which may move to a dedicated worker).

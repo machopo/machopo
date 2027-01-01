@@ -12,12 +12,12 @@
 //! The others are all of one priority (Blink's differ further).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use base::AtomicSequenceNumber;
 use base::sequence_manager::{QueuePriority, SequenceManager, Spec};
-use compositor::{CompositorReceiver, CompositorSender, ToMainThread};
+use compositor::{CompositorReceiver, CompositorSender, GpuCanvases, ToMainThread};
 use dom_api::{DevToolsInterrupter, DevToolsQueued, PlatformTaskPriority};
 use ipc::channel_end::ChannelEnd;
 use ipc::data_pipe::Consumer;
@@ -410,6 +410,9 @@ pub struct MainThreadScheduler {
     /// What draws its pages' WebGL there: set as `video_decoders`.
     webgl: OnceLock<WebGlContexts>,
     canvas_readback: OnceLock<CanvasReadback>,
+    /// What draws its 2D canvases there, for the workers: the render thread has it, and a
+    /// way to the GPU process with it, which is not to be kept longer here.
+    gpu_canvases: OnceLock<Weak<GpuCanvases>>,
     /// The workers' threads, by token, while they run: what the browser
     /// answers one (its script, its loads) goes there, not through the main
     /// thread (Chromium gives each worker its own pipes to the browser, bound
@@ -654,9 +657,12 @@ impl MainThreadScheduler {
         })
     }
 
-    /// Has the main thread look for the canvases that the GPU process lost.
+    /// Has the main thread and the workers look for the canvases that the GPU process lost.
     pub(crate) fn canvases_lost(&self) {
         self.post_best_effort(TaskQueue::Internal, MainThreadTask::CanvasesLost);
+        for tasks in self.lock_routes().values() {
+            crate::worker_thread::post_task(tasks, crate::worker_thread::WorkerTask::CanvasesLost);
+        }
     }
 
     /// What the main thread's DOM tells of its tasks (`dom::TaskWaker`):
@@ -1291,6 +1297,18 @@ impl MainThreadScheduler {
     /// `video_decoders` has none.
     pub(crate) fn canvas_readback(&self) -> Option<&CanvasReadback> {
         self.canvas_readback.get()
+    }
+
+    pub(crate) fn set_gpu_canvases(&self, canvases: &Arc<GpuCanvases>) {
+        if self.gpu_canvases.set(Arc::downgrade(canvases)).is_err() {
+            tracing::warn!("the scheduler has what draws canvases already");
+        }
+    }
+
+    /// What draws the renderer's 2D canvases in the GPU process, once it has a compositor,
+    /// which hears whether any are.
+    pub(crate) fn gpu_canvases(&self) -> Option<Arc<GpuCanvases>> {
+        self.gpu_canvases.get()?.upgrade()
     }
 
     /// The renderer ends: nothing that is the scheduler's keeps the way to

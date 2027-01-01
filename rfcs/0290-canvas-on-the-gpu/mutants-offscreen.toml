@@ -1,0 +1,126 @@
+# The canvases of `OffscreenCanvas`es and workers that the GPU process draws: `dom`, `dom_api`, `dom_js`
+# and `renderer`.
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "--", "canvas", "worker", "--skip", "blob"]
+timeout = 300
+
+[[mutant]]
+name = "every OffscreenCanvas loses its context with one"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "lost"]
+file = "crates/dom/src/canvas.rs"
+from = '''lost.iter().any(|bitmap| Arc::ptr_eq(its, bitmap))'''
+to = '''its.id() < 9 && !lost.is_empty()'''
+
+[[mutant]]
+name = "the DOM forgets its contexts once some are lost"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "lost"]
+file = "crates/dom/src/canvas.rs"
+from = '''        slot.set(Some(contexts));
+        for index in 0..all.len() {'''
+to = '''        for index in 0..all.len() {'''
+
+[[mutant]]
+name = "only the first context is found"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "lost"]
+file = "crates/dom/src/canvas.rs"
+from = '''for index in 0..all.len() {'''
+to = '''for index in 0..all.len().min(1) {'''
+
+[[mutant]]
+name = "an element goes on to show what was lost"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "lost"]
+file = "crates/dom/src/canvas.rs"
+from = '''CanvasHost::Offscreen(canvas) => self.mark_offscreen_placeholder_dirty(canvas),'''
+to = '''CanvasHost::Offscreen(_) => {}'''
+
+[[mutant]]
+name = "an OffscreenCanvas's context stays lost"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "lost"]
+file = "crates/dom/src/canvas.rs"
+from = '''                .offscreen_canvas_context_2d(canvas)
+                .map(CanvasContext2dRef::Offscreen),'''
+to = '''                .offscreen_canvas_context_2d(canvas)
+                .filter(|_| false)
+                .map(CanvasContext2dRef::Offscreen),'''
+
+[[mutant]]
+name = "an OffscreenCanvas doesn't hear that it is lost"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "lost"]
+file = "crates/dom/src/window.rs"
+from = '''self.push_target_task(context, canvas, CANVAS_LOST, 0);'''
+to = '''let _ = (context, canvas);'''
+
+[[mutant]]
+name = "a worker's layout isn't asked what is lost"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "lost"]
+file = "crates/dom_js/src/worker.rs"
+from = '''            state.dom.mutate(|cx| cx.lose_offscreen_contexts(&lost));'''
+to = '''            drop(lost);'''
+
+[[mutant]]
+name = "a worker lets go of nothing at a task's end"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "lost"]
+file = "crates/dom_js/src/worker.rs"
+from = '''            layout.release_canvases();'''
+to = '''            let _ = layout;'''
+
+[[mutant]]
+name = "the contexts of no one are kept in the list"
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "--", "offscreen_contexts"]
+file = "crates/dom/src/canvas.rs"
+from = '''        crate::intersection::prune(self, all, |one: Gc<'gc, OffscreenContextRef>| {
+            one.context.get(self.gc).is_some()
+        });'''
+to = ''''''
+
+[[mutant]]
+name = "a worker gives its thread what the GPU doesn't draw"
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''        raster.has_bitmaps = false;'''
+to = ''''''
+
+[[mutant]]
+name = "what a worker drew itself stays with it"
+file = "crates/renderer/src/canvas.rs"
+from = '''            if on_gpu.is_none() && !raster.has_bitmaps() {
+                draw_here('''
+to = '''            if on_gpu.is_none() && !raster.has_bitmaps() {
+                data.drawn_here = true;
+                draw_here('''
+
+[[mutant]]
+name = "a worker never hears of the GPU process"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        raster.draw_by(|| self.scheduler.gpu_canvases());'''
+to = ''''''
+
+[[mutant]]
+name = "workers aren't told that canvases are lost"
+file = "crates/renderer/src/task_queue.rs"
+from = '''        for tasks in self.lock_routes().values() {'''
+to = '''        for tasks in self.lock_routes().values().take(0) {'''
+
+[[mutant]]
+name = "a worker's thread doesn't tell its engine"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''                WorkerTask::CanvasesLost => engine.canvases_lost(),'''
+to = '''                WorkerTask::CanvasesLost => {}'''
+
+[[mutant]]
+name = "a worker's thread doesn't let go at a task's end"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''            engine.release_canvases();
+'''
+to = ''''''
+
+[[mutant]]
+name = "a worker's raster keeps what no context has"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        let items = self.canvas_raster.releases();
+        self.canvas_raster.send(items, false);'''
+to = ''''''
+
+[[mutant]]
+name = "a worker's layout says that nothing is lost"
+file = "crates/renderer/src/worker_thread.rs"
+from = '''        lost.map(|(_, bitmap)| bitmap).collect()'''
+to = '''        lost.map(|(_, bitmap)| bitmap).take(0).collect()'''

@@ -3,6 +3,7 @@
 //! ops recorded, the path), and the canvases that drew. The renderer
 //! draws the ops (`shell`'s tests check the pixels).
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -332,11 +333,43 @@ fn a_size_change_resets_the_context() {
 /// The frame's layout as the tests give it: it draws a canvas when asked
 /// (its recording let go of, as the renderer's drawing it does), and
 /// counts that.
-struct Drawing {
+pub(crate) struct Drawing {
     document: dom::NodeId,
     flushes: Vec<(dom::NodeId, canvas::CanvasFlush)>,
     /// The language of each text it laid out.
     locales: Vec<Option<String>>,
+    /// Those that `OffscreenCanvas`es have elsewhere, if they are to have any: in the order
+    /// that they were first drawn.
+    bitmaps: Option<Bitmaps>,
+}
+
+/// Those of them that [`Drawing`] says are lost come first, as many as that.
+#[derive(Clone, Default)]
+pub(crate) struct Bitmaps(Rc<RefCell<(Vec<Arc<CanvasResource>>, usize)>>);
+
+impl Bitmaps {
+    pub(crate) fn lose(&self, first: usize) {
+        self.0.borrow_mut().1 = first;
+    }
+
+    fn lost(&self) -> Vec<Arc<CanvasResource>> {
+        let (all, lost) = &*self.0.borrow();
+        all[..*lost].to_vec()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.borrow().0.len()
+    }
+
+    /// The layout of a worker, or a page's window, whose `OffscreenCanvas`es have these.
+    pub(crate) fn layout(&self) -> Box<Drawing> {
+        Box::new(Drawing {
+            document: dom::NodeId::from_raw(0),
+            flushes: Vec::new(),
+            locales: Vec::new(),
+            bitmaps: Some(self.clone()),
+        })
+    }
 }
 
 impl dom_api::FrameLayout for Drawing {
@@ -401,7 +434,26 @@ impl dom_api::FrameLayout for Drawing {
     ) {
         data.ops.clear();
         data.matrix = None;
+        if let Some(Bitmaps(bitmaps)) = &self.bitmaps {
+            let (all, _) = &mut *bitmaps.borrow_mut();
+            let id = u64::try_from(all.len()).unwrap();
+            let bitmap = || {
+                all.push(Arc::new(CanvasResource::new(id)));
+                all.last().unwrap().clone()
+            };
+            data.resource.get_or_insert_with(bitmap);
+            return;
+        }
         let _ = data.pixels_mut(canvas::background(settings));
+    }
+    fn lost_canvases(&self) -> Vec<Arc<CanvasResource>> {
+        self.bitmaps.as_ref().map(Bitmaps::lost).unwrap_or_default()
+    }
+    fn release_canvases(&mut self) {
+        if let Some(Bitmaps(bitmaps)) = &self.bitmaps {
+            let (all, _) = &mut *bitmaps.borrow_mut();
+            all.retain(|bitmap| Arc::strong_count(bitmap) > 1);
+        }
     }
     /// The one numbered 7, laid out as large as it is to be.
     fn svg_drawing(
@@ -492,6 +544,7 @@ fn with_drawing(page: &mut Page) {
         document,
         flushes: Vec::new(),
         locales: Vec::new(),
+        bitmaps: None,
     }));
 }
 
@@ -511,6 +564,7 @@ fn too_much_recorded_is_drawn_at_once() {
         document,
         flushes: Vec::new(),
         locales: Vec::new(),
+        bitmaps: None,
     }));
     page.run(
         "for (let i = 0; i < 10001; i++) ctx.fillRect(0, 0, 1, 1);
@@ -2765,4 +2819,77 @@ fn a_context_stays_lost_if_its_page_says_so() {
     page.run("log.push(ctx.isContextLost());");
     page.run_tasks();
     assert_eq!(page.log(), "false");
+}
+
+/// Three `OffscreenCanvas`es that are drawn on, and `log`, what the first two hear of their
+/// contexts: the second says that it wants no other.
+pub(crate) const OFFSCREEN: &str = "var log = [], contexts = ['a', 'b', 'c'].map(name => {
+         const canvas = new OffscreenCanvas(200, 100), context = canvas.getContext('2d');
+         for (const what of ['contextlost', 'contextrestored'])
+             canvas.addEventListener(what, event => {
+                 log.push([name, what, context.isContextLost(), event.target === canvas,
+                     event.cancelable, event.isTrusted, context.globalAlpha].join());
+                 if (name == 'b') event.preventDefault();
+             });
+         context.globalAlpha = 0.5;
+         context.fillRect(0, 0, 9, 9);
+         context.getImageData(0, 0, 1, 1);
+         return context;
+     });";
+
+pub(crate) const OFFSCREEN_HEARD: &str = "true,true,false \
+     / a,contextlost,true,true,true,true,1 / a,contextrestored,false,true,false,true,1 \
+     / b,contextlost,true,true,true,true,1 / false,true,false / 0.5";
+
+/// The contexts that no script has any more aren't looked through for long.
+#[test]
+fn offscreen_contexts_that_are_gone_are_forgotten() {
+    let mut env = crate::env::Env::window("https://example.test/");
+    let mut made = |count: usize| {
+        env.eval(&format!(
+            "for (let i = 0; i < {count}; i++) new OffscreenCanvas(9, 9).getContext('2d'); 0"
+        ));
+        env.full_gc();
+        env.dom().read(|cx| cx.offscreen_contexts_for_testing())
+    };
+    assert_eq!([made(16), made(1)], [16, 1]);
+}
+
+/// An `OffscreenCanvas` of a page's hears of it as a `<canvas>` does.
+#[test]
+fn an_offscreen_context_that_is_lost_is_there_again() {
+    let mut page = Page::new();
+    let bitmaps = Bitmaps::default();
+    page.engine.set_layout(bitmaps.layout());
+    page.run(OFFSCREEN);
+    assert_eq!(bitmaps.len(), 3);
+    bitmaps.lose(2);
+    for lost in [Vec::new(), bitmaps.lost()] {
+        let dom = page.engine.dom_mut();
+        dom.mutate(|cx| cx.lose_offscreen_contexts(&lost));
+    }
+    page.run("log.push(contexts.map(it => it.isContextLost()).join())");
+    page.run_tasks();
+    page.run("log.push(contexts.map(it => it.isContextLost()).join(), contexts[2].globalAlpha)");
+    assert_eq!(page.log(), OFFSCREEN_HEARD);
+
+    // What shows one shows that there is nothing on it.
+    let mut page = Page::new();
+    let bitmaps = Bitmaps::default();
+    page.engine.set_layout(bitmaps.layout());
+    page.run(
+        "c = document.createElement('canvas').transferControlToOffscreen();
+              c.getContext('2d').fillRect(0, 0, 9, 9);",
+    );
+    page.engine.flush_dirty_placeholders(PlaceholderFlush::Task);
+    let is_to_show = |page: &mut Page| {
+        let dom = page.engine.dom_mut();
+        dom.read(|cx| cx.has_dirty_offscreen_placeholders())
+    };
+    assert!(!is_to_show(&mut page));
+    bitmaps.lose(1);
+    let lost = bitmaps.lost();
+    let dom = page.engine.dom_mut();
+    dom.mutate(|cx| cx.lose_offscreen_contexts(&lost));
+    assert!(is_to_show(&mut page));
 }

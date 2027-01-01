@@ -18,14 +18,18 @@
 | 1f　GPU process 換掉：清空、`contextlost` 和 `contextrestored` | ✅ | 2027-01-01 |
 | 1g　很多重疊的 `multiply` 這類 | ✅ | 2027-01-01 |
 | 1h　收尾：效果的測試、`bench.py canvas`、重新量、整個階段的檢查 | ✅ | 2027-01-01 |
-| 2 來源：都不讀回來 | 🚧 | |
+| 2 來源：都不讀回來 | ✅ | 2027-01-01 |
 | 2a　另一個畫布；畫布的圖片改成屬於整個 renderer process | ✅ | 2027-01-01 |
 | 2b　硬體解碼的影片 | ✅ | 2027-01-01 |
 | 2c　WebGL 畫到 2D 的畫布 | ✅ | 2027-01-01 |
 | 2d　2D 的畫布當 WebGL 的 texture | ✅ | 2027-01-01 |
 | 2e　小的畫布畫了 GPU 上的東西時，改用 GPU | ✅ | 2027-01-01 |
 | 2f　收尾：`bench.py canvas`、整個階段的檢查 | ✅ | 2027-01-01 |
-| 3 worker 的 `OffscreenCanvas` | | |
+| 3 worker 的 `OffscreenCanvas` | 🚧 | |
+| 3a　`OffscreenCanvas` 由 GPU 畫，在 worker 裡和 main thread 上都是；每個 worker 自己的 `CanvasRaster` thread | ✅ | 2027-01-01 |
+| 3b　畫好的直接給 Viz，不經過頁面的 main thread | | |
+| 3c　worker 裡的來源也不讀回來：WebGL、`ImageBitmap` | | |
+| 3d　收尾：`bench.py canvas`、整個階段的檢查 | | |
 | 4 記憶體和三個平台 | | |
 
 ## 驗收
@@ -40,7 +44,7 @@
 | WebGL 畫的畫到 2D 的畫布，和 CPU 畫的一樣，一次都不讀回來 | `cargo test -p shell --test it gpu_raster::canvases_are_drawn_with_what_webgl_drew_where_it_is` |
 | 2D 的畫布當 WebGL 的 texture，和讀成像素的一樣，兩種畫布都不讀回來 | `cargo test -p shell --test it gpu_raster::webgl_has_textures_of_canvases_where_they_are` |
 | 小的畫布畫了 GPU 上的東西，也不讀回來 | `cargo test -p shell --test it gpu_raster::small_canvases_are_drawn_with_what_the_gpu_process_has_where_it_is` |
-| GPU process 當掉時，它畫的畫布清空，網頁聽到 `contextlost` 和 `contextrestored`，重畫後和原來一樣；CPU 畫的還在 | `cargo test -p shell --test it gpu_raster::canvases_are_lost_with_the_gpu_process` |
+| GPU process 當掉時，它畫的畫布清空，網頁和 worker 聽到 `contextlost` 和 `contextrestored`，重畫後和原來一樣；CPU 畫的還在 | `cargo test -p shell --test it gpu_raster::canvases_are_lost_with_the_gpu_process` |
 
 ## 做過的檢查
 
@@ -203,3 +207,14 @@
 - 沒有打開開關時：reftest 的 `canvas`、`effects`、`images` 都過；WPT 的 `html/canvas/element`、`html/canvas/offscreen` 和 `the-canvas-element` 沒有和預期不同的。
 - 把下限暫時改成 1，同樣的 WPT 由 GPU 畫再跑一次（3,439 項，由 GPU 畫了 943 次），也沒有和預期不同的。跑完還原。
 - 第 1 段 push 之後 CI 失敗了一次：`renderer` 的 `a_canvas_that_was_lost_begins_anew_once_its_page_heard`。讀像素的 thread 先回答、後放掉圖，main thread 夠快時圖佔的位置還沒還，下一張畫布就由 CPU 畫。真的網頁也碰得到，只是晚一點才改用 GPU。改成先放掉再回答：`renderer` 的畫布測試 24 個一起跑，2,000 次裡從失敗 177 次變成 0 次。
+
+### 第 3 段
+
+**3a，`OffscreenCanvas` 由 GPU 畫**（2027-01-01）。一樣要 `--gpu-canvas`：
+
+- 怎麼做在 `docs/architecture.md` 的同一段；形狀在哪裡算是已決定的事項 7。這一步畫好的圖還是經過頁面的 main thread 才顯示，下一步才直接給 Viz。
+- 一頁有 main thread 的和 worker 的 `OffscreenCanvas`，由 GPU 畫和由 CPU 畫的截圖一模一樣。
+- GPU process 結束時，worker 裡的畫布也清空，聽到 `contextlost` 和 `contextrestored`，之後再由 GPU 畫；用整個瀏覽器測。
+- `compositor` 372、`dom` 46 + 566、`dom_api` 91 + 333、`dom_js` 11 + 1,337 + 1、`renderer` 548 個測試都過，`shell` 的 `gpu_raster` 也過；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。
+- mutation test 17 個都抓到（`mutants-offscreen.toml`）。第一輪漏掉 1 個：DOM 記著的 context 裡，沒有人用的沒有清掉；補了測試。
+- WPT 的 `html/canvas/element`、`html/canvas/offscreen` 和 `the-canvas-element` 共 3,439 項，沒有打開開關的，和把下限暫時改成 1、由 GPU 畫的，都沒有和預期不同的。跑完還原。

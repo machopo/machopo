@@ -74,7 +74,7 @@ pub(crate) fn create_context<H: ScriptHost>(
 }
 
 /// The canvas that `target` is.
-fn canvas_of<'gc>(cx: &ApiCx<'_, 'gc>, target: &TargetRoot) -> CanvasHost<'gc> {
+pub(crate) fn canvas_of<'gc>(cx: &ApiCx<'_, 'gc>, target: &TargetRoot) -> CanvasHost<'gc> {
     match target.get(cx.gc) {
         TargetRef::Node(canvas) => CanvasHost::Html(canvas),
         TargetRef::EventTarget(canvas) => CanvasHost::Offscreen(canvas),
