@@ -18,6 +18,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use base::memory::{self, Part};
 use bytes::Bytes;
 use sql::rusqlite::{self, OptionalExtension, params};
 use sql::{Database, Synchronous};
@@ -197,6 +198,7 @@ impl SqlStore {
         let (loaded, loaded_rx) = oneshot::channel();
         let dir = dir.to_owned();
         let thread = DatabaseThread::spawn("HttpCacheStore", move || {
+            let _part = memory::part(Part::HttpCache);
             run(&dir, &received, loaded, &on_razed);
         })?;
         Ok((

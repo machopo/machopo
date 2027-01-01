@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base::SequenceNumber;
+use base::memory::{self, Part};
 
 use crate::navigation_request::CspReporter;
 
@@ -85,7 +86,10 @@ impl ExternalProtocolHandler {
         // One at a time, as each takes the user's doing something: no pool.
         let started = std::thread::Builder::new()
             .name("ExternalProtocol".to_owned())
-            .spawn(move || ask(&*shared.delegate));
+            .spawn(move || {
+                let _part = memory::part(Part::Ui);
+                ask(&*shared.delegate)
+            });
         if let Err(error) = started {
             tracing::warn!(%error, "no thread to ask the system for another program");
         }

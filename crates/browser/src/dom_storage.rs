@@ -16,6 +16,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
+use base::memory::{self, Part};
 use crossbeam_channel::Sender;
 use protocol::control_channel::SendError;
 use protocol::renderer::{
@@ -857,6 +858,7 @@ impl DomStorageContext {
             .name("LocalStorage".into())
             .spawn(move || {
                 let _end: Sender<()> = end;
+                let _part = memory::part(Part::Storage);
                 LocalStorage::new(profile, options).run(&worker_queue);
                 let callbacks = worker_queue
                     .state

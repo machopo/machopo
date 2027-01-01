@@ -81,7 +81,14 @@ fn write_how_to_read(page: &mut String, processes: &[ProcessMemory]) -> std::fmt
         let dump = process.dump.as_ref();
         dump.is_some_and(|dump| dump.parts.is_some())
     };
-    if !processes.iter().any(has_parts) {
+    if processes.iter().any(has_parts) {
+        write!(
+            page,
+            "<li>What is under <b>Rust</b> belongs to whoever asked for it. So what the HTTP cache \
+             keeps of the pages is in Network, which got it; HTTP cache is what it finds it by. \
+             Other is what nobody says anything of."
+        )?;
+    } else {
         write!(
             page,
             "<li>Start machopo with <code>{LEDGER_VARIABLE}=1</code> to see what Rust's memory is \
@@ -282,6 +289,7 @@ mod tests {
         ] {
             assert!(page.find(said).unwrap() < first, "{said}: {page}");
         }
+        assert!(!page.contains("HTTP cache"), "no parts to explain: {page}");
     }
 
     /// The largest first, and none that has nothing. How to have them isn't
@@ -301,6 +309,10 @@ mod tests {
         assert!(page.find("<td>Rust<small>").unwrap() < layout && layout < dom);
         assert!(!page.contains("<td>Style<td>") && !page.contains("<td>Paint<td>"));
         assert!(!page.contains(LEDGER_VARIABLE));
+        let kept = page
+            .find("what the HTTP cache keeps of the pages is in Network")
+            .unwrap();
+        assert!(kept < layout, "how to read them comes first: {page}");
         assert!(page.contains("2 of its threads were busy"));
     }
 

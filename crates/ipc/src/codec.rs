@@ -35,6 +35,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::fs::File;
 
+use base::memory::{self, Part};
 use bytes::Bytes;
 
 use serde::de::{
@@ -321,6 +322,7 @@ pub fn encode<T: Serialize + ?Sized>(
     regions: &mut dyn Place,
     out: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
+    let _part = memory::part(Part::Ipc);
     let before = out.len();
     let placing = RefCell::new(Placing {
         regions,

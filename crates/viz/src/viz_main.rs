@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use base::memory::{self, Part};
 use crossbeam_channel::{Receiver, SendError, Sender};
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
@@ -1029,7 +1030,10 @@ pub fn run_gpu_process(
     // Chromium's `Chrome_ChildIOThread`.
     let Ok(io_thread) = std::thread::Builder::new()
         .name("Chrome_ChildIOThread".into())
-        .spawn(move || io.run())
+        .spawn(move || {
+            let _part = memory::part(Part::Ipc);
+            io.run()
+        })
     else {
         return GpuExit::NotStarted;
     };

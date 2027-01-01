@@ -83,6 +83,7 @@ mod tree_builder;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use base::memory::{self, Part};
 use computed_style::{
     BorderCollapse, BoxSizing, Clear, ComputedStyle, ContentAlignment, ContentPosition, Display,
     FlexBasis, FlexDirection, FlexWrap, Float, GridAutoFlow, GridLine, GridTemplateAreas,
@@ -2023,6 +2024,7 @@ impl BoxTree {
         callback: Option<&mut dyn ContainerLayoutCallback>,
     ) -> Arc<BoxFragment> {
         let _span = trace_event::trace_event!("Layout");
+        let _part = memory::part(Part::Layout);
         std::mem::swap(&mut self.glyph_ink, &mut text.fonts.glyph_ink);
         let size = taffy::Size {
             width: taffy::Dimension::length(viewport.width),

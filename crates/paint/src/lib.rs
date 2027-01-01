@@ -57,6 +57,7 @@ mod theme;
 use std::ops::Range;
 use std::sync::Arc;
 
+use base::memory::{self, Part};
 use base::numerics::saturated_cast;
 use compositor_paint::{
     BlendMode, Dash, DisplayItemList, FilterQuality, LineCap, PaintFlags, PaintOp,
@@ -746,6 +747,7 @@ fn pre_paint_tree(
     previous: Option<PrePaint>,
 ) -> PrePaint {
     let _span = trace_event::trace_event!("PrePaint");
+    let _part = memory::part(Part::Paint);
     #[cfg(debug_assertions)]
     let check = previous.is_some();
     // Trees with more empty places than nodes start again (a node new

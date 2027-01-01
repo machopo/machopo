@@ -27,6 +27,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base::memory::{self, Part};
 use compositor::{
     CompositorScrollDelta, DocumentId, ElementId, Layer, LayerId, PresentedTexture, ScrollKey,
     ScrollNode, SharedImages, SmoothScrollCommand, SmoothScrollOp, SmoothScrollTarget, Texture,
@@ -3013,6 +3014,7 @@ impl FrameView {
         // The paint alone: what goes to the compositor after it is the
         // lifecycle's own step, as Chrome's `PushPaintArtifactToCompositor`.
         let paint_tree = trace_event::trace_event!("LocalFrameView::PaintTree");
+        let _part = memory::part(Part::Paint);
         let composited_origins: dom::NodeIdHashMap<gfx::PointF> = pre
             .trees
             .scroll_nodes()

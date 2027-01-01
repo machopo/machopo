@@ -16,6 +16,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use base::memory::{self, Part};
 use crossbeam_channel::Receiver;
 use protocol::SharedBuffer;
 use protocol::gpu_channel::GpuRasterDrivers;
@@ -109,6 +110,7 @@ impl GpuRaster {
         let (over, is_over) = crossbeam_channel::bounded(0);
         let gpu = Arc::clone(gpu);
         let compile = move || {
+            let _part = memory::part(Part::Raster);
             let programs = compile(&gpu);
             drop(over);
             programs
@@ -183,6 +185,7 @@ impl GpuRaster {
         of: RecorderId,
         what: BeforeTiles,
     ) -> bool {
+        let _part = memory::part(Part::Raster);
         // Whoever was refused still is.
         if self.refused.contains(&of.process) {
             return true;
@@ -254,6 +257,7 @@ impl GpuRaster {
         gpu: &GpuContext,
         mut tiles: Tiles<'_>,
     ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
+        let _part = memory::part(Part::Raster);
         let of = tiles.of;
         let (Programs::Compiled(programs), Some(client)) =
             (&self.programs, self.clients.get_mut(&of))

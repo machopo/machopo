@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use base::SequenceNumber;
+use base::memory::{self, Part};
 use base::numerics::{clamp_ceil, clamp_floor};
 use compositor_paint::{ImageFilter, MAX_BLUR_SIGMA};
 use gfx::{Color, PointF, RRectF, Rect, RectF, ScrollbarStyle, Size, SizeF, Transform, Vector2dF};
@@ -761,6 +762,7 @@ impl RasterPool {
                 let built = rayon::ThreadPoolBuilder::new()
                     .num_threads(self.num_threads)
                     .thread_name(|i| format!("CompositorTileWorker{}", i + 1))
+                    .start_handler(|_| memory::thread_is(Part::Raster))
                     .build();
                 match built {
                     Ok(pool) => Some(pool),

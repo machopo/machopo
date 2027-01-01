@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
+use base::memory::{self, Part};
 use base::sequence_manager::{QueuePriority, SequenceManager, Spec};
 
 use dom_api::{
@@ -814,6 +815,7 @@ impl Workers {
                 let owner = self.home;
                 let tasks = tasks.clone();
                 move || {
+                    let _part = memory::part(Part::Script);
                     run(WorkerThread {
                         id,
                         token,
@@ -1057,6 +1059,7 @@ impl SharedWorkers {
                 let crypto_worker = self.crypto_worker.clone();
                 let blob_transport = self.blob_transport.clone();
                 move || {
+                    let _part = memory::part(Part::Script);
                     run_shared(SharedWorkerThread {
                         token,
                         init,

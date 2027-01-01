@@ -153,6 +153,8 @@ media_base.workspace = true
 
 [dev-dependencies]
 base.workspace = true
+# A body that comes compressed.
+flate2.workspace = true
 # Its statistics, for the test that machopo's Rust allocations are mimalloc's
 # (only test builds have the feature).
 mimalloc = { workspace = true, features = ["extended"] }

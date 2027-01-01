@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use base::SequenceNumber;
+use base::memory::{self, Part};
 use bytes::Bytes;
 use compositor::{ClientSharedImage, NoVideoImage, SharedImages, VideoMemory, VideoOnGpu};
 use crossbeam_channel::{Sender, bounded};
@@ -433,6 +434,7 @@ impl InProcess {
         }
         let all = Arc::clone(self);
         let watch = move || {
+            let _part = memory::part(Part::Media);
             while all.look() {
                 std::thread::sleep(all.look_every);
             }

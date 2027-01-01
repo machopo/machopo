@@ -10,6 +10,7 @@
 
 use std::sync::mpsc;
 
+use base::memory::{self, Part};
 use compositor::CompositorSender;
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
@@ -440,7 +441,10 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
     // Chromium's `Chrome_ChildIOThread`.
     let Ok(io_thread) = std::thread::Builder::new()
         .name("Chrome_ChildIOThread".into())
-        .spawn(move || io.run())
+        .spawn(move || {
+            let _part = memory::part(Part::Ipc);
+            io.run()
+        })
     else {
         scheduler.close_ways_to_browser();
         return ChildExit::NotStarted;

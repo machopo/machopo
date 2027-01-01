@@ -84,6 +84,7 @@ pub fn spawn(command: &mut Command) -> io::Result<(Child, Channel)> {
 /// In a process started by [`spawn`]: its end of the channel. `None`
 /// when the parent has none for it.
 pub fn inherited() -> Option<Channel> {
+    let _part = base::memory::part(base::memory::Part::Ipc);
     let host = std::os::unix::process::parent_id();
     let rights = rendezvous::fetch(host, INHERIT_WAIT).ok()?;
     Channel::from_rights(rights, host)

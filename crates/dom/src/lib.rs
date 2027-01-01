@@ -33,6 +33,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Instant;
 
+use ::base::memory::{self, Part};
 use elise::{
     Erased, External, Gc, GcObject, Heap, HeapOptions, HeapStats, HeapVector, JsEdge, JsEdgeSink,
     LocalExternal, Member, Mutation, Persistent, Platform, Site, WrapperMarker,
@@ -1713,6 +1714,7 @@ impl Dom {
 
     /// A DOM whose GC works on `platform`.
     pub fn with_platform(options: HeapOptions, platform: Arc<dyn Platform>) -> Self {
+        let _part = memory::part(Part::Dom);
         Self::from_heap(Heap::with_platform(options, platform))
     }
 

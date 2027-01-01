@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use base::memory::{self, Part};
 use compositor::mojo_embedder::ChannelLayerTreeFrameSink;
 use compositor::{
     CompositorHandle, CompositorReceiver, CompositorScrollDelta, DocumentId, InputDispatch,
@@ -84,6 +85,7 @@ pub(crate) fn build_text_context(
     to_browser: &BrowserSender,
     scheduler: &Arc<MainThreadScheduler>,
 ) -> Option<TextContext> {
+    let _part = memory::part(Part::Fonts);
     if test_fonts {
         return Some(TextContext::new(true));
     }
@@ -4350,6 +4352,7 @@ impl ActiveRoot<'_> {
         start: bytes::Bytes,
         pipe: Option<ipc::data_pipe::Consumer>,
     ) {
+        let _part = memory::part(Part::Dom);
         let document_body::NavigationCommit {
             frame,
             loader,
@@ -5097,6 +5100,7 @@ impl ActiveRoot<'_> {
     }
 
     fn did_receive_resource(&mut self, request_id: u64, asked: Option<String>, result: LoadResult) {
+        let _part = memory::part(Part::Dom);
         self.root.network_agent.did_finish(request_id, &result);
         let url = asked.or_else(|| {
             let dom = self.engine.as_mut()?.dom_mut();

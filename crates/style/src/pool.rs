@@ -5,6 +5,8 @@
 
 use std::sync::OnceLock;
 
+use base::memory::{self, Part};
+
 /// Stack size for each style worker thread (8 MiB, matching the default main
 /// thread stack size on macOS/Linux so deep DOM / selector recursion never
 /// overflows a worker's stack).
@@ -91,6 +93,7 @@ impl StylePool {
                     .num_threads(workers)
                     .stack_size(STYLE_WORKER_STACK_BYTES)
                     .thread_name(|i| format!("StyleWorker{}", i + 1))
+                    .start_handler(|_| memory::thread_is(Part::Style))
                     .build();
                 match built {
                     Ok(pool) => Some(pool),

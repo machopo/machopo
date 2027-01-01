@@ -20,6 +20,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
+use base::memory::{self, Part};
 use computed_style::ComputedStyle;
 use css::inspector::{SourceDeclaration, SourceRule};
 use css::{CssPropertyValueSet, CssRule, StyleSheetContents as CssStyleSheetContents};
@@ -225,6 +226,7 @@ impl CssAgent {
     /// A `<link>`'s or an `@import`'s sheet came with `text`, parsed into
     /// `contents`, while a DevTools session is attached: kept as its text.
     pub(crate) fn keep_text(&self, contents: &CssStyleSheetContents, text: &str) {
+        let _part = memory::part(Part::DevTools);
         self.keep(contents, Some(Rc::from(text)));
     }
 

@@ -6,6 +6,7 @@
 
 use std::io::Write;
 
+use base::memory::{self, Part};
 use bytes::Bytes;
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 
@@ -63,6 +64,7 @@ impl Decoder {
 
     /// What `piece`, the next of the body, decodes to: perhaps nothing yet.
     pub(crate) fn push(&mut self, piece: Bytes) -> Result<Bytes, String> {
+        let _part = memory::part(Part::Decompression);
         if self.codings.is_empty() || piece.is_empty() {
             return Ok(piece);
         }
@@ -77,6 +79,7 @@ impl Decoder {
 
     /// The rest, now the body is over.
     pub(crate) fn finish(&mut self) -> Result<Bytes, String> {
+        let _part = memory::part(Part::Decompression);
         if !self.started {
             return Ok(Bytes::new());
         }

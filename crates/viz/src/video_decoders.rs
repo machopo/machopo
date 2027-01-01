@@ -16,6 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use base::SequenceNumber;
+use base::memory::{self, Part};
 use bytes::Bytes;
 use gfx::Size;
 use ipc::LiveTicks;
@@ -546,7 +547,10 @@ impl ClientVideoDecoders {
             images.and_then(|images| images.decoded_picture_to_read(self.process, id))
         {
             let thread = std::thread::Builder::new().name("VideoReadback".into());
-            let spawned = thread.spawn(move || reading.done(picture.read()));
+            let spawned = thread.spawn(move || {
+                let _part = memory::part(Part::Media);
+                reading.done(picture.read())
+            });
             if let Err(error) = spawned {
                 tracing::warn!(%error, "viz: no thread to read a video's picture");
             }
@@ -601,6 +605,7 @@ impl ClientVideoDecoders {
         std::thread::Builder::new()
             .name("VideoDecoder".into())
             .spawn(move || {
+                let _part = memory::part(Part::Media);
                 let thread = DecoderThread {
                     process,
                     id,

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
+use base::memory::{self, Part};
 use css::{FontDisplay, FontFaceRule, FontFaceSource, FontFaceStyle};
 use dom::{NodeId, NodeIdHashMap, NodeIdHashSet};
 use protocol::LocalFrameToken;
@@ -1082,6 +1083,7 @@ impl WebFontStore {
     /// back to structural descriptors so identity and runtime state survive
     /// unrelated stylesheet mutations. Returns `true` when the snapshot changed.
     pub(crate) fn sync_rules(&mut self, document: NodeId, rules: Vec<Arc<FontFaceRule>>) -> bool {
+        let _part = memory::part(Part::Fonts);
         if let Some(existing) = self.documents.get(&document)
             && existing.rules.len() == rules.len()
             && existing

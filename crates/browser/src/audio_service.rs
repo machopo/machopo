@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use audio::{AudioClient, AudioManager, AudioOutputDevice, ClientId, FakeAudioManager};
 use base::budget::Budget;
+use base::memory::{self, Part};
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, Handler, IoLoop, LoopHandle, Received};
@@ -150,6 +151,7 @@ impl Running {
         std::thread::Builder::new()
             .name("AudioIOThread".into())
             .spawn(move || {
+                let _part = memory::part(Part::Media);
                 ipc::platform::raise_thread_for_audio();
                 io.run();
             })?;

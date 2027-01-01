@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use base::memory::{self, Part};
 use dom_api::{DevToolsQueued, EngineSettings, ScriptEngine};
 use protocol::control_channel::BrowserSender;
 use protocol::renderer::{
@@ -562,6 +563,7 @@ impl ActiveRoot<'_> {
     /// Dispatches `message` to the DOM/CSS/Overlay agents or the script
     /// engine's inspector once the engine has been created.
     pub(super) fn devtools_message_with_engine(&mut self, session: &str, message: &str) {
+        let _part = memory::part(Part::DevTools);
         let answer = self
             .engine
             .as_mut()

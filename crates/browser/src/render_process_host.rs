@@ -5,6 +5,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use base::AtomicSequenceNumber;
+use base::memory::{self, Part};
 use bytes::Bytes;
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
@@ -428,7 +429,10 @@ pub(crate) fn io_thread() -> Option<&'static LoopHandle<Channel>> {
         let (io, handle) = IoLoop::new()?;
         std::thread::Builder::new()
             .name("Chrome_IOThread".into())
-            .spawn(move || io.run())
+            .spawn(move || {
+                let _part = memory::part(Part::Ipc);
+                io.run()
+            })
             .ok()?;
         Some(handle)
     })
@@ -2485,6 +2489,7 @@ impl RenderProcessHost {
                     let io_thread = std::thread::Builder::new()
                         .name("Chrome_IOThread".into())
                         .spawn(move || {
+                            let _part = memory::part(Part::Ipc);
                             while let Ok(routed) = from_renderer.recv() {
                                 host.on_message(routed);
                             }

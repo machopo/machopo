@@ -15,6 +15,7 @@ doctest = false
 workspace = true
 
 [dependencies]
+base.workspace = true
 computed_style.workspace = true
 css.workspace = true
 dom.workspace = true

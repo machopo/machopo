@@ -20,6 +20,8 @@ use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use base::memory::{self, InPart, Part};
+
 use crate::platform;
 
 /// The categories recorded: those Chrome is traced with to compare the two
@@ -181,6 +183,8 @@ pub(crate) fn stop_until_next_entry(isolate: v8::IsolateHandle) {
 /// (Blink's `MicrotasksScope` depth, which `V8ScriptRunner` reads).
 pub struct ScriptEntry {
     outermost: bool,
+    /// What script has Rust make is the DOM's: its own objects are V8's.
+    _part: InPart,
 }
 
 impl ScriptEntry {
@@ -232,6 +236,7 @@ pub fn enter_script() -> ScriptEntry {
     }
     ScriptEntry {
         outermost: depth == 0,
+        _part: memory::part(Part::Dom),
     }
 }
 

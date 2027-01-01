@@ -158,8 +158,9 @@ def answers(samples: list[dict]) -> list[str]:
 def head(title: str, env: dict, page: str, parts: bool) -> list[str]:
     return [f"# {title}", "", f"{env['date']}, {env['cpu']}, {env['os']}, machopo {env['machopo']}; {page}.", "",
             "Each number is what is held of the system's memory, in MB, as the processes say it; *in use* is what of "
-            "it was asked for and not given back." + ("" if parts else " What Rust's is for wasn't kept "
-                                                      "(`--no-parts`)."), ""]
+            "it was asked for and not given back." + (
+                " What is under Rust belongs to whoever asked for it: what the HTTP cache keeps is in Network, which "
+                "got it." if parts else " What Rust's is for wasn't kept (`--no-parts`)."), ""]
 
 
 def report(samples: list[dict], env: dict, page: str, parts: bool) -> str:

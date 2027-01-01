@@ -100,6 +100,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use base::AtomicSequenceNumber;
+use base::memory::{self, Part};
 
 use ipc::TimeTicks;
 use ipc::data_pipe;
@@ -657,6 +658,7 @@ impl NetworkContext {
         std::thread::Builder::new()
             .name("NetworkService".into())
             .spawn(move || {
+                let _part = memory::part(Part::Network);
                 #[expect(
                     clippy::expect_used,
                     reason = "made once, as the network service starts, before any page: it \
@@ -664,6 +666,8 @@ impl NetworkContext {
                 )]
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
+                    // Those that read files for it.
+                    .on_thread_start(|| memory::thread_is(Part::Network))
                     .build()
                     .expect("tokio runtime for the network service");
                 let _ = handle_tx.send(runtime.handle().clone());

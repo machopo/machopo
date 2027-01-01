@@ -6,6 +6,7 @@ use std::io;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
+use base::memory::{self, Part};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     BufferSize, DeviceId, ErrorKind, FromSample, I24, OutputCallbackInfo, SampleFormat,
@@ -127,6 +128,7 @@ fn follow<Id: PartialEq + Send + 'static>(
     std::thread::Builder::new()
         .name("AudioDeviceListener".into())
         .spawn(move || {
+            let _part = memory::part(Part::Media);
             while closed.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
                 if default().as_ref() != Some(&id) {
                     changed();

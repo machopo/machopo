@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use base::memory::{self, Part};
 use sql::Database;
 use sql::rusqlite::{self, OptionalExtension as _, params};
 use tokio::sync::oneshot;
@@ -285,6 +286,7 @@ pub(crate) fn open(
     let (loaded, loaded_rx) = oneshot::channel();
     let dir = dir.to_owned();
     let thread = DatabaseThread::spawn("CookieStore", move || {
+        let _part = memory::part(Part::Storage);
         run(
             &dir,
             options,

@@ -9,6 +9,7 @@ use std::sync::{Arc, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base::memory::{self, Part};
 use crossbeam_channel::{Receiver, Sender};
 use site::{PermissionName, PermissionState, Site};
 use sql::Database;
@@ -249,6 +250,7 @@ impl ContentSettings {
             .name("ContentSettings".into())
             .spawn(move || {
                 let _end: Sender<()> = end;
+                let _part = memory::part(Part::Storage);
                 run_writer(database, &tasks);
             })?;
 

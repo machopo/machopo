@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use base::memory::{self, Part};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use gfx::PointF;
 use protocol::LocalFrameToken;
@@ -331,7 +332,10 @@ impl CompositorHandle {
         let (mut handle, runner) = receiver.split(num_raster_threads, num_image_decode_threads);
         let thread = std::thread::Builder::new()
             .name("Compositor".into())
-            .spawn(move || runner.run())?;
+            .spawn(move || {
+                let _part = memory::part(Part::Compositing);
+                runner.run()
+            })?;
         handle.thread = Some(thread);
         Ok(handle)
     }

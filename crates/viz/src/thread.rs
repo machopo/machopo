@@ -28,6 +28,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
+use base::memory::{self, Part};
 use crossbeam_channel::{Receiver, Select, SelectTimeoutError, Sender, TryRecvError, unbounded};
 use gfx::Size;
 use ipc::TimeTicks;
@@ -1031,6 +1032,7 @@ where
     std::thread::Builder::new()
         .name("VizCompositorThread".into())
         .spawn(move || {
+            let _part = memory::part(Part::Viz);
             let VizThreadsWatched {
                 viz: viz_watched,
                 gpu_main,
@@ -1045,6 +1047,7 @@ where
             let gpu_thread = match std::thread::Builder::new()
                 .name("CrGpuMain".into())
                 .spawn(move || {
+                    let _part = memory::part(Part::Viz);
                     let task = gpu_main.task();
                     let renderer = match make_renderer() {
                         Ok(r) => r,

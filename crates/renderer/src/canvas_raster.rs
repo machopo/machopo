@@ -19,6 +19,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 
 use base::SequenceNumber;
+use base::memory::{self, Part};
 use canvas::CanvasResource;
 use compositor::{CanvasToDraw, ClientSharedImage, GpuCanvas, GpuCanvases, Texture};
 use compositor_paint::{DisplayItemList, PaintOp};
@@ -546,7 +547,10 @@ impl CanvasRaster {
                     let backlog = backlog.clone();
                     let cache = self.cache.clone();
                     let gpu = self.gpu.clone();
-                    move || run(&receiver, &backlog, &cache, gpu.as_ref())
+                    move || {
+                        let _part = memory::part(Part::Canvas);
+                        run(&receiver, &backlog, &cache, gpu.as_ref())
+                    }
                 });
             let handle = match handle {
                 Ok(handle) => handle,

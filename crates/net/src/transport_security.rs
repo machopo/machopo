@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use base::memory::{self, Part};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use protocol::network::TrustedParams;
 use sha2::{Digest as _, Sha256};
@@ -499,6 +500,7 @@ fn spawn_store(
     let (loaded, loaded_rx) = oneshot::channel();
     let dir = dir.to_owned();
     let thread = DatabaseThread::spawn("TransportSecurityStore", move || {
+        let _part = memory::part(Part::Storage);
         run_store(&dir, options, load_existing, &received, loaded);
     })?;
     Ok((ops, thread, loaded_rx))

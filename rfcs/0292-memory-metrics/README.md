@@ -122,14 +122,16 @@ let _part = memory::part(Part::Layout); // 排版的入口
 
 | process | 部分 |
 | --- | --- |
-| renderer | 樣式、排版、畫圖的清單、字型和排好的字、圖片、tile、script 的原始碼、媒體、網頁的其他資料 |
-| GPU process | 組合畫面、畫 tile、字形的 atlas、圖片、WebGL |
-| browser process | 網路、HTTP cache、解壓縮、blob、分頁和歷史紀錄、介面 |
+| renderer | DOM（script 叫它做的也算）、script（跑 script 要的；script 自己的物件在 V8）、樣式表、樣式、排版、畫圖的清單、排好的字、字型、圖片、canvas、合成、tile、媒體、IPC |
+| GPU process | 組合畫面（Viz）、畫 tile、WebGL（算在 canvas）、媒體、IPC |
+| browser process | 介面、網路、解壓縮、HTTP cache 的索引、留給下次的資料（cookie、`localStorage`、IndexedDB、網站的設定）、字型、IPC |
+| 有人接上 DevTools 時，每個 process | 替它留著的 |
 
-主要的入口約四十處（原型標了 39 處）。**thread 和 task 要特別處理**：
+入口一共 78 處：一半是 thread 開始的地方，一半是 main thread 上每種工作開始的地方。**thread 和 async 的工作要特別處理**：
 
-- 每條 thread 開始時標一次。交給 thread pool 的工作，帶著交出它的人的標。
-- async 的工作不能讓標跨過 `.await`，因為同一條 thread 會輪流跑別的工作。改用包住 future 的 `memory::in_part(part, future)`，輪到它時才標。標不是 `Send`，寫錯的大多編不過；其餘由 clippy 的 `await-holding-invalid-types` 擋。
+- **每條 thread 開始時標一次**（thread pool 用 `memory::thread_is`，因為它的工作沒有共同的範圍可以包）。原本想讓交給 pool 的工作帶著交出它的人的標，做的時候發現每個 pool 都只做一種工作，就不用帶。
+- **標不能跨過 `.await`**，因為同一條 thread 會輪流跑別的工作。browser 的 tokio 也只跑網路一種，所以一樣標它的 thread。標不是 `Send`，寫錯的大多編不過；其餘由 clippy 的 `await-holding-invalid-types` 擋。
+- **外層已經標了同一個部分的，裡面不再標**：多標不會算錯，只是多一處要看的。
 
 `Part`、`memory::part` 和總帳的數字放在 `base`，其他 crate 只依賴它，不需要 `unsafe`。
 
@@ -182,10 +184,10 @@ GPU 的 texture 和 buffer、共用記憶體不經過 mimalloc。建立它們的
 
 - **總量**：每個平台的單元測試，配置並寫滿 64 MB，讀到的要跟著增加；放掉之後要下來。
 - **大類**：每一類配置一塊已知大小的，那一類的「在用」要增加差不多的量，其他類不變。
-- **總帳**：幾條 thread 替不同的部分配置、互相交換、釋放、結束，最後總帳要和還留著的每一塊加起來完全相等。標的巢狀、提早離開、panic 之後的還原、跨過 `.await` 各一個。沒開時，配置的大小和沒有這一層時一樣，回報裡「各部分」是「沒開」而不是 0。
-- **各部分**：每個入口一個測試，例如載入一張已知大小的圖片，「圖片」增加它解開後的大小。
+- **總帳**：幾條 thread 替不同的部分配置、互相交換、釋放、結束，最後總帳要和還留著的每一塊加起來完全相等。標的巢狀、提早離開、panic 之後的還原、整條 thread 的標各一個。沒開時，配置的大小和沒有這一層時一樣，回報裡「各部分」是「沒開」而不是 0。
+- **各部分**：一個頁面做出已知大小的東西，那一個部分就增加那麼多，例如載入一張圖片，「圖片」增加它解開後的大小。不是每個入口一個測試：多數入口只有幾 KB，由「漏標的」那一個一起看。
 - **細查**：不超過總帳（上面的 debug 檢查），共用的不重複算。
-- **漏標的**：repo 裡放一個固定的頁面，有文字、圖片、表格、canvas 和 script。「其他」超過門檻就失敗。每天的 CI 也跑，但它只有 Linux；macOS 和 Windows 在驗收時跑。
+- **漏標的**：repo 裡放一個固定的頁面，有文字、圖片、表格、canvas 和 script。任何 process 的「其他」超過百分之一就失敗，每個部分也都要有東西。每天的 CI 也跑，但它只有 Linux；macOS 和 Windows 在驗收時跑。
 - **收集**：renderer 的 main thread 忙等時問，照樣在時限內拿到前兩層和總帳，細查標成沒回答；收集中 process 結束，也不卡住。
 - **邊界**：沒問就送、數字接近 `u64::MAX`。種類不會重複，格式寫不出來。
 - **守不住的**：標錯部分（算到叫它的那一個），總和還是對的，只能靠看數字發現。最外面的「沒算到的」隨驅動和系統改變，只記錄，不讓測試失敗。
@@ -257,7 +259,7 @@ GPU 的 texture 和 buffer、共用記憶體不經過 mimalloc。建立它們的
 10. **Linux 上問 mimalloc 哪些區段是它的**（`mi_is_in_heap_region`），再加起 `smaps` 裡寫過的頁。原本看 `smaps` 裡的名字，kernel 不記名字時用 mimalloc 的 `committed`；Fedora 45 的 kernel 就不記，而 `committed` 不會減少（YouTube 的 browser process 說 103.9 MB，實際 55.8），算它時叫的 `getrusage` 還會讓 sandbox 裡的 process 被結束。不看區段有沒有 huge page 的標記：現在只有 mimalloc 有，但關掉 huge page 就認不出來。不留著 `committed` 讓 sandbox 准 `getrusage`：數字還是錯的。不在這種 kernel 上不說：空白頁的 browser 有一半以上沒算到。有名字的 kernel 也走同一條路，不然 Ubuntu 的 CI 測不到 Fedora 走的那一條。Chromium 和 Firefox 都用自己的 allocator 記的數字，mimalloc 的在 Linux 上不準，所以只問它位址是誰的；WebKit 在 Linux 上沒有分出這一類。
 11. **收集的時限是 1 秒和 1.5 秒**：一個 process 等它的 thread 1 秒，Browser 等每個 process 1.5 秒。三個平台上最慢的一次是 109 ms（macOS）、108 ms（Linux）和 95 ms（Windows），每一次都有回答，所以留了九倍的餘地。不照 Chromium 等 15 秒：真的卡住時，打開 `about:memory` 的人要等那麼久。
 12. **「握著」的來源，三個平台各用一種**。macOS 問系統，因為 mimalloc 的 `committed` 不會減少，問系統的和 `footprint` 說的一致。Linux 照第 10 項。Windows 用 `committed`：它會減少，和系統看到的差不到 1 MB。
-13. **HTTP cache 留著的內容算給要它的人**，也就是「網路」和「解壓縮」，「HTTP cache」只有它自己的索引，在報告裡說明。不在存進 cache 時複製一份：每份內容多複製一次，網頁還在用時佔兩份，沒打開總帳的人也付。這只差在沒有 profile 時（headless），內容才留在記憶體，最多 50 MB；有 profile 的存在硬碟。事後改記做不到：`Bytes` 不說自己是哪一塊、多大。Chromium 的 cache 回報自己有多大，不管是誰要的。
+13. **HTTP cache 留著的內容算給要它的人**，也就是「網路」：存的是網路上來的原樣，還沒有解壓縮，「解壓縮」只有正在解的時候才有。「HTTP cache」只有它自己的索引，在報告裡說明。不在存進 cache 時複製一份：每份內容多複製一次，網頁還在用時佔兩份，沒打開總帳的人也付。這只差在沒有 profile 時（headless），內容才留在記憶體，最多 50 MB；有 profile 的存在硬碟。事後改記做不到：`Bytes` 不說自己是哪一塊、多大。Chromium 的 cache 回報自己有多大，不管是誰要的。
 
 ## 待決定
 

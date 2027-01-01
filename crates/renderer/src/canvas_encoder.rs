@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 
+use base::memory::{self, Part};
 use base::numerics::f32_from_f64;
 use canvas::bitmap::{
     ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData, ImageOrientation, ResizeQuality,
@@ -151,7 +152,10 @@ fn ensure_thread(slot: &mut Option<EncoderThread>) -> Option<&mpsc::Sender<Codec
         let (sender, receiver) = mpsc::channel();
         let handle = std::thread::Builder::new()
             .name("CanvasEncoder".into())
-            .spawn(move || run(&receiver));
+            .spawn(move || {
+                let _part = memory::part(Part::Canvas);
+                run(&receiver)
+            });
         let handle = match handle {
             Ok(handle) => handle,
             Err(error) => {

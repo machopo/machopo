@@ -13,6 +13,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base::memory::{self, Part};
 use dom::Dom;
 
 use crate::named::NamedCalls;
@@ -347,6 +348,7 @@ pub(crate) fn heap_options(given: Option<&str>) -> elise::HeapOptions {
 /// If the isolate has another embedder state, or realms of another kind of
 /// global.
 pub(crate) fn install(isolate: &mut v8::Isolate, kind: GlobalKind) {
+    let _part = memory::part(Part::Script);
     if let Some(state) = bindings::isolate_state_mut::<State>(isolate) {
         assert_eq!(state.kind, kind, "an isolate's realms' globals of one kind");
         return;

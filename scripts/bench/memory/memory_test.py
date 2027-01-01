@@ -165,10 +165,12 @@ class MemoryTests(unittest.TestCase):
         self.assertIn("The most there was at once: 900.0 MB.", text)
         self.assertNotIn("Busy", text)
         self.assertNotIn("--no-parts", text)
+        self.assertIn("what the HTTP cache keeps is in Network", text)
         samples[1]["processes"].append({"type": "renderer", "pid": 9})
         text = memory.report(samples, ENV, "https://a.example/", False)
         self.assertIn("missing from 1 of 4 seconds", text)
         self.assertIn("--no-parts", text)
+        self.assertNotIn("HTTP cache", text)
 
     def test_how_long_an_answer_took_is_from_its_question(self):
         clock = Clock()

@@ -23,6 +23,7 @@ use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+use base::memory;
 use computed_style::{
     AspectRatio, BackgroundImage, BorderCollapse, ComputedStyle, Content, ContentItem, Direction,
     Display, EffectiveAppearance, Float, LengthPercentage, LengthPercentageOrAuto,
@@ -795,6 +796,7 @@ impl BoxTree {
         text: &mut TextContext,
     ) -> BoxTreeUpdate {
         let _span = trace_event::trace_event!("StyleEngine::RebuildLayoutTree");
+        let _part = memory::part(memory::Part::Layout);
         let stats = self.update_document(Reader { dom, token }, document, text);
         tracing::debug!(
             full = stats.full,
@@ -1008,6 +1010,7 @@ impl BoxTree {
         device_scale_factor: f32,
     ) -> (Self, BoxTreeUpdate) {
         let _span = trace_event::trace_event!("Document::AttachLayoutTree");
+        let _part = memory::part(memory::Part::Layout);
         let mut tree = Self::empty(document_boxes(dom, document));
         let b = &mut tree;
         b.device_scale_factor = device_scale_factor;

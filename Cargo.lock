@@ -5965,6 +5965,7 @@ dependencies = [
  "dom_js",
  "dom_wasm",
  "driver",
+ "flate2",
  "futures-util",
  "getrandom 0.3.4",
  "gfx",
@@ -6315,6 +6316,7 @@ name = "style"
 version = "0.0.1"
 dependencies = [
  "animation",
+ "base",
  "computed_style",
  "css",
  "dom",

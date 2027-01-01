@@ -24,5 +24,5 @@ disallowed-types = [
 
 # What a thread does, which the next task it polls would be charged to.
 await-holding-invalid-types = [
-    { path = "base::memory::InPart", reason = "the thread runs other tasks meanwhile: base::memory::in_part" },
+    { path = "base::memory::InPart", reason = "the thread runs other tasks meanwhile" },
 ]

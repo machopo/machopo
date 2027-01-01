@@ -13,7 +13,7 @@
 | 1c. 第 1 段在另外兩個平台上跑，照「1c」的步驟 | ✅ | 2027-01-01 |
 | 　1c-1 Linux | ✅ | 2027-01-01 |
 | 　1c-2 Windows | ✅ | 2027-01-01 |
-| 2. 總帳的標，所有 process | ⬜ | |
+| 2. 總帳的標，所有 process | ✅ macOS | 2027-01-01 |
 | 3. 細查最大的幾個部分 | ⬜ | |
 
 ## 驗收
@@ -25,7 +25,7 @@
 | 內容、對齊、要零的都沒有被多的那個 byte 弄壞；太大的回失敗 | `cargo test -p allocator` |
 | 沒打開時，每一塊和 mimalloc 給的一樣大，也說得出「沒有記」；別的值不算打開 | 同上的 `without_a_ledger`、`another_value` |
 | thread 比份數多時照樣準 | `cargo test -p base --lib it_is_exact_with_more_threads` |
-| async 的工作只有輪到它時才算它的；標不准橫跨 `.await` | `cargo test -p base --lib a_future_is_in_its_part`，clippy（`clippy.toml` 的 `await-holding-invalid-types`） |
+| 一條 thread 做的都算它的，裡面另外標的優先；標不准橫跨 `.await` | `cargo test -p base --lib a_thread_does_its_part`，clippy（`clippy.toml` 的 `await-holding-invalid-types`） |
 | 每一處 `unsafe` 在兩種 aliasing 的模型下都成立 | `python3 scripts/test.py allocator miri` |
 | `machopo` 的 Rust 記憶體照舊都經過 mimalloc | `cargo test -p shell --bin machopo rusts_allocations` |
 | 別的 process 的總量：多寫 64 MB 就多那麼多，放掉就下來，結束了就沒有 | `cargo test -p ipc --test it process_memory` |
@@ -36,6 +36,8 @@
 | 從 Browser 到 renderer 和 GPU process 整條路；renderer 在 `for (;;) {}` 裡照樣回答；各部分加起來等於 Rust 在用的 | `cargo test -p shell --test it what_each_process` |
 | 網頁不能導覽到 `about:memory`，也放不進 iframe | `cargo test -p browser --test it built_in goes_nowhere about_memory` |
 | `bench.py memory` 怎麼加、怎麼取中位數、怎麼標沒回答的 | `python3 scripts/bench/memory/memory_test.py` |
+| 已知大小的東西算給它的部分；什麼都有一點的頁面上，每個 process 的「其他」不到百分之一 | `cargo test -p shell --test it memory_usage` |
+| 錄好的 YouTube 頁上，每個 process 的「其他」不到 Rust 在用的一成 | `bench.py memory`；macOS 見下面第 2 段的 |
 | 錄好的 YouTube 頁上，每個 process 的「沒算到的」不到總量的一成，超過的說得出剩下的是什麼 | `about:memory` 或 `bench.py memory`；macOS 見下面，Linux 和 Windows 在 1c |
 
 ## 做過的檢查
@@ -255,3 +257,50 @@
 - **mutation test**：1b 的 mutant 裡，兩台改到的檔案的 46 個重跑，都抓到，包括 Linux 上沒有差別的「共用記憶體不在 macOS 的總量裡」。
 - **YouTube**（`perf`，20 秒）：33 次、每個 process 都有回答，中位數 25 ms，最慢 28 ms。每一秒、每個 process 的「沒算到的」最多 6%（google.com 的 renderer，18.0 MB 裡 −1.1 MB），和兩台改之前一樣。
 - **沒有驗證的**：`bench.py memory --against` 還是沒有真的比過兩個版本。這次的編譯到一半就停了。
+
+### 2，2027-01-01，macOS 26.7，Apple M4
+
+**「其他」佔 Rust 在用的多少**（`perf` profile，錄好的頁面，開 10 秒）：
+
+| | YouTube | Wikipedia | GitHub |
+| --- | --- | --- | --- |
+| browser | 0.0%（6.3 MB） | 0.0%（6.5 MB） | 0.1%（4.4 MB） |
+| GPU | 0.0%（2.3 MB） | 0.0%（2.1 MB） | 0.0%（2.9 MB） |
+| 頁面的 renderer | 1.0%（77.4 MB） | 0.5%（33.8 MB） | 0.3%（62.0 MB） |
+| google.com 的 renderer | 4.7%（1.9 MB） | | |
+
+只標原型的 39 處和每條 thread 時，YouTube 的 renderer 是 13.8%、Wikipedia 是 14.0%。剩下的是誰，用一個暫時的取樣器找（記下「其他」的每一塊的呼叫堆疊，沒有留下）：替 DevTools 留著的樣式表原文、文件的原始碼、建立 script engine 時的表、IPC 的緩衝區、script 呼叫 DOM 時建的東西。
+
+**YouTube 的 renderer 裡在用的 77.4 MB**：樣式表 24.3、樣式 17.2、排版 8.9、DOM 8.7、畫圖的清單 5.9、DevTools 3.8、字 3.4、合成 2.4、IPC 1.1、字型 0.9、其他 0.8、script 0.1。DevTools 的那一份只有接著的時候才有，量的工具自己就接著。
+
+**標的成本**（`perf` profile，renderer 的 CPU，毫秒，中位數）。「沒有標」是把 `part` 和 `drop` 改成什麼都不做；同一個檔案跑兩份，看每次跑差多少：
+
+| 頁面 | 有標 | 沒有標 | 沒有標，第二份 |
+| --- | --- | --- | --- |
+| 一直配置的測試頁，10 次，總帳關著 | 1861 | 1869 | 1868 |
+| YouTube，8 次，總帳關著 | 1162 | 1172 | 1174 |
+
+關著時看不出差別，記憶體也一樣。打開總帳時 YouTube 從 1169 變成 1177（+0.7%，6 次）。
+
+**每一處標有沒有用**：暫時加一個環境變數，一次關掉一處，同一次編譯裡 78 處全部試過。
+
+- 對著一個什麼都用到的頁面（文字、圖片、SVG、canvas、WebGL、影片、worker、IndexedDB、iframe），看每個部分變多少。拿掉了 10 處外層已經標了同一個部分的，`html` 的 7 處改成 renderer 的一處。
+- 對著 `memory_usage` 的兩個測試：26 處關掉時測試失敗。其他 52 處只有幾 KB，或是改算給外層的部分，變動比門檻小（`docs/test-gaps.md`）。
+
+**mutation test**：`rfcs/0292-memory-metrics/mutants-2.toml`，27 個：上面那 26 處和 `thread_is`。26 處在上面的開關裡都試過，清單只跑了 5 個確認（base 的那一個、browser 的 main thread、pipe 的 thread、`localStorage`、Viz 的 thread），都抓到。
+
+**和設計不同的地方**（`README.md` 已經改了）：
+
+- 交給 thread pool 的工作不用帶著交出它的人的標：每個 pool 都只做一種工作，標它的 thread 就夠。包住 future 的 `in_part` 也沒有人要用，拿掉了。
+- 多了兩個部分：「Storage」（留給下次的資料）和「DevTools」。
+
+**找到的錯誤**：
+
+- 第 13 項決定原本寫 HTTP cache 的內容算在「網路」和「解壓縮」。寫測試時發現只有「網路」：存的是還沒解壓縮的。
+- `memory_usage` 第一次寫的門檻是「剛好多那麼多」，偶爾失敗：GC 剛好在那時收掉之前的 DOM 物件。改成九成，兩個測試連跑 40 次都過。
+
+**其他**：`cargo test --workspace` 12,681 個通過、1 個失敗、13 個略過；失敗的是 `ui` 的 `a_language_adds_a_font_of_its_own_if_any`，這台 macOS 上原本就失敗，和這一段無關。`allocator` 打開總帳再跑一次 14 個都過。整個 workspace 的 clippy、`cargo fmt --check`、`sanity.py` 的八項都過。量測工具的七份測試裡，六份都過；`speedometer_test.py` 有一個失敗（`test_the_probe_posts_what_machopo_lacks`），是原本就過時的。
+
+**沒有驗證的**：
+
+- Linux 和 Windows 沒有編過、跑過。`memory_usage` 的門檻在那裡也還沒有看過。

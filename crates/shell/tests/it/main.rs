@@ -64,6 +64,7 @@ mod keys;
 mod languages;
 mod lazy_images;
 mod limits;
+mod memory_usage;
 mod messaging;
 mod modules;
 mod mouse;

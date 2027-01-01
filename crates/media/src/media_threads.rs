@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use base::memory::{self, Part};
 use ipc::TimeTicks;
 
 use crate::player::Shared;
@@ -119,6 +120,7 @@ impl Pool {
         let started = std::thread::Builder::new()
             .name(threads.name.into())
             .spawn(move || {
+                let _part = memory::part(Part::Media);
                 while let Some(player) = these.next() {
                     work(player);
                 }

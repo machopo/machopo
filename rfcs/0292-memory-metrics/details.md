@@ -128,7 +128,7 @@
 
 **YouTube 的 renderer 裡在用的 74 MB**：樣式表 31%、樣式 21%、其他 14%、排版 11%、畫圖的清單 8%、字 4%、script 4%、合成 4%、DOM 2%、字型 1%。
 
-- HTTP cache 的內容在原型裡算在「網路」或「解壓縮」，因為是它們要的，cache 只是留著。這是「看誰要的」的必然結果，交接時不改記（`README.md` 第 13 項決定）。
+- HTTP cache 的內容在原型裡算在「網路」，因為是它要的，cache 只是留著（原本寫「或『解壓縮』」，第 2 段的測試發現不對：存的是還沒解壓縮的）。這是「看誰要的」的必然結果，交接時不改記（`README.md` 第 13 項決定）。
 
 **macOS 的 `committed`**：不能用。獨立的小程式配置 100 MB 再放掉，重複三輪，總量從 100 回到 2.4 MB，`committed` 停在 118 MB。改問系統：走訪自己的記憶體區段，加起 mimalloc 標籤的那些（`mach_vm_region_recurse`），在小程式裡跟著總量上下，在瀏覽器的三個 process 裡和 `footprint` 說的一致（55、6.3、138 MB），sandbox 也沒有擋。問一次約 25 ms。
 
@@ -144,6 +144,7 @@
 - brotli 的解壓縮一次用到兩塊 16 MB 的緩衝區（`net` 的 `content_encoding`）。
 - texture 的池子沒有閒置逾時（`docs/limitations.md` 的「Viz、GPU 和記憶體」）。
 - V8 的 heap 在 YouTube 上要的是用的兩倍多。
+- `ipc` 送訊息用的緩衝區（`endpoint.rs` 的 `scratch`）留在送過的最大那一則的大小，直到通道結束：`localStorage` 存 3 MB 之後，兩邊的 process 各多留著約 4 MB。
 - Linux 上 mimalloc 要 huge page（`MADV_HUGEPAGE`），碰到一個 byte 就佔 2 MB：空白頁的三個 process 各握著 20 到 30 MB，在用的不到 2 MB。關掉時（`MIMALLOC_ALLOW_THP=0`）三個 process 的總量從 113.7 降到 53.8 MB（2027-01-01，Fedora 45，`perf` profile，各量一次）。速度的影響還沒量。
 
 ## 三種做法

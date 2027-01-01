@@ -17,6 +17,7 @@ use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use base::memory;
 use fontique::{Attributes, FamilyId, FontStyle, FontWeight, FontWidth, Script, Synthesis};
 use read_fonts::{FontRef, TableProvider};
 use rustc_hash::FxHashMap;
@@ -990,6 +991,7 @@ impl ShapeContext {
         input: &ShapeInput<'_>,
         char_line_breaks: &[crate::analysis::LineBreakRule],
     ) -> Arc<ShapedText> {
+        let _part = memory::part(memory::Part::Text);
         if fonts.generation() != self.font_generation {
             self.clear_caches();
             self.font_generation = fonts.generation();

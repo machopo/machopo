@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
+use base::memory::{self, Part};
 use bytes::Bytes;
 
 use super::body::StoredBody;
@@ -168,6 +169,7 @@ impl MemoryBackend {
 
     /// A new entry, `id`, begins: `response`, its body to come.
     pub(crate) fn begin(&mut self, id: EntryId, response: StoredResponse) {
+        let _part = memory::part(Part::HttpCache);
         self.begun.insert(
             id,
             Begun {
@@ -181,6 +183,7 @@ impl MemoryBackend {
     /// neither `key`'s nor to be. One that takes too much loses the pieces
     /// farthest from them; then evicts what it has to.
     pub(crate) fn write(&mut self, key: &str, id: EntryId, start: u64, bytes: &Bytes) {
+        let _part = memory::part(Part::HttpCache);
         let fill = |pieces: &mut Pieces<Bytes>| {
             for (at, piece) in pieces.missing_of(start, bytes) {
                 pieces.insert(at, piece);

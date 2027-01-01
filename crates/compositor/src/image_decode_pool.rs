@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
+use base::memory::{self, Part};
+
 /// Upper bound on worker threads created by [`ImageDecodePool`] even if a
 /// caller requests a larger count via CLI flags.
 pub const MAX_IMAGE_DECODE_THREADS: usize = 16;
@@ -438,6 +440,7 @@ fn finish_entry(
 }
 
 fn worker_main(shared: Arc<PoolShared>) {
+    let _part = memory::part(Part::Images);
     loop {
         let (key, cache, image, mut targets) = {
             let mut state = shared.lock();

@@ -10,6 +10,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
+use base::memory::{self, Part};
+
 use crate::task_queue::MainThreadScheduler;
 
 struct DecodeJob {
@@ -73,8 +75,10 @@ fn spawn_decoder() -> DecoderThread {
     let (sender, receiver) = mpsc::channel();
     match std::thread::Builder::new()
         .name("FontDecoder".into())
-        .spawn(move || run(&receiver))
-    {
+        .spawn(move || {
+            let _part = memory::part(Part::Fonts);
+            run(&receiver)
+        }) {
         Ok(handle) => DecoderThread {
             sender: Some(sender),
             handle: Some(handle),

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base::SequenceNumber;
+use base::memory::{self, Part};
 use base::numerics::saturated_cast;
 use browser::{
     ClipboardReadAnswer, ContentsEvent, NetworkContextParams, RenderProcessHosts, RendererFlags,
@@ -438,6 +439,7 @@ fn drive_with_partition(
         std::thread::Builder::new()
             .name("HeadlessViz".into())
             .spawn(move || {
+                let _part = memory::part(Part::Viz);
                 // What renderer processes send their sinks is checked as
                 // Viz's thread checks it, in the order it is sent.
                 let mut grants = viz::SinkGrants::default();

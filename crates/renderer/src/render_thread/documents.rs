@@ -13,6 +13,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use base::memory::{self, Part};
 use compositor::{DocumentId, SharedImages};
 use dom::{Dom, NodeRoot};
 use dom_api::FrameLayout as _;
@@ -2163,6 +2164,7 @@ impl ActiveRoot<'_> {
     /// script has run).
     fn read_body(&mut self, frame: FrameId) {
         use super::document_body::BYTES_PER_TASK;
+        let _part = memory::part(Part::Dom);
         let token = self.frame_token(frame);
         let local_root = self.root.token;
         // Its watcher's tasks are posted from the network service's thread.
@@ -2388,6 +2390,7 @@ impl ActiveRoot<'_> {
     /// `frame`'s document with the renderer's budget (`parse_run`), the
     /// engine lent to it, then what came of it.
     fn parse_document(&mut self, frame: FrameId, entry: dom_api::document_loader::ParseEntry) {
+        let _part = memory::part(Part::Dom);
         if self.doc(frame).is_none() {
             return;
         }
@@ -7764,6 +7767,7 @@ pub(super) fn add_ended_loads(
     thread: &super::ThreadState,
     engine: &mut Option<Box<dyn ScriptEngine>>,
 ) {
+    let _part = memory::part(Part::Dom);
     let Some(engine) = engine.as_mut() else {
         return;
     };

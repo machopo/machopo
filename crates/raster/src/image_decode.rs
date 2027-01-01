@@ -9,6 +9,7 @@
 
 use std::io::Cursor;
 
+use base::memory::{self, Part};
 use gfx::Size;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
@@ -140,6 +141,7 @@ pub fn resize_rgba8(
 /// `bytes` decoded; `None` if they aren't an image read here, are broken,
 /// or the decoder panicked on them.
 pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
+    let _part = memory::part(Part::Images);
     let (size, mut pixels) = decode_rgba8(bytes, true)?;
     premultiply(&mut pixels);
     Some(Decoded { size, pixels })

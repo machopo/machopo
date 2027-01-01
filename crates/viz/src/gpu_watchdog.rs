@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use base::memory::{self, Part};
 use crossbeam_channel::{RecvTimeoutError, Sender, bounded};
 
 /// What the GPU process exits with when its watchdog ends it. Chromium's
@@ -257,6 +258,7 @@ impl GpuWatchdog {
         let thread = std::thread::Builder::new()
             .name("GpuWatchdog".into())
             .spawn(move || {
+                let _part = memory::part(Part::Viz);
                 let mut wait = timeout;
                 let mut then = (ipc::LiveTicks::now(), CountsSleep::now());
                 loop {

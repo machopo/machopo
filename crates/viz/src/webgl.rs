@@ -584,6 +584,7 @@ fn start(
         .name(THREAD.into())
         .stack_size(STACK_SIZE)
         .spawn(move || {
+            let _part = base::memory::part(base::memory::Part::Canvas);
             let task = watched.task();
             let display = Display::open(gpu);
             drop(opening);

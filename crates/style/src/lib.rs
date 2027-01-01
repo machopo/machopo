@@ -84,6 +84,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::sync::Arc;
 
+use base::memory::{self, Part};
 use computed_style::{
     AspectRatio, ComputedStyle, Content, ContentItem, Display, ImageUrl, PseudoId, PseudoStyles,
     Size, UnitFlags,
@@ -658,6 +659,7 @@ impl Default for StyleEngine {
 
 impl StyleEngine {
     pub fn new() -> Self {
+        let _part = memory::part(Part::Style);
         let serial = names::thread_serial();
         Self {
             serial,
@@ -1065,6 +1067,7 @@ impl StyleEngine {
         document: NodeRef<'gc>,
         font_metrics: Option<&mut dyn FontMetricsProvider>,
     ) {
+        let _part = memory::part(Part::Style);
         #[cfg(debug_assertions)]
         self.restyled.clear();
         // An engine is its document's (Blink's `StyleEngine`): one given
@@ -1610,6 +1613,7 @@ impl StyleEngine {
         block_size: Option<f32>,
         font_metrics: Option<&mut dyn FontMetricsProvider>,
     ) -> ContainerRecalcOutcome {
+        let _part = memory::part(Part::Style);
         let new_size = ContainerQuerySize::Sized {
             width: inline_size,
             height: block_size,

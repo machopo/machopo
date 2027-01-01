@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use base::memory::{self, Part};
 use ipc::channel_end::ChannelEnd;
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
@@ -180,6 +181,7 @@ impl AudioOutput {
         std::thread::Builder::new()
             .name("AudioDeviceThread".into())
             .spawn(move || {
+                let _part = memory::part(Part::Media);
                 ipc::platform::raise_thread_for_audio();
                 io.run();
             })

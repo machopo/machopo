@@ -15,6 +15,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+use base::memory::{self, Part};
 use bytes::Bytes;
 use ipc::TimeTicks;
 use protocol::control_channel::BrowserSender;
@@ -333,6 +334,7 @@ impl NetworkAgent {
     /// `dataReceived` and `loadingFinished`, or `loadingFailed`); each
     /// session told of it keeps its body.
     pub(crate) fn did_finish(&self, request_id: u64, result: &LoadResult) {
+        let _part = memory::part(Part::DevTools);
         let Some(known) = self.requests.borrow_mut().remove(&request_id) else {
             return;
         };

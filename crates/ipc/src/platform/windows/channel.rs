@@ -1032,6 +1032,7 @@ fn start(
 /// the variable out of the process's environment.
 pub fn inherited() -> Option<Channel> {
     static TAKEN: AtomicBool = AtomicBool::new(false);
+    let _part = base::memory::part(base::memory::Part::Ipc);
     if TAKEN.swap(true, Ordering::SeqCst) {
         return None;
     }

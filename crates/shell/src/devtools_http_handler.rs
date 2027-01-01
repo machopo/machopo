@@ -44,6 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use base::memory::{self, Part};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
@@ -193,7 +194,10 @@ impl DevToolsHttpHandler {
         let (stop, stopped) = oneshot::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("DevToolsHandlerThread".into())
-            .spawn(move || serve(listener, context, stopped))?;
+            .spawn(move || {
+                let _part = memory::part(Part::DevTools);
+                serve(listener, context, stopped)
+            })?;
         let handler = Self {
             port,
             browser_id,

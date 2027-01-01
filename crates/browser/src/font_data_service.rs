@@ -11,6 +11,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use base::memory::{self, Part};
 use crossbeam_channel::Sender;
 use protocol::font::{
     FONT_FILES_PER_CALL, FONT_UNIQUE_NAME_MAX_BYTES, FaceStyle, FontFace, FontFamilyFaces,
@@ -82,6 +83,7 @@ impl FontDataService {
         std::thread::Builder::new()
             .name("FontDataService".into())
             .spawn(move || {
+                let _part = memory::part(Part::Fonts);
                 let mut fonts = fonts();
                 #[expect(
                     clippy::let_underscore_must_use,

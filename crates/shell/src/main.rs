@@ -30,6 +30,7 @@ mod window;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use base::memory::{self, Part};
 use browser::{HostMappingRules, NetworkContextParams};
 use ipc::platform::InheritError;
 use protocol::gpu_channel::{GpuPreferences, GpuRasterDrivers, WebGlDrivers};
@@ -1026,6 +1027,7 @@ fn sandbox_warning(no_sandbox: bool, process_per_tab: bool) -> Option<&'static s
 fn gpu_process() -> ExitCode {
     // Before its sandbox, which may not let it look then.
     let _allocator = allocator::register_memory_dump_provider();
+    let _part = memory::part(Part::Viz);
     let file = std::env::var_os("MACHOPO_TRACE").map(|file| {
         let mut file = file;
         file.push(format!(".{}", std::process::id()));
@@ -1193,6 +1195,7 @@ fn main() -> ExitCode {
     // The browser says what its allocator has when it is asked, as the
     // processes it starts do.
     let _allocator = allocator::register_memory_dump_provider();
+    let _part = memory::part(Part::Ui);
     // Before the files and the renderers the browser opens, which take it.
     shell::fd_limit::increase_fd_limit();
 

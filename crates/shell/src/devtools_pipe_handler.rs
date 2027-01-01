@@ -35,6 +35,7 @@
 use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Read as _, Write};
 use std::thread::JoinHandle;
 
+use base::memory::{self, Part};
 use browser::NetworkContextParams;
 use crossbeam_channel::{Receiver, unbounded};
 use protocol::automation::{Command, Error, Message, SERVER_ERROR};
@@ -162,6 +163,7 @@ pub fn spawn_reader(
     std::thread::Builder::new()
         .name("AutomationPipeReader".into())
         .spawn(move || {
+            let _part = memory::part(Part::DevTools);
             let mut input = BufReader::new(input);
             let mut message = Vec::new();
             // One more than a message may be, to tell one too long.
@@ -195,6 +197,7 @@ pub fn spawn_writer(
     std::thread::Builder::new()
         .name("AutomationPipeWriter".into())
         .spawn(move || {
+            let _part = memory::part(Part::DevTools);
             for message in messages {
                 let mut bytes = message.to_json().into_bytes();
                 bytes.push(0);

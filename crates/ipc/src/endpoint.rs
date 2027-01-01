@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use base::AtomicSequenceNumber;
+use base::memory::{self, Part};
 use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -2417,6 +2418,7 @@ impl<P: Platform> IoLoop<P> {
     /// A loop that serves nothing yet, and its handle. `None` when the
     /// platform has nothing to wait with.
     pub fn new() -> Option<(Self, LoopHandle<P>)> {
+        let _part = memory::part(Part::Ipc);
         let waiter = P::Waiter::new()?;
         let shared = Arc::new(LoopShared {
             interrupt: waiter.interrupter(),

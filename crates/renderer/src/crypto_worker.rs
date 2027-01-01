@@ -14,6 +14,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 
+use base::memory::{self, Part};
 use dom::CryptoOutcome;
 use webcrypto::CryptoJob;
 
@@ -130,8 +131,10 @@ fn spawn_worker() -> WorkerHandle {
     let (sender, receiver) = mpsc::channel();
     match std::thread::Builder::new()
         .name("CryptoWorker".into())
-        .spawn(move || run(&receiver))
-    {
+        .spawn(move || {
+            let _part = memory::part(Part::Script);
+            run(&receiver)
+        }) {
         Ok(handle) => WorkerHandle {
             sender: Some(sender),
             handle: Some(handle),

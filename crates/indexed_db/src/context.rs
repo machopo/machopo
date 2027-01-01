@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Instant;
 
+use base::memory::{self, Part};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use protocol::blob::BlobError;
 use protocol::indexed_db::{
@@ -602,6 +603,7 @@ impl<R: Reply + Send + 'static> IndexedDbContext<R> {
             .name("indexed-db".to_owned())
             .spawn(move || {
                 let _end_guard = end_tx;
+                let _part = memory::part(Part::Storage);
                 run_loop(
                     IndexedDbEngine::with_limits(dir, limits),
                     &worker_queue,
@@ -1353,6 +1355,7 @@ fn start_shrink<R: Reply + Send + 'static>(
     let spawned = thread::Builder::new()
         .name("indexed-db-shrink".to_owned())
         .spawn(move || {
+            let _part = memory::part(Part::Storage);
             job.run();
             finished();
         });

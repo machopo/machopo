@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use base::budget::Budget;
+use base::memory::{self, Part};
 use ipc::TimeTicks;
 use protocol::audio::{AudioClientEvent, AudioHostRequest};
 
@@ -242,6 +243,7 @@ impl AudioOutputDevice {
             .spawn({
                 let shared = Arc::clone(&shared);
                 move || {
+                    let _part = memory::part(Part::Media);
                     ipc::platform::raise_thread_for_audio();
                     let mut output = Output::new(manager, TimeTicks::now());
                     while !shared.lock().closing {

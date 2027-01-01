@@ -116,6 +116,7 @@ pub fn spawn(command: &mut Command) -> io::Result<(Child, Channel)> {
 /// (the descriptor is close-on-exec again), so it finds no end there.
 pub fn inherited() -> Option<Channel> {
     static TAKEN: AtomicBool = AtomicBool::new(false);
+    let _part = base::memory::part(base::memory::Part::Ipc);
     let number: i32 = std::env::var(INHERITED_FD).ok()?.parse().ok()?;
     if number < FIRST_FREE_FD {
         return None;

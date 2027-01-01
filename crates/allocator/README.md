@@ -24,13 +24,22 @@ let _allocator = allocator::register_memory_dump_provider();
 ```rust
 use base::memory::{self, Part};
 
-let _part = memory::part(Part::Layout);        // 到這個範圍結束，這條 thread 要的都算排版的
-memory::in_part(Part::Network, future).await;  // async 的：只有輪到它時才算
+let _part = memory::part(Part::Layout);     // 到這個範圍結束，這條 thread 要的都算排版的
+memory::thread_is(Part::Raster);            // thread pool 的 thread：除非裡面另外標，都算它的
 match memory::usage() {
-    Some(usage) => usage.of(Part::Layout),     // bytes，照程式要的大小
-    None => …,                                 // 沒有記，不是 0
+    Some(usage) => usage.of(Part::Layout),  // bytes，照程式要的大小
+    None => …,                              // 沒有記，不是 0
 }
 ```
+
+**什麼時候要標**：
+
+- 開了新的 thread：第一行標它做的是什麼。
+- main thread 上有了一種新的工作（不是現有的部分裡面的）：在它開始的地方標。
+- 在別的部分裡面做、但要分開看的（排版裡排字、解析文件時解析樣式表）：在那個函式開始的地方標，裡面的優先。
+- 外層已經是同一個部分的不用標。標不能跨過 `.await`：tokio 這種 thread 輪流跑很多工作的，用 `thread_is` 標它的 thread。
+
+忘了標的會算到外層的部分，外層也沒有時算到「Other」。`shell` 的 `memory_usage` 測試有一個什麼都有一點的頁面，任何 process 的「Other」超過百分之一就失敗。
 
 ## 總帳
 

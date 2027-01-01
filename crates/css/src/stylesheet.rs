@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use base::memory::{self, Part};
 use cssparser::{
     AtRuleParser, BasicParseErrorKind, CowRcStr, DeclarationParser, ParseError, ParseErrorKind,
     Parser, ParserInput, ParserState, QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser,
@@ -986,6 +987,7 @@ impl StyleSheetContents {
     }
 
     fn parse_with(css: &str, url_context: Option<UrlContext>, imports: ImportRules) -> Self {
+        let _part = memory::part(Part::StyleSheets);
         let mut log = ParseLog::default();
         let mut input = ParserInput::new(css);
         let mut rules =
@@ -1384,6 +1386,7 @@ pub struct Stylesheet {
 impl Stylesheet {
     /// Its `@import`s are dropped: only a [`StyleSheetContents`] has any.
     pub fn parse(css: &str, origin: Origin, log: &mut ParseLog) -> Self {
+        let _part = memory::part(Part::StyleSheets);
         let mut input = ParserInput::new(css);
         let mut input = Parser::new(&mut input);
         Self {

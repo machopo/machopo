@@ -17,7 +17,10 @@ pub enum Part {
     /// What no one said.
     Other,
     Ipc,
+    /// The DOM and its API, what script has them make too.
     Dom,
+    /// What it takes to run script. What script itself makes isn't Rust's: V8
+    /// has it, and says how much.
     Script,
     StyleSheets,
     Style,
@@ -33,13 +36,18 @@ pub enum Part {
     Network,
     HttpCache,
     Decompression,
+    /// What pages and the browser keep between visits, but for the cache.
+    Storage,
     Viz,
     Ui,
+    /// Kept for DevTools, or whatever else drives the browser as it does: not
+    /// there when nothing does.
+    DevTools,
 }
 
 impl Part {
     /// Every part, each at its own number.
-    pub const ALL: [Part; 20] = [
+    pub const ALL: [Part; 22] = [
         Part::Other,
         Part::Ipc,
         Part::Dom,
@@ -58,8 +66,10 @@ impl Part {
         Part::Network,
         Part::HttpCache,
         Part::Decompression,
+        Part::Storage,
         Part::Viz,
         Part::Ui,
+        Part::DevTools,
     ];
 
     /// For a person to read.
@@ -83,8 +93,10 @@ impl Part {
             Part::Network => "Network",
             Part::HttpCache => "HTTP cache",
             Part::Decompression => "Decompression",
+            Part::Storage => "Storage",
             Part::Viz => "Viz",
             Part::Ui => "UI",
+            Part::DevTools => "DevTools",
         }
     }
 }
@@ -126,7 +138,8 @@ static KEPT: AtomicBool = AtomicBool::new(false);
 
 /// Until this is dropped, what its thread asks for is a [`part`]'s. Drop the
 /// inner of two first, as scopes do. Not `Send`, and not to be held over an
-/// `.await`, where the thread runs other tasks: [`in_part`] is for those.
+/// `.await`, where the thread runs other tasks: a runtime whose tasks are all
+/// one part's says so with [`thread_is`], for each of its threads.
 #[must_use = "the part ends as this is dropped"]
 pub struct InPart {
     before: Part,
@@ -150,14 +163,10 @@ impl Drop for InPart {
     }
 }
 
-/// `future`, whose thread does `part` each time it is polled, and no longer.
-pub async fn in_part<F: Future>(of: Part, future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    std::future::poll_fn(|cx| {
-        let _part = part(of);
-        future.as_mut().poll(cx)
-    })
-    .await
+/// All this thread does is `part`, but where something says otherwise: for a
+/// pool's threads, which have no scope around their work.
+pub fn thread_is(part: Part) {
+    LOCAL.with(|local| local.part.set(part));
 }
 
 /// The allocator keeps the ledger from now on. For the allocator, before it
@@ -304,6 +313,24 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_does_its_part_but_for_what_has_one_of_its_own() {
+        std::thread::spawn(|| {
+            thread_is(Part::Media);
+            assert_eq!(
+                allocated_in(Part::Canvas, || allocated(5)),
+                Part::Canvas as u8
+            );
+            assert_eq!(allocated(7), Part::Media as u8);
+        })
+        .join()
+        .expect("joined");
+        assert_eq!(now(Part::Media), 7);
+        assert_eq!(now(Part::Canvas), 5);
+        // No other thread's.
+        assert_eq!(current(), Part::Other);
+    }
+
+    #[test]
     fn a_panic_ends_the_part() {
         let panicked = std::panic::catch_unwind(|| {
             let _part = part(Part::Dom);
@@ -312,29 +339,6 @@ mod tests {
         });
         assert!(panicked.is_err());
         assert_eq!(current(), Part::Other);
-    }
-
-    #[test]
-    fn a_future_is_in_its_part_only_while_it_is_polled() {
-        use std::task::{Context, Poll, Waker};
-        let mut polls = 0;
-        let work = std::future::poll_fn(|_| {
-            assert_eq!(current(), Part::Network);
-            polls += 1;
-            if polls == 2 {
-                Poll::Ready(7)
-            } else {
-                Poll::Pending
-            }
-        });
-        let mut task = std::pin::pin!(in_part(Part::Network, work));
-        let mut cx = Context::from_waker(Waker::noop());
-        // Between its polls, the thread does what it did before.
-        let _part = part(Part::Ui);
-        assert_eq!(task.as_mut().poll(&mut cx), Poll::Pending);
-        assert_eq!(current(), Part::Ui);
-        assert_eq!(task.as_mut().poll(&mut cx), Poll::Ready(7));
-        assert_eq!(current(), Part::Ui);
     }
 
     #[test]
@@ -392,6 +396,6 @@ mod tests {
         for (number, part) in parts.iter_mut().enumerate() {
             *part = number.cast_signed() + 1;
         }
-        assert_eq!(Usage(parts).total(), 210);
+        assert_eq!(Usage(parts).total(), 253);
     }
 }
