@@ -5,8 +5,8 @@
 //!
 //! The renderer's side is its own: its IO thread's end of the channel
 //! (`renderer::serve_viz_channel`), its threads' way to Viz (`VizChannel`),
-//! its videos' decoders (`GpuVideoDecoders`) and its compositor thread, on a
-//! platform within this process (`ipc::local`). The harness is what is around
+//! its videos' decoders (`GpuVideoDecoders`), what reads its 2D canvases
+//! (`CanvasReadback`) and its compositor thread, on a platform within this process (`ipc::local`). The harness is what is around
 //! it: the browser, which makes the channels and gives each of the two its
 //! end, and the GPU process at the other end. The renderer has no local root,
 //! so what Viz tells one's client is read, posted to the compositor thread and
@@ -18,7 +18,7 @@
 //! destination; the browser tells the renderer of grants, or gives it a
 //! channel to another GPU process; the renderer sends a sink a message, or a
 //! tile's pixels in a region, or plays a video, which waits while there is no
-//! GPU process.
+//! GPU process, or reads a canvas.
 //!
 //! What it looks for: a panic, on the renderer's IO thread or its compositor
 //! thread; a channel that is over for a message the renderer takes, or isn't
@@ -44,7 +44,7 @@ use protocol::BoundedBigBuffer;
 use protocol::control_channel::{self, SendError};
 use protocol::frame_sink_channel::{self, TILE_REGION_LEN, VizChannel, to_gpu, to_renderer};
 use protocol::gpu_channel::ToClient;
-use protocol::gpu_raster::GpuRasterClientMsg;
+use protocol::gpu_raster::{CanvasRead, CanvasRows, GpuRasterClientMsg, GpuRasterMsg, ToGpuRaster};
 use protocol::video_decoder::{
     DecodedBy, DecodedPictureInfo, FromVideoDecoder, MAX_PACKETS_ON_THE_WAY, PictureSamples,
     ToVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderMsg,
@@ -54,6 +54,7 @@ use protocol::viz::{
     VideoDecoderId,
 };
 use protocol::webgl::FromWebGl;
+use renderer::canvas_readback::CanvasReadback;
 use renderer::video_decoder::{
     GpuVideoDecoder, GpuVideoDecoders, HeldPicture, Received as Answer, Sent,
 };
@@ -105,6 +106,8 @@ pub struct Outcome {
     pub read: usize,
     /// How many videos waited for a GPU process, and heard of one.
     pub waited: usize,
+    /// How many canvases it read.
+    pub canvases: usize,
 }
 
 /// `bytes` as they are, with nothing around them: a tuple of bytes is
@@ -134,6 +137,7 @@ enum Heard {
 struct GpuEnd {
     heard: Sender<Heard>,
     to_decoders: Sender<ToVideoDecoder>,
+    reads: Sender<CanvasRead>,
 }
 
 impl Handler<Local> for GpuEnd {
@@ -146,6 +150,16 @@ impl Handler<Local> for GpuEnd {
             to_gpu::ACK_RETIRED => Heard::AckRetired(message.decode::<u64>()?),
             to_gpu::VIDEO_DECODER => {
                 drop(self.to_decoders.send(message.decode()?));
+                return Ok(());
+            }
+            to_gpu::GPU_RASTER => {
+                let msg = message.decode::<ToGpuRaster>()?;
+                assert_eq!(msg.check(), Ok(()));
+                let GpuRasterMsg::Read(read) = msg.msg else {
+                    panic!("{msg:?} as nothing is drawn");
+                };
+                // The harness may have gone on to another GPU process.
+                self.reads.send(read).ok();
                 return Ok(());
             }
             _ => return Err(BadMessage::Rejected),
@@ -169,6 +183,7 @@ struct Gpu {
     link: Link<Local>,
     heard: Receiver<Heard>,
     to_decoders: Receiver<ToVideoDecoder>,
+    reads: Receiver<CanvasRead>,
     decoders: HashMap<VideoDecoderId, Decoder>,
     /// The last that was made.
     made: Option<VideoDecoderId>,
@@ -341,6 +356,7 @@ struct Renderer {
     compositor: CompositorHandle,
     video_decoders: GpuVideoDecoders,
     webgl: WebGlContexts,
+    canvases: CanvasReadback,
     videos: Vec<Video>,
     /// Pictures that its videos show.
     shown: Vec<HeldPicture>,
@@ -390,6 +406,7 @@ impl Renderer {
             others,
             video_decoders: GpuVideoDecoders::new(viz.clone()),
             webgl: WebGlContexts::new(viz.clone()),
+            canvases: CanvasReadback::new(viz.clone()),
             viz,
             to_compositor,
             compositor,
@@ -433,9 +450,11 @@ impl Renderer {
             .expect("the GPU process is given its end");
         let (told, heard) = unbounded();
         let (told_decoders, to_decoders) = unbounded();
+        let (asked, reads) = unbounded();
         let end = GpuEnd {
             heard: told,
             to_decoders: told_decoders,
+            reads: asked,
         };
         self.others.handle.serve(endpoint, end);
         let end = self
@@ -452,6 +471,7 @@ impl Renderer {
             &self.viz,
             &self.video_decoders,
             &self.webgl,
+            &self.canvases,
             self.to_compositor.clone(),
         )
         .expect("an end it was given");
@@ -467,6 +487,7 @@ impl Renderer {
             link,
             heard,
             to_decoders,
+            reads,
             decoders: HashMap::new(),
             made: None,
         });
@@ -513,6 +534,9 @@ impl Renderer {
             to_renderer::WEBGL => codec::decode::<FromWebGl>(&payload, &mut NoRegions).is_ok(),
             to_renderer::GPU_RASTER => {
                 codec::decode::<GpuRasterClientMsg>(&payload, &mut NoRegions).is_ok()
+            }
+            to_renderer::CANVAS_ROWS => {
+                codec::decode::<CanvasRows>(&payload, &mut NoRegions).is_ok()
             }
             _ => false,
         };
@@ -752,6 +776,90 @@ impl Renderer {
         self.outcome.read += usize::from(read.is_some());
     }
 
+    /// The renderer reads a canvas's picture, which the GPU process says has rows as
+    /// `bytes` say, each time that it is asked: a byte is how many, or that there are
+    /// none or that they are no rows, and whether something else is said first, made
+    /// from the bytes after. They are the next, as often as there are any.
+    fn reads_a_canvas(&mut self, bytes: &[u8]) {
+        // What is asked waits here for that, as all that goes there in order does.
+        let known = self.known;
+        if self.granted < known {
+            self.gpu_sends(to_renderer::GRANTED, &known);
+        }
+        let size = gfx::Size::new(3, 5);
+        let row = 3 * 4;
+        let first = CanvasRead {
+            sink: SINK,
+            picture: Mailbox(1),
+            from: 0,
+        };
+        let context = Context {
+            given: &self.given,
+            page: None,
+        };
+        // What the renderer has to have in the end: all rows, or nothing.
+        let mut expected = Some(Vec::new());
+        let mut bytes = bytes;
+        let mut has_gone = false;
+        let mut answer = |gpu: &Gpu, read: CanvasRead| {
+            let (says, rest) = bytes.split_first().unwrap_or((&0xff, &[]));
+            bytes = rest;
+            if says & 0x80 != 0 && !rest.is_empty() {
+                let made = generate::<CanvasRows>(rest, &context);
+                // Not the answer itself.
+                if let Some(made) = made.filter(|made| made.read != read) {
+                    let sent = gpu.link.send(to_renderer::CANVAS_ROWS, &made);
+                    sent.expect("the channel is open");
+                }
+            }
+            if says & 0x40 != 0 {
+                // It goes, and whoever reads hears of that.
+                (expected, has_gone) = (None, true);
+                gpu.link.close();
+                return;
+            }
+            let rows = match says % 8 {
+                0 => None,
+                7 => Some(vec![*says; row + 1]),
+                6 => Some(Vec::new()),
+                rows => Some(vec![*says; usize::from(rows) * row]),
+            };
+            let so_far = expected.as_mut().expect("it asks for no more after that");
+            assert_eq!(
+                read,
+                CanvasRead {
+                    from: u32::try_from(so_far.len() / row).unwrap(),
+                    ..first
+                }
+            );
+            let left = size.checked_byte_size().unwrap() - so_far.len();
+            match &rows {
+                Some(rows) if rows.len() % row == 0 && (1..=left).contains(&rows.len()) => {
+                    so_far.extend_from_slice(rows);
+                }
+                _ => expected = None,
+            }
+            let rows = rows.map(|rows| BoundedBigBuffer::try_new(rows).unwrap());
+            let sent = gpu
+                .link
+                .send(to_renderer::CANVAS_ROWS, &CanvasRows { read, rows });
+            sent.expect("the channel is open");
+        };
+        let pixels = std::thread::scope(|scope| {
+            let read = scope.spawn(|| self.canvases.read(first, size));
+            // Nothing is asked of a GPU process that has gone.
+            while let Some(gpu) = self.gpu.as_ref().filter(|_| !read.is_finished()) {
+                if let Ok(asked) = gpu.reads.recv_timeout(Duration::from_millis(1)) {
+                    answer(gpu, asked);
+                }
+            }
+            read.join().expect("it doesn't panic")
+        });
+        assert_eq!(pixels, expected.filter(|_| self.gpu.is_some()));
+        self.outcome.canvases += usize::from(pixels.is_some());
+        self.gpu.take_if(|_| has_gone);
+    }
+
     /// What its decoders are told, if anything is soon.
     fn to_decoders_soon(&self) -> Option<ToVideoDecoder> {
         let gpu = self.gpu.as_ref()?;
@@ -808,7 +916,7 @@ pub fn run(data: &[u8]) -> Outcome {
         let (bytes, after) = after.split_at(len);
         rest = after;
         let first = bytes.first().copied().unwrap_or(0);
-        match op % 10 {
+        match op % 11 {
             // Viz tells a sink's client something, made.
             0 | 1 => {
                 let context = Context {
@@ -855,7 +963,8 @@ pub fn run(data: &[u8]) -> Outcome {
                 }
             }
             // The renderer plays a video.
-            _ => renderer.plays(bytes),
+            9 => renderer.plays(bytes),
+            _ => renderer.reads_a_canvas(bytes),
         }
     }
     renderer.end()
@@ -882,6 +991,7 @@ fn an_inputs_steps_are_taken() {
         pictures: 0,
         read: 0,
         waited: 0,
+        canvases: 0,
     };
     assert_eq!(run(&[]), Outcome::default());
     // What Viz tells a sink's client, and how many grants it has.
@@ -1062,6 +1172,52 @@ fn a_picture_is_read_whatever_else_is_said() {
     assert_eq!((outcome.ended, outcome.read), (0, 0));
     let outcome = run(&[&shows[..], &step(3, &[3, 7]), &many].concat());
     assert_eq!((outcome.ended, outcome.read), (1, 0));
+}
+
+/// A canvas is read in as many parts as the GPU process gives, whatever else that says; or
+/// not at all, if that says so, gives what are no rows or too many, or has gone.
+#[test]
+fn a_canvas_is_read_whatever_else_is_said() {
+    let reads = |says: &[u8]| step(10, says);
+    let another = step(7, &[0]);
+    let canvases = |steps: &[&[u8]]| {
+        let outcome = run(&steps.concat());
+        (outcome.ended, outcome.canvases)
+    };
+    for (says, are_read) in [
+        (&[5][..], true),
+        (&[1, 2, 2], true),
+        (&[4, 1], true),
+        (&[0], false),
+        (&[2, 0], false),
+        (&[6], false),
+        (&[7], false),
+        (&[4, 2], false),
+    ] {
+        let read = usize::from(are_read);
+        assert_eq!(canvases(&[&reads(says)]), (0, read), "{says:?}");
+        // One after another, by whichever channel.
+        let twice = [&reads(says)[..], &reads(&[5]), &another, &reads(says)];
+        assert_eq!(canvases(&twice), (0, 1 + 2 * read), "{says:?}");
+    }
+    for goes in [&[0x40][..], &[3, 0x40]] {
+        let steps = [&reads(goes)[..], &reads(&[5]), &another, &reads(&[5])];
+        assert_eq!(canvases(&steps), (0, 1), "{goes:?}");
+    }
+    let gone = step(3, &[3, 7]);
+    assert_eq!(canvases(&[&gone, &reads(&[5])]), (1, 0));
+    assert_eq!(canvases(&[&gone, &another, &reads(&[5])]), (1, 1));
+    // What it asks goes once Viz has every grant that the renderer knows of.
+    let grants = step(5, &[3]);
+    assert_eq!(canvases(&[&grants, &reads(&[5])]), (0, 1));
+    // What no one asked for is taken.
+    let made = |seed| {
+        let mut says = crate::message_generator::bytes(seed, 64);
+        says[0] = 0x80 | 5;
+        reads(&says)
+    };
+    let many: Vec<u8> = (0..20).flat_map(made).collect();
+    assert_eq!(canvases(&[&many]), (0, 20));
 }
 
 #[test]

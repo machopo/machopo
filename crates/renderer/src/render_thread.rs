@@ -2392,7 +2392,10 @@ impl RenderThread {
                     move |len| regions.wait_region(len),
                 )
             };
-            let canvases = compositor::GpuCanvases::new(link());
+            let readback = self.thread.scheduler.canvas_readback().cloned();
+            let canvases = compositor::GpuCanvases::new(link(), move |first, size| {
+                readback.as_ref()?.read(first, size)
+            });
             let compositor = compositor
                 .draw_tiles_by(link())
                 .draw_canvases_by(canvases.clone());

@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use compositor_paint::{BlendMode, PaintFlags, PaintOp, PaintStyle};
+use compositor_paint::{BlendMode, DisplayItemList, PaintFlags, PaintOp, PaintStyle};
 use gfx::{Color, Size};
 use vello_cpu::kurbo::{Affine, Rect};
 use vello_cpu::{FillDraw, PaintRef};
@@ -19,6 +19,7 @@ use vello_gpu::{Scene, TextureId};
 use super::{
     Player, Pushed, VelloCache, blend_mode, color, flags, is_state, premultiplied_pixmap, skipped,
 };
+use crate::RasterCache;
 use crate::context::Context;
 use crate::gpu::OnGpu;
 
@@ -68,6 +69,33 @@ impl CanvasDrawing<'_> {
         }
         let half = ends.len() / 2;
         ends.get(half.checked_sub(1)?).copied()
+    }
+
+    /// Draws the part here, as [`draw_into`](crate::draw_into) does, over `pixels`: what
+    /// the canvas has, or nothing. For what the GPU isn't to draw.
+    pub fn draw_into(&self, cache: &RasterCache, pixels: &mut [u8]) {
+        let mut list = DisplayItemList::record();
+        for op in self.ops.get(..self.part.start).unwrap_or_default() {
+            if let Some(op) = left_by(op) {
+                list.push(op.into_owned(), None);
+            }
+        }
+        for op in self.ops.get(self.part.clone()).unwrap_or_default() {
+            list.push(op.clone(), None);
+        }
+        list.finalize();
+        crate::draw_into(&list, cache, self.size, self.opaque, pixels);
+    }
+}
+
+/// What `op` leaves to those after it, if it does, but for what it draws.
+fn left_by(op: &PaintOp) -> Option<Cow<'_, PaintOp>> {
+    match op {
+        // Put back empty, one can take away all there is.
+        PaintOp::SaveLayer { .. } | PaintOp::SaveLayerAlpha { .. } => {
+            Some(Cow::Owned(PaintOp::Save))
+        }
+        op => is_state(op).then_some(Cow::Borrowed(op)),
     }
 }
 
@@ -228,7 +256,9 @@ pub(crate) fn build_canvas_scene(
     }
     let CanvasDrawing { ops, part, .. } = drawing;
     for op in ops.get(..part.start).unwrap_or_default() {
-        canvas.pass_over(op);
+        if let Some(op) = left_by(op) {
+            canvas.player.draw(&op);
+        }
     }
     for op in ops.get(part.clone()).unwrap_or_default() {
         canvas.draw(op);
@@ -241,16 +271,6 @@ pub(crate) fn build_canvas_scene(
 }
 
 impl GpuCanvas<'_> {
-    /// `op` was drawn before: only what it leaves to those after is done.
-    fn pass_over(&mut self, op: &PaintOp) {
-        match op {
-            // Put back empty, one can take away all there is.
-            PaintOp::SaveLayer { .. } | PaintOp::SaveLayerAlpha { .. } => self.player.save(),
-            op if is_state(op) => self.player.draw(op),
-            _ => {}
-        }
-    }
-
     fn draw(&mut self, op: &PaintOp) {
         let flags = match op {
             // The matrix is no layer's.

@@ -349,7 +349,11 @@ PROTOCOL_ALLOWED = {
         "#[serde(skip)]": "the renderer process's end, `GpuRasterClient`",
         "send: Option<Arc<dyn Fn(GpuRasterClientMsg) + Send + Sync>>,":
             "the renderer process's end within the process Viz is in",
-        "pub fn new(send: impl Fn(GpuRasterClientMsg) + Send + Sync + 'static) -> Self {":
+        "give: Option<Arc<dyn Fn(CanvasRows) + Send + Sync>>,":
+            "the renderer process's end within the process Viz is in",
+        "send: impl Fn(GpuRasterClientMsg) + Send + Sync + 'static,":
+            "the renderer process's end within the process Viz is in",
+        "give: impl Fn(CanvasRows) + Send + Sync + 'static,":
             "the renderer process's end within the process Viz is in",
     },
     "crates/protocol/src/gpu_channel.rs": {

@@ -30,6 +30,7 @@ use protocol::request::{ReplyWay, RequestFailure, RequestIds, RequestRoute};
 use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerToken};
 
 use crate::body_collector::{Answer, BodyCollector, LoadId};
+use crate::canvas_readback::CanvasReadback;
 use crate::relay_collector::RelayCollector;
 use crate::video_decoder::GpuVideoDecoders;
 use crate::webgl::{News, WebGlContexts};
@@ -405,6 +406,7 @@ pub struct MainThreadScheduler {
     video_decoders: OnceLock<GpuVideoDecoders>,
     /// What draws its pages' WebGL there: set as `video_decoders`.
     webgl: OnceLock<WebGlContexts>,
+    canvas_readback: OnceLock<CanvasReadback>,
     /// The workers' threads, by token, while they run: what the browser
     /// answers one (its script, its loads) goes there, not through the main
     /// thread (Chromium gives each worker its own pipes to the browser, bound
@@ -1269,6 +1271,18 @@ impl MainThreadScheduler {
     /// none.
     pub(crate) fn webgl(&self) -> Option<&WebGlContexts> {
         self.webgl.get()
+    }
+
+    pub(crate) fn set_canvas_readback(&self, readback: CanvasReadback) {
+        if self.canvas_readback.set(readback).is_err() {
+            tracing::warn!("the scheduler has what reads canvases already");
+        }
+    }
+
+    /// What reads the 2D canvases that the renderer has in the GPU process: none where
+    /// `video_decoders` has none.
+    pub(crate) fn canvas_readback(&self) -> Option<&CanvasReadback> {
+        self.canvas_readback.get()
     }
 
     /// The renderer ends: nothing that is the scheduler's keeps the way to

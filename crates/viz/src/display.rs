@@ -156,6 +156,7 @@ impl TellClient {
 pub type HitTestObserver = Arc<dyn Fn(Arc<[AggregatedHitTestRegion]>) + Send + Sync>;
 
 use crate::hit_test::HitTestAggregator;
+use crate::picture_reader::CanvasReading;
 use crate::raster_images::{ImagesRefused, RasterImages};
 use crate::surface_aggregator::{
     ActivatedSurface, AggregatedFrame, OwnedAggregatedFrame, SurfaceAggregator, SurfaceManager,
@@ -209,6 +210,9 @@ pub trait DirectRenderer {
     }
     /// Draws no more of `process`'s tiles.
     fn no_more_tiles(&mut self, _process: ChildProcessId, _why: NoMoreTiles) {}
+    /// Has `reading` done of `picture`, a tile of a recorder's for canvases, without
+    /// waiting for it.
+    fn read_canvas(&mut self, _picture: &SharedImageHandle, _reading: CanvasReading) {}
     /// Draws `tiles`, and gives each one's shared image, or says why not. None
     /// for one a part of which is drawn, if what it was isn't there.
     fn draw_tiles(

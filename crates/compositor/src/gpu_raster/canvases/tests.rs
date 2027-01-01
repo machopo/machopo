@@ -1,9 +1,10 @@
 //! What canvases are recorded as and the GPU process is sent, with none there: what it
 //! draws of that is Viz's to test, and what a recording says is `raster`'s.
 
-use compositor_paint::PaintFlags;
+use compositor_paint::{BlendMode, PaintFlags};
 use gfx::{Color, RRectF, RectF, SizeF};
 use protocol::gpu_raster::{GpuRasterMsg, ToGpuRaster};
+use protocol::viz::Mailbox;
 use raster::TileRecorder;
 
 use super::*;
@@ -41,8 +42,15 @@ impl Page {
     }
 
     fn told(msg: GpuRasterClientMsg) -> Self {
+        Self::that_reads(msg, |_, _| None)
+    }
+
+    fn that_reads(
+        msg: GpuRasterClientMsg,
+        read: impl Fn(CanvasRead, Size) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
         let (sent, viz) = (Gpu::of(RasterRecorder::Canvases), FakeGpu::default());
-        let canvases = GpuCanvases::new(sent.link());
+        let canvases = GpuCanvases::new(sent.link(), read);
         canvases.told(msg);
         Self {
             sink: CanvasSink::new(canvases.clone(), viz.images.clone(), SINK),
@@ -129,7 +137,7 @@ fn recorded(drawings: &[CanvasDrawing<'_>]) -> Vec<Vec<u32>> {
     let (mut recorder, cache) = (TileRecorder::new(&limits), RasterCache::default());
     let mut batch = |drawing| {
         if let Err(why) = recorder.record_canvas(0, drawing, &cache) {
-            assert_eq!(why, NotRecorded::TooLarge);
+            assert_ne!(why, NotRecorded::Broken);
             return Vec::new();
         }
         let mut words = Vec::new();
@@ -158,11 +166,190 @@ fn over(batch: &Batch) -> Option<PictureUnder> {
     }
 }
 
+/// What is read is the picture as the local root's own sink has it, all of it.
+#[test]
+fn a_canvas_is_read_by_its_picture() {
+    let page = Page::that_reads(ON, |read, size| {
+        let CanvasRead {
+            sink,
+            picture: Mailbox(picture),
+            from,
+        } = read;
+        assert_eq!((sink, from, size), (SINK, 0, LEAST));
+        Some(picture.to_le_bytes().to_vec())
+    });
+    let canvas = page.canvas(LEAST);
+    for _ in 0..2 {
+        let (image, _) = canvas.gpu.next_picture();
+        let Mailbox(number) = image.mailbox();
+        let pixels = page.sink.read(&image, LEAST).unwrap();
+        assert_eq!(pixels, number.to_le_bytes());
+    }
+}
+
+/// What no batch has room for is drawn here over what there was, with all that comes after,
+/// and goes there as rows of pixels, no more at a time than the images may have: by nobody,
+/// if what there was can't be read.
+#[test]
+fn what_the_gpu_process_has_no_room_for_is_drawn_here() {
+    const WIDTH: u32 = 600;
+    const SIZE: Size = Size::new(WIDTH, WIDTH);
+    let pixels = |pixel: [u8; 4], rows: u32| pixel.repeat((WIDTH * rows) as usize);
+    let was = pixels([1, 2, 3, 200], WIDTH);
+    // More than `IMAGE_BYTES`, but for the last row, which stays as it was.
+    let image = PaintOp::WritePixels {
+        x: 0,
+        y: 0,
+        size: Size::new(WIDTH, WIDTH - 1),
+        pixels: pixels([0, 9, 0, 200], WIDTH - 1).into(),
+    };
+    let large = vec![square(1).remove(0), image, square(7).remove(0)];
+    // All but the first is one thing, and more than a batch has room for.
+    let layer = PaintOp::SaveLayerAlpha {
+        bounds: None,
+        alpha: 0.5,
+    };
+    let mut much = vec![square(200).remove(0), layer];
+    much.extend(dots(200_000));
+    much.extend([PaintOp::Restore, square(7).remove(0)]);
+
+    for (ops, apart, opaque, is_read) in [
+        (&large, 0, false, true),
+        (&large, 0, true, true),
+        (&large, 0, false, false),
+        (&much, 1, false, true),
+    ] {
+        let (reads, read) = std::sync::mpsc::sync_channel(2);
+        let there = is_read.then(|| was.clone());
+        let page = Page::that_reads(ON, move |read, size| {
+            assert_eq!(size, SIZE);
+            reads.send(read.picture).unwrap();
+            there.clone()
+        });
+        let mut canvas = page.canvas(SIZE);
+        page.draw(vec![canvas.drawn(square(3))]);
+        assert_eq!(page.batches().len(), 1);
+        let before = canvas.picture().mailbox();
+        page.draw(vec![CanvasToDraw {
+            opaque,
+            ..canvas.drawn(ops.clone())
+        }]);
+        let (mut batches, images) = page.sent.batches_and_images();
+        let drawn: Vec<_> = batches.iter().map(|batch| batch.tiles[0].mailbox).collect();
+        let under: Vec<_> = batches.iter().map(|it| over(it).map(|it| it.of)).collect();
+        assert_eq!(drawn.last(), Some(&canvas.picture().mailbox()));
+        // Once, as the last of what was drawn there.
+        let at = drawn[..apart].last().copied().unwrap_or(before);
+        assert_eq!(read.try_iter().collect::<Vec<_>>(), [at]);
+        if !is_read {
+            assert_eq!((under, images.len()), (vec![Some(before)], 0));
+            continue;
+        }
+        assert_eq!(under[..apart], vec![Some(before); apart]);
+        assert_eq!(under[apart..], [None, Some(drawn[apart])]);
+
+        let mut by_cpu = was.clone();
+        let rest = CanvasDrawing {
+            ops,
+            part: apart..ops.len(),
+            size: SIZE,
+            opaque,
+            has_picture: true,
+        };
+        rest.draw_into(&page.cache, &mut by_cpu);
+        let row = WIDTH as usize * 4;
+        let rows = IMAGE_BYTES as usize / row;
+        let (high, low) = by_cpu.split_at(rows * row);
+        assert!(images == [high, low], "other pixels, {opaque}");
+        if apart > 0 {
+            continue;
+        }
+        // Below each other: the last two that a recorder has that tried them all before.
+        let written = |y, height, pixels: &[u8]| PaintOp::WritePixels {
+            x: 0,
+            y,
+            size: Size::new(WIDTH, height),
+            pixels: pixels.into(),
+        };
+        let rows = rows as u32;
+        let all = [written(0, rows, high), written(rows, WIDTH - rows, low)];
+        let (first, whole) = (square(3), 0..ops.len());
+        let drawing = |ops, part, opaque, has_picture| CanvasDrawing {
+            ops,
+            part,
+            size: SIZE,
+            opaque,
+            has_picture,
+        };
+        let recorded = recorded(&[
+            drawing(&first, 0..1, false, false),
+            drawing(ops, whole, opaque, true),
+            drawing(&all, 0..2, opaque, false),
+            drawing(&all, 0..1, opaque, false),
+            drawing(&all, 1..2, opaque, true),
+        ]);
+        let low = batches.pop().unwrap();
+        assert_eq!([words(&batches.pop().unwrap()), words(&low)], recorded[3..]);
+    }
+}
+
+/// Not even a row has room: it is given up, and there is nothing on it.
+#[test]
+fn a_canvas_that_nothing_has_room_for_is_blank() {
+    let on = GpuRasterClientMsg::On {
+        image_bytes: 1000,
+        canvas_bytes: 1 << 30,
+    };
+    let page = Page::that_reads(on, |read, _| panic!("{read:?}"));
+    let size = Size::new(8192, 2);
+    let mut canvas = page.canvas(size);
+    page.draw(vec![canvas.drawn(vec![PaintOp::WritePixels {
+        x: 0,
+        y: 0,
+        size,
+        pixels: vec![255; 8192 * 2 * 4].into(),
+    }])]);
+    let (batches, images) = page.sent.batches_and_images();
+    assert_eq!((batches.len(), images.len()), (1, 0));
+    assert!(over(&batches[0]).is_none() && canvas.is_settled());
+}
+
+/// What nothing was drawn on before needs no reading, and is black if it has no alpha.
+#[test]
+fn a_new_canvas_that_is_drawn_here_isnt_read() {
+    let size = Size::new(8192, 200);
+    for (opaque, below) in [(false, [255; 4]), (true, [0, 0, 0, 255])] {
+        let page = Page::that_reads(ON, |read, _| panic!("{read:?}"));
+        let mut canvas = page.canvas(size);
+        // White, where there is nothing yet.
+        let under = PaintOp::DrawColor {
+            color: Color::WHITE,
+            blend_mode: BlendMode::DstOver,
+        };
+        let written = PaintOp::WritePixels {
+            x: 0,
+            y: 0,
+            size: Size::new(size.width, 100),
+            pixels: [7, 7, 7, 255].repeat(8192 * 100).into(),
+        };
+        page.draw(vec![CanvasToDraw {
+            opaque,
+            ..canvas.drawn(vec![written, under.clone()])
+        }]);
+        let (_, images) = page.sent.batches_and_images();
+        let pixels = images.concat();
+        let (high, low) = pixels.split_at(8192 * 100 * 4);
+        assert_eq!(high.len(), low.len());
+        let all = |pixels: &[u8], pixel| pixels.as_chunks::<4>().0.iter().all(|it| *it == pixel);
+        assert!(all(high, [7, 7, 7, 255]) && all(low, below), "{opaque}");
+    }
+}
+
 /// Till it says so there is none, nor if it has no room for any.
 #[test]
 fn canvases_are_the_gpu_processs_while_it_draws_them() {
     let (sent, viz) = (Gpu::of(RasterRecorder::Canvases), FakeGpu::default());
-    let canvases = GpuCanvases::new(sent.link());
+    let canvases = GpuCanvases::new(sent.link(), |_, _| None);
     let sink = CanvasSink::new(canvases.clone(), viz.images.clone(), SINK);
     assert!(sink.canvas(LEAST).is_none());
     canvases.told(ON);

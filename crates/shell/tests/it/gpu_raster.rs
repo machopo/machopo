@@ -74,7 +74,7 @@ impl Machopo {
 
     /// The page of `session` does `change`.
     fn change(&mut self, session: &str, change: &str) {
-        let change = json!({ "expression": change });
+        let change = json!({ "expression": change, "awaitPromise": true });
         let done = self.browser.call(Some(session), "Runtime.evaluate", change);
         assert!(done.unwrap().get("exceptionDetails").is_none());
     }
@@ -235,37 +235,103 @@ const CANVASES: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
     }\
     </script>";
 
+/// What pages do with what they have drawn on canvases: read it, which of some they do
+/// again and again, of one in parts, as it is large; draw it on others, small or not, as it
+/// is or repeated; and make files and bitmaps of it. One is drawn on as the page loads,
+/// which may be before the GPU process draws any.
+const READS: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
+    body { margin: 8px; background: #eef; }\
+    canvas { margin: 3px; vertical-align: top; }\
+    #large { width: 105px; height: 50px; }\
+    </style><p>Sphinx of black quartz<p>\
+    <canvas id=once width=160 height=140></canvas>\
+    <canvas id=often width=160 height=140></canvas>\
+    <canvas id=source width=160 height=140></canvas>\
+    <canvas id=small width=90 height=90></canvas>\
+    <canvas id=large width=2100 height=1010></canvas>\
+    <canvas id=early width=130 height=130></canvas>\
+    <canvas id=copies width=700 height=330></canvas>\
+    <script>\
+    const [once, often, source, small, large, early, copies] =\
+        ['once', 'often', 'source', 'small', 'large', 'early', 'copies']\
+            .map(id => document.getElementById(id).getContext('2d'));\
+    function shapes(context, n) {\
+        context.fillStyle = `rgba(${70 * n}, 120, 200, 0.5)`;\
+        context.fillRect(10 + 20 * n, 10, 90, 90);\
+        context.beginPath(); context.arc(100, 90 - 15 * n, 30, 0, 5);\
+        context.fillStyle = '#c37a'; context.fill();\
+    }\
+    shapes(early, 0);\
+    async function draw(n) {\
+        for (const context of [once, often, source]) shapes(context, n);\
+        shapes(early, n + 1);\
+        if (n == 1) copies.putImageData(once.getImageData(0, 0, 160, 140), 0, 0);\
+        copies.putImageData(often.getImageData(20, 0, 100, 100), 170 + 110 * n, 0);\
+        shapes(often, n + 1);\
+        copies.drawImage(source.canvas, 100 * n, 150, 80, 70);\
+        small.drawImage(source.canvas, 10 * n, 0, 80, 70);\
+        copies.fillStyle = copies.createPattern(source.canvas, 'repeat');\
+        copies.fillRect(300, 110 + 70 * n, 200, 60);\
+        large.fillStyle = `rgb(0, ${80 * n}, 90)`; large.fillRect(700 * n, 0, 600, 1010);\
+        large.fillStyle = '#fd4'; large.fillRect(700 * n, 995, 600, 9);\
+        if (n == 2) copies.putImageData(large.getImageData(1380, 960, 150, 50), 510, 110);\
+        const file = new Image;\
+        file.src = source.canvas.toDataURL();\
+        await file.decode();\
+        copies.drawImage(file, 510, 170 + 50 * n, 60, 45);\
+        const blob = await new Promise(done => source.canvas.toBlob(done));\
+        copies.drawImage(await createImageBitmap(blob), 575, 170 + 50 * n, 60, 45);\
+        copies.drawImage(await createImageBitmap(source.canvas), 640, 170 + 50 * n, 60, 45);\
+    }\
+    </script>";
+
+/// A machopo started with `switches`, and the pictures that the page at `url` comes to, once
+/// its tiles are drawn by whom they are to be, as it draws three times.
+fn drawn_with(name: &str, switches: &[&str], url: &str) -> (Machopo, [Vec<u8>; 3]) {
+    let mut machopo = Machopo::start(name, switches);
+    let session = machopo.browser.attach();
+    machopo.browser.navigate(&session, url);
+    if !switches.contains(&"--gpu-raster=off") {
+        machopo.capture_after(0);
+    }
+    let pictures = [0, 1, 2].map(|n| {
+        machopo.change(&session, &format!("draw({n})"));
+        machopo.browser.capture().1
+    });
+    (machopo, pictures)
+}
+
+/// What the GPU process draws of `page`, which draws three times, as its own process does.
+fn draws_canvases_as_the_cpu_does(name: &str, page: &str) -> Machopo {
+    // One for both: the window shows its address.
+    let server = server(&[("/", Route::ok("text/html", page))]);
+    let url = server.url("/");
+    let cpu = format!("{name}-off");
+    let (cpu, by_cpu) = drawn_with(&cpu, &["--gpu-raster=off", "--gpu-canvas"], &url);
+    assert!(by_cpu.windows(2).all(|two| two[0] != two[1]));
+    assert_eq!(cpu.logged("canvases_on_gpu="), 0);
+    assert!(cpu.browser.end().success());
+    let gpu = format!("{name}-any");
+    let (gpu, by_gpu) = drawn_with(&gpu, &["--gpu-raster=any", "--gpu-canvas"], &url);
+    for (n, (by_gpu, by_cpu)) in by_gpu.iter().zip(&by_cpu).enumerate() {
+        let off = farthest(by_gpu, by_cpu);
+        assert!(off <= 8, "{n}: {off}");
+    }
+    assert!(gpu.logged("canvases_on_gpu=") >= by_gpu.len());
+    gpu
+}
+
 /// The GPU process draws canvases as their page's own does: those there are as it is told
 /// to begin with, each over what it was, and what it does with no other changes.
 #[test]
 fn the_gpu_process_draws_canvases_as_the_cpu_does() {
-    let server = server(&[("/", Route::ok("text/html", CANVASES))]);
-    let url = server.url("/");
-    let draws: Vec<_> = (0..3).map(|n| format!("draw({n})")).collect();
-    let drawn_with = |name: &str, switches: &[&str]| {
-        let mut machopo = Machopo::start(name, switches);
-        let session = machopo.browser.attach();
-        machopo.browser.navigate(&session, &url);
-        if name != "canvas-off" {
-            machopo.capture_after(0);
-        }
-        let pictures: Vec<_> = draws
-            .iter()
-            .map(|draw| {
-                machopo.change(&session, draw);
-                machopo.browser.capture().1
-            })
-            .collect();
-        (machopo, pictures)
-    };
-    let (cpu, by_cpu) = drawn_with("canvas-off", &["--gpu-raster=off", "--gpu-canvas"]);
-    assert!(by_cpu.windows(2).all(|two| two[0] != two[1]));
-    assert_eq!(cpu.logged("canvases_on_gpu="), 0);
-    let (gpu, by_gpu) = drawn_with("canvas-any", &["--gpu-raster=any", "--gpu-canvas"]);
-    for (draw, (by_gpu, by_cpu)) in draws.iter().zip(by_gpu.iter().zip(&by_cpu)) {
-        let off = farthest(by_gpu, by_cpu);
-        assert!(off <= 8, "{draw}: {off}");
-    }
-    assert!(gpu.logged("canvases_on_gpu=") >= draws.len());
-    assert!(cpu.browser.end().success() && gpu.browser.end().success());
+    let gpu = draws_canvases_as_the_cpu_does("canvas", CANVASES);
+    assert!(gpu.browser.end().success());
+}
+
+/// A page has what the GPU process drew on its canvases, as if its own had.
+#[test]
+fn pages_read_the_canvases_that_the_gpu_process_draws() {
+    let gpu = draws_canvases_as_the_cpu_does("canvas-read", READS);
+    assert!(gpu.browser.end().success());
 }

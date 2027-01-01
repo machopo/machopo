@@ -104,6 +104,7 @@ pub use gpu_watchdog::{
     Watchdog, WatchedThread,
 };
 pub use hit_test::{HitTestAggregator, HitTestQuery, HitTestTarget};
+pub use picture_reader::CanvasReading;
 pub use sink_auth::{Checked, SinkGrants};
 pub use surface_aggregator::{
     ActivatedSurface, AggregatedFrame, MAX_ACTIVE_SURFACES_PER_SINK, OwnedAggregatedFrame, Surface,

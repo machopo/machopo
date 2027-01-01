@@ -335,15 +335,25 @@ impl<P: Platform> GpuChannel<P> {
                 move || tell_bad(&to_browser, process, FrameSinkBadMessage::WebGl),
             )
         };
-        let to_raster_client = link.clone();
-        let raster_client = GpuRasterClient::new(move |msg| {
-            send_on(
-                &to_raster_client,
-                frame_sink_channel::to_renderer::GPU_RASTER,
-                &msg,
-                "whether a renderer's tiles are drawn on the GPU after its channel",
-            );
-        });
+        let (to_raster_client, to_canvas_reader) = (link.clone(), link.clone());
+        let raster_client = GpuRasterClient::new(
+            move |msg| {
+                send_on(
+                    &to_raster_client,
+                    frame_sink_channel::to_renderer::GPU_RASTER,
+                    &msg,
+                    "whether a renderer's tiles are drawn on the GPU after its channel",
+                );
+            },
+            move |rows| {
+                send_on(
+                    &to_canvas_reader,
+                    frame_sink_channel::to_renderer::CANVAS_ROWS,
+                    &rows,
+                    "what a renderer reads of a canvas after its channel",
+                );
+            },
+        );
         self.to_viz(VizMsg::GpuRasterClient(process, Some(raster_client)));
         self.renderer_channels.serve(
             endpoint,
@@ -1195,7 +1205,9 @@ mod tests {
     use crossbeam_channel::{Receiver, unbounded};
     use ipc::core::channel::{MAX_QUEUED_BYTES, waiting_len};
     use ipc::local::{self, Local};
-    use protocol::gpu_raster::{DrawnOver, GpuRasterClientMsg, GpuRasterMsg, RasterRecorder};
+    use protocol::gpu_raster::{
+        CanvasRead, CanvasRows, DrawnOver, GpuRasterClientMsg, GpuRasterMsg, RasterRecorder,
+    };
     use protocol::video_decoder::{
         DecodedBy, FromVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderConfig,
         VideoDecoderMsg,
@@ -1234,6 +1246,7 @@ mod tests {
         VideoDecoder(FromVideoDecoder),
         WebGl(FromWebGl),
         GpuRaster(GpuRasterClientMsg),
+        CanvasRows(CanvasRows),
     }
 
     struct Hears {
@@ -1257,6 +1270,9 @@ mod tests {
                 (true, frame_sink_channel::to_renderer::WEBGL) => Heard::WebGl(message.decode()?),
                 (true, frame_sink_channel::to_renderer::GPU_RASTER) => {
                     Heard::GpuRaster(message.decode()?)
+                }
+                (true, frame_sink_channel::to_renderer::CANVAS_ROWS) => {
+                    Heard::CanvasRows(message.decode()?)
                 }
                 _ => return Err(BadMessage::Rejected),
             };
@@ -1747,6 +1763,15 @@ mod tests {
             client.send(told);
             assert_eq!(next(&heard), Heard::GpuRaster(told));
         }
+        let read = CanvasRead {
+            sink: SINK,
+            picture: protocol::viz::Mailbox(3),
+            from: 5,
+        };
+        let rows = protocol::BoundedBigBuffer::try_new(vec![6; 8]).ok();
+        let rows = CanvasRows { read, rows };
+        client.give(rows.clone());
+        assert_eq!(next(&heard), Heard::CanvasRows(rows));
         let next_from = |of| {
             let VizMsg::GpuRasterFrom(PROCESS, ToGpuRaster { recorder, msg }) = next(&gpu.viz)
             else {

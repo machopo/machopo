@@ -99,8 +99,11 @@ pub mod to_renderer {
     /// [`crate::gpu_raster::GpuRasterClientMsg`]: whether the GPU process
     /// draws the process's tiles.
     pub const GPU_RASTER: u32 = 5;
+    /// [`crate::gpu_raster::CanvasRows`]: what the renderer asked to read of one of its
+    /// canvases that the GPU process draws.
+    pub const CANVAS_ROWS: u32 = 6;
     /// How many there are.
-    pub const COUNT: u32 = 6;
+    pub const COUNT: u32 = 7;
 }
 
 /// The most bytes of shared memory a renderer's tiles are drawn into for
@@ -340,6 +343,20 @@ impl<P: Platform> VizChannel<P> {
     /// nothing else draws them.
     pub fn send_gpu_raster(&self, to_raster: ToGpuRaster) -> Result<(), SendError> {
         self.send(Waiting::GpuRaster(to_raster))
+    }
+
+    /// As [`Self::send_gpu_raster`], to the GPU process at the other end of channel
+    /// `channel`: fails once that is over, whatever came in its place.
+    pub fn send_gpu_raster_to(
+        &self,
+        channel: u64,
+        to_raster: ToGpuRaster,
+    ) -> Result<(), SendError> {
+        let mut state = self.state();
+        if state.channel != channel {
+            return Err(SendError::Gone);
+        }
+        state.send(Waiting::GpuRaster(to_raster))
     }
 
     /// Sends `AckFrameLifecycleEpoch` again, for Viz, after what was sent
@@ -1028,6 +1045,14 @@ mod tests {
         assert_eq!(next(&read), Read::Sink(true));
         assert_eq!(next(&read), Read::GpuRaster(None));
         assert_eq!(next(&read), Read::GpuRaster(Some([3, 4])));
+        // What is for this GPU process alone waits as they do.
+        viz.grants_up_to(2);
+        viz.send_gpu_raster_to(channel, batch([5, 6])).unwrap();
+        let other = viz.send_gpu_raster_to(channel + 1, batch([7, 8]));
+        assert_eq!(other, Err(SendError::Gone));
+        assert_eq!(viz.waiting(), 1);
+        viz.granted(channel, 2);
+        assert_eq!(next(&read), Read::GpuRaster(Some([5, 6])));
 
         let (to_browser, read, _browser) = browser_ends();
         viz.via_browser(to_browser);

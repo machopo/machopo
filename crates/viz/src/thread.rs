@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -29,8 +30,8 @@ use gfx::Size;
 use ipc::TimeTicks;
 use protocol::SharedBuffer;
 use protocol::gpu_raster::{
-    BatchImage, BatchTile, DrawnOver, GpuRasterClient, GpuRasterClientMsg, GpuRasterMsg,
-    ImagePixels, PictureUnder, TileBatch, TilePart, ToGpuRaster,
+    BatchImage, BatchTile, CanvasRead, DrawnOver, GpuRasterClient, GpuRasterClientMsg,
+    GpuRasterMsg, ImagePixels, PictureUnder, TileBatch, TilePart, ToGpuRaster,
 };
 use protocol::message_name::Named;
 use protocol::viz::{
@@ -46,6 +47,7 @@ use crate::display::{
     SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn,
 };
 use crate::gpu_watchdog::WatchedThread;
+use crate::picture_reader::CanvasReading;
 use crate::raster_images::ImagesRefused;
 use crate::sink_auth::{Checked, SinkGrants};
 use crate::video_streams::Refresh;
@@ -94,11 +96,22 @@ struct TileToMake {
 /// The renderer processes whose tiles and canvases the GPU may draw, by their ends,
 /// and whether it does.
 struct GpuRasterClients {
-    clients: HashMap<ChildProcessId, GpuRasterClient>,
+    clients: HashMap<ChildProcessId, RasterProcess>,
     now: GpuRasterClientMsg,
     /// What they are told once it does: how much each may have there.
     on: GpuRasterClientMsg,
 }
+
+struct RasterProcess {
+    client: GpuRasterClient,
+    /// The GPU draws no more of its, whatever it does for the others.
+    has_failed: bool,
+    /// Some of a canvas's picture is being read for it.
+    is_reading: Arc<AtomicBool>,
+}
+
+/// A process reads a second canvas before it has heard of the first.
+struct ReadsAnother;
 
 impl GpuRasterClients {
     /// None, and it doesn't yet.
@@ -121,7 +134,12 @@ impl GpuRasterClients {
                 if self.now != GpuRasterClientMsg::Off {
                     client.send(self.now);
                 }
-                self.clients.insert(process, client);
+                let its = RasterProcess {
+                    client,
+                    has_failed: false,
+                    is_reading: Arc::default(),
+                };
+                self.clients.insert(process, its);
             }
             None => {
                 self.clients.remove(&process);
@@ -140,16 +158,35 @@ impl GpuRasterClients {
             return;
         }
         self.now = now;
-        for client in self.clients.values() {
-            client.send(now);
+        for its in self.clients.values().filter(|its| !its.has_failed) {
+            its.client.send(now);
         }
     }
 
     /// It draws `process`'s no more, whatever it does for the others.
     fn fail(&mut self, process: ChildProcessId) {
-        if let Some(client) = self.clients.remove(&process) {
-            client.send(GpuRasterClientMsg::Off);
+        let its = self.clients.get_mut(&process);
+        if let Some(its) = its.filter(|its| !its.has_failed) {
+            its.has_failed = true;
+            its.client.send(GpuRasterClientMsg::Off);
         }
+    }
+
+    /// `process` is to hear of `read`, whatever it does with the GPU: none if its
+    /// channel is over.
+    fn read(
+        &self,
+        process: ChildProcessId,
+        read: CanvasRead,
+    ) -> Result<Option<CanvasReading>, ReadsAnother> {
+        let Some(its) = self.clients.get(&process) else {
+            return Ok(None);
+        };
+        if its.is_reading.swap(true, Ordering::AcqRel) {
+            return Err(ReadsAnother);
+        }
+        let (client, is_reading) = (its.client.clone(), its.is_reading.clone());
+        Ok(Some(CanvasReading::new(read, client, is_reading)))
     }
 }
 
@@ -201,6 +238,8 @@ enum VizToGpu {
     BeforeTiles(RecorderId, BeforeTiles),
     /// `DirectRenderer::no_more_tiles`.
     NoMoreTiles(ChildProcessId, NoMoreTiles),
+    /// `DirectRenderer::read_canvas`.
+    ReadCanvas(SharedImageId, CanvasReading),
     FlushSharedImages,
     ReleaseSharedImage(SharedImageId),
     /// Nobody draws one of WebGL's any more.
@@ -379,19 +418,28 @@ fn take(grants: &mut SinkGrants, msg: VizMsg, host: &FrameSinkManagerClient) -> 
 /// Viz's queue is closed: the browser is gone.
 struct Closed;
 
-/// What `msg` has done before tiles are drawn, or the tiles that it has drawn.
-fn before_tiles(msg: GpuRasterMsg) -> Result<BeforeTiles, TileBatch> {
-    match msg {
-        GpuRasterMsg::Begin => Ok(BeforeTiles::Begin),
-        GpuRasterMsg::LetGoOfImages(images) => {
-            Ok(BeforeTiles::LetGoOfImages(images.into_iter().collect()))
-        }
-        GpuRasterMsg::Images(ImagePixels { parts, pixels }) => Ok(BeforeTiles::Images {
-            parts: parts.into_iter().collect(),
-            pixels: pixels.into(),
-        }),
-        GpuRasterMsg::Draw(batch) => Err(batch),
-        GpuRasterMsg::LetGo => Ok(BeforeTiles::LetGo),
+/// What a [`GpuRasterMsg`] has done.
+enum RasterTask {
+    Draw(TileBatch),
+    BeforeTiles(BeforeTiles),
+    Read(CanvasRead),
+}
+
+impl From<GpuRasterMsg> for RasterTask {
+    fn from(msg: GpuRasterMsg) -> Self {
+        Self::BeforeTiles(match msg {
+            GpuRasterMsg::Begin => BeforeTiles::Begin,
+            GpuRasterMsg::LetGoOfImages(images) => {
+                BeforeTiles::LetGoOfImages(images.into_iter().collect())
+            }
+            GpuRasterMsg::Images(ImagePixels { parts, pixels }) => BeforeTiles::Images {
+                parts: parts.into_iter().collect(),
+                pixels: pixels.into(),
+            },
+            GpuRasterMsg::LetGo => BeforeTiles::LetGo,
+            GpuRasterMsg::Draw(batch) => return Self::Draw(batch),
+            GpuRasterMsg::Read(read) => return Self::Read(read),
+        })
     }
 }
 
@@ -601,6 +649,13 @@ fn run_gpu_main<R: DirectRenderer>(
                 }
             }
             VizToGpu::NoMoreTiles(process, why) => renderer.no_more_tiles(process, why),
+            VizToGpu::ReadCanvas(id, reading) => {
+                // One that isn't there wasn't drawn, and its process hears that there is
+                // nothing to read.
+                if let Some(picture) = gpu_images.get(&id) {
+                    renderer.read_canvas(picture, reading);
+                }
+            }
             VizToGpu::FlushSharedImages => {
                 // Coalesce back-to-back flushes while more commands (e.g. more
                 // `CreateSharedImage` uploads or a `DrawFrame`) are already
@@ -1226,8 +1281,8 @@ where
                         VizMsg::GpuRasterFrom(
                             process,
                             ToGpuRaster { recorder, msg },
-                        ) => match before_tiles(msg) {
-                            Err(batch) => {
+                        ) => match msg.into() {
+                            RasterTask::Draw(batch) => {
                                 let of = RecorderId { process, recorder };
                                 let TileBatch {
                                     sink,
@@ -1293,7 +1348,27 @@ where
                                     break 'run;
                                 }
                             }
-                            Ok(what) => {
+                            RasterTask::Read(read) => match gpu_raster.read(process, read) {
+                                Ok(Some(reading)) => {
+                                    let picture = core
+                                        .shared_image(read.sink, read.picture)
+                                        .and_then(|it| it.downcast_ref::<SharedImageLease>());
+                                    if let Some(picture) = picture {
+                                        let read = VizToGpu::ReadCanvas(picture.id, reading);
+                                        if to_gpu.send(read).is_err() {
+                                            break 'run;
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(ReadsAnother) => {
+                                    if core.tell_bad_message(process) {
+                                        let bad = FrameSinkBadMessage::GpuRaster;
+                                        host(VizHostMsg::BadMessage(process, bad));
+                                    }
+                                }
+                            },
+                            RasterTask::BeforeTiles(what) => {
                                 let of = RecorderId { process, recorder };
                                 let command = match core.before_tiles(of, &what) {
                                     Ok(is_for_gpu) => {
