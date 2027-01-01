@@ -641,8 +641,9 @@ fn run_item(
             background,
             filler,
         } => {
-            let pixels = match &picture {
-                Some(picture) => gpu.and_then(|gpu| gpu.read(picture, size)),
+            // The picture goes before whoever waits hears: what it takes there is free by then.
+            let pixels = match picture {
+                Some(picture) => gpu.and_then(|gpu| gpu.read(&picture, size)),
                 None => filled(size, background),
             };
             if let Some(pixels) = pixels {
