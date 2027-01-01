@@ -95,6 +95,19 @@ impl SiteInfo {
         }
     }
 
+    /// Whose its documents are, for a person to read.
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Self::Web {
+                origin: Some(origin),
+                ..
+            } => origin.ascii_serialization(),
+            Self::Web { site, .. } => site.serialize(),
+            Self::File => "file:".to_owned(),
+            Self::BuiltIn(path) => format!("about:{path}"),
+        }
+    }
+
     /// The same site, in a browsing instance of `isolation` (its isolated
     /// group's top-level origin; none for one that isn't): a web page's
     /// alone, a local file and a page of the browser's own are never

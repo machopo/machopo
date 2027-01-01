@@ -200,6 +200,15 @@ pub(crate) fn set_waker(key: usize, waker: PlatformTaskWaker) {
     }
 }
 
+/// Wakes isolate `key`'s thread as a task of `priority` posted for it would,
+/// with none: it has something else to look at as it comes to them.
+pub(crate) fn wake(key: usize, priority: PlatformTaskPriority) {
+    let waker = tasks().get(&key).and_then(|isolate| isolate.waker.clone());
+    if let Some(waker) = waker {
+        waker(priority, None);
+    }
+}
+
 /// Isolate `key`'s tasks of `priority` to run now: those ready, then the
 /// delayed ones due, earliest first, taken out.
 pub(crate) fn take_due(key: usize, priority: PlatformTaskPriority) -> Vec<v8::Task> {

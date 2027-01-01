@@ -37,7 +37,8 @@ pub use shared_texture::{
 };
 pub use vsync::WaylandVSyncSource;
 pub use vulkan::{
-    DmabufPlane, VulkanDriver, gpu_memory, request_device_exporting_sync_files, vulkan_driver,
+    DmabufPlane, VulkanDriver, gpu_memory, gpu_memory_in_use, request_device_exporting_sync_files,
+    vulkan_driver,
 };
 pub use wayland::{
     WaylandSubsurfacePresenter, WaylandWindow, WaylandWindowExtent, create_wayland_window,

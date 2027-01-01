@@ -786,6 +786,42 @@ fn a_frames_navigation_waits_whoever_started_it() {
     r.shutdown();
 }
 
+/// The user goes to `about:memory` and closes the page's dialog before the
+/// processes have answered: what waited for the dialog goes on, but there is no
+/// page to commit yet.
+#[test]
+fn about_memory_waits_for_what_it_is_made_of_past_a_dialog() {
+    let srv = pages();
+    let (mut r, page) = tab_at(&srv.url("/"));
+    let child = LocalFrameToken([1; 16]);
+    r.send(new_child(page.frame, child));
+    let in_child = Committed {
+        frame: child,
+        ..page.clone()
+    };
+    // Something has to wait for the dialog.
+    begin_navigation(&mut r, &in_child, &srv.url("/two"), false);
+    open(&mut r, page.frame, 2, Confirm, "");
+    end_task(&mut r);
+    assert!(r.wait_for(TIMEOUT, held));
+    r.navigate("about:memory");
+    if shown(&r).is_some() {
+        answer(&mut r, Canceled);
+    }
+    let of_memory = |r: &FakeRenderer| {
+        r.heard.iter().find_map(|msg| match msg {
+            RendererMsg::CommitNavigation { url, body, .. } if url.as_str() == "about:memory" => {
+                Some(String::from_utf8_lossy(body).into_owned())
+            }
+            _ => None,
+        })
+    };
+    assert!(r.wait_for(TIMEOUT, |r| of_memory(r).is_some()));
+    let body = of_memory(&r).unwrap();
+    assert!(body.contains("processes, "), "{body}");
+    r.shutdown();
+}
+
 /// An alert whose script went on keeps nothing waiting.
 #[test]
 fn a_navigation_doesnt_wait_for_an_alert_script_isnt_in() {

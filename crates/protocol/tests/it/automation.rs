@@ -103,6 +103,7 @@ fn every_method() -> Vec<Method> {
         }),
         Method::MachopoGetLaunchedUrl,
         Method::MachopoGetRendererBudgets,
+        Method::MachopoGetMemory,
     ]
 }
 

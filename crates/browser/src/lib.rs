@@ -34,6 +34,7 @@
     )
 )]
 
+mod about_memory;
 mod audio_service;
 mod bad_message;
 mod broadcast_channel;
@@ -58,6 +59,7 @@ mod indexed_db;
 mod input_router;
 mod javascript_dialog;
 pub mod loader;
+pub mod memory_instrumentation;
 mod name_changes;
 mod navigation_controller;
 mod navigation_request;

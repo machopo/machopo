@@ -1,6 +1,6 @@
 # 效能的量測
 
-machopo 和 Chrome 的效能怎麼量：`scripts/bench.py` 的 benchmark 工具（Speedometer、blink_perf、raster、`ipc` 和 Chrome 比，`calls` 只量 machopo 每次呼叫 DOM 的指令數，`gc` 只量 machopo 的 DOM 的 GC，`video` 只量 machopo 的影片，`canvas` 是 2D 的 canvas，和 Chrome 比）、它們的雜訊和怎麼讀數字。測試的種類和跑法在 `testing.md`；最近一次量出來差在哪、可以開 RFC 的方向在 `performance-gaps.md`。
+machopo 和 Chrome 的效能怎麼量：`scripts/bench.py` 的 benchmark 工具（Speedometer、blink_perf、raster、`ipc` 和 Chrome 比，`calls` 只量 machopo 每次呼叫 DOM 的指令數，`gc` 只量 machopo 的 DOM 的 GC，`video` 只量 machopo 的影片，`canvas` 是 2D 的 canvas，和 Chrome 比，`memory` 只量 machopo 的記憶體用在哪裡）、它們的雜訊和怎麼讀數字。測試的種類和跑法在 `testing.md`；最近一次量出來差在哪、可以開 RFC 的方向在 `performance-gaps.md`。
 
 `python3 scripts/bench.py speedometer` 量 Speedometer 3.1 在 machopo（`perf` profile）和 Chrome for Testing 上的時間（完整一次約 10 分鐘，要接電源；`-h` 有選項）。
 
@@ -49,6 +49,15 @@ machopo 和 Chrome 的效能怎麼量：`scripts/bench.py` 的 benchmark 工具�
 - **要在沒有別的事的電腦上量**，而且插著電：數字小，別的程式一忙就差很多。
 - **`video` 要自己給檔案**（`--video`，沒給就跳過），兩個瀏覽器都要能播，例如 `ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60:duration=12 -c:v libvpx-vp9 -b:v 8M -pix_fmt yuv420p 影片.webm`。它的 CPU 時間包括解碼：machopo 用顯示卡解，這樣開的 Chrome 不一定，所以這一項不要直接和 Chrome 比。
 - **工具自己確認是誰畫的**：machopo 看 log，Chrome 問 `SystemInfo.getInfo`，和該有的不同就停下來。Chrome 在 Linux 上不開視窗時預設不用 GPU，工具加了開關讓它用。
+
+**記憶體用在哪裡用 `python3 scripts/bench.py memory [頁面]`**（`--seconds`、`--watch`、`--against`、`--runs`、`--no-parts`、`--binary`、`--single-process`；`-h`）：headless 的 machopo 開空白頁、開頁面放 `--seconds` 秒（預設 20）、再回空白頁，每秒問一次每個 process（CDP 的 `Machopo.getMemory`，和 `about:memory` 同一份資料）。頁面是錄好的真實網站的名字（預設 `youtube`，見上面）或網址。報告在 `target/bench/memory/`：`memory.md`（三個時刻的總量和每一類）、`memory.json`（每一秒）。
+
+- **總量**和 macOS 的「活動監視器」是同一種數字；三個平台的定義不同，只和同一個平台的比。最高的那一次是每秒看一次裡面的，兩次之間更高的看不到。
+- **held 是實際佔著系統的，in use 是要了還沒放的**：held 多出來的是用完沒還的；in use 比較多時，是要了還沒寫過的。共用記憶體會算給每一個用它的 process，不能把各 process 的加起來當成佔了多少。
+- **Unaccounted** 是總量減掉所有大類。錄好的 YouTube 上每個 process 不到總量的一成；變大就是多了沒有人回報的東西。數字不是同一瞬間讀的，所以可能稍微小於 0。
+- **Rust 在用多少、各部分多少**要記總帳才有，工具自己會打開；它讓 renderer 多佔 2% 到 5%、慢最多 3.5%。要不受影響的總量時加 `--no-parts`。
+- `--against` 輪流跑兩個版本，各 `--runs` 次，取中位數（`compare.md`）；舊的版本要已經有 `Machopo.getMemory`。
+- `--watch` 開一個視窗給人自己操作，每秒印出總量，關掉視窗時寫 `watch.md`。用的是暫時的 profile。這是一般的視窗，從 `--remote-debugging-port` 的 websocket 問（`common.CdpSocket`）：經過 pipe 驅動的視窗不收人的滑鼠和鍵盤。
 
 **影片播得順不順、花多少 CPU 用 `python3 scripts/bench.py video`**（`-h`），有兩種：
 

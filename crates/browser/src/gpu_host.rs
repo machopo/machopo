@@ -20,6 +20,7 @@ use protocol::gpu_channel::{
     self, BufferId, BufferReleased, CompositionSurfaces, GpuInit, GpuOutput, GpuPreferences,
     PresentationMsg, ToClient, WebGlDrivers, to_browser, to_gpu,
 };
+use protocol::memory_instrumentation::MemoryDumpAnswer;
 use protocol::viz::{
     CaContextId, CopyOutputRequestId, CopyOutputResult, DisplayMsg, FrameSinkClients, GpuInfo,
     VizHostMsg, VizInit, VizMsg, VizSender, gpu_text,
@@ -29,6 +30,7 @@ use protocol::webgl::{MAX_CONTEXTS_IN_ALL, WebGlAsk};
 use serde::de::DeserializeOwned;
 
 use crate::child_process_launcher::{self, ChildProcess};
+use crate::memory_instrumentation::{ClientProcess, ProcessType};
 
 /// How Viz is run (Chromium's `GpuProcessHost`, whose GPU side is a thread
 /// of the browser's with `--in-process-gpu`, or a process of its own).
@@ -1036,7 +1038,7 @@ impl StartedGpuProcess {
         self,
         init: &GpuInit,
         io: &ipc::endpoint::LoopHandle<Channel>,
-        host: GpuChannelHost,
+        mut host: GpuChannelHost,
     ) -> std::io::Result<(ipc::platform::Child, ChannelLink)> {
         let Self {
             child,
@@ -1050,6 +1052,11 @@ impl StartedGpuProcess {
                 "the GPU process can't be told how to start",
             ));
         }
+        let to_memory = link.clone();
+        let memory = ClientProcess::new(ProcessType::Gpu, child.id(), move |request| {
+            send_over(&to_memory, to_gpu::MEMORY, &request).is_ok()
+        });
+        host.memory = Some(memory);
         io.serve(endpoint, host);
         Ok((child, link))
     }
@@ -1140,6 +1147,9 @@ struct GpuChannelHost {
     clients: FrameSinkClients,
     /// What shows what it draws the window into; none where nothing does.
     presentation: Option<Presentation>,
+    /// What it says it uses memory for is this process's: none for one with
+    /// nothing at the other end, and once the channel is over.
+    memory: Option<ClientProcess>,
 }
 
 impl GpuChannelHost {
@@ -1152,6 +1162,7 @@ impl GpuChannelHost {
             host: Some(host),
             clients,
             presentation,
+            memory: None,
         }
     }
 
@@ -1195,6 +1206,11 @@ impl GpuChannelHost {
                     return Err(BadMessage::Rejected);
                 }
             }
+            to_browser::MEMORY => {
+                let answer = payload.decode::<MemoryDumpAnswer>()?;
+                let memory = self.memory.as_ref().ok_or(BadMessage::Rejected)?;
+                memory.answered(answer)?;
+            }
             _ => return Err(BadMessage::Rejected),
         }
         Ok(())
@@ -1208,6 +1224,7 @@ impl Handler<Channel> for GpuChannelHost {
     }
 
     fn gone(&mut self, gone: Gone) {
+        self.memory = None;
         let why = match gone {
             // The browser closed it: Viz is shut down.
             Gone::Closed => return,

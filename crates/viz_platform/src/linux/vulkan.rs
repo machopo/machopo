@@ -275,6 +275,32 @@ pub fn gpu_memory(adapter: &wgpu::Adapter) -> Option<u64> {
     Some(its.map(|heap| heap.size).fold(0, u64::saturating_add))
 }
 
+/// How many bytes `adapter`'s driver has for this process now, its own and the computer's, as it
+/// estimates it. None if it can't say (`VK_EXT_memory_budget`), or isn't Vulkan's.
+pub fn gpu_memory_in_use(adapter: &wgpu::Adapter) -> Option<u64> {
+    // SAFETY: only what the adapter is is asked, which it is alive for.
+    let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    let instance = hal.shared_instance();
+    let capabilities = hal.physical_device_capabilities();
+    let version = capabilities.properties().api_version;
+    if instance.instance_api_version().min(version) < vk::API_VERSION_1_1
+        || !capabilities.supports_extension(ash::ext::memory_budget::NAME)
+    {
+        return None;
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut memory = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    // SAFETY: the device is of the instance, and both have Vulkan 1.1, which the function is
+    // of; the device has the extension that what it also writes is of.
+    unsafe {
+        instance
+            .raw_instance()
+            .get_physical_device_memory_properties2(hal.raw_physical_device(), &mut memory);
+    }
+    // 0 past the heaps there are.
+    Some(budget.heap_usage.into_iter().fold(0, u64::saturating_add))
+}
+
 /// What a shared image is for, here and elsewhere.
 pub(super) struct ImageKind {
     pub(super) label: &'static str,

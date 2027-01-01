@@ -265,7 +265,8 @@ pub(super) mod tests {
 
     use super::super::test_decoder::SlowWork;
     use super::super::{
-        VulkanDriver, gpu_memory, request_device_exporting_sync_files, vulkan_driver,
+        VulkanDriver, gpu_memory, gpu_memory_in_use, request_device_exporting_sync_files,
+        vulkan_driver,
     };
     use super::*;
 
@@ -502,6 +503,28 @@ pub(super) mod tests {
             let memory = gpu_memory(&adapter).unwrap();
             let name = adapter.get_info().name;
             assert!(((1 << 28)..(1 << 40)).contains(&memory), "{name}: {memory}");
+        }
+    }
+
+    /// What is made on a device is in it, where the driver can say. Other tests make things at
+    /// the same time, smaller ones.
+    #[test]
+    fn what_is_made_is_in_use() {
+        for adapter in pollster::block_on(instance().enumerate_adapters(wgpu::Backends::VULKAN)) {
+            let Some(before) = gpu_memory_in_use(&adapter) else {
+                continue;
+            };
+            let name = adapter.get_info().name;
+            let descriptor = wgpu::DeviceDescriptor::default();
+            let (device, _queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
+            let _made = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 128 << 20,
+                usage: wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let after = gpu_memory_in_use(&adapter).unwrap();
+            assert!(after >= before + (64 << 20), "{name}: {before} to {after}");
         }
     }
 }

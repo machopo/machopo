@@ -68,6 +68,7 @@ use crate::input_router::{INTERACTIVE_ASK_TIMEOUT, InputHost, InputRouter, Input
 use crate::javascript_dialog::{
     JavaScriptDialog, JavaScriptDialogEvent, JavaScriptDialogs, Opened, Opener,
 };
+use crate::memory_instrumentation::ProcessMemory;
 use crate::navigation_controller::{
     HistoryLoad, NavigationController, NavigationType, SavedHistoryState,
 };
@@ -322,6 +323,16 @@ pub enum ContentsEvent {
     /// ([`WebContents::on_navigation_event_with`]): what waited for the
     /// dialog goes on.
     JavaScriptDialogChanged,
+    /// What every process uses memory for, for navigation `navigation_id` of
+    /// `frame`, the main one, to `about:memory`, from a thread of the
+    /// collection's; `None` if they couldn't be asked. It is ready to commit.
+    /// Handed back like a navigation's events
+    /// ([`WebContents::on_navigation_event_with`]).
+    MemoryDumped {
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        processes: Option<Vec<ProcessMemory>>,
+    },
     /// The system said which program opens the URL a page asked to have
     /// opened (request `id`; `None`: none does). Handed back like a
     /// navigation's events ([`WebContents::on_navigation_event_with`]).
@@ -3415,6 +3426,8 @@ impl WebContents {
                     self.on_navigation_completed_with(hosts, peers, frame, navigation_id, status);
                 }
             }
+            // What it is made of hasn't come.
+            Some(memory @ HeldCommit::Memory(..)) => navigation.held = Some(memory),
             Some(HeldCommit::Page(document, origin)) => {
                 if let Some(navigation) = self.frame_tree.take_navigation(frame, navigation_id) {
                     let source = CommitSource {
@@ -3434,6 +3447,30 @@ impl WebContents {
                 }
             }
         }
+    }
+
+    /// The processes said what they have (`None`: they can't be asked), for
+    /// `frame`'s navigation `navigation_id` to `about:memory`, if it is there
+    /// still: the page is made of it, and commits.
+    fn on_memory_dumped(
+        &mut self,
+        hosts: &mut RenderProcessHosts,
+        peers: &mut Peers<'_>,
+        frame: FrameTreeNodeId,
+        navigation_id: u64,
+        processes: Option<&[ProcessMemory]>,
+    ) {
+        let Some(navigation) = self.frame_tree.navigation_mut(frame, navigation_id) else {
+            return;
+        };
+        match navigation.held.take() {
+            Some(HeldCommit::Memory(mut document, origin)) => {
+                document.body = crate::about_memory::markup(processes).into();
+                navigation.held = Some(HeldCommit::Page(document, origin));
+            }
+            held => navigation.held = held,
+        }
+        self.commit_held(hosts, peers, frame, navigation_id);
     }
 
     /// Whether `frame`'s navigation `navigation_id`, ready to commit, is to
@@ -5302,7 +5339,10 @@ impl WebContents {
         if let Some((document, origin)) = page {
             // The renderer's: held till the task that asked is over.
             let cancellation_window = asked.begin.is_some();
+            let of_memory = document.error_page.is_none()
+                && crate::loader::about_path(&url) == Some(crate::loader::MEMORY);
             if cancellation_window
+                || of_memory
                 || self.dialog_defers_commit(frame, renderer_initiated, user_gesture)
             {
                 let navigation = NavigationRequest {
@@ -5321,7 +5361,11 @@ impl WebContents {
                     response: None,
                     end: None,
                     cancellation_window,
-                    held: Some(HeldCommit::Page(Box::new(document), origin)),
+                    held: Some(if of_memory {
+                        HeldCommit::Memory(Box::new(document), origin)
+                    } else {
+                        HeldCommit::Page(Box::new(document), origin)
+                    }),
                     opener_policy: None,
                     blob_policy_container: net::policy_container::PolicyContainer::default(),
                     initiator_policy_container,
@@ -5336,6 +5380,24 @@ impl WebContents {
                 };
                 if let Ok(Some(before)) = self.frame_tree.set_navigation(frame, navigation) {
                     self.replaced(before);
+                }
+                if of_memory {
+                    let post = self.poster();
+                    let asked = hosts.request_memory_dump(move |processes| {
+                        post(ContentsEvent::MemoryDumped {
+                            frame,
+                            navigation_id,
+                            processes: Some(processes),
+                        });
+                    });
+                    if let Err(error) = asked {
+                        tracing::warn!(%error, "about:memory has no one to ask");
+                        self.poster()(ContentsEvent::MemoryDumped {
+                            frame,
+                            navigation_id,
+                            processes: None,
+                        });
+                    }
                 }
                 return;
             }
@@ -6205,6 +6267,9 @@ impl WebContents {
                     origin,
                 ))
             }
+            // Made once the processes have said what they have
+            // (`on_memory_dumped`).
+            crate::loader::MEMORY if main_frame => Some((page(""), CommittedOrigin::opaque())),
             _ if main_frame => {
                 let markup = crate::loader::about_page(url)?;
                 Some((page(markup), CommittedOrigin::opaque()))
@@ -7981,6 +8046,11 @@ impl WebContents {
                 redirect,
                 ..
             } => self.on_navigation_redirected(hosts, frame, navigation_id, &redirect),
+            ContentsEvent::MemoryDumped {
+                frame,
+                navigation_id,
+                processes,
+            } => self.on_memory_dumped(hosts, peers, frame, navigation_id, processes.as_deref()),
             ContentsEvent::ExternalProtocolLookedUp { id, application } => {
                 self.on_external_protocol_looked_up(hosts, id, application);
             }

@@ -28,6 +28,7 @@ use protocol::{LocalFrameToken, SharedWorkerToken, TabId};
 use crate::bad_message::BadMessageReason;
 use crate::frame_tree::FrameTreeNodeId;
 use crate::hang_monitor::{HangTimeouts, Overdue};
+use crate::memory_instrumentation::{self, ProcessMemory};
 use crate::render_process_host::{EpochsExhausted, LoaderParams, RenderProcessHost, RendererId};
 use crate::renderer_budget::{RendererBudgetReading, RendererBudgets};
 use crate::shared_worker::{ConnectRequest, SharedWorkerService};
@@ -1047,6 +1048,21 @@ impl RenderProcessHosts {
     pub fn renderer_budgets(&self) -> Vec<RendererBudgetReading> {
         self.budgets
             .read(|renderer| self.hosts.contains_key(&renderer))
+    }
+
+    /// What every process of the browser uses memory for now, the GPU
+    /// process's and this one's too, told to `done` on a thread of its own
+    /// (`MemoryInstrumentation::RequestGlobalDump`). An error where the
+    /// system has no such thread to give.
+    pub fn request_memory_dump(
+        &self,
+        done: impl FnOnce(Vec<ProcessMemory>) + Send + 'static,
+    ) -> std::io::Result<()> {
+        let sites = self.hosts.values().filter_map(|hosted| {
+            let site = hosted.host.site_info()?;
+            Some((hosted.host.pid()?, site.name()))
+        });
+        memory_instrumentation::request_global_dump(sites.collect(), done)
     }
 
     /// What of `tab`'s each renderer has left unanswered past the

@@ -49,6 +49,15 @@ pub fn gpu_memory(adapter: &wgpu::Adapter) -> Option<u64> {
     Some(hal.raw_device().recommendedMaxWorkingSetSize())
 }
 
+/// How many bytes `adapter`'s driver has for this process now, whichever of its devices they
+/// are for, as the system has it: an `MTLDevice` is the process's, and another made for the same
+/// GPU is the same one. None if it isn't one of Metal's.
+pub fn gpu_memory_in_use(adapter: &wgpu::Adapter) -> Option<u64> {
+    // SAFETY: nothing is destroyed through it.
+    let hal = unsafe { adapter.as_hal::<Metal>() }?;
+    u64::try_from(hal.raw_device().currentAllocatedSize()).ok()
+}
+
 /// Makes them, all on one device.
 pub struct SharedTextures {
     device: wgpu::Device,
@@ -436,6 +445,31 @@ mod tests {
             registry_id(&gpu.device),
             Some(texture.device().registryID())
         );
+    }
+
+    /// What is made on a device is in use, and is asked of the adapter, which is the same
+    /// device to Metal. Other tests make things at the same time, smaller ones.
+    #[test]
+    fn what_is_made_is_in_use_till_it_is_dropped() {
+        let gpu = Gpu::new();
+        let adapter = gpu
+            .instance
+            .request_adapter(&wgpu::RequestAdapterOptions::default());
+        let adapter = pollster::block_on(adapter).unwrap();
+        let in_use = || gpu_memory_in_use(&adapter).unwrap();
+        let before = in_use();
+        let made = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 128 << 20,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let with_it = in_use();
+        assert!(with_it >= before + (64 << 20), "{before} to {with_it}");
+        drop(made);
+        assert!(gpu.is_done_within(TIMEOUT));
+        let without = in_use();
+        assert!(without <= with_it - (64 << 20), "{with_it} to {without}");
     }
 
     #[test]

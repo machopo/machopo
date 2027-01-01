@@ -15,6 +15,8 @@ pub struct V8PerIsolateData {
     /// The isolate's inspector, and DevTools' sessions of it (also in a
     /// slot, which `Drop` empties first, so it goes before the isolate).
     devtools: Rc<crate::devtools::DevTools>,
+    /// The isolate's part in the process's memory dumps.
+    pub(crate) memory_dumps: crate::memory_dump::MemoryDumps,
     isolate: v8::OwnedIsolate,
 }
 
@@ -52,8 +54,14 @@ impl V8PerIsolateData {
         // With the isolate, as Blink's `MainThreadDebugger`: V8's builtin
         // `console` reaches the page through it.
         let devtools = crate::devtools::install(&mut isolate);
+        let key = isolate_key(&isolate);
+        let memory_dumps = crate::memory_dump::MemoryDumps::new(&mut isolate, key);
         // A string's text read in place (`borrow_ascii`) is safe on it.
-        Self { devtools, isolate }
+        Self {
+            devtools,
+            memory_dumps,
+            isolate,
+        }
     }
 
     /// Where `console`'s messages go (the renderer prints them).
@@ -179,6 +187,8 @@ impl V8PerIsolateData {
         // Those V8 posted to the embedder (`platform_tasks`) that are due by
         // now; those they post wait for the next pump, as the thread's next
         // task (Blink runs each as a task of its own).
+        // Or was woken to say what its heaps have.
+        self.memory_dumps.answer(&mut self.isolate);
         let mut ran = false;
         for task in crate::platform_tasks::take_due(self.isolate_key(), priority) {
             task.run();
@@ -225,14 +235,18 @@ impl V8PerIsolateData {
     /// The isolate's address, as V8 names it to the platform: the key of
     /// its platform tasks.
     fn isolate_key(&self) -> usize {
-        // SAFETY: the pointer is only read as an address, never used to
-        // reach the isolate (`UnsafeRawIsolatePtr` is a transparent
-        // `*mut RealIsolate`, the `v8::Isolate*` V8 passes the platform).
-        let raw = unsafe { self.isolate.as_raw_isolate_ptr() };
-        // SAFETY: as above: a transparent pointer, read as a pointer.
-        let raw: *mut std::ffi::c_void = unsafe { std::mem::transmute(raw) };
-        raw.addr()
+        isolate_key(&self.isolate)
     }
+}
+
+fn isolate_key(isolate: &v8::Isolate) -> usize {
+    // SAFETY: the pointer is only read as an address, never used to reach
+    // the isolate (`UnsafeRawIsolatePtr` is a transparent
+    // `*mut RealIsolate`, the `v8::Isolate*` V8 passes the platform).
+    let raw = unsafe { isolate.as_raw_isolate_ptr() };
+    // SAFETY: as above: a transparent pointer, read as a pointer.
+    let raw: *mut std::ffi::c_void = unsafe { std::mem::transmute(raw) };
+    raw.addr()
 }
 
 /// A promise rejected while it had no handler: what

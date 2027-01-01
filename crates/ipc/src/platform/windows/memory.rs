@@ -19,6 +19,7 @@
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
+use base::memory_dump::SharedMemoryMapping;
 use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::{
     ACL, AddAccessDeniedAce, InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES,
@@ -44,6 +45,7 @@ const WRITE_DAC: u32 = 0x4_0000;
 pub struct Mapping {
     address: usize,
     len: usize,
+    _counted: SharedMemoryMapping,
 }
 
 // SAFETY: an address range of this process's, the same from every
@@ -199,6 +201,7 @@ pub fn map(handle: &OwnedHandle, len: usize, writable: bool) -> Option<Mapping> 
     (!view.Value.is_null()).then(|| Mapping {
         address: view.Value.expose_provenance(),
         len,
+        _counted: SharedMemoryMapping::new(len),
     })
 }
 
@@ -382,6 +385,7 @@ mod tests {
         (!view.Value.is_null()).then(|| Mapping {
             address: view.Value.expose_provenance(),
             len: LEN,
+            _counted: SharedMemoryMapping::new(LEN),
         })
     }
 

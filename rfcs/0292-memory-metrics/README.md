@@ -6,7 +6,7 @@
 
 ## 摘要
 
-machopo 自己說得出每個 process 用了多少記憶體、用在哪裡，需要時才收集，分三層：process 的總量、大類（V8、Rust、C++、DOM 的 heap、顯示卡、共用記憶體，各分「在用」和「握著」）、各部分（樣式、排版、圖片、tile、HTTP cache……）。
+machopo 自己說得出每個 process 用了多少記憶體、用在哪裡，需要時才收集，分三層：process 的總量、大類（V8、`ArrayBuffer`、Rust、C 的 `malloc`、DOM 的 heap、顯示卡、共用記憶體、程式自己的，各分「在用」和「握著」）、各部分（樣式、排版、圖片、tile、HTTP cache……）。
 
 各部分用一本**總帳**記：在每種工作的入口標「正在做什麼」，Rust 的每一塊記憶體都算給當時的工作，加起來就是 Rust 的總量。最大的幾個部分再**細查**，說出是哪些結構。對不起來的差額固定列成「沒算到的」。macOS、Linux 和 Windows 從第 1 段就一起做。
 
@@ -53,16 +53,17 @@ renderer  https://www.youtube.com            總量 372 MB（最高 372）
     排版                    24
     字型和排好的字          16
     其他                     9
-  C++ 的 malloc     在用  61    握著  78
+  C 的 malloc       在用  61    握著  70
   DOM 的 heap       在用   6    握著   8
   共用記憶體                4
+  程式自己的                8
   沒算到的                  7
 ```
 
 讀法：
 
 - **總量**是作業系統說的，和 macOS 的「活動監視器」是同一種數字。
-- **在用**是程式真的拿著的，**握著**是 allocator 向系統要來還沒還的。兩者的差就是用完了沒還的。
+- **在用**是要了還沒放的，**握著**是它實際佔著系統多少。握著的多出來的，就是用完了沒還的；在用的比較多時，是要了還沒寫過的（共用記憶體和顯示卡常見）。
 - **其他**是 Rust 裡沒有標到的：知道有這麼多，不知道是誰的。它變大，就是有入口沒標。
 - **沒算到的**是總量減掉所有大類：系統、驅動和其他沒有來源可以問的。
 
@@ -89,14 +90,17 @@ renderer  https://www.youtube.com            總量 372 MB（最高 372）
 | 大類 | 怎麼取得 | 三個平台 |
 | --- | --- | --- |
 | V8 | `Isolate::GetHeapStatistics()`，每個 isolate（worker 也是） | 一樣 |
-| Rust（mimalloc） | 握著的：macOS 問系統 mimalloc 標籤的區段，Windows 用它的 `committed`，Linux 看 `smaps`（後兩個還沒試）；在用的是第三層總帳的總和，總帳沒開時沒有這個數字 | 握著的各寫一份 |
+| `ArrayBuffer` | `bindings` 自己的配置器（`sandbox_allocator`）。它直接向系統要頁，不在 V8 的 heap，也不經過 mimalloc | 一樣 |
+| Rust（mimalloc） | 握著的：macOS 問系統 mimalloc 標籤的區段，Windows 用它的 `committed`，Linux 看 `smaps` 裡的名字（後兩個還沒試）；在用的是第三層總帳的總和，總帳沒開時沒有這個數字 | 握著的各寫一份 |
 | DOM 的 heap（elise） | `elise::Heap::stats()` 的 `used_bytes`、`committed_bytes`。它自己向系統要頁，不經過 mimalloc，所以是另一類 | 一樣 |
-| C++ 的 malloc | macOS 的 `malloc_zone_statistics`、glibc 的 `mallinfo2`、Windows 走訪 heap | 各寫一份 |
-| 顯示卡（GPU process） | macOS 的 `MTLDevice.currentAllocatedSize`、Windows 的 `IDXGIAdapter3::QueryVideoMemoryInfo`、Linux 的 `VK_EXT_memory_budget` | 各寫一份，放 `viz_platform`，和現有的 `gpu_memory` 一起 |
-| 共用記憶體 | `ipc` 建立的每一塊，記在建立它的 process 上 | 一樣 |
+| C 的 `malloc`（C++ 也走它） | 在用的：macOS 的 `malloc_zone_statistics`、glibc 的 `mallinfo2`、Windows 的 `HeapSummary`。握著的：macOS 問系統，其餘兩個同一個呼叫就有 | 各寫一份 |
+| 顯示卡 | macOS：握著的是系統替這個 process 記的（`task_info`），在用的是 `MTLDevice.currentAllocatedSize`。Windows 的 `IDXGIAdapter3::QueryVideoMemoryInfo`、Linux 的 `VK_EXT_memory_budget` 都算握著的 | 各寫一份，驅動的放 `viz_platform`，和現有的 `gpu_memory` 一起 |
+| 共用記憶體 | 在用的：這個 process map 了的。握著的：它真的碰過的頁（macOS 和 Linux 問系統，Windows 沒有） | 在用的一樣 |
+| 程式自己的 | 執行檔和函式庫寫過的資料，和每條 thread 的 stack（macOS 和 Linux 問系統，Windows 沒有） | 各寫一份 |
 
-- **顯示卡的那一類要說自己在不在總量裡**：macOS 和內建顯示卡用的是電腦的記憶體；獨立顯示卡的在它自己身上，不在 process 的總量裡，另外列一行、不加進去。
-- **共用記憶體只算一次**：照 Chromium，每一塊只屬於一個 process，對方不算。
+- **每一類要說自己在不在總量裡**（`is_in_total`）：顯示卡和共用記憶體在 macOS 的總量裡；Linux 和 Windows 的總量只有自己的記憶體，這兩類照樣列出來，標明不在總量裡，也不拿去減「沒算到的」。
+- **共用記憶體照系統的算法，兩邊都算**，不照 Chromium 只記在一個 process 上：macOS 的總量本來就把碰過的頁算給每一個碰的人，只記一邊的話另一邊會對不起來。所以各個 process 的共用記憶體不能直接相加當成佔了多少。
+- **「程式自己的」是量了才加的**：macOS 上每個 process 有 10 MB 左右，空白的 renderer 有四成是它，沒有這一類就全落在「沒算到的」。
 
 ### 第三層：各部分
 
@@ -129,7 +133,7 @@ let _part = memory::part(Part::Layout); // 排版的入口
 
 `Part`、`memory::part` 和總帳的數字放在 `base`，其他 crate 只依賴它，不需要 `unsafe`。
 
-記帳的 allocator 是新的 crate `allocator`（對應 Chromium 的 `base/allocator`）。第 1、2 段只有 `shell` 依賴它，第 3 段做細查的 crate 也會。裡面只放要 `unsafe` 的：包住 mimalloc 的那一層、問一塊記憶體是誰的、問系統 mimalloc 握著多少。它有自己的 `README.md` 和 `soundness.md`。
+記帳的 allocator 是新的 crate `allocator`（對應 Chromium 的 `base/allocator`）。第 1、2 段只有 `shell` 依賴它，第 3 段做細查的 crate 也會。裡面只放要 `unsafe` 的：包住 mimalloc 的那一層、問一塊記憶體是誰的、問系統這個 process 的記憶體各屬於哪一類。它有自己的 `README.md` 和 `soundness.md`。
 
 #### 細查：最大的部分裡是哪些結構
 
@@ -146,29 +150,33 @@ GPU 的 texture 和 buffer、共用記憶體不經過 mimalloc。建立它們的
 ### 怎麼收集
 
 ```text
-要看的人 ──▶ Browser ──▶ 每個 process 的 IO thread ──▶ main、compositor、worker……
-                 │                     │
-                 └─ 讀每個 process 的總量 └─ 大類不必等 main thread，先備好
+要看的人 ──▶ Browser ──▶ 每個 process 的 IO thread ──▶ 那個 process 收集的 thread
+                 │                                          │
+                 └─ 讀每個 process 的總量                     ├─ 問系統和 allocator：自己做
+                                                            └─ V8 和 DOM 的 heap：請每個 isolate 的 thread 回答
 ```
 
+- **V8 和 DOM 的 heap 只有自己的 thread 讀得到**：閒著的叫醒它，正在跑 script 的用 V8 的 interrupt 打斷一下（`for (;;) {}` 也停得下來），先到的那一個回答。一定要等的只剩很久不回到 script 的工作，例如一次很大的排版。
+
 - **細查由每條 thread 報自己的**：樣式和排版只有 main thread 碰得到，所以由它走訪。這和 Chromium 讓 provider 在自己的 task runner 上回報是同一件事。
-- **忙的 process 不能卡住別人**：時間到了就用已經收到的，沒回答的部分標成「沒回答」，不當成 0。Chromium 等 15 秒；這裡的秒數第 1 段量過再定。
+- **忙的 process 不能卡住別人**：時間到了就用已經收到的，沒回答的部分標成「沒回答」，不當成 0。一個 process 等它的 thread 1 秒，Browser 等每個 process 1.5 秒（Chromium 是 15 秒），暫定，見「待決定」。在 macOS 上量到最慢的一次是 109 ms。
 - **兩種細度**：「輕」是前兩層和總帳，可以每秒問一次；「細」加上細查的走訪，問一次做一次。
-- **資料放在 `base`**：`ProcessMemoryDump`、`MemoryAllocatorDump`（對應 Chromium 同名的類別），其他 crate 只依賴它。
+- **收集的人和資料放在 `base::memory_dump`**（`MemoryDumpProvider`、`ProcessMemoryDump`，對應 Chromium 同名的類別）：有東西要報的各自登記，其他 crate 只依賴它。Chromium 一筆一個名字的 `MemoryAllocatorDump` 換成列舉 `Source`。
+- **Browser 的那一半**是 `browser` 的 `memory_instrumentation`（Chromium 的 `CoordinatorImpl`），在自己的 thread 上等，不擋 UI。
 
 ### 邊界
 
-- 回報是 renderer 送給 Browser 的，不能相信。種類是列舉，不是字串；數字是 `u64`，相加用飽和；每個種類最多一筆，所以大小有上限。
+- 回報是 renderer 送給 Browser 的，不能相信。每個種類在固定的位置，剛好一筆，沒有字串，所以大小固定；數字是 `u64`，相加用飽和。
 - 說謊的 renderer 只騙得到自己那一段；它的總量是作業系統說的。
-- 沒有問過就送來的回報，照現有的規則當成壞訊息。
+- 一個 process 回答了才再問它，所以訊息不用編號；沒有問過就送來的回報，照現有的規則當成壞訊息。
 - 新訊息照 `protocol` 的規則補 `MaxWireLen`、`@boundary` 和 `MESSAGES.md`。
 
 ### 從哪裡看
 
 兩個地方，共用同一份資料（「已決定的事項」第 3 條）：
 
-- **`about:memory`**：Browser 產生的一頁，打開時量一次，重新整理就再量一次。頁面本身沒有 script，只有使用者自己開得到，網頁不能把它放進 iframe。總帳沒開時只有總量和大類，其中 Rust 只有「握著」，頁面上寫怎麼打開。
-- **`python3 scripts/bench.py memory`**：固定走「空白頁 → 網頁 → 空白頁」，每秒記一次，交出一份表，可以用 `--against` 比兩個版本。`--watch` 開一個視窗讓人自己操作，在旁邊記錄。資料從 CDP 的 `Machopo.` 那一組方法拿。它開 machopo 時自己打開總帳；要量不受記帳影響的總量時，用 `--no-parts` 關掉。
+- **`about:memory`**：Browser 產生的一頁，打開時量一次，重新整理就再量一次。怎麼看寫在最上面，每一列旁邊寫它是什麼。頁面本身沒有 script，只有使用者自己開得到，網頁不能把它放進 iframe。總帳沒開時只有總量和大類，其中 Rust 只有「握著」，頁面上寫怎麼打開。
+- **`python3 scripts/bench.py memory`**：固定走「空白頁 → 網頁 → 空白頁」，每秒記一次，交出一份表，可以用 `--against` 比兩個版本。`--watch` 開一個一般的視窗讓人自己操作，在旁邊記錄；它從 `--remote-debugging-port` 問，因為經過 pipe 驅動的視窗不收人的滑鼠和鍵盤，所以 `Machopo.getMemory` 在一般的視窗也能用（那一組方法裡只有它）。資料從 CDP 的 `Machopo.` 那一組方法拿。它開 machopo 時自己打開總帳；要量不受記帳影響的總量時，用 `--no-parts` 關掉。
 
 ### 測試
 
@@ -179,7 +187,7 @@ GPU 的 texture 和 buffer、共用記憶體不經過 mimalloc。建立它們的
 - **細查**：不超過總帳（上面的 debug 檢查），共用的不重複算。
 - **漏標的**：repo 裡放一個固定的頁面，有文字、圖片、表格、canvas 和 script。「其他」超過門檻就失敗。每天的 CI 也跑，但它只有 Linux；macOS 和 Windows 在驗收時跑。
 - **收集**：renderer 的 main thread 忙等時問，照樣在時限內拿到前兩層和總帳，細查標成沒回答；收集中 process 結束，也不卡住。
-- **邊界**：沒問就送、種類重複、數字接近 `u64::MAX`。
+- **邊界**：沒問就送、數字接近 `u64::MAX`。種類不會重複，格式寫不出來。
 - **守不住的**：標錯部分（算到叫它的那一個），總和還是對的，只能靠看數字發現。最外面的「沒算到的」隨驅動和系統改變，只記錄，不讓測試失敗。
 
 ### 分階段
@@ -247,14 +255,12 @@ GPU 的 texture 和 buffer、共用記憶體不經過 mimalloc。建立它們的
 
 ## 待決定
 
-第 1 段的原型要回答，量過再定：
-
-1. **「握著」的來源**，Linux 和 Windows 還要在裝置上確認。macOS 已經有答案：`committed` 不會減少，改問系統，和 `footprint` 說的一致。
+1. **收集的時限**。先做成 1 秒和 1.5 秒，macOS 上最慢的一次是 109 ms（`progress.md` 的 1b）。
+2. **「握著」的來源**，Linux 和 Windows 還要在裝置上確認（1c）。macOS 已經有答案：`committed` 不會減少，改問系統，和 `footprint` 說的一致。
 
 之後的段落：
 
-2. **細查哪幾個部分**（第 3 段開始前，照第 2 段量到的選）。
-3. **收集的時限**（第 1 段量過再定）。
+3. **細查哪幾個部分**（第 3 段開始前，照第 2 段量到的選）。
 
 ## 之後的可能
 

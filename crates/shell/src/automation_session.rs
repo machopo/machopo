@@ -58,8 +58,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use base::SequenceNumber;
+use base::memory::Part;
+use base::memory_dump::{Amount, Source};
 use base::numerics::{clamp_round, f32_from_f64};
 use base64::Engine;
+use browser::memory_instrumentation::{ProcessMemory, ProcessType, is_in_total};
 use browser::{
     ContentsEvent, ExternalProtocolHandler, JavaScriptDialogEvent, PermissionChange,
     PermissionName, PermissionState, WebContents,
@@ -82,7 +85,7 @@ use protocol::request::{ReplyWay, RequestFailure, Responder};
 use protocol::viz::CopyOutputResult;
 use protocol::webdriver::{ErrorKind, Locator, WebDriverCommand, WebDriverError, WebDriverValue};
 use protocol::{DevToolsFrameToken, TabId};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use url::Url;
 use winit::keyboard::{Key, ModifiersState};
 
@@ -160,6 +163,55 @@ impl std::fmt::Debug for Outbox {
 /// let go of with [`forget`](Self::forget).
 #[derive(Debug)]
 pub struct Reply(Responder<Outbox>);
+
+/// What `process` uses memory for, as `Machopo.getMemory` says it: what isn't
+/// known isn't there.
+fn memory_of(process: &ProcessMemory) -> Value {
+    let mut entry = Map::new();
+    let process_type = match process.process_type {
+        ProcessType::Browser => "browser",
+        ProcessType::Gpu => "GPU",
+        ProcessType::Renderer => "renderer",
+    };
+    entry.insert("type".to_owned(), json!(process_type));
+    entry.insert("pid".to_owned(), json!(process.pid));
+    if !process.site.is_empty() {
+        entry.insert("site".to_owned(), json!(process.site));
+    }
+    if let Some(total) = process.total {
+        entry.insert("total".to_owned(), json!(total.now));
+        entry.insert("peak".to_owned(), json!(total.peak));
+    }
+    if let Some(unaccounted) = process.unaccounted() {
+        entry.insert("unaccounted".to_owned(), json!(unaccounted));
+    }
+    if let Some(dump) = &process.dump {
+        entry.insert("unanswered".to_owned(), json!(dump.unanswered));
+        let sources = Source::ALL.into_iter().filter_map(|source| {
+            let Amount { in_use, held } = dump.of(source);
+            let mut said = Map::new();
+            for (key, bytes) in [("inUse", in_use), ("held", held)] {
+                if let Some(bytes) = bytes {
+                    said.insert(key.to_owned(), json!(bytes));
+                }
+            }
+            if said.is_empty() {
+                return None;
+            }
+            said.insert("name".to_owned(), json!(source.name()));
+            said.insert("inTotal".to_owned(), json!(is_in_total(source)));
+            Some(Value::Object(said))
+        });
+        entry.insert("sources".to_owned(), sources.collect());
+        if let Some(parts) = &dump.parts {
+            let parts = Part::ALL
+                .into_iter()
+                .map(|part| json!({ "name": part.name(), "inUse": parts.of(part) }));
+            entry.insert("parts".to_owned(), parts.collect());
+        }
+    }
+    Value::Object(entry)
+}
 
 /// A command's client numbers it, in its session: where its answer goes.
 #[derive(Debug)]
@@ -523,7 +575,8 @@ pub struct AutomationSession {
     client_ids: SequenceNumber<u64>,
     /// The pipe's or the scenario runner's, in automation mode.
     driver: Option<ClientId>,
-    /// Automation mode: the `Machopo` domain is there.
+    /// Automation mode: all of the `Machopo` domain is there
+    /// ([`is_of_automation_alone`]).
     automation: bool,
     sessions: HashMap<String, Attached>,
     /// The frames that are targets of their own (their document in a
@@ -935,6 +988,14 @@ fn window_input(input: &WindowInput) -> Result<Input, Error> {
     }
 }
 
+/// Whether `method` is only for automation mode: the `Machopo` domain, which
+/// uses the window as a person does, when no one else may be using it. What
+/// the processes use memory for is asked of a window a person uses, too: a
+/// window that is driven takes none of their input.
+fn is_of_automation_alone(method: &Method) -> bool {
+    method.name().starts_with("Machopo.") && !matches!(method, Method::MachopoGetMemory)
+}
+
 impl AutomationSession {
     /// A session in automation mode over `browser`'s tabs as they are now
     /// (those don't count as created), driven by the client whose answers
@@ -949,7 +1010,8 @@ impl AutomationSession {
     }
 
     /// A session for remote debugging only (`machopo --remote-debugging-port`
-    /// in a window a person uses): no driver, no `Machopo` domain.
+    /// in a window a person uses): no driver, and of the `Machopo` domain
+    /// only what leaves the window alone ([`is_of_automation_alone`]).
     pub fn for_remote_debugging(browser: &BrowserWindow) -> Self {
         Self::without_driver(browser)
     }
@@ -2227,6 +2289,10 @@ impl AutomationSession {
             | ContentsEvent::ExternalProtocolLookedUp { .. }
             | ContentsEvent::ExternalProtocolStateChanged
             | ContentsEvent::LeftEmpty => {}
+            // `about:memory` has what it is made of: ready to commit.
+            ContentsEvent::MemoryDumped { navigation_id, .. } => {
+                self.navigation_ready(tab, *navigation_id, None);
+            }
             // Nothing says what the page shows: what waited for it fails,
             // as one whose renderer went.
             ContentsEvent::VisualStateFailed { request_id } => {
@@ -3056,9 +3122,7 @@ impl AutomationSession {
                 format!("'{}' wasn't found", command.method.name()),
             )))
         };
-        // Automation mode's only: the window as a person uses it, which no
-        // one else does then.
-        if !self.automation && command.method.name().starts_with("Machopo.") {
+        if !self.automation && is_of_automation_alone(&command.method) {
             return not_found();
         }
         if command
@@ -3181,6 +3245,21 @@ impl AutomationSession {
                     })
                     .collect();
                 return Dispatched::Now(Ok(json!({ "renderers": renderers })));
+            }
+            Method::MachopoGetMemory => {
+                let reply = self.reply(client, command);
+                let asked = browser
+                    .view()
+                    .hosts()
+                    .request_memory_dump(move |processes| {
+                        let processes: Vec<Value> = processes.iter().map(memory_of).collect();
+                        reply.answer(Ok(json!({ "processes": processes })));
+                    });
+                // The reply went with what was to be told.
+                if let Err(error) = asked {
+                    tracing::warn!(%error, "no thread to ask the processes what they have");
+                }
+                return Dispatched::Later;
             }
             Method::BrowserClose => {
                 self.close = true;
@@ -4732,6 +4811,15 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect()
+    }
+
+    /// In a window a person uses, a client may ask what the processes use
+    /// memory for, and nothing else of the `Machopo` domain.
+    #[test]
+    fn a_persons_window_is_asked_for_its_memory_alone() {
+        assert!(!is_of_automation_alone(&Method::MachopoGetMemory));
+        assert!(!is_of_automation_alone(&Method::BrowserGetVersion));
+        assert!(is_of_automation_alone(&Method::MachopoGetRendererBudgets));
     }
 
     /// A command's answer goes to its client, in its session; one let go

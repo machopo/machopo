@@ -35,4 +35,5 @@ python3 scripts/bench/raster/raster_test.py
 python3 scripts/bench/replay_test.py
 python3 scripts/bench/census/census_test.py
 python3 scripts/bench/ipc/ipc_test.py
+python3 scripts/bench/memory/memory_test.py
 ```

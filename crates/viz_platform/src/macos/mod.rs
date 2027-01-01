@@ -36,7 +36,8 @@ pub use ca::{MacOSCoreAnimationPresenter, create_ca_presenter, visual_top_left_g
 pub use io_surface::DecodedImage;
 pub use remote_layer::{RemoteLayerHost, RemoteLayerPresenter, remote_layer_api_supported};
 pub use shared_texture::{
-    AcquiredTexture, LentTexture, SharedTexture, SharedTextures, gpu_memory, registry_id,
+    AcquiredTexture, LentTexture, SharedTexture, SharedTextures, gpu_memory, gpu_memory_in_use,
+    registry_id,
 };
 pub use video_toolbox::{
     DecoderKind, DecompressionSession, UnfinishedImage, VideoCodec, VideoFormat,

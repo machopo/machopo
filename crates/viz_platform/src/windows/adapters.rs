@@ -3,7 +3,8 @@
 
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG, DXGI_ADAPTER_FLAG_SOFTWARE,
-    IDXGIFactory1,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIFactory1,
 };
 
 /// Microsoft's vendor id, and of its adapters the Basic Render Driver's
@@ -41,6 +42,24 @@ pub fn gpu_memory(adapter: &wgpu::Adapter) -> Option<u64> {
     let is_apart = adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu;
     let shared = if is_apart { 0 } else { desc.SharedSystemMemory };
     u64::try_from(desc.DedicatedVideoMemory.saturating_add(shared)).ok()
+}
+
+/// How many bytes `adapter`'s driver has for this process now, its own and the computer's, as the
+/// system has it. None if it can't say, or isn't one of Direct3D's.
+pub fn gpu_memory_in_use(adapter: &wgpu::Adapter) -> Option<u64> {
+    // SAFETY: only what the adapter is is asked, which it is alive for.
+    let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }?;
+    let groups = [
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+        DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+    ];
+    groups.into_iter().try_fold(0_u64, |sum, group| {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: `raw_adapter` is a valid `IDXGIAdapter3` COM object, whose first node (the
+        // only one of an adapter that isn't several linked) writes one `info`.
+        unsafe { hal.raw_adapter().QueryVideoMemoryInfo(0, group, &mut info) }.ok()?;
+        Some(sum.saturating_add(info.CurrentUsage))
+    })
 }
 
 fn is_a_gpu(desc: &DXGI_ADAPTER_DESC1) -> bool {
@@ -111,6 +130,30 @@ mod tests {
             let memory = gpu_memory(&adapter).unwrap();
             let name = adapter.get_info().name;
             assert!(((1 << 27)..(1 << 40)).contains(&memory), "{name}: {memory}");
+        }
+    }
+
+    /// What is made on a device is in it. Other tests make things at the same time, smaller
+    /// ones.
+    #[test]
+    fn what_is_made_is_in_use() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12)) {
+            let name = adapter.get_info().name;
+            let before = gpu_memory_in_use(&adapter).unwrap();
+            let descriptor = wgpu::DeviceDescriptor::default();
+            let (device, _queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
+            let _made = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 128 << 20,
+                usage: wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let after = gpu_memory_in_use(&adapter).unwrap();
+            assert!(after >= before + (64 << 20), "{name}: {before} to {after}");
         }
     }
 }

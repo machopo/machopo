@@ -12,6 +12,7 @@ its results in `target/bench/<name>/`.
     python scripts/bench.py census blink-perf [--dirs bindings,dom] | speedometer  # what each binding call makes: scopes, roots, operations, counted
     python scripts/bench.py gc [--heaps gc,gc-parallel,v8]  # the GC microbenchmarks on the gc crate's heap and V8's: pauses, GC time, memory
     python scripts/bench.py ipc [--cases fetch-body,...] [--against REV]  # what crosses machopo's process boundary, how fast: against Chrome (or another machopo)
+    python scripts/bench.py memory [youtube | URL] [--against REV | --watch]  # what each of machopo's processes uses memory for: on a page, before it and after
 
 Standard library only. Every command exits non-zero on failure.
 """
@@ -281,6 +282,31 @@ def main() -> int:
                         "of its own the tools run it with (--gpu-process)")
     ipc.set_defaults(func=cmd_ipc)
 
+    memory = sub.add_parser(
+        "memory",
+        help="what each of machopo's processes uses memory for, as they say it: on a blank page, on another, and on "
+        "a blank one after it (target/bench/memory/memory.md)",
+    )
+    memory.add_argument("page", nargs="?", help="a page recorded for raster (default youtube), or a URL")
+    memory.add_argument("--seconds", type=float, default=20, help="how long the page stays (default 20)")
+    memory.add_argument("--no-parts", action="store_true",
+                        help="don't keep what Rust's memory is for, which takes some time and memory itself")
+    memory.add_argument("--watch", action="store_true",
+                        help="open a window to use by hand, and say what there is each second until it is closed "
+                        "(target/bench/memory/watch.md)")
+    memory.add_argument(
+        "--against",
+        metavar="REV",
+        help="machopo at this commit (checked out in ../machopo-against, built into target/against; it must pin "
+        "../third_party alike) and the working tree's: target/bench/memory/compare.md",
+    )
+    memory.add_argument("--runs", type=int, default=3, help="with --against, how many times each goes, taking turns "
+                        "(default 3)")
+    memory.add_argument("--binary", metavar="PATH", help="this machopo, not one built for the run")
+    memory.add_argument("--single-process", action="store_true",
+                        help="the renderers and Viz threads of machopo's own process (machopo's --single-process)")
+    memory.set_defaults(func=cmd_memory)
+
     args = parser.parse_args()
     return args.func(args)
 
@@ -325,6 +351,13 @@ def cmd_ipc(args: argparse.Namespace) -> int:
     import ipc
 
     return ipc.cmd_ipc(args)
+
+
+def cmd_memory(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(BENCH / "memory"))
+    import memory
+
+    return memory.cmd_memory(args)
 
 
 def cmd_raster(args: argparse.Namespace) -> int:

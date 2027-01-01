@@ -15,6 +15,7 @@ use protocol::content_security_policy::{WireCspViolation, WireCspViolations};
 use protocol::control_channel::{self, ChannelLink, SendError, send_over, to_browser, to_renderer};
 use protocol::frame_sink_channel::{FromBrowser, TILE_REGION_LEN, TILE_REGIONS};
 use protocol::input::InputEvent;
+use protocol::memory_instrumentation::MemoryDumpAnswer;
 use protocol::message_name::Named;
 use protocol::network::{
     CompletionStatus, LoadResult, NetError, NetErrorCode, RedirectInfo, RequestDestination,
@@ -45,6 +46,7 @@ use crate::bad_message::BadMessageReason;
 use crate::child_process_launcher::{self, ChildProcess};
 use crate::font_data_service::{FontDataService, FontRequest, SERVES_SYSTEM_FONTS};
 use crate::hang_monitor::Responsiveness;
+use crate::memory_instrumentation::{ClientProcess, ProcessType};
 use crate::navigation_controller::SavedHistoryState;
 use crate::origin_bound::{OriginBound, RedirectChain};
 use crate::renderer_budget::RendererBudget;
@@ -448,6 +450,9 @@ struct ChannelHost {
     /// (with Viz in a GPU process), whose end tells Viz it is over: this
     /// one carries none, while a GPU process runs.
     to_viz_direct: bool,
+    /// What it says it uses memory for is this process's. None once the
+    /// channel is over: it will say no more.
+    memory: Option<ClientProcess>,
 }
 
 impl Handler<Channel> for ChannelHost {
@@ -494,6 +499,11 @@ impl Handler<Channel> for ChannelHost {
                     tracing::debug!(?error, "a renderer's ack for Viz after it went");
                 }
             }
+            to_browser::MEMORY => {
+                let answer = message.decode::<MemoryDumpAnswer>()?;
+                let memory = self.memory.as_ref().ok_or(BadMessage::Rejected)?;
+                memory.answered(answer)?;
+            }
             _ => return Err(BadMessage::Rejected),
         }
         Ok(())
@@ -501,6 +511,7 @@ impl Handler<Channel> for ChannelHost {
 
     fn gone(&mut self, gone: Gone) {
         tracing::debug!(?gone, "a renderer's channel is over");
+        self.memory = None;
         if let Some(host) = self.host.take() {
             // After the last of its messages for Viz, on the same way: this
             // one, unless they go to a GPU process.
@@ -2575,6 +2586,11 @@ impl RenderProcessHost {
                         process,
                         to_viz_direct.then(|| link.clone()),
                     ));
+                    let to_memory = link.clone();
+                    let memory =
+                        ClientProcess::new(ProcessType::Renderer, child.id(), move |request| {
+                            send_over(&to_memory, to_renderer::MEMORY, &request).is_ok()
+                        });
                     io.serve(
                         endpoint,
                         ChannelHost {
@@ -2582,6 +2598,7 @@ impl RenderProcessHost {
                             process,
                             viz,
                             to_viz_direct,
+                            memory: Some(memory),
                         },
                     );
                     let to_compositor = CompositorSender::over(link.clone());

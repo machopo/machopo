@@ -135,8 +135,9 @@ MEDIA_PLATFORM_DEPENDENCIES = {"libc", "objc2-audio-toolbox", "objc2-core-audio-
 # to ANGLE.
 GL_ANGLE_DEPENDENCIES = {"objc2", "objc2-metal", "windows"}
 # Every block of Rust's in machopo goes through `allocator`, so its `unsafe` is read
-# with nothing but mimalloc behind it and the ledger's sums (`base`) beside it.
-ALLOCATOR_DEPENDENCIES = {"base", "libc", "mimalloc"}
+# with nothing but mimalloc and the system behind it and the ledger's sums (`base`)
+# beside it.
+ALLOCATOR_DEPENDENCIES = {"base", "libc", "libmimalloc-sys", "mach2", "mimalloc", "windows-sys"}
 # The crates whose [dependencies] are only these.
 ONLY_DEPENDENCIES = {
     "l10n": L10N_DEPENDENCIES,
@@ -354,6 +355,10 @@ PROTOCOL_ALLOWED = {
             "the client's end within the process Viz is in",
         "pub fn new(send: impl Fn(CompositorFrameSinkClientMsg) + Send + Sync + 'static) -> Self {":
             "the client's end within the process Viz is in",
+    },
+    "crates/protocol/src/memory_instrumentation.rs": {
+        "pub fn answer(self, send: impl FnOnce(MemoryDumpAnswer) + Send + 'static) {":
+            "how the process that is asked sends its answer: a function's, not a message's",
     },
     "crates/protocol/src/gpu_raster.rs": {
         # As a sink's client's end is, a renderer process's.

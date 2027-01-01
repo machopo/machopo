@@ -22,6 +22,7 @@ import platform
 import queue
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -29,6 +30,7 @@ import tempfile
 import threading
 import time
 import typing
+import urllib.parse
 import urllib.request
 import zipfile
 from datetime import date
@@ -447,25 +449,30 @@ class CdpPipe:
         self.events: queue.Queue[dict | None] = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
 
-    def _read(self) -> None:
+    def _send(self, message: bytes) -> None:
+        self.to_browser.write(message + b"\0")
+        self.to_browser.flush()
+
+    def _messages(self) -> typing.Iterator[bytes]:
+        """What the browser sends, until it ends."""
         buffer = b""
-        while True:
-            try:
-                chunk = self.from_browser.read1(65536)
-            except (OSError, ValueError):
-                chunk = b""
-            if not chunk:
-                self.answers.put(None)
-                self.events.put(None)
-                return
+        while chunk := self.from_browser.read1(65536):
             buffer += chunk
             while b"\0" in buffer:
                 message, buffer = buffer.split(b"\0", 1)
+                yield message
+
+    def _read(self) -> None:
+        # Closed on this side while it is read: an end as well.
+        with contextlib.suppress(OSError, ValueError):
+            for message in self._messages():
                 try:
                     message = json.loads(message)
                 except ValueError:
                     continue
                 (self.answers if "id" in message else self.events).put(message)
+        self.answers.put(None)
+        self.events.put(None)
 
     def call(self, method: str, params: dict | None = None, session: str | None = None, timeout: float = 30) -> dict:
         """`method`'s result; `RuntimeError` on its error, or if the browser
@@ -475,8 +482,7 @@ class CdpPipe:
         if session:
             command["sessionId"] = session
         try:
-            self.to_browser.write(json.dumps(command).encode() + b"\0")
-            self.to_browser.flush()
+            self._send(json.dumps(command).encode())
         except (OSError, ValueError):
             raise RuntimeError(f"{self.name} has ended")
         deadline = time.monotonic() + timeout
@@ -553,6 +559,78 @@ class CdpPipe:
                 stream.close()
             except OSError:
                 pass
+
+
+class CdpSocket(CdpPipe):
+    """The same through the websocket of a browser run with
+    `--remote-debugging-port`, at `url`. machopo's window takes a person's
+    input then; driven through the pipe, it takes none but the pipe's."""
+
+    def __init__(self, process: subprocess.Popen, url: str) -> None:
+        address = urllib.parse.urlsplit(url)
+        with socket.create_connection((address.hostname, address.port), timeout=30) as connection:
+            connection.settimeout(None)
+            # Each keeps the connection open until it is closed itself.
+            to_browser, from_browser = connection.makefile("wb"), connection.makefile("rb")
+        key = base64.b64encode(os.urandom(16)).decode()
+        to_browser.write((f"GET {address.path} HTTP/1.1\r\nHost: {address.netloc}\r\nUpgrade: websocket\r\n"
+                          f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                         .encode())
+        to_browser.flush()
+        status = from_browser.readline().decode("latin-1").strip()
+        if " 101 " not in f"{status} ":
+            to_browser.close()
+            from_browser.close()
+            raise RuntimeError(f"{url} is no websocket: {status or 'it has ended'}")
+        while from_browser.readline().strip():
+            pass
+        super().__init__(process, to_browser, from_browser)
+
+    def _send(self, message: bytes) -> None:
+        size = len(message)
+        # A whole text message, masked, as all a client sends is.
+        if size < 126:
+            head = struct.pack("!BB", 0x81, 0x80 | size)
+        elif size < 1 << 16:
+            head = struct.pack("!BBH", 0x81, 0x80 | 126, size)
+        else:
+            head = struct.pack("!BBQ", 0x81, 0x80 | 127, size)
+        mask = os.urandom(4)
+        self.to_browser.write(head + mask + bytes(byte ^ mask[i % 4] for i, byte in enumerate(message)))
+        self.to_browser.flush()
+
+    def _messages(self) -> typing.Iterator[bytes]:
+        message = b""
+        while len(head := self.from_browser.read(2)) == 2:
+            size = head[1] & 0x7F
+            if size >= 126:
+                size = int.from_bytes(self.from_browser.read(2 if size == 126 else 8), "big")
+            part = self.from_browser.read(size)
+            kind = head[0] & 0x0F
+            if kind == 8:
+                return
+            # The browser pings nobody, and a pong answers nothing of ours.
+            if kind > 8:
+                continue
+            message += part
+            if head[0] & 0x80:
+                yield message
+                message = b""
+
+
+def devtools_url(log: Path, process: subprocess.Popen, timeout: float = 30) -> str:
+    """Where `process`, run with `--remote-debugging-port` and its standard
+    error in `log`, listens, once it says so; `RuntimeError` if it ends
+    first, or says nothing in `timeout` seconds."""
+    deadline = time.monotonic() + timeout
+    while True:
+        ended = process.poll() is not None
+        said = re.search(r"^DevTools listening on (ws://\S+)$", log.read_text(encoding="utf-8", errors="replace"), re.M)
+        if said:
+            return said[1]
+        if ended or time.monotonic() > deadline:
+            raise RuntimeError(f"the browser {'ended' if ended else 'listens nowhere'}: {log}")
+        time.sleep(0.05)
 
 
 # Whether the tools run machopo with each tab's renderer threads of its

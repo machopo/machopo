@@ -12,6 +12,10 @@ pub use net::{file_path, file_url};
 /// The built-in demo page, shown by `machopo` without arguments.
 const DEMO_HTML: &str = include_str!("../../../resources/demo.html");
 
+/// The path of `about:memory`, whose markup is made as it is navigated to
+/// (`about_memory`).
+pub(crate) const MEMORY: &str = "memory";
+
 /// The markup of a built-in page, or `None` if `url` isn't one: by its
 /// path, a query or fragment after it (`about:blank#top` is `about:blank`).
 pub fn about_page(url: &str) -> Option<&'static str> {

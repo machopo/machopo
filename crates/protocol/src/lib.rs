@@ -69,6 +69,7 @@ pub mod gpu_raster;
 pub mod header_list;
 pub mod indexed_db;
 pub mod input;
+pub mod memory_instrumentation;
 pub mod message_name;
 pub mod network;
 pub mod permissions_policy;

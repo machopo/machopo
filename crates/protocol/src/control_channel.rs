@@ -32,8 +32,11 @@ pub mod to_renderer {
     /// [`crate::frame_sink_channel::FromBrowser`], for the IO thread: with
     /// Viz in a GPU process, the renderer's way to it.
     pub const VIZ: u32 = 2;
+    /// [`crate::memory_instrumentation::MemoryDumpRequest`], for the IO
+    /// thread.
+    pub const MEMORY: u32 = 3;
     /// How many there are.
-    pub const COUNT: u32 = 3;
+    pub const COUNT: u32 = 4;
 }
 
 /// The destinations at the browser's end: what a renderer's messages are
@@ -55,8 +58,11 @@ pub mod to_browser {
     /// `crate::frame_sink_channel::to_gpu::ACK_RETIRED`, and one sent here
     /// is a bad message, as [`FRAME_SINK`] is.
     pub const ACK_RETIRED: u32 = 2;
+    /// [`crate::memory_instrumentation::MemoryDumpAnswer`], once for each
+    /// [`super::to_renderer::MEMORY`].
+    pub const MEMORY: u32 = 3;
     /// How many there are.
-    pub const COUNT: u32 = 3;
+    pub const COUNT: u32 = 4;
 }
 
 /// The most bytes of shared memory one end of a channel writes large

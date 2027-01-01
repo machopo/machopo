@@ -32,6 +32,7 @@ use protocol::gpu_channel::{
 use protocol::gpu_raster::{
     GpuRasterClient, GpuRasterMsg, InvalidGpuRasterMsg, PictureForWebGl, ToGpuRaster,
 };
+use protocol::memory_instrumentation::MemoryDumpRequest;
 use protocol::message_name::Named;
 use protocol::video_decoder::ToVideoDecoder;
 #[cfg(target_os = "macos")]
@@ -260,6 +261,19 @@ impl<P: Platform> Handler<P> for GpuChannel<P> {
                 // the GPU main thread from here.
                 GpuDebug::Hang => self.to_viz(VizMsg::Display(DisplayMsg::Hang)),
             },
+            to_gpu::MEMORY => {
+                let link = self.link.clone();
+                message
+                    .decode::<MemoryDumpRequest>()?
+                    .answer(move |answer| {
+                        send_on(
+                            &link,
+                            to_browser::MEMORY,
+                            &answer,
+                            "what memory is used for after the channel to the browser",
+                        );
+                    });
+            }
             _ => return Err(BadMessage::Rejected),
         }
         Ok(())

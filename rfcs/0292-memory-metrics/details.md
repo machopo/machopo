@@ -198,13 +198,16 @@
 | | macOS | Linux | Windows |
 | --- | --- | --- | --- |
 | 總量 | `proc_pid_rusage` | `/proc/<pid>/status` | `GetProcessMemoryInfo` |
-| C++ 的 malloc | `malloc_zone_statistics` | `mallinfo2`（glibc 2.33 起） | `HeapWalk` 或 `HeapSummary` |
-| 顯示卡 | `MTLDevice.currentAllocatedSize` | `VK_EXT_memory_budget`；沒有時用 wgpu 的配置報告 | `IDXGIAdapter3::QueryVideoMemoryInfo` |
+| 握著的：Rust、C 的 malloc、共用記憶體、程式自己的 | 走一遍自己的區段（`mach_vm_region_recurse`），照名字分，只算寫過的頁 | `/proc/self/smaps` | mimalloc 的 `committed`；共用記憶體和程式自己的沒有 |
+| C 的 malloc 在用的 | `malloc_zone_statistics` | `mallinfo2`（glibc 2.33 起） | `HeapSummary` |
+| 顯示卡 | 握著的 `task_info`（`TASK_VM_INFO`）；在用的 `MTLDevice.currentAllocatedSize` | `VK_EXT_memory_budget`；沒有就不說 | `IDXGIAdapter3::QueryVideoMemoryInfo` |
 
 - 總量的最高值，`scripts/bench/common.py` 的 `peak_memory` 已經在三個平台上讀。現在的量和其他幾列還沒有在 Linux 和 Windows 上試過。
 - wgpu 的 `generate_allocator_report` 在 Vulkan 和 DirectX 12 有，在 Metal 沒有；它的計數（`counters` feature）在 Metal 也沒有實作。所以 macOS 要向 `MTLDevice` 問。
 - macOS 的 malloc 裡也有 Metal 自己配的，例如每批工作的資源清單，GPU process 的那一類因此不只是我們的 C++。
 - mimalloc 在 macOS 和 Linux 歸還之後 `committed` 不減少，要另外問系統（「瀏覽器裡的原型」）。
+- macOS 的顯示卡要問兩個地方：`currentAllocatedSize` 只有我們向 Metal 要的，還沒寫過的也算，驅動自己的不算；總量裡算的是系統記的那一個。`about:demo` 上是 24.8 對 134.7 MB。
+- macOS 的總量把共用記憶體碰過的頁算給每一個碰它的 process。map 了多少不能用：還沒碰的也在裡面。
 
 ## 參考資料
 

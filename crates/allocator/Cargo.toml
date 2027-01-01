@@ -17,8 +17,15 @@ workspace = true
 [dependencies]
 base.workspace = true
 libc.workspace = true
-mimalloc.workspace = true
-
-[dev-dependencies]
-# For a block's size (`usable_size`).
+# Its statistics (`extended`): how much it holds, and a block's size in the tests.
 mimalloc = { workspace = true, features = ["extended"] }
+# Its options: the name its memory has for the system.
+libmimalloc-sys.workspace = true
+
+# The process's mappings, each with its name.
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2.workspace = true
+
+# The process's heap.
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

@@ -42,6 +42,7 @@ mod buffer;
 pub mod devtools;
 mod gc_platform;
 mod isolate_state;
+mod memory_dump;
 mod module_record;
 mod oom;
 mod platform;

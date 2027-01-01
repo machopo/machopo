@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use base::memory_dump::{self, Amount, Answer, MemoryDumpProvider, Source};
 use gfx::{PredefinedColorSpace, Size};
 use protocol::SharedBuffer;
 use protocol::viz::{BlendMode, I420Layout, MAX_TEXTURE_SIZE, chroma_size};
@@ -683,7 +684,11 @@ impl TexturePool {
 }
 
 #[cfg(target_os = "linux")]
-use viz_platform::linux::request_device_exporting_sync_files;
+use viz_platform::linux::{gpu_memory_in_use, request_device_exporting_sync_files};
+#[cfg(target_os = "macos")]
+use viz_platform::macos::gpu_memory_in_use;
+#[cfg(windows)]
+use viz_platform::windows::gpu_memory_in_use;
 
 /// Only Linux has a sync_file of a submission's end: what a Wayland window drawn in a GPU
 /// process needs, and what another driver's pictures come with.
@@ -700,7 +705,50 @@ fn request_device_exporting_sync_files(
 /// still working as the process exits runs under the C++ destructors
 /// `exit` runs. Mesa's lavapipe compiles shaders with LLVM on its own
 /// threads as it draws, and LLVM's globals torn down under them crashed it.
-static SHARED: Mutex<Option<Arc<GpuContext>>> = Mutex::new(None);
+static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+
+struct Shared {
+    context: Arc<GpuContext>,
+    /// What its adapter's driver has is the process's GPU memory, once: one
+    /// device's driver says it for them all.
+    _counted: memory_dump::Registration,
+}
+
+impl Shared {
+    fn new(context: Arc<GpuContext>) -> Self {
+        let adapter = context.adapter.clone();
+        Self {
+            context,
+            _counted: memory_dump::register(Arc::new(DriverMemory(adapter))),
+        }
+    }
+}
+
+/// Says how much memory the driver has for this process, for the GPU to use
+/// (Chromium's `SharedContextState` and its `gpu/` allocator dumps, which add
+/// up what each made; the driver's own is in this too).
+struct DriverMemory(wgpu::Adapter);
+
+impl MemoryDumpProvider for DriverMemory {
+    fn on_memory_dump(&self, answer: Answer) {
+        let bytes = gpu_memory_in_use(&self.0);
+        // Metal says what it was asked for, and the system what there is of it
+        // (the executable's `allocator`); the others' say what they have, with
+        // what they keep to give out again.
+        let amount = if cfg!(target_os = "macos") {
+            Amount {
+                in_use: bytes,
+                held: None,
+            }
+        } else {
+            Amount {
+                in_use: None,
+                held: bytes,
+            }
+        };
+        answer.give(&[(Source::Gpu, amount)]);
+    }
+}
 
 /// What the device has past what every one does, of what `adapter` can: what
 /// its video decoders leave their pictures in, textures of NV12 on Windows, and
@@ -734,7 +782,7 @@ impl GpuContext {
         needs: &DeviceNeeds,
     ) -> Result<Arc<Self>, String> {
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(context) = shared.as_ref() {
+        if let Some(Shared { context, .. }) = shared.as_ref() {
             let drawable = surface.is_none_or(|s| context.adapter.is_surface_supported(s));
             if drawable && context.serves(needs) {
                 return Ok(context.clone());
@@ -746,7 +794,7 @@ impl GpuContext {
             return Self::new(surface, needs, 0).map(Arc::new);
         }
         let context = Arc::new(Self::new(surface, needs, 0)?);
-        *shared = Some(context.clone());
+        *shared = Some(Shared::new(context.clone()));
         Ok(context)
     }
 
@@ -763,7 +811,7 @@ impl GpuContext {
         needs: &DeviceNeeds,
     ) -> Result<Arc<Self>, String> {
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(context) = shared.as_ref()
+        if let Some(Shared { context, .. }) = shared.as_ref()
             && context.generation > lost.generation
             && context.serves(needs)
         {
@@ -775,7 +823,7 @@ impl GpuContext {
         )]
         let generation = lost.generation + 1;
         let context = Arc::new(Self::new(surface, needs, generation)?);
-        *shared = Some(context.clone());
+        *shared = Some(Shared::new(context.clone()));
         Ok(context)
     }
 
@@ -786,7 +834,7 @@ impl GpuContext {
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         if shared
             .as_ref()
-            .is_some_and(|shared| Arc::ptr_eq(shared, context))
+            .is_some_and(|shared| Arc::ptr_eq(&shared.context, context))
         {
             *shared = None;
         }
@@ -1877,6 +1925,39 @@ mod tests {
         );
         for gpu in [None, Some(""), Some("gpu"), Some("CPU"), Some("warp")] {
             assert_eq!(AdapterPreference::parse(gpu), AdapterPreference::Gpu);
+        }
+    }
+
+    /// The driver says what it has for the process, as long as the process
+    /// has the device, and for one device alone.
+    #[test]
+    fn the_processs_device_says_what_its_driver_has() {
+        // Other tests let go of the device meanwhile.
+        let said = (0..100).find_map(|_| {
+            let _context = GpuContext::shared(None, &DeviceNeeds::default()).unwrap();
+            let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let Shared { context, .. } = shared.as_ref()?;
+            let (done, dump) = std::sync::mpsc::channel();
+            memory_dump::collect_on_thread(std::time::Duration::from_secs(60), move |dump| {
+                done.send(dump).unwrap();
+            })
+            .unwrap();
+            Some((dump.recv().unwrap(), gpu_memory_in_use(&context.adapter)))
+        });
+        let (dump, driver) = said.expect("a device");
+        let Amount { in_use, held } = dump.of(Source::Gpu);
+        let (said, other) = if cfg!(target_os = "macos") {
+            (in_use, held)
+        } else {
+            (held, in_use)
+        };
+        assert_eq!((said.is_some(), other), (driver.is_some(), None));
+        // Two of them would be twice as much. Other tests draw meanwhile.
+        if let (Some(said), Some(driver)) = (said, driver) {
+            assert!(
+                said < driver.saturating_mul(2).max(1 << 20),
+                "{said}, {driver}"
+            );
         }
     }
 

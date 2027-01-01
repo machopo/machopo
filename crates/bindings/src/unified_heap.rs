@@ -426,6 +426,11 @@ pub trait EmbedderHeapState: 'static {
     fn snapshot(&mut self, graph: &mut HeapGraph<'_, '_, '_, '_>) {
         let _ = graph;
     }
+    /// What the heap has, for a memory dump (`elise::Heap::stats`). Nothing
+    /// said by default.
+    fn memory(&mut self) -> base::memory_dump::Amount {
+        base::memory_dump::Amount::default()
+    }
 }
 
 /// The embedder heap that is the isolate's state, a `T`, reached through
@@ -510,6 +515,7 @@ pub fn set_isolate_state_with_embedder_heap<T: EmbedderHeapState>(
     // with the state, and the boxes V8 points to with it.
     let registration = unsafe { register_embedder_heap(isolate, Box::new(heap)) };
     crate::isolate_state::keep_registration(isolate, registration);
+    crate::memory_dump::set_embedder_heap::<T>(isolate);
 }
 
 /// Whether an object of the heap is part of the page, for a heap snapshot

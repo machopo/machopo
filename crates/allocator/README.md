@@ -11,7 +11,13 @@
 static GLOBAL: allocator::Allocator = allocator::Allocator;
 ```
 
-只有 `shell` 的 `machopo` 這樣寫。其他 crate 的測試用平台的 allocator，總帳永遠是關的。
+只有 `shell` 的 `machopo` 這樣寫。它在 `main` 的第一行另外登記「握著」的數字（見下面）：
+
+```rust
+let _allocator = allocator::register_memory_dump_provider(); // 在 process 的 sandbox 之前
+```
+
+其他 crate 的測試用平台的 allocator，總帳永遠是關的。
 
 標和讀：
 
@@ -35,6 +41,23 @@ match memory::usage() {
 - 每條 thread 記自己的，讀的時候加起來。讀的時候別的 thread 不會停，所以它們正在要和正在放的可能只算到一半；都停下來時一個 byte 都不差。前 127 條 thread 之後的共用一份，用 atomic 加，慢一點，一樣準。
 - C++ 那一側（V8、Skia）不經過這裡。
 
+## 握著多少
+
+`usage.rs`：這個 process 的記憶體，系統分得出是誰的那幾類，交給 `base::memory_dump`。allocator 握著的比在用的多：放掉的會留一會，一頁裡只要有一塊還在，整頁都在。
+
+| | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Rust 握著的 | 名字（標籤）是 241 的區段裡寫過的頁 | `smaps` 裡叫 `[anon:mimalloc]` 的；kernel 不記名字時用 mimalloc 的 `committed` | mimalloc 的 `committed` |
+| C 的 `malloc` 握著的 | 名字是它那幾個的區段 | `mallinfo2`（glibc） | `HeapSummary` |
+| C 的 `malloc` 在用的 | `malloc_zone_statistics` | 同上 | 同上 |
+| 顯示卡 | 系統記的 graphics、media 和 purgeable（`IOSurface` 是 purgeable） | 驅動說（`viz_platform`） | 驅動說 |
+| 碰過的共用記憶體 | 沒有名字、和別人共用的區段 | `/memfd:` 的 | 沒有 |
+| 程式自己的資料和 stack | 檔案裡寫過的頁，和 stack | 同左；glibc 的 thread stack 要夠新才有名字 | 沒有 |
+
+- **mimalloc 自己的 `committed` 在 macOS 和 Linux 上不會減少**：還給系統的它照樣算著，所以問系統。
+- **標籤 241 是我們選的**：mimalloc 預設的 100 和顯示卡的驅動一樣，分不開。在第一次配置之前設好。
+- macOS 上走一遍所有區段，renderer 有上萬個，要幾毫秒，所以在收集的 thread 上做。
+
 ## 測試
 
 ```sh
@@ -42,4 +65,4 @@ cargo test -p allocator
 python3 scripts/test.py allocator miri   # 改了 `unsafe` 時：同一批測試在 Miri 底下，兩種 aliasing 的模型各一次
 ```
 
-要總帳的測試在自己的 process 裡跑（`with_ledger`）：開不開由第一次配置決定，而且別的測試的配置不能混進來。
+要總帳的測試在自己的 process 裡跑（`with_ledger`）：開不開由第一次配置決定，而且別的測試的配置不能混進來。「握著多少」的測試共用一次登記：登記兩次，每個數字都會是兩倍。

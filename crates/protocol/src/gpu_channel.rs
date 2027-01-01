@@ -44,8 +44,11 @@ pub mod to_gpu {
     /// [`super::BufferReleased`]: the window's compositor is done with a
     /// buffer the GPU process draws the window into.
     pub const PRESENTATION: u32 = 5;
+    /// [`crate::memory_instrumentation::MemoryDumpRequest`]: what the GPU
+    /// process uses memory for.
+    pub const MEMORY: u32 = 6;
     /// How many there are.
-    pub const COUNT: u32 = 6;
+    pub const COUNT: u32 = 7;
 }
 
 /// The destinations at the browser's end: what the GPU process's messages
@@ -59,8 +62,11 @@ pub mod to_browser {
     /// [`super::PresentationMsg`]: what the GPU process draws the window
     /// into, for the browser to show.
     pub const PRESENTATION: u32 = 2;
+    /// [`crate::memory_instrumentation::MemoryDumpAnswer`], once for each
+    /// [`super::to_gpu::MEMORY`].
+    pub const MEMORY: u32 = 3;
     /// How many there are.
-    pub const COUNT: u32 = 3;
+    pub const COUNT: u32 = 4;
 }
 
 /// The most bytes of shared memory the browser writes into for the GPU

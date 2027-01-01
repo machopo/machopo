@@ -1,0 +1,585 @@
+# The process's totals and sources, the way they are collected, `about:memory`
+# and `bench.py memory`.
+test = ["cargo", "test", "-q", "--offline", "-p", "allocator"]
+timeout = 240
+
+[[mutant]]
+name = "rust under another name"
+file = "crates/allocator/src/usage.rs"
+from = '''if tag == super::RUST_TAG.unsigned_abs() {'''
+to = '''if tag == super::RUST_TAG.unsigned_abs() + 1 {'''
+
+[[mutant]]
+name = "C malloc misses its small blocks"
+file = "crates/allocator/src/usage.rs"
+from = '''matches!(tag, 1..=9 | 11..=13)'''
+to = '''matches!(tag, 11..=13)'''
+
+[[mutant]]
+name = "what was given back is held"
+file = "crates/allocator/src/usage.rs"
+from = '''u64::from(info.pages_dirtied)'''
+to = '''u64::from(info.pages_resident)'''
+
+[[mutant]]
+name = "a file's own pages are the program's"
+file = "crates/allocator/src/usage.rs"
+from = '''is_file && info.shadow_depth > 0'''
+to = '''is_file'''
+
+[[mutant]]
+name = "stacks are nobody's"
+file = "crates/allocator/src/usage.rs"
+from = '''tag == STACK || is_copy'''
+to = '''is_copy'''
+
+[[mutant]]
+name = "written files are nobody's"
+file = "crates/allocator/src/usage.rs"
+from = '''tag == STACK || is_copy'''
+to = '''tag == STACK'''
+
+[[mutant]]
+name = "shared memory is told by its kind no more"
+file = "crates/allocator/src/usage.rs"
+from = '''tag == 0 && is_shared(info.share_mode) && !is_file'''
+to = '''tag == 0 && !is_shared(info.share_mode) && !is_file'''
+
+[[mutant]]
+name = "the GPU's surfaces are left out"
+file = "crates/allocator/src/usage.rs"
+from = '''            info.ledger_purgeable_nonvolatile,
+'''
+to = '''            0 * info.ledger_purgeable_nonvolatile,
+'''
+
+[[mutant]]
+name = "a page is another size"
+file = "crates/allocator/src/usage.rs"
+from = '''let bytes = pages.saturating_mul(page);'''
+to = '''let bytes = pages.saturating_mul(4096);'''
+
+[[mutant]]
+name = "smaps: swapped out is gone"
+file = "crates/allocator/src/usage.rs"
+from = '''if key == of_memory || key == "Swap"'''
+to = '''if key == of_memory'''
+
+[[mutant]]
+name = "smaps: shared memory by what is private"
+file = "crates/allocator/src/usage.rs"
+from = '''if is_shared { "Rss" } else { "Anonymous" }'''
+to = '''if is_shared { "Anonymous" } else { "Anonymous" }'''
+
+[[mutant]]
+name = "smaps: a name at the end of another"
+file = "crates/allocator/src/usage.rs"
+from = '''} else if name == "[anon:mimalloc]" {'''
+to = '''} else if name.ends_with("[anon:mimalloc].so") || name == "[anon:mimalloc]" {'''
+
+[[mutant]]
+name = "smaps: the stack is nobody's"
+file = "crates/allocator/src/usage.rs"
+from = '''            || name == "[stack]"
+'''
+to = '''            || name == "[stak]"
+'''
+
+[[mutant]]
+name = "the late aren't counted"
+file = "crates/base/src/memory_dump.rs"
+from = '''dump.unanswered = dump.unanswered.saturating_add(1);'''
+to = '''dump.unanswered = dump.unanswered.saturating_add(0);'''
+test = ["cargo", "test", "-q", "--offline", "-p", "base", "--lib", "memory"]
+
+[[mutant]]
+name = "the gone are late"
+file = "crates/base/src/memory_dump.rs"
+from = '''Err(mpsc::RecvTimeoutError::Disconnected) => {}'''
+to = '''Err(mpsc::RecvTimeoutError::Disconnected) => dump.unanswered += 1,'''
+test = ["cargo", "test", "-q", "--offline", "-p", "base", "--lib", "memory"]
+
+[[mutant]]
+name = "a provider stays"
+file = "crates/base/src/memory_dump.rs"
+from = '''.position(|(number, _)| *number == self.number)'''
+to = '''.position(|(number, _)| *number == self.number && false)'''
+test = ["cargo", "test", "-q", "--offline", "-p", "base", "--lib", "memory"]
+
+[[mutant]]
+name = "the last one said counts alone"
+file = "crates/base/src/memory_dump.rs"
+from = '''*sum = sum.and(amount);'''
+to = '''*sum = amount;'''
+test = ["cargo", "test", "-q", "--offline", "-p", "base", "--lib", "memory"]
+
+[[mutant]]
+name = "shared memory stays mapped"
+file = "crates/base/src/memory_dump.rs"
+from = '''SHARED_MEMORY.fetch_sub(self.0, Ordering::Relaxed);'''
+to = '''SHARED_MEMORY.fetch_sub(self.0 & 0, Ordering::Relaxed);'''
+test = ["cargo", "test", "-q", "--offline", "-p", "base", "--lib", "memory"]
+
+[[mutant]]
+name = "each is given the whole limit anew"
+file = "crates/base/src/memory_dump.rs"
+from = '''let left = limit.saturating_sub(start.elapsed());'''
+to = '''let left = limit.max(start.elapsed() * 0);'''
+test = ["cargo", "test", "-q", "--offline", "-p", "base", "--lib", "memory"]
+
+[[mutant]]
+name = "the wire mixes in use and held"
+file = "crates/protocol/src/memory_instrumentation.rs"
+from = '''                (in_use, held)
+            }),'''
+to = '''                (held, in_use)
+            }),'''
+test = ["cargo", "test", "-q", "--offline", "-p", "protocol", "--lib", "memory"]
+
+[[mutant]]
+name = "the wire forgets who was late"
+file = "crates/protocol/src/memory_instrumentation.rs"
+from = '''        dump.unanswered = answer.unanswered;'''
+to = '''        dump.unanswered = 0 * answer.unanswered;'''
+test = ["cargo", "test", "-q", "--offline", "-p", "protocol", "--lib", "memory"]
+
+[[mutant]]
+name = "an answer to nothing is heard"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''            .filter(|client| client.asked)
+'''
+to = '''            .filter(|client| client.asked || true)
+'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "it is asked though it owes an answer"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''client.asked = client.asked
+'''
+to = '''client.asked = false
+'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "it owes an answer for good"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''        client.asked = false;
+'''
+to = '''        client.asked = true;
+'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "those who gave up stay"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''client.waiting.retain(|waiting| now < waiting.until);'''
+to = '''client.waiting.retain(|waiting| now < waiting.until || true);'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "one that went is waited for"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''clients.all.retain(|client| client.id != self.id);'''
+to = '''clients.all.retain(|client| client.id != self.id || true);'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "one that couldn't be asked is waited for"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''                if client.asked {
+'''
+to = '''                if client.asked || true {
+'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "one that has gone is there"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''None => (Some(process_memory(pid)?), None),'''
+to = '''None => (process_memory(pid), None),'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "the site is another's"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''site_of.iter().find(|(of, _)| *of == pid)'''
+to = '''site_of.iter().find(|(of, _)| *of != pid)'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "all of it is accounted for"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''.filter(|source| is_in_total(*source))'''
+to = '''.filter(|source| is_in_total(*source) && false)'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "the children first"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''processes.sort_by_key(|(process_type, _)| *process_type as u8);'''
+to = '''processes.sort_by_key(|(process_type, _)| std::cmp::Reverse(*process_type as u8));'''
+test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "what_each_process"]
+
+[[mutant]]
+name = "shared memory isn't in macOS's total"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''Source::SharedMemory | Source::Gpu => cfg!(target_os = "macos")'''
+to = '''Source::SharedMemory | Source::Gpu => cfg!(target_os = "ios")'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "what is nothing has a line"
+file = "crates/browser/src/about_memory.rs"
+from = '''if most < TENTH / 2 {'''
+to = '''if most < TENTH / 200 {'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "the smallest part first"
+file = "crates/browser/src/about_memory.rs"
+from = '''parts.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));'''
+to = '''parts.sort_by_key(|(bytes, _)| *bytes);'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "a site is markup"
+file = "crates/browser/src/about_memory.rs"
+from = '''text.replace('&', "&amp;").replace('<', "&lt;")'''
+to = '''text.replace('&', "&amp;")'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "below zero is above"
+file = "crates/browser/src/about_memory.rs"
+from = '''let sign = if unaccounted < 0 { "−" } else { "" };'''
+to = '''let sign = if unaccounted < 0 { "" } else { "" };'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "how to have the parts is said always"
+file = "crates/browser/src/about_memory.rs"
+from = '''if !processes.iter().any(has_parts) {'''
+to = '''if !processes.iter().any(has_parts) || true {'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "the page never comes"
+file = "crates/browser/src/web_contents.rs"
+from = '''                navigation.held = Some(HeldCommit::Page(document, origin));
+            }
+            held => navigation.held = held,'''
+to = '''                navigation.held = Some(HeldCommit::Memory(document, origin));
+            }
+            held => navigation.held = held,'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--test", "it", "--", "built_in", "about_memory", "a_page_may_navigate_to_about", "goes_nowhere"]
+
+[[mutant]]
+name = "it commits before it is made"
+file = "crates/browser/src/web_contents.rs"
+from = '''Some(memory @ HeldCommit::Memory(..)) => navigation.held = Some(memory),'''
+to = '''Some(HeldCommit::Memory(document, origin)) => { navigation.held = Some(HeldCommit::Page(document, origin)); return self.commit_held(hosts, peers, frame, navigation_id); }'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--test", "it", "--", "built_in", "about_memory", "a_page_may_navigate_to_about", "goes_nowhere"]
+
+[[mutant]]
+name = "an idle isolate isn't woken"
+file = "crates/bindings/src/memory_dump.rs"
+from = '''        crate::platform_tasks::wake(self.key, PlatformTaskPriority::Normal);
+'''
+to = '''        let _ = (self.key, PlatformTaskPriority::Normal);
+'''
+test = ["cargo", "test", "-q", "--offline", "-p", "bindings", "--lib", "--", "memory_dump", "sandbox_allocator"]
+
+[[mutant]]
+name = "a script isn't interrupted"
+file = "crates/bindings/src/memory_dump.rs"
+from = '''        self.isolate
+            .request_interrupt(interrupted, std::ptr::null_mut());'''
+to = '''        let _ = || self.isolate
+            .request_interrupt(interrupted, std::ptr::null_mut());'''
+test = ["cargo", "test", "-q", "--offline", "-p", "bindings", "--lib", "--", "memory_dump", "sandbox_allocator"]
+
+[[mutant]]
+name = "an isolate that went is waited for"
+file = "crates/bindings/src/memory_dump.rs"
+from = '''        *self.asked.questions() = None;'''
+to = '''        drop(self.asked.questions());'''
+test = ["cargo", "test", "-q", "--offline", "-p", "bindings", "--lib", "--", "memory_dump", "sandbox_allocator"]
+
+[[mutant]]
+name = "the embedder isn't asked"
+file = "crates/bindings/src/memory_dump.rs"
+from = '''        .and_then(|ask| ask(isolate))'''
+to = '''        .and_then(|ask| ask(isolate).filter(|_| false))'''
+test = ["cargo", "test", "-q", "--offline", "-p", "bindings", "--lib", "--", "memory_dump", "sandbox_allocator"]
+
+[[mutant]]
+name = "what is free isn't held"
+file = "crates/bindings/src/sandbox_allocator.rs"
+from = '''.saturating_add(bytes(state.blocks.dirty_len()) as u64);'''
+to = '''.saturating_add(bytes(state.blocks.dirty_len() & 0) as u64);'''
+test = ["cargo", "test", "-q", "--offline", "-p", "bindings", "--lib", "--", "memory_dump", "sandbox_allocator"]
+
+[[mutant]]
+name = "clean counts as used"
+file = "crates/bindings/src/sandbox_allocator/blocks.rs"
+from = '''self.len - self.dirty_len - self.clean_len'''
+to = '''self.len - self.dirty_len - (self.clean_len & 0)'''
+test = ["cargo", "test", "-q", "--offline", "-p", "bindings", "--lib", "--", "memory_dump", "sandbox_allocator"]
+
+[[mutant]]
+name = "the driver isn't asked"
+file = "crates/viz/src/gpu_context.rs"
+from = '''let bytes = gpu_memory_in_use(&self.0);'''
+to = '''let bytes = gpu_memory_in_use(&self.0).filter(|_| false);'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "-p", "viz_platform", "--lib", "--", "gpu_context", "shared_texture"]
+
+[[mutant]]
+name = "Metal says what is held"
+file = "crates/viz/src/gpu_context.rs"
+from = '''let amount = if cfg!(target_os = "macos") {'''
+to = '''let amount = if cfg!(target_os = "ios") {'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "-p", "viz_platform", "--lib", "--", "gpu_context", "shared_texture"]
+
+[[mutant]]
+name = "the driver says what it may have"
+file = "crates/viz_platform/src/macos/shared_texture.rs"
+from = '''u64::try_from(hal.raw_device().currentAllocatedSize()).ok()'''
+to = '''Some(hal.raw_device().recommendedMaxWorkingSetSize())'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "-p", "viz_platform", "--lib", "--", "gpu_context", "shared_texture"]
+
+[[mutant]]
+name = "in use and held change places"
+file = "crates/shell/src/automation_session.rs"
+from = '''[("inUse", in_use), ("held", held)]'''
+to = '''[("inUse", held), ("held", in_use)]'''
+test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "what_each_process"]
+
+[[mutant]]
+name = "the DOM's heap says nothing"
+file = "crates/dom_js/src/state.rs"
+from = '''base::memory_dump::Amount::new(stats.used_bytes as u64, stats.committed_bytes as u64)'''
+to = '''base::memory_dump::Amount::new(stats.used_bytes as u64 & 0, stats.committed_bytes as u64 & 0)'''
+test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "what_each_process"]
+
+[[mutant]]
+name = "the allocator isn't asked"
+file = "crates/shell/src/main.rs"
+from = '''let _allocator = allocator::register_memory_dump_provider();'''
+to = '''drop(allocator::register_memory_dump_provider());'''
+test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "what_each_process"]
+
+[[mutant]]
+name = "the peak is the size now"
+file = "crates/ipc/src/platform/process_memory.rs"
+from = '''        peak: usage.ri_lifetime_max_phys_footprint,'''
+to = '''        peak: usage.ri_phys_footprint,'''
+test = ["cargo", "test", "-q", "--offline", "-p", "ipc", "--", "process_memory", "a_status"]
+
+[[mutant]]
+name = "py: one process of a kind"
+file = "scripts/bench/memory/memory.py"
+from = '''        kind["total"] = added(kind["total"], process.get("total"))'''
+to = '''        kind["total"] = process.get("total")'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "py: the silent aren't missed"
+file = "scripts/bench/memory/memory.py"
+from = '''kind["unanswered"] += process.get("unanswered", 1)'''
+to = '''kind["unanswered"] += process.get("unanswered", 0)'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "py: the lightest run"
+file = "scripts/bench/memory/memory.py"
+from = '''return ordered[(len(ordered) - 1) // 2]'''
+to = '''return ordered[0]'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "py: the first second of a step"
+file = "scripts/bench/memory/memory.py"
+from = '''if sample["step"] == step][-1]'''
+to = '''if sample["step"] == step][0]'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "py: the busy aren't told"
+file = "scripts/bench/memory/memory.py"
+from = '''    return [f"Busy threads'''
+to = '''    return [] and [f"Busy threads'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "py: the least parts first"
+file = "scripts/bench/memory/memory.py"
+from = '''key=lambda name: (-most[name], name)'''
+to = '''key=lambda name: (most[name], name)'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "py: nothing has a line"
+file = "scripts/bench/memory/memory.py"
+from = '''not in ("–", "0.0")'''
+to = '''not in ("–",)'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "py: any page is taken"
+file = "scripts/bench/memory/memory.py"
+from = '''args.watch or page not in recorded()'''
+to = '''args.watch'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "py: an old version is a failure like others"
+file = "scripts/bench/memory/memory.py"
+from = '''        if "wasn't found" in str(e):'''
+to = '''        if "was not found" in str(e):'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "py: no page after"
+file = "scripts/bench/memory/memory.py"
+from = '''("after", "about:blank", AFTER_SECONDS)'''
+to = '''("after", url, AFTER_SECONDS)'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "no room for everyone's answer"
+file = "crates/browser/src/memory_instrumentation.rs"
+from = '''clients.all.len().saturating_add(1)'''
+to = '''clients.all.len()'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "the buffers aren't asked"
+file = "crates/bindings/src/sandbox_allocator.rs"
+from = '''answer.give(&[(Source::ArrayBuffers, allocator.amount())]);'''
+to = '''drop((answer, allocator.amount()));'''
+test = ["cargo", "test", "-q", "--offline", "-p", "bindings", "--lib", "--", "memory_dump", "sandbox_allocator"]
+
+[[mutant]]
+name = "who asked for about:memory isn't answered"
+file = "crates/shell/src/automation_session.rs"
+from = '''            ContentsEvent::MemoryDumped { navigation_id, .. } => {
+                self.navigation_ready(tab, *navigation_id, None);'''
+to = '''            ContentsEvent::MemoryDumped { navigation_id, .. } => {
+                self.navigation_ready(tab, *navigation_id + 1, None);'''
+test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "--", "about_memory"]
+
+[[mutant]]
+name = "a person's window isn't asked for its memory"
+file = "crates/shell/src/automation_session.rs"
+from = ''' && !matches!(method, Method::MachopoGetMemory)'''
+to = ''''''
+test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--lib", "automation_session"]
+
+[[mutant]]
+name = "a person's window is driven as an automated one"
+file = "crates/shell/src/automation_session.rs"
+from = '''    method.name().starts_with("Machopo.") && !'''
+to = '''    method.name().is_empty() && !'''
+test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--lib", "automation_session"]
+
+[[mutant]]
+name = "how to read it comes last"
+file = "crates/browser/src/about_memory.rs"
+from = '''    write_how_to_read(page, processes)?;
+    for process in processes {
+        write_process(page, process)?;
+    }
+'''
+to = '''    for process in processes {
+        write_process(page, process)?;
+    }
+    write_how_to_read(page, processes)?;
+'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "a row doesn't say what it is"
+file = "crates/browser/src/about_memory.rs"
+from = '''            what_it_is(source),'''
+to = '''            what_it_is(Source::Gpu),'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "memory"]
+
+[[mutant]]
+name = "socket: a longer command is sent as a short one"
+file = "scripts/bench/common.py"
+from = '''elif size < 1 << 16:'''
+to = '''elif size < 1 << 17:'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "socket: a long answer's length is half read"
+file = "scripts/bench/common.py"
+from = '''2 if size == 126 else 8'''
+to = '''2'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "socket: a ping is a piece of the answer"
+file = "scripts/bench/common.py"
+from = '''            if kind > 8:
+'''
+to = '''            if kind > 10:
+'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "socket: each piece is an answer"
+file = "scripts/bench/common.py"
+from = '''            if head[0] & 0x80:
+'''
+to = '''            if head[0]:
+'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "socket: the browser's end isn't noticed"
+file = "scripts/bench/common.py"
+from = '''        self.answers.put(None)
+        self.events.put(None)
+'''
+to = '''        self.events.put(None)
+'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "socket: who refuses is taken for one that answers"
+file = "scripts/bench/common.py"
+from = '''if " 101 " not in'''
+to = '''if " 999 " in'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "a browser that ended is waited for"
+file = "scripts/bench/common.py"
+from = '''if ended or time.monotonic() > deadline:'''
+to = '''if time.monotonic() > deadline:'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "the window to watch is driven through the pipe"
+file = "scripts/bench/memory/memory.py"
+from = '''"--remote-debugging-port=0"]'''
+to = '''"--remote-debugging-pipe"]'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "the window to watch opens nowhere"
+file = "scripts/bench/memory/memory.py"
+from = '''[url] if url else []'''
+to = '''[]'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "a window that can't be asked stays open"
+file = "scripts/bench/memory/memory.py"
+from = '''                common.end(process)
+'''
+to = '''                pass
+'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]

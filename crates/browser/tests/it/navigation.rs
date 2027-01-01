@@ -1958,6 +1958,7 @@ fn a_page_may_navigate_to_about_blank_alone() {
         "about:gpulost",
         "about:crash",
         "about:demo",
+        "about:memory",
         "about:srcdoc",
         "about:BLANK",
     ] {
@@ -1980,7 +1981,25 @@ fn a_page_may_navigate_to_about_blank_alone() {
 #[test]
 fn built_in_pages() {
     assert_eq!(navigate("about:demo").1, "machopo demo");
+    assert_eq!(navigate("about:memory").1, "about:memory");
     assert_eq!(navigate("about:blank").1, "");
+}
+
+/// It is made once the processes have answered, and a navigation that comes
+/// before takes its place.
+#[test]
+fn about_memory_gives_way_to_the_next_navigation() {
+    let (mut web_contents, host_rx) = tab();
+    web_contents.navigate("about:memory");
+    web_contents.navigate("about:demo");
+    let (id, _, title) = next_commit(&mut web_contents, &host_rx);
+    assert_eq!((id, title.as_str()), (2, "machopo demo"));
+    web_contents.navigate("about:memory");
+    web_contents.navigate("about:memory");
+    let (id, _, title) = next_commit(&mut web_contents, &host_rx);
+    assert_eq!((id, title.as_str()), (4, "about:memory"));
+    assert_eq!(web_contents.visible_url(), Some("about:memory"));
+    web_contents.shutdown();
 }
 
 #[test]
@@ -5320,13 +5339,14 @@ document.querySelector('base').setAttribute('href', '/later/');
 
     /// What a page may not navigate a child frame to goes nowhere, and its
     /// parent's `load` doesn't wait for it (`NavigationDropped`): a web
-    /// page's child frame opens no local file. A `data:` URL it may have.
+    /// page's child frame opens no local file, nor what the processes use
+    /// memory for. A `data:` URL it may have.
     #[test]
     fn a_child_frames_navigation_the_browser_refuses_goes_nowhere() {
         // Nothing else runs once the browser has refused it: what ends the
         // wait is the renderer hearing of it.
         let refused = "<!DOCTYPE html><script>onload = () => location.href = '/report?loaded'</script>\
-                       <iframe src=file:///etc/hosts></iframe>";
+                       <iframe src=file:///etc/hosts></iframe><iframe src=about:memory></iframe>";
         let data = "<!DOCTYPE html><iframe src='data:text/html,<title>d</title>'></iframe>";
         let server = server(&[
             ("/", Route::ok("text/html", refused)),
@@ -5343,7 +5363,8 @@ document.querySelector('base').setAttribute('href', '/later/');
         assert!(
             started
                 .iter()
-                .all(|navigation| !navigation.url.starts_with("file:")),
+                .all(|navigation| !navigation.url.starts_with("file:")
+                    && navigation.url != "about:memory"),
             "{started:?}"
         );
         web_contents.navigate(server.url("/data"));

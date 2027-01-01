@@ -26,9 +26,10 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use base::memory_dump::{self, Amount, Answer, MemoryDumpProvider, Source};
 use blocks::{Blocks, CHUNK, GRANULE};
 
 /// More than the threads that usually make buffers at the same time.
@@ -65,6 +66,9 @@ pub(crate) fn install() {
     if ALLOCATOR.set(allocator).is_err() {
         return;
     }
+    // Never dropped: it is asked for as long as the process runs, as the
+    // allocator is there.
+    std::mem::forget(memory_dump::register(Arc::new(Buffers)));
     // SAFETY: the functions are what `InSandboxAllocator` asks for: `allocate`
     // gives memory in the sandbox that is no one else's until it is freed,
     // zeroed when asked (`Shard::allocate`); all may be called on any thread,
@@ -89,6 +93,18 @@ extern "C" fn allocate(length: usize, zeroed: bool) -> *mut c_void {
 extern "C" fn free(data: *mut c_void) {
     if let (Some(allocator), Some(data)) = (ALLOCATOR.get(), NonNull::new(data)) {
         allocator.free(data.addr().get());
+    }
+}
+
+/// The buffers' bytes in the process's memory dumps, all isolates' together:
+/// `ALLOCATOR`'s.
+struct Buffers;
+
+impl MemoryDumpProvider for Buffers {
+    fn on_memory_dump(&self, answer: Answer) {
+        if let Some(allocator) = ALLOCATOR.get() {
+            answer.give(&[(Source::ArrayBuffers, allocator.amount())]);
+        }
     }
 }
 
@@ -152,6 +168,20 @@ impl SandboxAllocator {
             kept: AtomicUsize::new(0),
             reclaiming: AtomicBool::new(false),
         })
+    }
+
+    /// What V8 has of it, and that with what is committed and free.
+    fn amount(&self) -> Amount {
+        let (mut in_use, mut held) = (0_u64, 0_u64);
+        for shard in &self.shards {
+            let state = shard.lock();
+            let used = bytes(state.blocks.used_len()) as u64;
+            in_use = in_use.saturating_add(used);
+            held = held
+                .saturating_add(used)
+                .saturating_add(bytes(state.blocks.dirty_len()) as u64);
+        }
+        Amount::new(in_use, held)
     }
 
     /// `length` bytes, in this thread's shard if it has them.
@@ -416,6 +446,36 @@ mod tests {
         let store = v8::ArrayBuffer::new_backing_store(data.isolate(), 1000);
         let at = store.data().unwrap().addr().get() - allocator.base.addr().get();
         assert!(at < allocator.shard * SHARDS);
+    }
+
+    /// A buffer is in use while V8 has it, and held for a while after.
+    #[test]
+    fn what_v8_has_of_it_is_told() {
+        const LEN: usize = 8 << 20;
+        let allocator = own();
+        assert_eq!(allocator.amount(), Amount::new(0, 0));
+        let data = allocator.allocate(LEN, true).unwrap().addr().get();
+        let small = allocator.allocate(1, true).unwrap().addr().get();
+        let used = (LEN + GRANULE) as u64;
+        let whole = (LEN + CHUNK as usize * GRANULE) as u64;
+        assert_eq!(allocator.amount(), Amount::new(used, whole));
+        allocator.free(data);
+        assert_eq!(allocator.amount(), Amount::new(GRANULE as u64, whole));
+        allocator.free(small);
+        assert!(allocator.give_back_all());
+        assert_eq!(allocator.amount(), Amount::new(0, 0));
+    }
+
+    /// The process's dumps have V8's own, other tests' buffers with it.
+    #[test]
+    fn a_dump_has_the_buffers() {
+        const LEN: usize = 32 << 20;
+        let mut data = crate::V8PerIsolateData::new();
+        let store = v8::ArrayBuffer::new_backing_store(data.isolate(), LEN);
+        let dump = memory_dump::ask(&[Arc::new(Buffers)], Duration::from_secs(60));
+        let in_use = dump.of(Source::ArrayBuffers).in_use.unwrap();
+        assert!(in_use >= LEN as u64, "{in_use}");
+        drop(store);
     }
 
     #[test]

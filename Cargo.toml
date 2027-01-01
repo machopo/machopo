@@ -127,6 +127,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_Performance",
     "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
@@ -378,6 +379,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # `cc`, as Chromium's allocations go through PartitionAlloc; the platform's
 # malloc stays C++'s (V8, Skia).
 mimalloc = "0.1.52"
+# Its options, which `mimalloc` has no function for.
+libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 # FxHash, for tables keyed by machopo's own ids or a fixed set of names, where a
 # key can't be chosen to collide and SipHash's cost is pure overhead.
 rustc-hash = "2"

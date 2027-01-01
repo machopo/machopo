@@ -23,13 +23,14 @@
 //! starts it hands them over with [`spawn_with_pipe`], or as Chrome's
 //! clients do, and it takes them with [`inherited_pipe`].
 //!
-//! Beside the channel, three things of the system's that the rest asks
+//! Beside the channel, four things of the system's that the rest asks
 //! for: how much a disk has free ([`available_disk_space`], for the HTTP
 //! cache's size) and in all ([`total_disk_space`], for the quota a site is
 //! told), how much memory the machine has
-//! ([`amount_of_physical_memory`], for the GPU's budgets), and that a
-//! thread be run in time for sound ([`raise_thread_for_audio`]), system
-//! calls like the others, in the one place that makes them.
+//! ([`amount_of_physical_memory`], for the GPU's budgets) and how much of it
+//! a process has ([`process_memory`]), and that a thread be run in time for
+//! sound ([`raise_thread_for_audio`]), system calls like the others, in the
+//! one place that makes them.
 
 use crate::channel_end::ChannelEnd;
 
@@ -38,6 +39,7 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 mod pipe;
+mod process_memory;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -46,6 +48,7 @@ pub mod windows;
 #[cfg(unix)]
 pub use pipe::{INPUT_FD, OUTPUT_FD};
 pub use pipe::{IO_PIPES_SWITCH, InheritError, PipeEnd, inherited_pipe, spawn_with_pipe};
+pub use process_memory::{ProcessMemory, process_memory};
 
 #[cfg(target_os = "linux")]
 pub use linux::channel::{Channel, child_gone, inherited, spawn};

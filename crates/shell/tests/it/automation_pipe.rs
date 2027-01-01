@@ -1797,6 +1797,88 @@ fn the_process_info_tells_the_gpu_process() {
     assert!(browser.end().success());
 }
 
+/// Each process says what it uses memory for, and the browser how much it has:
+/// a renderer whose script doesn't end too.
+#[test]
+fn what_each_process_uses_memory_for_is_read() {
+    let server = server(&[(
+        "/",
+        Route::ok(
+            "text/html",
+            "<!DOCTYPE html><script>\
+             globalThis.kept = new Array(1000000).fill(0).map((_, i) => ({ i }));\
+             globalThis.buffer = new Uint8Array(20 << 20).fill(1);</script>",
+        ),
+    )]);
+    let mut browser =
+        Browser::start_with_args_and_env(&[GPU_PROCESS], &[("MACHOPO_MEMORY_PARTS", "1".as_ref())]);
+    let gpu = gpu_pid(&mut browser);
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    browser.capture();
+    browser.send(
+        Some(&session),
+        "Runtime.evaluate",
+        json!({ "expression": "for (;;) {}" }),
+    );
+
+    let read = browser.call(None, "Machopo.getMemory", json!({})).unwrap();
+    let processes = read["processes"].as_array().unwrap();
+    let held = |process: &Value, name: &str| {
+        let sources = process["sources"].as_array().unwrap();
+        let source = sources.iter().find(|source| source["name"] == name);
+        source.map_or(0, |source| source["held"].as_u64().unwrap_or(0))
+    };
+    for process in processes {
+        assert_eq!(process["unanswered"], 0, "{process}");
+        let total = process["total"].as_u64().unwrap();
+        assert!(process["peak"].as_u64().unwrap() >= total / 2, "{process}");
+        assert!(held(process, "Rust") > 1 << 20, "{process}");
+        assert!(process["unaccounted"].is_i64(), "{process}");
+        // The ledger's parts are all that Rust has in use.
+        let parts = process["parts"].as_array().unwrap();
+        let sum: i64 = parts
+            .iter()
+            .map(|part| part["inUse"].as_i64().unwrap())
+            .sum();
+        let sources = process["sources"].as_array().unwrap();
+        let rust = sources.iter().find(|source| source["name"] == "Rust");
+        assert_eq!(rust.unwrap()["inUse"], sum, "{process}");
+    }
+    assert_eq!(processes[0]["type"], "browser");
+    assert_eq!(processes[0]["pid"], browser.child.id());
+    assert_eq!(processes[1]["type"], "GPU");
+    assert_eq!(processes[1]["pid"], gpu);
+    let renderer = processes
+        .iter()
+        .find(|process| process["site"] == "http://127.0.0.1")
+        .unwrap_or_else(|| panic!("no renderer of the page's: {read}"));
+    assert_eq!(renderer["type"], "renderer");
+    assert!(held(renderer, "V8") > 10 << 20, "{renderer}");
+    assert!(held(renderer, "ArrayBuffers") >= 20 << 20, "{renderer}");
+    assert!(held(renderer, "DOM heap") > 0, "{renderer}");
+    assert_eq!(held(&processes[0], "V8"), 0, "{read}");
+}
+
+/// `about:memory`, which commits only once the processes have answered, is
+/// gone to as any page is.
+#[test]
+fn about_memory_is_navigated_to() {
+    let mut browser = Browser::start_with(&[GPU_PROCESS]);
+    let session = browser.attach();
+    for _ in 0..2 {
+        browser.navigate(&session, "about:memory");
+        let read = json!({ "expression": "document.body.innerText", "returnByValue": true });
+        let read = browser.call(Some(&session), "Runtime.evaluate", read);
+        let text = read.unwrap()["result"]["value"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(text.contains("3 processes, "), "{text}");
+    }
+    assert!(browser.end().success());
+}
+
 /// What the browser keeps for each renderer is read against its budgets: a
 /// blob the page sends whole in a message, which the browser keeps for it
 /// until it is handed on, was charged to the page's renderer and given

@@ -1,6 +1,23 @@
 # base
 
-對應 Chromium 的 `base/`：各個 crate 共用、和瀏覽器無關的小工具，沒有依賴。現在有整數轉型（`numerics`）、序號（`SequenceNumber`、`AtomicSequenceNumber`）、預算（`budget`）、Rust 的記憶體用在哪裡（`memory`：標和總帳的數字，見 `crates/allocator/README.md`）和暫存目錄（`ScopedTempDir`）。
+對應 Chromium 的 `base/`：各個 crate 共用、和瀏覽器無關的小工具，沒有依賴。現在有整數轉型（`numerics`）、序號（`SequenceNumber`、`AtomicSequenceNumber`）、預算（`budget`）、Rust 的記憶體用在哪裡（`memory`：標和總帳的數字，見 `crates/allocator/README.md`）、這個 process 的記憶體從哪裡來（`memory_dump`，見下面）和暫存目錄（`ScopedTempDir`）。
+
+## 記憶體從哪裡來（`memory_dump`）
+
+對應 Chromium 的 `base::trace_event::MemoryDumpManager`。要的時候才問，平常不花時間。
+
+```rust
+// 有記憶體要說的：實作 `MemoryDumpProvider`，登記的東西留著多久就被問多久。
+let _registration = memory_dump::register(Arc::new(provider));
+// 要看的：在自己的 thread 上收，最多等 `limit`。
+memory_dump::collect_on_thread(limit, |dump| …)?;
+```
+
+- **一筆是一個 `Source`（V8、Rust、顯示卡……）的 `Amount`**：`in_use` 是要了還沒放的，`held` 是它實際佔著系統多少。說不出來的寫 `None`，不寫 0；別人說得出來時會合起來。
+- **`on_memory_dump` 在收集的 thread 上叫**。要在自己的 thread 上才看得到的，把 `Answer` 交過去就回來，不要等。thread 不在了就把 `Answer` 丟掉：不算沒回答。
+- **`unanswered` 是時間到了還沒說的有幾個**：少了什麼要讓人知道，不當成 0。
+- **共用記憶體不用登記**：誰 map 了一塊，就留一個 `SharedMemoryMapping` 在旁邊。
+- 加新的 `Source` 時，`browser` 的 `memory_instrumentation::is_in_total` 要說它在不在 process 的總量裡。
 
 ## 整數運算寫明溢位時怎麼辦
 

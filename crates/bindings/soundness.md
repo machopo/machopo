@@ -216,6 +216,13 @@ V8 的 platform 是 rusty_v8 的 custom platform（`v8::new_custom_platform`）�
 - **isolate 的位址**（`isolate_key`，兩處 `unsafe`：`as_raw_isolate_ptr` 和把 `UnsafeRawIsolatePtr` 讀成指標的 `transmute`）：只當表的 key 用，不經過它碰 isolate；`UnsafeRawIsolatePtr` 是 `#[repr(transparent)]` 的 `*mut RealIsolate`，就是 V8 交給 platform 的 `v8::Isolate*`。isolate 走之前（`V8PerIsolateData` 的 `Drop`，在 isolate 之前）把它的 task 從表裡拿掉、不跑，所以之後用同一個位址的 isolate 不會跑到前一個的 task。
 - **waker 在 lock 外呼叫**：post 和設 waker 都先放掉表的 lock 再叫 waker（它拿 thread 的 scheduler 的 lock），沒有反過來的順序。task 在表裡被 drop（isolate 走了）時也先拿出來、放掉 lock 再 drop。
 
+### `bindings` 的記憶體回報（`src/memory_dump.rs`）
+
+別的 thread 問 isolate 的 heap 有多大時，把問題留下，用 `RequestInterrupt` 打斷它的 script、再叫醒它的 thread，先到的那一個回答。
+
+- **interrupt 的 callback**（`interrupted`，`unsafe`：`from_raw_isolate_ptr`）：V8 在 isolate 的 thread 上、它的 script 的 safepoint 呼叫，給的就是那個 isolate，活著。裡面只讀統計數字（`GetHeapStatistics`、elise 的 `stats`），不配置 V8 或 DOM 的物件、不跑 script，所以不會 GC，被打斷的 script 手上的指標都不受影響。inspector 的 interrupt 在同樣的地方跑頁面的 JS，這裡做的更少。
+- **isolate 走了**：`MemoryDumps` 是 `V8PerIsolateData` 的欄位，在 isolate 之前 drop，從那時起不收問題，留著的問題一起丟掉。之後才到的 `request_interrupt` 經過 `IsolateHandle`，isolate 不在了就不做。
+
 ### `bindings` 的 inspector（`src/devtools.rs`）
 
 V8 的 inspector 和 isolate 一起建，放在 isolate 的 slot（和 `V8PerIsolateData` 的欄位）裡：

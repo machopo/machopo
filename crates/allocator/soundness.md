@@ -36,7 +36,7 @@ Rust 交回來的指標不一定管得到整塊。`Box<T>` 的指標照 Stacked 
 
 ## 每一處 `unsafe`
 
-都在 `src/lib.rs`。
+`src/lib.rs`：
 
 | 在哪裡 | 為什麼成立 |
 | --- | --- |
@@ -47,10 +47,22 @@ Rust 交回來的指標不一定管得到整塊。`Box<T>` 的指標照 Stacked 
 | `ledger::dealloc` | I1、I2、I3、I5。先讀再釋放 |
 | `ledger::realloc` | I1、I2、I3、I5。先讀再改大小，因為縮小之後那個 byte 就不在了。失敗時原本的那一塊沒有動過，它的最後一個 byte 也還在 |
 
+`src/usage.rs` 只問系統有多少，不配置也不釋放任何一塊：
+
+| 在哪裡 | 為什麼成立 |
+| --- | --- |
+| `name_blocks` 的 `mi_option_set` | 寫 mimalloc 的一個選項。在第一次配置裡、交給 mimalloc 之前叫一次，那時沒有別的 thread 在讀它（E1） |
+| `macos::of_mappings` 的 `sysconf` | 只回答 |
+| `macos::of_mappings` 的 `mach_vm_region_recurse` | 五個指標都指著活到呼叫結束的區域變數，`count` 是 `info` 有幾個 word，kernel 不會寫超過；只讀這個 process 自己的 map |
+| `macos::gpu` 的 `task_info` | 同上：`count` 是 `task_vm_info` 的長度。比較舊的系統少寫幾個 word，剩下的是 0 |
+| `macos::malloc_in_use` 的 `malloc_zone_statistics` | 寫進活著的區域變數；zone 是 null 代表全部 |
+| `linux_malloc` 的 `mallinfo2` | 只回答，自己拿每個 arena 的鎖 |
+| `windows_malloc` 的 `GetProcessHeap`、`HeapSummary` | process 的 heap 一直都在；結構活到呼叫結束，`cb` 是它的長度 |
+
 ## 怎麼查
 
 | 查什麼的 | 守哪些 | 什麼時候跑 |
 | --- | --- | --- |
 | `cargo test -p allocator` | I2、I3：總帳和留著的每一塊加起來完全相等；內容、對齊和零沒有被弄壞；太大的回失敗 | CI 和本機 |
 | `python3 scripts/test.py allocator miri` | I2、I3、I5，Stacked Borrows 和 Tree Borrows 各一次。Miri 跑不了 C，所以底下換成標準函式庫的 `System` | 改 `unsafe` 時在本機 |
-| 審查 | E1、I1、I4 | 改到時 |
+| 審查 | E1、I1、I4，和 `usage.rs` 的每一處 | 改到時 |

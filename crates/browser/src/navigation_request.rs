@@ -211,6 +211,13 @@ pub(crate) enum HeldCommit {
         Box<crate::render_process_host::CommittedDocument>,
         crate::frame_tree::CommittedOrigin,
     ),
+    /// `about:memory`, which is made once the processes have said what they
+    /// have, and held till then whatever else holds it: then it is a
+    /// [`Page`](Self::Page).
+    Memory(
+        Box<crate::render_process_host::CommittedDocument>,
+        crate::frame_tree::CommittedOrigin,
+    ),
 }
 
 /// A navigation's response before it commits: the head, the body's pipe,

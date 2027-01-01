@@ -210,6 +210,13 @@ pub enum Method {
     /// one's that isn't all given back; `{renderers: [{rendererId, pid?,
     /// ended, budgets: [{name, used, peak, limit}]}]}`.
     MachopoGetRendererBudgets,
+    /// `Machopo.getMemory`: what every process uses memory for, in bytes,
+    /// answered once each has said, or is given up on; `{processes: [{type,
+    /// pid, site?, total?, peak?, sources?: [{name, inUse?, held?, inTotal}],
+    /// parts?: [{name, inUse}], unaccounted?, unanswered?}]}`. One without
+    /// `sources` didn't say in time; `parts`, of Rust's, are there where the
+    /// process keeps a ledger.
+    MachopoGetMemory,
     /// `Machopo.waitForInputHandled`: answered once the tab shown has handled
     /// every input event given it (with the frame showing what each did),
     /// and a focus traversal a Tab started to another frame's renderer has
@@ -330,6 +337,7 @@ impl Method {
             Method::MachopoRegisterApplication(_) => "Machopo.registerApplication",
             Method::MachopoGetLaunchedUrl => "Machopo.getLaunchedUrl",
             Method::MachopoGetRendererBudgets => "Machopo.getRendererBudgets",
+            Method::MachopoGetMemory => "Machopo.getMemory",
             Method::MachopoCaptureWindow(_) => "Machopo.captureWindow",
             Method::MachopoSetBlockPopups(_) => "Machopo.setBlockPopups",
             Method::MachopoSetStorageAccessPrompts(_) => "Machopo.setStorageAccessPrompts",
@@ -414,7 +422,8 @@ impl Method {
             | Method::MachopoGetCursor
             | Method::MachopoGetDialog
             | Method::MachopoGetLaunchedUrl
-            | Method::MachopoGetRendererBudgets => return Value::Object(Map::new()),
+            | Method::MachopoGetRendererBudgets
+            | Method::MachopoGetMemory => return Value::Object(Map::new()),
         };
         #[expect(
             clippy::expect_used,
@@ -469,6 +478,7 @@ impl Method {
             "Machopo.registerApplication" => Method::MachopoRegisterApplication(typed(params)?),
             "Machopo.getLaunchedUrl" => none(params, Method::MachopoGetLaunchedUrl)?,
             "Machopo.getRendererBudgets" => none(params, Method::MachopoGetRendererBudgets)?,
+            "Machopo.getMemory" => none(params, Method::MachopoGetMemory)?,
             "Machopo.captureWindow" => Method::MachopoCaptureWindow(typed(params)?),
             "Machopo.setBlockPopups" => Method::MachopoSetBlockPopups(typed(params)?),
             "Machopo.setStorageAccessPrompts" => {

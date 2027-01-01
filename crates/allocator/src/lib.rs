@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use base::memory;
 
+pub use usage::register_memory_dump_provider;
+
 /// What the blocks come from. Miri runs no C, and checks the rest with the
 /// allocator it has.
 #[cfg(not(miri))]
@@ -37,6 +39,8 @@ use std::alloc::System as Blocks;
 
 /// The executable's `#[global_allocator]`.
 pub struct Allocator;
+
+mod usage;
 
 /// Read at the first allocation and never changed: a block is freed as it was
 /// made.
@@ -73,6 +77,7 @@ fn read_environment() -> bool {
     if kept {
         memory::keep();
     }
+    usage::name_blocks();
     LEDGER.store(if kept { ON } else { OFF }, Ordering::Relaxed);
     kept
 }

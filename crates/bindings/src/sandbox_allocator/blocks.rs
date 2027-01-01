@@ -134,8 +134,11 @@ pub(super) struct Blocks {
     clean: Bins,
     /// The used blocks by where they start.
     used: FxHashMap<u32, u32>,
-    /// How much is `Dirty`.
+    /// How much is `Dirty`, and how much `Clean`.
     dirty_len: u32,
+    clean_len: u32,
+    /// The shard's.
+    len: u32,
 }
 
 impl Blocks {
@@ -149,6 +152,8 @@ impl Blocks {
             clean: Bins::new(),
             used: FxHashMap::default(),
             dirty_len: 0,
+            clean_len: 0,
+            len,
         };
         let whole = all.new_block(Block {
             start: 0,
@@ -166,6 +171,15 @@ impl Blocks {
     /// How much is free and committed.
     pub(super) fn dirty_len(&self) -> u32 {
         self.dirty_len
+    }
+
+    /// How much is used.
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "the free blocks are apart, and parts of the shard"
+    )]
+    pub(super) fn used_len(&self) -> u32 {
+        self.len - self.dirty_len - self.clean_len
     }
 
     /// Takes `len` that is committed: where it starts.
@@ -378,7 +392,7 @@ impl Blocks {
     /// Makes a block taken a free one, first in its bin.
     #[expect(
         clippy::arithmetic_side_effects,
-        reason = "the dirty blocks are parts of the shard, which is no longer than a u32 says"
+        reason = "the free blocks are parts of the shard, which is no longer than a u32 says"
     )]
     fn list(&mut self, block: u32, kind: Kind) {
         let len = self.blocks[block as usize].len;
@@ -393,15 +407,13 @@ impl Blocks {
         listed.kind = kind;
         listed.previous = NONE;
         listed.next = next;
-        if kind == Kind::Dirty {
-            self.dirty_len += len;
-        }
+        *self.free_len(kind) += len;
     }
 
     /// Takes a free block out of its bin.
     #[expect(
         clippy::arithmetic_side_effects,
-        reason = "a dirty block's length was added when it was listed"
+        reason = "a free block's length was added when it was listed"
     )]
     fn take(&mut self, block: u32) {
         let Block {
@@ -425,8 +437,15 @@ impl Blocks {
             }
         }
         self.blocks[block as usize].kind = Kind::Used;
-        if kind == Kind::Dirty {
-            self.dirty_len -= len;
+        *self.free_len(kind) -= len;
+    }
+
+    /// How much is of `kind`.
+    fn free_len(&mut self, kind: Kind) -> &mut u32 {
+        match kind {
+            Kind::Dirty => &mut self.dirty_len,
+            Kind::Clean => &mut self.clean_len,
+            Kind::Used => unreachable!("a used block is in no bin"),
         }
     }
 }
@@ -446,6 +465,7 @@ mod tests {
                 })
                 .expect("one starts the shard");
             let (mut at, mut before, mut dirty, mut used) = (0, NONE, 0, 0);
+            let mut used_len = 0;
             let mut free = [Vec::new(), Vec::new()];
             let mut last = Kind::Used;
             while let Some(found) = self.blocks.get(block as usize) {
@@ -454,6 +474,7 @@ mod tests {
                 match found.kind {
                     Kind::Used => {
                         used += 1;
+                        used_len += found.len;
                         assert_eq!(self.used.get(&found.start), Some(&block));
                     }
                     kind => {
@@ -473,6 +494,7 @@ mod tests {
                 block = found.after;
             }
             assert_eq!((at, dirty, used), (len, self.dirty_len, self.used.len()));
+            assert_eq!(used_len, self.used_len());
             for (bins, mut free) in [&self.dirty, &self.clean].into_iter().zip(free) {
                 let mut listed = Vec::new();
                 for (index, &head) in bins.heads.iter().enumerate() {

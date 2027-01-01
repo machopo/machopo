@@ -87,7 +87,10 @@ version = "0.0.1"
 dependencies = [
  "base",
  "libc",
+ "libmimalloc-sys",
+ "mach2 0.6.0",
  "mimalloc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

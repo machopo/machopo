@@ -285,6 +285,11 @@ impl bindings::EmbedderHeapState for State {
         self.dom.finish_marking()
     }
 
+    fn memory(&mut self) -> base::memory_dump::Amount {
+        let stats = self.dom.stats();
+        base::memory_dump::Amount::new(stats.used_bytes as u64, stats.committed_bytes as u64)
+    }
+
     /// The DOM in a heap snapshot, after V8's GC: every object of its heap,
     /// a node detached when it is out of every document's tree (Blink's
     /// `V8EmbedderGraphBuilder`).

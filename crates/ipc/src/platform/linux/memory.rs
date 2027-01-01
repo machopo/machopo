@@ -21,6 +21,7 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
+use base::memory_dump::SharedMemoryMapping;
 use memmap2::{MmapOptions, MmapRaw};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, fcntl_get_seals, fstat, ftruncate};
 use rustix::io::Errno;
@@ -29,7 +30,10 @@ use crate::core::region::Memory;
 
 /// A mapping of a region in this process, unmapped when dropped.
 #[derive(Debug)]
-pub struct Mapping(MmapRaw);
+pub struct Mapping {
+    map: MmapRaw,
+    _counted: SharedMemoryMapping,
+}
 
 // SAFETY: the range is mapped from `map` to `drop` and never moves; it is
 // readable, and writable when it was mapped so, which whoever puts it in
@@ -38,11 +42,11 @@ pub struct Mapping(MmapRaw);
 // `map` sees to and `create` does.
 unsafe impl Memory for Mapping {
     fn ptr(&self) -> *mut u8 {
-        self.0.as_mut_ptr()
+        self.map.as_mut_ptr()
     }
 
     fn len(&self) -> usize {
-        self.0.len()
+        self.map.len()
     }
 }
 
@@ -70,7 +74,10 @@ pub fn map(handle: BorrowedFd<'_>, len: usize, writable: bool) -> Option<Mapping
     } else {
         options.map_raw_read_only(handle.as_raw_fd())
     };
-    mapped.ok().map(Mapping)
+    mapped.ok().map(|map| Mapping {
+        map,
+        _counted: SharedMemoryMapping::new(len),
+    })
 }
 
 /// A new memfd that can be sealed: one that can't be run where the

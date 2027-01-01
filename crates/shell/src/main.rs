@@ -95,8 +95,9 @@ machopo: a Chromium-like browser in Rust.
 Opens URL or the file at PATH in a window, or with --remote-debugging-pipe
 is driven through a pipe by what started it. URLs:
 http://..., https://..., file://..., about:blank, about:demo (the built-in
-demo page, the default). Anything else is taken as a path; a relative one
-is resolved against the working directory.
+demo page, the default), about:memory (what each process uses memory for).
+Anything else is taken as a path; a relative one is resolved against the
+working directory.
 
 Options:
   --ui-layout LAYOUT  In a window (not with --remote-debugging-pipe): how the
@@ -286,8 +287,9 @@ Options:
                       (chrome://inspect) and other CDP clients: /json/list
                       lists the tabs, and websockets connect to the
                       browser or straight to a tab. Where it listens goes
-                      to standard error. The methods are the pipe's; its
-                      Machopo domain only with --remote-debugging-pipe.
+                      to standard error. The methods are the pipe's; of its
+                      Machopo domain, a window without
+                      --remote-debugging-pipe has only Machopo.getMemory.
   --remote-allow-origins ORIGINS
                       Pages of these origins (comma-separated, or *) may
                       connect too, as Chrome's switch; by default no page
@@ -322,6 +324,9 @@ environment):
                            side) keeps freed memory before giving it back to
                            the system, in ms (default 10); 0 gives it back at
                            once: less memory at its peak, a little slower.
+  MACHOPO_MEMORY_PARTS         1 has about:memory say what Rust's memory is used for,
+                           part by part, and how much of it is in use; it
+                           costs a few percent of speed and memory.
   MACHOPO_TRACE                A file to write a trace of what each thread did to,
                            as Perfetto's protobuf (Perfetto's UI opens it):
                            the spans, named as Chrome's trace events, V8's
@@ -1117,6 +1122,9 @@ fn renderer_process() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // Every kind of process says what its allocator has, when it is asked:
+    // from before any enters its sandbox, which may not let it look then.
+    let _allocator = allocator::register_memory_dump_provider();
     // A child process, of the kind its first argument says (Chromium's
     // `--type=`, which `ContentMainRunnerImpl` dispatches on): it knows
     // what it is before it reads anything else, and nothing of the
@@ -2309,6 +2317,7 @@ mod tests {
             "MACHOPO_V8_FLAGS",
             "MACHOPO_V8_THREAD_POOL_SIZE",
             "MACHOPO_GC_OPTIONS",
+            "MACHOPO_MEMORY_PARTS",
             "MACHOPO_TRACE",
             "MIMALLOC_PURGE_DELAY",
             "MACHOPO_GPU_ADAPTER",

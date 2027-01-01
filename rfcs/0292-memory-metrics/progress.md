@@ -9,7 +9,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1a. 記帳的 allocator：`allocator`、`base::memory`，准許 `unsafe` 的 crate 從六個變七個 | ✅ macOS | 2027-01-01 |
-| 1b. 總量和大類、收集的路、`about:memory`、`bench.py memory` | ⬜ | |
+| 1b. 總量和大類、收集的路、`about:memory`、`bench.py memory` | ✅ macOS | 2027-01-01 |
 | 1c. 第 1 段在 Linux 和 Windows 上跑 | ⬜ | |
 | 2. 總帳的標，所有 process | ⬜ | |
 | 3. 細查最大的幾個部分 | ⬜ | |
@@ -26,6 +26,15 @@
 | async 的工作只有輪到它時才算它的；標不准橫跨 `.await` | `cargo test -p base --lib a_future_is_in_its_part`，clippy（`clippy.toml` 的 `await-holding-invalid-types`） |
 | 每一處 `unsafe` 在兩種 aliasing 的模型下都成立 | `python3 scripts/test.py allocator miri` |
 | `machopo` 的 Rust 記憶體照舊都經過 mimalloc | `cargo test -p shell --bin machopo rusts_allocations` |
+| 別的 process 的總量：多寫 64 MB 就多那麼多，放掉就下來，結束了就沒有 | `cargo test -p ipc --test it process_memory` |
+| 每一類配置一塊已知大小的，那一類就增加那麼多 | `cargo test -p allocator usage`，`cargo test -p bindings --lib -- memory_dump sandbox_allocator`，`cargo test -p viz --lib gpu_context` |
+| 閒著的、跑不完的 script、走了的 isolate 各怎麼回答 | `cargo test -p bindings --lib memory_dump` |
+| 沒回答的標出來，走了的不等，時限到了就用已經收到的 | `cargo test -p base --lib memory_dump`，`cargo test -p browser --lib memory` |
+| 沒問過就送來的回報是壞訊息；一個 process 回答了才再問 | `cargo test -p browser --lib memory` |
+| 從 Browser 到 renderer 和 GPU process 整條路；renderer 在 `for (;;) {}` 裡照樣回答；各部分加起來等於 Rust 在用的 | `cargo test -p shell --test it what_each_process` |
+| 網頁不能導覽到 `about:memory`，也放不進 iframe | `cargo test -p browser --test it built_in goes_nowhere about_memory` |
+| `bench.py memory` 怎麼加、怎麼取中位數、怎麼標沒回答的 | `python3 scripts/bench/memory/memory_test.py` |
+| 錄好的 YouTube 頁上，每個 process 的「沒算到的」不到總量的一成 | `about:memory` 或 `bench.py memory`；macOS 見下面，Linux 和 Windows 在 1c |
 
 ## 做過的檢查
 
@@ -59,6 +68,56 @@
 **沒有驗證的**：
 
 - Linux 和 Windows 沒有編過、跑過（1c）。
-- 總帳還沒有地方看：`about:memory` 和 `bench.py memory` 在 1b。在那之前 `machopo --help` 不列 `MACHOPO_MEMORY_PARTS`。
 
 **留給第 2 段的**：原型的 39 處標沒有進這一段。
+
+### 1b，2027-01-01，macOS 26.7，Apple M4
+
+**和系統的總量對**（release build，錄好的頁面；「沒算到的」是總量減掉所有大類，負的是數字不是同一瞬間讀的）：
+
+| | 總量（MB） | 沒算到的 |
+| --- | --- | --- |
+| 空白頁，browser | 27.1 | 0.9（3%） |
+| 空白頁，GPU | 54.5 | 0.6（1%） |
+| 空白頁，renderer | 22.5 | −0.6（3%） |
+| YouTube，browser | 95.4 | 1.2（1%） |
+| YouTube，GPU | 160.0 | 0.8（1%） |
+| YouTube，renderer | 381.9 | −1.9（0%） |
+| YouTube 裡 google.com 的 renderer | 22.2 | −1.3（6%） |
+
+第一次對的時候有 10% 到 41% 沒算到，少的是這幾樣，都補上了：
+
+- 執行檔和函式庫寫過的資料、thread 的 stack：每個 process 約 10 MB，加了「程式自己的」這一類。
+- 顯示卡：`currentAllocatedSize` 不含驅動自己的，改問系統替這個 process 記了多少。
+- 共用記憶體：map 了多少會多算，改問真的碰過多少。
+
+**問一次要多久**（`Machopo.getMemory`，release build，毫秒）：
+
+| 情形 | 次數 | 中位數 | 95% | 99% | 最慢 |
+| --- | --- | --- | --- | --- | --- |
+| YouTube 載入和播放 | 245 | 11 | 14 | 31 | 83 |
+| Wikipedia 載入 | 260 | 10 | 12 | 14 | 23 |
+| 一直重新排版的頁面 | 176 | 12 | 45 | 88 | 109 |
+| 跑不完的 script | 280 | 7 | 8 | 8 | 15 |
+
+每一次、每一個來源都有回答。
+
+**`bench.py memory`** 走過 YouTube（15 秒）：全部的 process 從 102 MB 到 570 MB，最高 773 MB，回到空白頁還有 554 MB，其中 renderer 一直停在約 370 MB。原因沒有查，不在這份 RFC 的範圍，記著給之後省記憶體的工作。
+
+**mutation test**：`python3 scripts/test.py mutate rfcs/0292-memory-metrics/mutants-1b.toml`，79 個，全部抓到。第一次有 5 個沒抓到：共用檔案的那一個找到下面的 bug；共用記憶體的那一個是測試剛好用了一樣的大小，改成不同的；`about:memory` 在對話框關掉時提早出現，時限每個來源各算一次，和 `--watch` 的瀏覽器已經結束卻等到時限，各補了一個測試。
+
+**其他**：整套測試：`base`、`allocator`、`bindings`、`protocol`、`viz_platform` 435 個，`browser` 1,049 個，`shell` 1,581 個，`renderer` 522 個，`dom_js` 1,342 個，`viz` 514 個，`ipc` 381 個，都過。整個 workspace 的 clippy、`cargo fmt --check`、`sanity.py` 的八項、Miri（兩種模型）都過。Browser 的五個 fuzzer 各跑 1 分鐘，沒有找到問題。量測工具的九份測試有一個失敗，和這份無關：`speedometer_test.py` 的 `test_the_probe_posts_what_machopo_lacks` 還以為 machopo 沒有 `<details>`，它已經有了。`test.py boundary` 和 `cargo test --workspace` 等整個第 1 段做完再跑。
+
+**在真的視窗裡看過**（2027-01-01，使用者操作）：`about:memory` 的頁面、說明和重新整理，和 `bench.py memory --watch` 的視窗收得到滑鼠和鍵盤，都正常。那一次開 YouTube，113 秒都有記到；關掉前每一類 process「沒算到的」不到 3%。
+
+**找到的 bug**：
+
+- 只有一個 process 在用的共用檔案（`MAP_SHARED`），macOS 說它是私有的，所以它寫過的頁被當成程式自己的資料。補 mutation test 沒抓到的那一條時找到的；改成看它是不是一份複本（`shadow_depth`）。
+- 經過 CDP 導覽到 `about:memory` 一直等不到回答：它等每個 process 回報才 commit，而回答是跟著下載的回應送的，它沒有下載。自己操作視窗時碰到的；改成收齊回報時回答。
+- `bench.py memory --watch` 的視窗不收人的滑鼠和鍵盤：它經過 pipe 驅動，那種視窗故意不理會平台的輸入。之前只確認了它開得起來、每秒有數字，沒有真的去按。改成一般的視窗，從 `--remote-debugging-port` 問。
+- `about:memory` 的說明放在最下面、寫成一段，第一次看的人沒有看到。移到最上面、縮短，每一列旁邊寫它是什麼。
+
+**沒有驗證的**：
+
+- Linux 和 Windows 沒有編過、跑過（1c）。
+- `bench.py memory --against` 沒有真的跑過，只有測試：要有一個已經能回答的 commit 才比得了。

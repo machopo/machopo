@@ -61,6 +61,32 @@ impl Part {
         Part::Viz,
         Part::Ui,
     ];
+
+    /// For a person to read.
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::Other => "Other",
+            Part::Ipc => "IPC",
+            Part::Dom => "DOM",
+            Part::Script => "Script",
+            Part::StyleSheets => "Style sheets",
+            Part::Style => "Style",
+            Part::Layout => "Layout",
+            Part::Paint => "Paint",
+            Part::Text => "Text",
+            Part::Fonts => "Fonts",
+            Part::Images => "Images",
+            Part::Compositing => "Compositing",
+            Part::Raster => "Raster",
+            Part::Canvas => "Canvas",
+            Part::Media => "Media",
+            Part::Network => "Network",
+            Part::HttpCache => "HTTP cache",
+            Part::Decompression => "Decompression",
+            Part::Viz => "Viz",
+            Part::Ui => "UI",
+        }
+    }
 }
 
 const PARTS: usize = Part::ALL.len();
@@ -206,6 +232,11 @@ fn next_shard() -> usize {
 pub struct Usage([isize; PARTS]);
 
 impl Usage {
+    /// Each part's at its number, as another process says it.
+    pub fn new(parts: [isize; PARTS]) -> Self {
+        Self(parts)
+    }
+
     pub fn of(&self, part: Part) -> isize {
         self.0.get(usize::from(part as u8)).copied().unwrap_or(0)
     }

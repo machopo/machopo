@@ -15,10 +15,11 @@ use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{self, DirectEnd, Handler, IoLoop, LoopHandle, Platform, Received};
 use ipc::platform::Channel;
-use protocol::control_channel::{self, BrowserSender, to_renderer};
+use protocol::control_channel::{self, BrowserSender, to_browser, to_renderer};
 use protocol::frame_sink_channel::{self, FromBrowser, VizChannel};
 use protocol::gpu_channel::ToClient;
 use protocol::gpu_raster::{CanvasRows, GpuRasterClientMsg};
+use protocol::memory_instrumentation::MemoryDumpRequest;
 use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, RendererMsg, Routed};
 use protocol::video_decoder::{FromVideoDecoder, PictureSamples};
@@ -171,6 +172,19 @@ impl Handler<Channel> for ChildHandler {
                     }
                 }
             },
+            // Here: the main thread may be in a script that never returns.
+            to_renderer::MEMORY => {
+                let link = self.link.clone();
+                message
+                    .decode::<MemoryDumpRequest>()?
+                    .answer(move |answer| {
+                        if let Err(error) =
+                            control_channel::send_over(&link, to_browser::MEMORY, &answer)
+                        {
+                            tracing::debug!(?error, "what memory is used for after the browser");
+                        }
+                    });
+            }
             _ => return Err(BadMessage::Rejected),
         }
         Ok(())

@@ -9,6 +9,7 @@
 //! first's handle is an entry with read permission alone: the kernel
 //! refuses to map it writable.
 
+use base::memory_dump::SharedMemoryMapping;
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::port::MACH_PORT_NULL;
 use mach2::traps::mach_task_self;
@@ -30,6 +31,7 @@ const MAP_MEM_NAMED_CREATE: vm_prot_t = 0x02_0000;
 pub struct Mapping {
     address: u64,
     len: usize,
+    _counted: SharedMemoryMapping,
 }
 
 // SAFETY: an address range of this task's, the same from every thread;
@@ -127,7 +129,11 @@ pub fn map(handle: &SendRight, len: usize, writable: bool) -> Option<Mapping> {
             VM_INHERIT_NONE,
         )
     };
-    (result == KERN_SUCCESS).then_some(Mapping { address, len })
+    (result == KERN_SUCCESS).then(|| Mapping {
+        address,
+        len,
+        _counted: SharedMemoryMapping::new(len),
+    })
 }
 
 /// Makes a region of `len` bytes (whole pages): this task's mapping of
@@ -300,9 +306,10 @@ mod tests {
                 VM_INHERIT_NONE,
             )
         };
-        (result == KERN_SUCCESS).then_some(Mapping {
+        (result == KERN_SUCCESS).then(|| Mapping {
             address,
             len: mapping.len,
+            _counted: SharedMemoryMapping::new(mapping.len),
         })
     }
 

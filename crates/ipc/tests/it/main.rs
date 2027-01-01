@@ -37,6 +37,7 @@ mod platform_handle_in_message;
 // Wherever there is a platform's channel.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod process_channel;
+mod process_memory;
 mod region_fuzz;
 mod relay_bytes;
 #[cfg(target_os = "macos")]
