@@ -388,8 +388,10 @@ const IN_WINDOW: &str = "<!DOCTYPE html><canvas width=160 height=130></canvas>\
 /// Canvases in all that a page does to what is in an element, or under one: made paler, both
 /// that are in a group at once; blurred and recolored; masked; mixed with what is behind, by
 /// itself or in an element that is; cut by a path, by rounded corners and by a box that is
-/// scrolled; seen from aside; and under a box that blurs what is behind it, and one that
-/// inverts a part.
+/// scrolled; seen from aside; smaller, so that its own rounded corners are between pixels; and
+/// under a box that blurs what is behind it, and one that inverts a part. They have something
+/// at their edges, but not where corners are round: the GPU has only about how much of a pixel
+/// a curve covers.
 const EFFECTS: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
     body { margin: 8px; font: 15px/1.4 Lato;\
            background: repeating-linear-gradient(45deg, #eef 0 20px, #fd9 20px 40px); }\
@@ -408,10 +410,12 @@ const EFFECTS: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
     #corners { overflow: hidden; border-radius: 40px; }\
     #scrolled { overflow: scroll; height: 110px; scrollbar-width: none; }\
     #aside { perspective: 300px; } #aside canvas { transform: rotateY(40deg); }\
+    #smaller { transform: scale(0.83); transform-origin: 0 0; }\
+    #smaller canvas { border-radius: 12px; }\
     #under div { position: absolute; inset: 20px 60px 60px 20px; backdrop-filter: blur(3px); }\
     #under div + div { inset: 90px 20px 20px 50px; backdrop-filter: invert(1); }\
     </style><script>\
-    for (const id of 'pale filtered masked mixed mixing cut corners scrolled aside under'\
+    for (const id of 'pale filtered masked mixed mixing cut corners scrolled aside smaller under'\
             .split(' ')) {\
         const canvas = '<canvas width=160 height=140></canvas>';\
         const over = id == 'under' ? '<div></div><div></div>' : '<p>judge my vow</p>';\
@@ -426,6 +430,7 @@ const EFFECTS: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
             context.fillRect(10 + 25 * n, 15, 70, 90);\
             context.beginPath(); context.arc(100, 50 + 20 * n, 35, 0, 7);\
             context.fillStyle = '#07c8'; context.fill();\
+            context.fillRect(60, 0, 40, 140); context.fillRect(0, 50, 160, 40);\
         });\
     }\
     </script>";

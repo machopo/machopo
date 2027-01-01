@@ -470,7 +470,6 @@
 ## Viz、GPU 和記憶體
 
 - 一個 client 的 frame 裡 root 以外的 render pass 加起來，最多是它的 root pass 的 8 倍面積，超過的 pass 不畫（畫它的 quad 什麼都不畫）；Viz 嵌入的 surface 成為自己的 pass 時，算嵌入它的 client 的。頁面的 compositor 知道自己的 pass 會超過時，把放不下的畫進外面的 pass：看得到內容，沒有 `filter`、`backdrop-filter`、遮罩和混色。它不知道嵌入的 iframe 會不會成為自己的 pass，加上 iframe 才超過時照舊不畫。Chromium 沒有這個上限（它的 GPU process 用完記憶體時結束、Browser 再開一個），machopo 的 Viz 是 thread 時 GPU 在 Browser 裡，不讓一個 renderer 要它畫無限多離屏的 texture。
-- Viz 的 `clip_rect` 是浮點數的矩形（Chromium 的 `SharedQuadState::clip_rect` 是整數的 `gfx::Rect`）：嵌入 surface 時，子 surface 的 clip 平移到嵌入的位置、再和嵌入的 clip 交起來，寬和高是右邊減左邊算的；位置有小數、寬或高是整數的 clip（例如裝置比例 1.5 時），算出來可能少一個 ulp，scissor 把位置和寬高各自取整數時就少一行或一列像素。Browser 把分頁嵌在整數像素上，所以只在子 surface 的 clip 有小數時碰到；嵌入 OOPIF 的畫面時會比較常見。之後照 Chromium 讓 compositor 送整數的 clip（往外取整數），或 Viz 從左右邊各自取整數再算寬高。
 - shared image 的生命週期是兩則訊息（建立、銷毀），Viz 讓 frame 拿著它畫的那幾個；沒有 cc 的 `ReturnResources`（Viz 告訴 client 哪些 resource 沒有 frame 在用了：machopo 的 client 自己決定什麼時候銷毀，Viz 只把像素的緩衝區還回去）。Viz 照舊整個畫面重畫（damage rect 送到了，但沒用來 partial swap）。
 - 視窗的呈現接在各平台的合成器上（Windows 的 DirectComposition、macOS 的 Core Animation、Linux Wayland 的 `wl_subsurface`＋`wp_viewport`，都在 `viz_platform`），拖拉視窗邊緣時畫面不拉伸、新露出的地方先補主題底色。還沒做到的：
   - 每次改變大小仍經 `wgpu::Surface::configure()` 重建或調整 swapchain（Windows 的 `ResizeBuffers`、Linux 的 `vkCreateSwapchainKHR`），沒有超額配置的 swapchain（Windows 的 `SetSourceSize`）或自己管理、預先配大一點的 buffer（Linux 上 Viz 是 GPU process 時畫進自己配的 dmabuf，但改大小時一樣丟掉舊大小的、照新的大小再配）；放大時內容比視窗外框晚一拍左右，中間露出底色。macOS 上 Viz 是 GPU process 時也一樣：視窗的大小由 Browser 送出、內容的 layer 由 GPU process 送出，各自上畫面，沒有用 fence 讓視窗等內容（Chromium 用）。
