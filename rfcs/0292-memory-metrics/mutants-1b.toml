@@ -407,8 +407,8 @@ test = ["python3", "scripts/bench/memory/memory_test.py"]
 [[mutant]]
 name = "py: the busy aren't told"
 file = "scripts/bench/memory/memory.py"
-from = '''    return [f"Busy threads'''
-to = '''    return [] and [f"Busy threads'''
+from = '''        lines.append(f"Busy threads'''
+to = '''        str(f"Busy threads'''
 test = ["python3", "scripts/bench/memory/memory_test.py"]
 
 [[mutant]]
@@ -582,4 +582,18 @@ from = '''                common.end(process)
 '''
 to = '''                pass
 '''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "an answer's time is from the start"
+file = "scripts/bench/memory/memory.py"
+from = '''(answered - asked) * 1000'''
+to = '''(answered - started_at) * 1000'''
+test = ["python3", "scripts/bench/memory/memory_test.py"]
+
+[[mutant]]
+name = "the slowest answer isn't said"
+file = "scripts/bench/memory/memory.py"
+from = '''f"{max(took):.0f} ms."'''
+to = '''f"{min(took):.0f} ms."'''
 test = ["python3", "scripts/bench/memory/memory_test.py"]

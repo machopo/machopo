@@ -141,11 +141,16 @@ def last_of(samples: list[dict], step: str) -> dict:
     return [sample for sample in samples if sample["step"] == step][-1]
 
 
-def missing(samples: list[dict]) -> list[str]:
-    """What to know of numbers that are short of something."""
+def answers(samples: list[dict]) -> list[str]:
+    """How long the processes took to say what they have, and what to know of
+    numbers that are short of something."""
+    took = [sample["took"] for sample in samples]
+    lines = [f"Asked {len(took)} times, they answered in {statistics.median(took):.0f} ms, the slowest in "
+             f"{max(took):.0f} ms."]
     busy = sum(any(process.get("unanswered", 1) for process in sample["processes"]) for sample in samples)
-    return [f"Busy threads that said nothing in time were missing from {busy} of {len(samples)} seconds."] if busy \
-        else []
+    if busy:
+        lines.append(f"Busy threads that said nothing in time were missing from {busy} of {len(samples)} seconds.")
+    return lines
 
 
 def head(title: str, env: dict, page: str, parts: bool) -> list[str]:
@@ -160,7 +165,7 @@ def report(samples: list[dict], env: dict, page: str, parts: bool) -> str:
     columns = [by_kind(last_of(samples, step)["processes"]) for step in steps]
     peak = max(whole(by_kind(sample["processes"])) for sample in samples)
     lines = head("What machopo uses memory for", env, page, parts)
-    lines += [f"The most there was at once: {megabytes(peak)} MB.", *missing(samples), ""]
+    lines += [f"The most there was at once: {megabytes(peak)} MB.", *answers(samples), ""]
     lines += table(["blank page", "the page", "blank page after"], rows(columns))
     return "\n".join(lines) + "\n"
 
@@ -183,7 +188,7 @@ def compare_report(runs: dict[str, list[list[dict]]], env: dict, page: str, part
 def watch_report(samples: list[dict], env: dict, parts: bool) -> str:
     most = max(samples, key=lambda sample: whole(by_kind(sample["processes"])))
     lines = head("What machopo used memory for while it was used", env, f"{len(samples)} seconds", parts)
-    lines += [*missing(samples), ""]
+    lines += [*answers(samples), ""]
     heads = [f"the last ({samples[-1]['at']:.0f} s)", f"the most ({most['at']:.0f} s)"]
     lines += table(heads, rows([by_kind(samples[-1]["processes"]), by_kind(most["processes"])]))
     return "\n".join(lines) + "\n"
@@ -223,13 +228,16 @@ def started(binary: Path, parts: bool, switches: list[str], log, window: bool = 
 
 
 def ask(pipe: common.CdpPipe, started_at: float, step: str) -> dict:
+    """What there is now: `{at (s), took (ms), step, processes}`."""
+    asked = time.monotonic()
     try:
         processes = pipe.call("Machopo.getMemory")["processes"]
     except RuntimeError as e:
         if "wasn't found" in str(e):
             raise SystemExit("this version of machopo can't say what it uses memory for")
         raise
-    return {"at": time.monotonic() - started_at, "step": step, "processes": processes}
+    answered = time.monotonic()
+    return {"at": answered - started_at, "took": (answered - asked) * 1000, "step": step, "processes": processes}
 
 
 def run(binary: Path, url: str, pages: replay.PageServer | None, seconds: float, parts: bool, log) -> list[dict]:

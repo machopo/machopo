@@ -39,8 +39,8 @@ def process(kind: str, total: float, rust: float = 1, in_use: float | None = Non
     return said
 
 
-def sample(step: str, *processes: dict, at: float = 0) -> dict:
-    return {"at": at, "step": step, "processes": list(processes)}
+def sample(step: str, *processes: dict, at: float = 0, took: float = 10) -> dict:
+    return {"at": at, "took": took, "step": step, "processes": list(processes)}
 
 
 def values(lines: list, name: str) -> list[list]:
@@ -146,8 +146,9 @@ class MemoryTests(unittest.TestCase):
 
     def test_the_report_has_the_end_of_each_step_and_the_most(self):
         samples = [sample("blank", process("browser", 10)), sample("page", process("browser", 900)),
-                   sample("page", process("browser", 20)), sample("after", process("browser", 15))]
+                   sample("page", process("browser", 20)), sample("after", process("browser", 15), took=109.4)]
         text = memory.report(samples, ENV, "https://a.example/", True)
+        self.assertIn("Asked 4 times, they answered in 10 ms, the slowest in 109 ms.", text)
         self.assertIn("| **Browser** | 10.0 | 20.0 | 15.0 |", text)
         self.assertIn("The most there was at once: 900.0 MB.", text)
         self.assertNotIn("Busy", text)
@@ -156,6 +157,14 @@ class MemoryTests(unittest.TestCase):
         text = memory.report(samples, ENV, "https://a.example/", False)
         self.assertIn("missing from 1 of 4 seconds", text)
         self.assertIn("--no-parts", text)
+
+    def test_how_long_an_answer_took_is_from_its_question(self):
+        clock = Clock()
+        browser = mock.Mock()
+        browser.call.side_effect = lambda _: clock.sleep(0.25) or {"processes": []}
+        with mock.patch.object(memory, "time", clock):
+            said = memory.ask(browser, 90, "page")
+        self.assertEqual(said, {"at": 10.25, "took": 250, "step": "page", "processes": []})
 
     def test_two_versions_are_compared_by_their_middle_runs(self):
         def went(size: float) -> list[dict]:

@@ -50,7 +50,7 @@ machopo 和 Chrome 的效能怎麼量：`scripts/bench.py` 的 benchmark 工具�
 - **`video` 要自己給檔案**（`--video`，沒給就跳過），兩個瀏覽器都要能播，例如 `ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60:duration=12 -c:v libvpx-vp9 -b:v 8M -pix_fmt yuv420p 影片.webm`。它的 CPU 時間包括解碼：machopo 用顯示卡解，這樣開的 Chrome 不一定，所以這一項不要直接和 Chrome 比。
 - **工具自己確認是誰畫的**：machopo 看 log，Chrome 問 `SystemInfo.getInfo`，和該有的不同就停下來。Chrome 在 Linux 上不開視窗時預設不用 GPU，工具加了開關讓它用。
 
-**記憶體用在哪裡用 `python3 scripts/bench.py memory [頁面]`**（`--seconds`、`--watch`、`--against`、`--runs`、`--no-parts`、`--binary`、`--single-process`；`-h`）：headless 的 machopo 開空白頁、開頁面放 `--seconds` 秒（預設 20）、再回空白頁，每秒問一次每個 process（CDP 的 `Machopo.getMemory`，和 `about:memory` 同一份資料）。頁面是錄好的真實網站的名字（預設 `youtube`，見上面）或網址。報告在 `target/bench/memory/`：`memory.md`（三個時刻的總量和每一類）、`memory.json`（每一秒）。
+**記憶體用在哪裡用 `python3 scripts/bench.py memory [頁面]`**（`--seconds`、`--watch`、`--against`、`--runs`、`--no-parts`、`--binary`、`--single-process`；`-h`）：headless 的 machopo 開空白頁、開頁面放 `--seconds` 秒（預設 20）、再回空白頁，每秒問一次每個 process（CDP 的 `Machopo.getMemory`，和 `about:memory` 同一份資料）。頁面是錄好的真實網站的名字（預設 `youtube`，見上面）或網址。報告在 `target/bench/memory/`：`memory.md`（三個時刻的總量和每一類、問一次要多久）、`memory.json`（每一秒）。
 
 - **總量**和 macOS 的「活動監視器」是同一種數字；三個平台的定義不同，只和同一個平台的比。最高的那一次是每秒看一次裡面的，兩次之間更高的看不到。
 - **held 是實際佔著系統的，in use 是要了還沒放的**：held 多出來的是用完沒還的；in use 比較多時，是要了還沒寫過的。共用記憶體會算給每一個用它的 process，不能把各 process 的加起來當成佔了多少。
