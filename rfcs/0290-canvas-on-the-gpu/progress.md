@@ -16,7 +16,7 @@
 | 1d　`renderer` 和 `compositor`：哪些用 GPU、自己的 layer、太大的一格分段 | ✅ | 2027-01-01 |
 | 1e　讀回，兩邊搬來搬去 | ✅ | 2027-01-01 |
 | 1f　GPU process 換掉：清空、`contextlost` 和 `contextrestored` | ✅ | 2027-01-01 |
-| 1g　很多重疊的 `multiply` 這類 | | |
+| 1g　很多重疊的 `multiply` 這類 | ✅ | 2027-01-01 |
 | 1h　收尾：reftest、重新量、文件 | | |
 | 2 來源：圖片、另一個畫布、影片、WebGL | | |
 | 3 worker 的 `OffscreenCanvas` | | |
@@ -111,3 +111,12 @@
 - `compositor` 352、`renderer` 539、`dom_js` 11 + 1,321 + 1、`dom_api` 91 + 332、`dom` 46 + 566、`canvas` 33、`viz` 527、`raster` 187、`protocol` 157 + 28、`browser` 425 + 605 個測試都過，`shell` 名字有 `canvas` 的也過；`viz`、`raster` 和 `shell` 的 `gpu_raster` 在 lavapipe 上也過。格式、clippy、八項 `sanity.py` 都過。
 - 沒有打開開關時，reftest 和 WPT 的結果和 1e 一樣。
 - mutation test 24 個，第一輪都抓到（`mutants-lost.toml`）。
+
+**1g**（2027-01-01）：
+
+- `multiply` 和 `exclusion` 用顯示卡內建的混色，其他 12 種照重疊的深度分層。怎麼做和量到的數字在 `details.md` 的「要先讀底色的模式」。
+- fork：併進原本的「Blend draws with fixed-function blending where it can」，還沒 push，釘的 `rev` 也還沒換。`vello_gpu` 160 個測試都過。`vello_tests` 在 lavapipe 上 7,204 個，直接畫和拆成兩半畫各一次，只有檢查壞訊息的那一個失敗（它拿新的模式的編號當成不存在的）；改好之後和混色有關的 889 個都過。給瀏覽器用的 WebGL 那一版編得過，沒有跑。5 個 mutant 都抓到。
+- 27 種模式和 CPU 畫的比，還是都過。`raster` 187、`compositor` 352、`renderer` 539、`viz` 527、`protocol` 157 + 28、`canvas` 33、`browser` 425 + 605、`shell` 的 `gpu_raster` 4 個都過；`browser` 的 `audio_element::what_an_element_plays_is_heard_to_its_end` 在好幾個測試程式同時跑時失敗過一次，單獨跑過，和這一步無關。
+- 沒有打開開關時，reftest 和 WPT 的結果和 1e 一樣；網頁的混色也走同一段 fork，所以加跑 WPT 的 `css/compositing`，248 項都和預期一樣。
+- mutation test 20 個都抓到（`mutants-overlap.toml`）。第一輪漏掉兩個，補了測試；有一個其實等價，是多餘的一行，拿掉了。
+- **`raster` 的測試在 Radeon 上偶爾失敗，是顯示卡的驅動畫錯**，不是這份改出來的，不畫畫布的測試也會。同一個測試開 12 個 process 一起畫，約一成會有一到三個像素取到隔壁的顏色；一次只開一個，300 次都沒有；lavapipe 上沒有。`RADV_DEBUG=novrsflatshading` 關掉驅動的一個加速之後，1,500 次都沒有：那個加速讓單色的地方一次算 2×2 個像素，看起來會漏到下一筆。還沒有在別的顯示卡上試，也還沒回報 Mesa。

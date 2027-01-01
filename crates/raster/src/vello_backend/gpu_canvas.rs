@@ -3,8 +3,8 @@
 //! is for the CPU, with no pixels of the canvas's here.
 //!
 //! The GPU blends most modes as it draws. The rest need what is under them
-//! read first, which takes a layer and a pass of its own: draws that follow
-//! one another by one such mode, and don't meet, share one.
+//! read first, which takes a layer and a pass of its own: of the draws that
+//! follow one another by one such mode, those that don't meet share one.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -167,7 +167,9 @@ fn how(mode: BlendMode) -> How {
         | BlendMode::SrcATop
         | BlendMode::Xor
         | BlendMode::Plus
-        | BlendMode::Screen => How::Blended,
+        | BlendMode::Screen
+        | BlendMode::Multiply
+        | BlendMode::Exclusion => How::Blended,
         // On a layer as they are recorded, for what they take away outside of
         // a draw: on a draw, only a CPU has them.
         BlendMode::SrcIn | BlendMode::DstIn | BlendMode::SrcOut | BlendMode::DstATop => {
@@ -175,8 +177,7 @@ fn how(mode: BlendMode) -> How {
         }
         BlendMode::Src => How::Replacing,
         BlendMode::Clear => How::Clearing,
-        BlendMode::Multiply
-        | BlendMode::Overlay
+        BlendMode::Overlay
         | BlendMode::Darken
         | BlendMode::Lighten
         | BlendMode::ColorDodge
@@ -184,7 +185,6 @@ fn how(mode: BlendMode) -> How {
         | BlendMode::HardLight
         | BlendMode::SoftLight
         | BlendMode::Difference
-        | BlendMode::Exclusion
         | BlendMode::Hue
         | BlendMode::Saturation
         | BlendMode::Color
@@ -192,33 +192,48 @@ fn how(mode: BlendMode) -> How {
     }
 }
 
-/// The most draws that share a layer: each is held against all before it.
-const MOST_ON_A_LAYER: usize = 256;
+/// The most draws that are in a group: each is held against all before it.
+const MOST_IN_A_GROUP: usize = 512;
 
-/// The layer that is open for draws by a mode.
-struct Group {
+/// Draws by one mode that follow one another, to be drawn once all are known:
+/// each on a layer above those of the ones before that it meets, as it blends
+/// with what they left. Those that don't meet can be drawn in any order.
+struct Group<'a> {
     mode: BlendMode,
-    /// Where they are, in the canvas's pixels.
-    drawn: Vec<Rect>,
+    draws: Vec<Grouped<'a>>,
 }
 
-impl Group {
-    /// Whether a draw by `mode`, `at` that place, joins those that are on it.
-    fn takes(&mut self, mode: BlendMode, at: Rect) -> bool {
+struct Grouped<'a> {
+    op: &'a PaintOp,
+    transform: Affine,
+    /// Where it is, in the canvas's pixels.
+    at: Rect,
+    /// How many layers there are under its own.
+    under: usize,
+}
+
+impl<'a> Group<'a> {
+    fn push(&mut self, op: &'a PaintOp, transform: Affine) {
+        // An empty path is nowhere.
+        let bounds = compositor_paint::op_bounds(op).unwrap_or_default();
+        let seen = transform.transform_rect_bbox(super::rect(bounds));
+        // Two may share a pixel at their edges.
+        let at = seen.inflate(1.0, 1.0);
         let meets = |it: &Rect| it.x0 < at.x1 && at.x0 < it.x1 && it.y0 < at.y1 && at.y0 < it.y1;
-        let takes = self.mode == mode
-            && self.drawn.len() < MOST_ON_A_LAYER
-            && !self.drawn.iter().any(meets);
-        if takes {
-            self.drawn.push(at);
-        }
-        takes
+        let met = self.draws.iter().filter(|draw| meets(&draw.at));
+        let under = met.map(|draw| draw.under.saturating_add(1)).max();
+        self.draws.push(Grouped {
+            op,
+            transform,
+            at,
+            under: under.unwrap_or(0),
+        });
     }
 }
 
 struct GpuCanvas<'a> {
     player: Player<'a, Scene>,
-    group: Option<Group>,
+    group: Option<Group<'a>>,
     /// What there is where the canvas is cleared: nothing, or opaque black.
     opaque: bool,
     /// Nothing is there yet to be cleared.
@@ -230,12 +245,12 @@ struct GpuCanvas<'a> {
 /// Plays `drawing` on `scene` (empty, of its size), over `picture`, if the one
 /// that the canvas has shows. Whether there is something that only a CPU draws,
 /// and the scene isn't all.
-pub(crate) fn build_canvas_scene(
-    scene: &mut Scene,
-    on_gpu: &mut OnGpu,
-    drawing: &CanvasDrawing<'_>,
+pub(crate) fn build_canvas_scene<'a>(
+    scene: &'a mut Scene,
+    on_gpu: &'a mut OnGpu,
+    drawing: &CanvasDrawing<'a>,
     picture: Option<TextureId>,
-    cache: &VelloCache,
+    cache: &'a VelloCache,
 ) -> bool {
     let _scene = trace_event::trace_event!("raster::canvas_scene");
     let mut canvas = GpuCanvas {
@@ -263,6 +278,7 @@ pub(crate) fn build_canvas_scene(
     for op in ops.get(part.clone()).unwrap_or_default() {
         canvas.draw(op);
     }
+    canvas.end_group();
     canvas.player.finish();
     if canvas.lets_through {
         canvas.fill(all, Color::BLACK, BlendMode::DstOver);
@@ -270,11 +286,14 @@ pub(crate) fn build_canvas_scene(
     canvas.player.cpu_only
 }
 
-impl GpuCanvas<'_> {
-    fn draw(&mut self, op: &PaintOp) {
+impl<'a> GpuCanvas<'a> {
+    fn draw(&mut self, op: &'a PaintOp) {
         let flags = match op {
-            // The matrix is no layer's.
-            PaintOp::SetMatrix { .. } => return self.player.draw(op),
+            // No clip comes or goes: a group's draws have a matrix each.
+            PaintOp::SetMatrix { .. } | PaintOp::Save => return self.player.draw(op),
+            PaintOp::Restore if self.player.top().pushed.is_empty() => {
+                return self.player.draw(op);
+            }
             PaintOp::ClearRect { .. } if self.is_blank => return,
             PaintOp::DrawColor {
                 color,
@@ -296,13 +315,14 @@ impl GpuCanvas<'_> {
         };
         let mode = flags.map(|flags| flags.blend_mode);
         let how = mode.map_or(How::Blended, how);
-        match (how, mode) {
-            (How::OnLayer, Some(mode)) => self.begin_group(mode, op),
-            _ => self.end_group(),
+        if let (How::OnLayer, Some(mode)) = (how, mode) {
+            self.is_blank = false;
+            let transform = self.player.transform;
+            return self.group_of(mode).push(op, transform);
         }
+        self.end_group();
         let op = match how {
-            How::Blended => Cow::Borrowed(op),
-            How::OnLayer => Cow::Owned(by_mode(op, BlendMode::SrcOver)),
+            How::Blended | How::OnLayer => Cow::Borrowed(op),
             How::Replacing => Cow::Owned(self.replacing(op)),
             How::Clearing if self.opaque => Cow::Owned(in_black(op, BlendMode::SrcOver)),
             How::Clearing => Cow::Owned(in_black(op, BlendMode::DstOut)),
@@ -344,32 +364,34 @@ impl GpuCanvas<'_> {
         self.player.context.fill(FillDraw::new(rect, paint));
     }
 
-    /// Has a layer to draw `op` on that is put back by `mode`: the one that is
-    /// open, if it is, and nothing on it is where `op` draws, as that would be
-    /// under it before `mode` has blended it.
-    fn begin_group(&mut self, mode: BlendMode, op: &PaintOp) {
-        // An empty path is nowhere.
-        let bounds = compositor_paint::op_bounds(op).unwrap_or_default();
-        let to_canvas = self.player.transform;
-        let seen = to_canvas.transform_rect_bbox(super::rect(bounds));
-        // Two may share a pixel at their edges.
-        let at = seen.inflate(1.0, 1.0);
-        let group = self.group.as_mut();
-        if group.is_some_and(|group| group.takes(mode, at)) {
-            return;
+    /// The group for a draw by `mode`: the one there is, if it is of that mode
+    /// and has room.
+    fn group_of(&mut self, mode: BlendMode) -> &mut Group<'a> {
+        let has_room = |group: &Group<'_>| group.draws.len() < MOST_IN_A_GROUP;
+        if !(self.group.as_ref()).is_some_and(|group| group.mode == mode && has_room(group)) {
+            self.end_group();
         }
-        self.end_group();
-        self.player.save_layer(None, 1.0, Some(blend_mode(mode)));
-        let drawn = vec![at];
-        self.group = Some(Group { mode, drawn });
+        self.group.get_or_insert_with(|| Group {
+            mode,
+            draws: Vec::new(),
+        })
     }
 
-    /// Puts the layer that is open back, if one is.
+    /// Draws the group there is, if one is: all on a layer at once, which the
+    /// mode then puts back, the lowest first.
     fn end_group(&mut self) {
-        if self.group.take().is_some() {
-            let transform = self.player.transform;
+        let Some(Group { mode, mut draws }) = self.group.take() else {
+            return;
+        };
+        draws.sort_by_key(|draw| draw.under);
+        for layer in draws.chunk_by(|one, next| one.under == next.under) {
+            self.player.save_layer(None, 1.0, Some(blend_mode(mode)));
+            for draw in layer {
+                self.player.transform = draw.transform;
+                self.player.draw(&by_mode(draw.op, BlendMode::SrcOver));
+            }
+            // The matrix is what it was, too.
             self.player.restore();
-            self.player.transform = transform;
         }
     }
 

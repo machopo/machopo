@@ -99,7 +99,8 @@
 | 清掉一塊的 `clearRect()`，和 `lighter`、`destination-out`、`destination-over`、`source-atop`、`xor`、`screen` | 改 fork：用顯示卡內建的混色，不開圖層。Skia 就是這樣畫，Viz 的 `screen` 和 `plus-lighter` 也是（RFC 0284 第 5 條） |
 | `source-in`、`source-out`、`destination-in`、`destination-atop`：形狀外面也會清掉 | 錄的時候就已經開了一個圖層，不用改 |
 | `copy` | 先清掉剪裁範圍裡的，再照平常的畫，不開圖層 |
-| `multiply` 這類要先讀底色的 14 種 | 連著、同一種模式、互相不重疊的幾筆共用一個圖層，在 renderer 做，不用改 fork。很多重疊的還太慢（`details.md` 的「原型量到的」），第 1 段再處理 |
+| `multiply`、`exclusion` | 也改 fork 用內建的混色。`multiply` 一筆畫兩次，Firefox 也是 |
+| `darken`、`overlay`、`hue` 這類要先讀底色的 12 種 | 連著、同一種模式的幾筆照重疊的深度分層，不重疊的共用一個圖層，在 renderer 做，不用改 fork（`details.md` 的「要先讀底色的模式」） |
 
 改 fork 的那一項原本是這份 RFC 最不確定的地方，原型證實做得到：500 個 `lighter` 的圓，全部的 CPU 時間從 12.2 ms 變成 5.5 ms。
 
