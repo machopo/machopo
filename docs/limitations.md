@@ -303,6 +303,7 @@
   - 影片看不到、也超過 10 秒沒有人拿，解碼器就放掉了。之後第一次拿到的是停下來時的那一張，再拿才是新的（Chrome 也這樣）。
   - 在 CPU 上轉成 RGBA，畫在哪條 thread 就在哪條做，1080p 一張約 3 ms；Chrome 用 GPU 的 canvas 時在 GPU 上轉。同一張畫幾次只轉一次。
   - 顯示卡解碼的影片，畫之前還要先從 GPU process 拿回來，1080p 一張約 3 到 5 ms、4K 約 7 到 20 ms。拿不回來時（GPU process 或顯示卡在那之前出錯）那一張是空的，網頁不會知道。
+  - 上面兩條，畫到由 GPU process 畫的 canvas（`--gpu-canvas`，還在開發）上時不成立：顯示卡解碼的影片直接在 GPU 上轉、在那裡畫，不拿回來。CPU 解碼的還是在 CPU 上轉好再送過去，`createImageBitmap()` 還是拿回來。
   - 每次更新畫面拿到的是螢幕下一次更新時該出現的那一張，變成 WebGL 的 texture 時也是。影片的張數和螢幕的更新率幾乎一樣、又不剛好時，隔一陣子可能連著重複或跳過幾張（Viz 挑 `<video>` 自己的畫面時有 1 ms 的偏移擋著，這裡沒有）。Chrome 的網頁忙著時跳得更多。
   - BT.601 的影片只換算成 RGB，不換成 sRGB 的三原色，顏色和照色彩管理的差一點（Chrome、Firefox 一樣，Safari 會換）。
 - `canPlayType()` 對 VP8、AV1，和 10 bit、4:2:2、4:4:4 的 H.264 和 VP9 回答空字串（播不了；Chrome 播得了）。
@@ -502,7 +503,7 @@
   - 一個 renderer 的 context 全部加起來最多 64 個，main thread 和每個 worker 的都算在內（各自同時畫的上限是 16 個和 4 個）：很多個 worker 都開滿時，後面的 `getContext()` 拿不到（Chrome 沒有加起來的上限）。
   - 一個 renderer process 的 WebGL 合計最多用 GPU 能用的記憶體的一半，超過的那一次配置是 `OUT_OF_MEMORY`（Chrome 和 Firefox 沒有上限）；canvas 自己變大、超過時是 context 不見。用了多少是估的：驅動另外多用的不算；網頁刪掉了、但還接在沒有綁著的 framebuffer 或 vertex array 上的也不算，OpenGL 還留著它，所以故意這樣做的網頁可以用得比上限多。
   - 圖片和 2D 的 canvas 當 texture 時，像素在 renderer 裡用 CPU 準備好再送給 GPU process（Chrome 的 2D canvas 在 GPU 上直接複製）。影片在 GPU 上轉換，網頁不用等，但只有最常見的用法：整張、`UNSIGNED_BYTE` 的 `RGB` 或 `RGBA`、放進 `TEXTURE_2D`、`unpackColorSpace` 是 `srgb`。其他的（cube map 的一面、3D 和陣列的一層、別的格式、只要其中一塊，或先變成 `ImageBitmap`）還是用 CPU：1080p 每張約 10 ms，4K 約 22 ms，網頁的 script 等著（Chrome 和 WebKit 快的也只有這些用法）。Windows 上放進 sRGB 的 texture（`SRGB8`、`SRGB8_ALPHA8`）時網頁不用等，但是最後一步由 ANGLE 在 CPU 上做，1080p 每張約 16 ms（Chrome 也是，約 21 ms）。
-  - 影片變成的 texture 和同一張畫進 2D canvas 的，在兩種顏色的交界上不一樣：影片的顏色每四個像素才有一個，GPU 上從旁邊的平均過去（和 `<video>` 在畫面上一樣），2D canvas 取最近的那一個。Chrome 的兩種一樣。
+  - 影片變成的 texture 和同一張畫進 2D canvas 的，在兩種顏色的交界上不一樣：影片的顏色每四個像素才有一個，GPU 上從旁邊的平均過去（和 `<video>` 在畫面上一樣），2D canvas 取最近的那一個。Chrome 的兩種一樣。顯示卡解碼的影片畫進由 GPU process 畫的 2D canvas（`--gpu-canvas`）時，和 texture 的一樣。
   - 反過來 `drawImage`、`toDataURL` 這些讀 WebGL 的 canvas 時也要等 GPU 畫完、讀回來。`<img>` 顯示的是 SVG 檔時也是在 CPU 上畫好才送。
   - `display-p3` 的畫布（`drawingBufferColorSpace`）顯示和讀回來時換算成 sRGB，比 sRGB 鮮豔的顏色變成最接近的，因為視窗是 sRGB。`ImageBitmap` 裡面一律是 sRGB，所以 `display-p3` 的畫布或 `ImageData` 先變成 `ImageBitmap`、再變成 `display-p3` 的 texture 時，鮮豔的顏色也沒了（直接變成 texture 的不會）。沒有 `drawingBufferFormat` 和 `drawingBufferStorage()`：畫布一律是每個顏色 8 位元。`WebGLObject` 沒有 `label`：Khronos 的 IDL 有，Chrome、Firefox 和 WebKit 都還沒有。
   - Linux 上只在 AMD 的 Mesa 和 lavapipe 上跑過。驅動要 Vulkan 1.3 以上、說得出自己是誰（`driverId`），和 Chromium 用 ANGLE 的 Vulkan 後端時一樣；沒有顯示卡的電腦沒有 WebGL（`--webgl any` 時在 CPU 上畫，有的 Linux 的 `udmabuf` 一塊最多 64 MiB，畫布大到 4096×4096 時 context 不見）。不管有沒有網頁用，啟動時都打開它的驅動，第一個畫面晚約 10 ms。

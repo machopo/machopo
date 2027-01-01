@@ -28,7 +28,8 @@ use vello_gpu::remote::{BatchLimits, PlayError, Player, PlayerPrograms};
 use vello_gpu::{MemorySettings, RenderSettings, SizeU16, TextureBindings, TextureId};
 
 use crate::display::{
-    BeforeTiles, Lent, NoMoreTiles, RecorderId, SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn,
+    BeforeTiles, Lent, NoMoreTiles, RecorderId, SharedImageHandle, TileToDraw, Tiles,
+    TilesNotDrawn, VideoToLend,
 };
 use crate::gpu_context::{DRAWN_ON, GpuContext, GpuError, ImageRows, RENDER_PASS_FORMAT};
 use crate::wgpu_renderer::{
@@ -244,6 +245,12 @@ impl GpuRaster {
         };
         self.words.truncate(KEPT_WORDS);
         self.words.shrink_to(KEPT_WORDS);
+        if !gpu.is_lost() {
+            // Their decoders write over them once they have them back.
+            for picture in tiles.videos.into_iter().filter_map(|video| video.picture) {
+                Arc::unwrap_or_clone(picture).drop_once_read(gpu);
+            }
+        }
         match &drawn {
             // What is on a lost device goes with it.
             Ok(_) | Err(TilesNotDrawn::Dropped) => {}
@@ -393,24 +400,26 @@ impl Drawn {
     /// The pictures that `tiles` are drawn over, and those `lent`, are there to draw
     /// with, as the commands call them: false, if one is called as another image that
     /// is there, kept or the batch's own.
-    fn add_pictures(
+    fn add_pictures<'a>(
         &mut self,
         gpu: &GpuContext,
-        tiles: &[TileToDraw<'_>],
-        lent: &[Lent<'_>],
+        tiles: &[TileToDraw<'a>],
+        lent: impl Iterator<Item = (u64, Option<&'a UploadedResource>)>,
         added: &mut Vec<TextureId>,
     ) -> bool {
         let under = tiles.iter().filter_map(|tile| match tile.over {
-            DrawnOver::Picture(picture) => Some((picture.image, tile.was)),
+            DrawnOver::Picture(picture) => {
+                let was = tile.was.and_then(|was| uploaded(gpu, was));
+                Some((picture.image, was))
+            }
             DrawnOver::Nothing | DrawnOver::Part(_) => None,
         });
-        let lent = lent.iter().map(|lent| (lent.image, lent.picture));
         for (image, picture) in under.chain(lent) {
             let id = TextureId(image);
             if self.images.contains(id) {
                 return false;
             }
-            let view = match picture.and_then(|picture| uploaded(gpu, picture)) {
+            let view = match picture {
                 Some(picture) => picture.view.clone(),
                 // Whoever lost it hears of that. Nothing is empty, as none of it
                 // has been written.
@@ -439,6 +448,7 @@ impl Drawn {
             tiles,
             images,
             lent,
+            ref videos,
             ..
         } = tiles;
         if !tiles.iter().all(|tile| is_over_a_tile(gpu, tile))
@@ -455,8 +465,17 @@ impl Drawn {
             };
             let drawn: Vec<_> = tiles.iter().map(drawn_on).collect();
             let views = self.views(gpu, &drawn, images);
+            let converted: Vec<_> = videos.iter().map(|video| converted(gpu, video)).collect();
+            let of_canvases = lent.iter().map(|lent| {
+                let picture = lent.picture.and_then(|picture| uploaded(gpu, picture));
+                (lent.image, picture)
+            });
+            let of_videos = videos.iter().zip(&converted).map(|(video, made)| {
+                let picture = made.as_ref().map(|(picture, _)| picture);
+                (video.image, picture)
+            });
             let mut pictures = Vec::new();
-            if !self.add_pictures(gpu, tiles, lent, &mut pictures) {
+            if !self.add_pictures(gpu, tiles, of_canvases.chain(of_videos), &mut pictures) {
                 return None;
             }
             let mut encoder = gpu
@@ -476,7 +495,8 @@ impl Drawn {
                 self.images.remove(picture);
             }
             let mut made = Vec::with_capacity(tiles.len());
-            let mut parts = Vec::new();
+            // What was drawn with, and is no one's after.
+            let mut passing = Vec::new();
             if let Ok(Ok(())) = played {
                 for (tile, drawn) in tiles.iter().zip(drawn) {
                     let DrawnOver::Part(part) = tile.over else {
@@ -485,14 +505,17 @@ impl Drawn {
                     };
                     let was = tile.was.and_then(|was| uploaded(gpu, was));
                     made.push(was.map(|was| with_part(gpu, &mut encoder, was, &drawn, part.rect)));
-                    parts.push(drawn);
+                    passing.push(drawn);
                 }
                 let copies = self.copies.take().map(|(copies, _)| copies);
                 let commands = copies.into_iter().chain([encoder]);
+                let commands = commands.map(wgpu::CommandEncoder::finish);
+                let (used, converting): (Vec<_>, Vec<_>) = converted.into_iter().flatten().unzip();
+                passing.extend(used);
                 let _submitting = gpu.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-                gpu.queue.submit(commands.map(wgpu::CommandEncoder::finish));
+                gpu.queue.submit(converting.into_iter().chain(commands));
             }
-            Some(played.map(|played| played.map(|()| (made, parts))))
+            Some(played.map(|played| played.map(|()| (made, passing))))
         });
         if gpu.is_lost() {
             return Err(TilesNotDrawn::Dropped);
@@ -502,9 +525,8 @@ impl Drawn {
             return Err(TilesNotDrawn::Invalid);
         };
         match (played, error) {
-            (Ok(Ok((made, parts))), None) => {
-                // They are where they are shown.
-                parts.into_iter().for_each(|part| gpu.pool.put(part));
+            (Ok(Ok((made, passing))), None) => {
+                passing.into_iter().for_each(|it| gpu.pool.put(it));
                 let shared = match recorder {
                     RasterRecorder::Tiles => shared_image_of_tile,
                     RasterRecorder::Canvases => shared_image_of_canvas,
@@ -530,6 +552,19 @@ fn is_over_a_tile(gpu: &GpuContext, tile: &TileToDraw<'_>) -> bool {
 fn is_drawn(gpu: &GpuContext, lent: &Lent<'_>) -> bool {
     let picture = lent.picture.and_then(|picture| uploaded(gpu, picture));
     picture.is_none_or(|picture| picture.texture.usage() == DRAWN_ON)
+}
+
+/// The picture of `video`, as it is RGB and upright, and what makes it that: none if it
+/// isn't there, on `gpu`.
+fn converted(
+    gpu: &GpuContext,
+    video: &VideoToLend,
+) -> Option<(UploadedResource, wgpu::CommandBuffer)> {
+    let conversion = &video.conversion;
+    let picture = video.picture.as_ref()?.on(gpu, conversion.color_space)?;
+    let made = gpu.converted(picture.upright_size(conversion.rotation));
+    let commands = picture.converted(gpu, conversion, &made.texture)?;
+    Some((made, commands))
 }
 
 /// What `of` is once `part` is what it is in `rect`, as another tile: a frame

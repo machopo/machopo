@@ -1144,6 +1144,65 @@ fn script_has_its_pixels() {
     assert_eq!(process.heard(), []);
 }
 
+/// Canvases are drawn with a picture where it is, as that is to be shown: it is the decoder's
+/// again once the player and they are done with it. Not if another GPU process is there by
+/// now, nor once it was read, and then it is no longer there for that.
+#[test]
+fn canvases_have_the_picture_that_is_on_the_gpu() {
+    let process = Process::new();
+    let (mut decoder, id) = process.plays();
+    let mut next = |number| {
+        process.has_picture(id, 0, number);
+        match decoder.receive() {
+            Ok(media::Received::Picture(picture)) => Arc::new(picture),
+            _ => panic!("no picture"),
+        }
+    };
+    let on_gpu = |image: &ImageData| process.decoders.on_gpu(image);
+    let picture = next(3);
+    let image = picture.image();
+    let VideoOnGpu {
+        picture: its,
+        conversion,
+        held,
+    } = on_gpu(&image).expect("it is there");
+    let decoder_id = VideoDecoderId(id);
+    let expected = DecodedPictureId {
+        decoder: decoder_id,
+        number: 3,
+    };
+    assert_eq!(its, expected);
+    let expected = VideoConversion {
+        color_space: picture.color_space,
+        rotation: picture.rotation,
+        is_flipped: false,
+    };
+    assert_ne!(expected.rotation, gfx::VideoRotation::None);
+    assert_eq!(conversion, expected);
+    drop((picture, image));
+    assert_eq!(process.heard(), [], "a canvas is drawn with it yet");
+    drop(held);
+    assert_eq!(process.heard(), [(id, Heard::Release(3))]);
+
+    let picture = next(4);
+    let image = picture.image();
+    *process.gpu.channel.lock().unwrap() = Some(CHANNEL + 1);
+    assert!(on_gpu(&image).is_none(), "it is another's");
+    *process.gpu.channel.lock().unwrap() = Some(CHANNEL);
+    assert!(on_gpu(&image).is_some());
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| image.pixels().is_some());
+        process.wait_for_a_read(&TrackPicture::of(&picture).unwrap().held);
+        let samples = vec![9; (SIZE.width * SIZE.height * 3 / 2) as usize];
+        let samples = samples_of(id, 4, Some(&samples));
+        process.decoders.has_read(CHANNEL, samples);
+        assert!(read.join().unwrap());
+    });
+    assert!(on_gpu(&image).is_none(), "its pixels are here");
+    let other = ImageData::decoded(Size::new(1, 1), vec![0; 4]);
+    assert!(on_gpu(&other).is_none());
+}
+
 /// Viz can make one image of a picture, once. So it stays while the player has the
 /// picture, which may be one of the next, then not, as the video is paused, and then
 /// again; and then it goes, and the decoder has the picture again: not while Viz may

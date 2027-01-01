@@ -16,7 +16,7 @@ use protocol::viz::{
     SharedImageLimits, SharedImageOf, ShownVideoFrame, VideoFrame, VideoFramesShown, VideoStreamId,
     VizHostMsg, YuvColorSpace, is_shared_image,
 };
-use protocol::webgl::WebGlPictureId;
+use protocol::webgl::{VideoConversion, WebGlPictureId};
 use protocol::{BoundedVec, SharedBuffer};
 use viz_platform::DEFAULT_VSYNC_INTERVAL;
 
@@ -85,6 +85,7 @@ pub struct Tiles<'a> {
     /// drawn with: [`BeforeTiles::LetGoOfImages`] lets go of them too.
     pub images: &'a [BatchImage],
     pub lent: &'a [Lent<'a>],
+    pub videos: Vec<VideoToLend>,
     /// How many words the commands are, in the buffers one after another.
     pub words: u32,
     pub commands: Vec<SharedBuffer>,
@@ -104,6 +105,15 @@ pub struct Lent<'a> {
     pub image: u64,
     /// If it is there.
     pub picture: Option<&'a SharedImageHandle>,
+}
+
+/// A video's picture that [`Tiles`] are drawn with, once it is made RGB.
+pub struct VideoToLend {
+    /// As [`Lent::image`].
+    pub image: u64,
+    pub conversion: VideoConversion,
+    /// If it is there.
+    pub(crate) picture: Option<Arc<PictureToRead>>,
 }
 
 /// Why none of a batch's tiles are drawn.
@@ -165,7 +175,7 @@ impl TellClient {
 pub type HitTestObserver = Arc<dyn Fn(Arc<[AggregatedHitTestRegion]>) + Send + Sync>;
 
 use crate::hit_test::HitTestAggregator;
-use crate::picture_reader::CanvasReading;
+use crate::picture_reader::{CanvasReading, PictureToRead};
 use crate::raster_images::{ImagesRefused, RasterImages};
 use crate::surface_aggregator::{
     ActivatedSurface, AggregatedFrame, OwnedAggregatedFrame, SurfaceAggregator, SurfaceManager,

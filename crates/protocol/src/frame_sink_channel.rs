@@ -1030,6 +1030,7 @@ mod tests {
                 tiles: Default::default(),
                 images: Default::default(),
                 lent: Default::default(),
+                videos: Default::default(),
                 words: 0,
                 commands: crate::BoundedVec::try_new(vec![region.into()]).unwrap(),
             }))

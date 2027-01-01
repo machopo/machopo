@@ -1,7 +1,7 @@
 //! Makes a video's picture RGB, all of it, upright and as large as it is: for the textures
-//! of WebGL's that show it (Chromium's `media::PaintCanvasVideoRenderer`, whose
-//! `CopyVideoFrameTexturesToGLTexture` has Skia do so). What Viz shows itself it never does
-//! that for ([`crate::video`]).
+//! of WebGL's that show it, and for the 2D canvases that are drawn with it (Chromium's
+//! `media::PaintCanvasVideoRenderer`, which has Skia do so). What Viz shows itself it never
+//! does that for ([`crate::video`]).
 
 use gfx::{RectF, Size, VideoRotation};
 use protocol::webgl::VideoConversion;

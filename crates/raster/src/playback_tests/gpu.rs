@@ -30,6 +30,7 @@ const LIMITS: GpuRasterLimits = GpuRasterLimits {
     images: 64,
     batch_images: 8,
     batch_lent: 4,
+    batch_videos: 2,
 };
 
 /// The device, which the tests share, and take one after the other: what
@@ -222,6 +223,7 @@ impl Halves {
             new,
             drawn,
             lent,
+            videos,
         } = changes;
         for id in &gone {
             assert!(self.images.remove(id).is_some());
@@ -250,6 +252,7 @@ impl Halves {
         let mut bindings = TextureBindings::new();
         let lent = lent
             .iter()
+            .chain(&videos)
             .map(|lent| (lent.id, &self.to_lend[&lent.image.id]));
         let for_this: Vec<_> = pictures.iter().copied().chain(lent).collect();
         for (id, image) in self

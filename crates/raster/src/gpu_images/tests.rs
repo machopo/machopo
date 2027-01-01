@@ -18,6 +18,7 @@ const LIMITS: GpuRasterLimits = GpuRasterLimits {
     images: 5,
     batch_images: 3,
     batch_lent: 2,
+    batch_videos: 1,
 };
 
 fn image(side: u32) -> ImageData {
@@ -91,8 +92,9 @@ fn an_image_is_sent_once() {
         new,
         drawn,
         lent,
+        videos,
     } = changes;
-    assert_eq!((drawn, lent), (vec![], vec![]));
+    assert_eq!((drawn, lent, videos), (vec![], vec![], vec![]));
     assert_eq!(gone, []);
     let sizes: Vec<_> = new.iter().map(|i| (i.id(), i.size().width)).collect();
     assert_eq!(sizes, [(whole.0, 16), (half.0, 8), (other.0, 16)]);
@@ -142,7 +144,7 @@ fn an_image_is_lent_to_each_batch() {
     let mut batch = |lent: &[&ImageData], drawn: &[&ImageData]| {
         table.0.begin_tile();
         let lent: Vec<_> = lent.iter().copied().cloned().collect();
-        table.0.lend(&lent);
+        table.0.lend(&lent, &[]);
         let ids: Option<Vec<_>> = drawn.iter().map(|image| table.0.lent(image)).collect();
         let why = table.0.no_room();
         table.0.end_tile(why.is_none());
@@ -175,13 +177,13 @@ fn an_image_is_lent_to_each_batch() {
     // The next has others, which one that isn't in it leaves no room for.
     let two = [image(8), image(8)];
     table.0.begin_tile();
-    table.0.lend(&two);
+    table.0.lend(&two, &[]);
     for image in &two {
         assert!(table.0.lent(image).is_some());
     }
     table.0.end_tile(false);
     table.0.begin_tile();
-    table.0.lend(&images);
+    table.0.lend(&images, &[]);
     let id = table.0.lent(&images[3]).unwrap().0;
     assert_eq!(table.0.size(id), Some((40, 40)));
     assert!(!ids.iter().any(|(old, _)| *old == id));
@@ -192,10 +194,39 @@ fn an_image_is_lent_to_each_batch() {
 
     table.0.begin_tile();
     let (fits, large) = (image(64), image(65));
-    table.0.lend(&[fits.clone(), large.clone()]);
+    table.0.lend(&[fits.clone(), large.clone()], &[]);
     assert!(table.0.lent(&fits).is_some());
     assert_eq!(table.0.lent(&large), None);
     assert_eq!(table.0.no_room(), Some(NoRoom::AtAll));
+}
+
+/// Videos are told apart from what else is lent, and are fewer: neither takes the other's
+/// room.
+#[test]
+fn a_batch_has_room_of_its_own_for_videos() {
+    let mut table = Table::new();
+    let [one, two, video, next] = [20, 21, 22, 23].map(image);
+    let mut tile = |drawn: &ImageData| {
+        table.0.begin_tile();
+        table
+            .0
+            .lend(&[one.clone(), two.clone()], &[video.clone(), next.clone()]);
+        let id = table.0.lent(drawn).map(|(id, _)| id.0);
+        let why = table.0.no_room();
+        table.0.end_tile(why.is_none());
+        id.ok_or(why)
+    };
+    let ids = [&one, &video, &two].map(|image| tile(image).unwrap());
+    assert_eq!(tile(&video), Ok(ids[1]));
+    assert_eq!(tile(&next), Err(Some(NoRoom::InBatch)));
+    let ImageChanges { lent, videos, .. } = table.0.end_batch();
+    let of = |lent: Vec<LentImage>| -> Vec<_> {
+        let mut of: Vec<_> = lent.into_iter().map(|it| (it.id, it.image)).collect();
+        of.sort_by_key(|(id, _)| *id);
+        of
+    };
+    assert_eq!(of(lent), [(ids[0], one), (ids[2], two)]);
+    assert_eq!(of(videos), [(ids[1], video)]);
 }
 
 /// It is known by the level it is to be drawn from: another is none.

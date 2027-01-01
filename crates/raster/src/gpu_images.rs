@@ -88,6 +88,8 @@ pub struct ImageChanges {
     /// In the order that they are drawn in.
     pub drawn: Vec<DrawnImage>,
     pub lent: Vec<LentImage>,
+    /// Those of videos.
+    pub videos: Vec<LentImage>,
 }
 
 /// Why there is no texture for an image.
@@ -241,11 +243,18 @@ impl Texture {
     }
 }
 
+/// An image that may be lent to the batch.
+struct ToLend {
+    size: (u16, u16),
+    is_video: bool,
+}
+
 /// An image that is lent to the batch.
 struct Lent {
     id: TextureId,
     image: ImageData,
     size: (u16, u16),
+    is_video: bool,
     /// The first tile that draws it.
     tile: u64,
 }
@@ -256,6 +265,7 @@ pub(crate) struct GpuImages {
     max_count: usize,
     max_drawn: usize,
     max_lent: usize,
+    max_videos: usize,
     textures: BTreeMap<Key, Texture>,
     /// What `textures` are together.
     bytes: usize,
@@ -279,7 +289,7 @@ pub(crate) struct GpuImages {
     gone: Vec<u64>,
     /// Those that the canvas being recorded may have lent, and those that the
     /// batch has, by their ids.
-    to_lend: HashMap<u64, ImageData>,
+    to_lend: HashMap<u64, ToLend>,
     lent: BTreeMap<u64, Lent>,
     /// The picture that the canvas being recorded has, which is the GPU
     /// process's own: what the batch calls it, and its size.
@@ -294,6 +304,7 @@ impl GpuImages {
             max_count: limits.images,
             max_drawn: limits.batch_images,
             max_lent: limits.batch_lent,
+            max_videos: limits.batch_videos,
             textures: BTreeMap::new(),
             bytes: 0,
             ids: SequenceNumber::new(),
@@ -314,28 +325,40 @@ impl GpuImages {
     }
 
     /// The tile being recorded is a canvas's picture, for which the GPU process
-    /// has `images` already.
-    pub(crate) fn lend(&mut self, images: &[ImageData]) {
-        let images = images.iter().map(|image| (image.id, image.clone()));
-        self.to_lend.extend(images);
+    /// has `images` already, and `videos`.
+    pub(crate) fn lend(&mut self, images: &[ImageData], videos: &[ImageData]) {
+        let images = images.iter().map(|image| (image, false));
+        let videos = videos.iter().map(|image| (image, true));
+        let to_lend = |(image, is_video): (&ImageData, _)| {
+            let size = image.decoded?;
+            let size = (size.width.try_into().ok()?, size.height.try_into().ok()?);
+            Some((image.id, ToLend { size, is_video }))
+        };
+        self.to_lend
+            .extend(images.chain(videos).filter_map(to_lend));
     }
 
     /// `data`'s size, if it is one that is lent.
     pub(crate) fn lends(&self, data: &ImageData) -> Option<(u16, u16)> {
-        let size = self.to_lend.get(&data.id)?.decoded?;
-        Some((size.width.try_into().ok()?, size.height.try_into().ok()?))
+        Some(self.to_lend.get(&data.id)?.size)
     }
 
     /// What the batch calls `data`, for the tile to draw, if it is [lent](Self::lends),
     /// and its size. `None` if it isn't, or if there is [no room](Self::no_room).
     pub(crate) fn lent(&mut self, data: &ImageData) -> Option<(TextureId, (u16, u16))> {
-        let size = self.lends(data)?;
+        let &ToLend { size, is_video } = self.to_lend.get(&data.id)?;
         if !self.lent.contains_key(&data.id) {
             if size.0.max(size.1) > self.max_side {
                 self.no_room = Some(NoRoom::AtAll);
                 return None;
             }
-            if self.lent.len() >= self.max_lent {
+            let as_it = self.lent.values().filter(|it| it.is_video == is_video);
+            let most = if is_video {
+                self.max_videos
+            } else {
+                self.max_lent
+            };
+            if as_it.count() >= most {
                 self.no_room = Some(NoRoom::InBatch);
                 return None;
             }
@@ -343,6 +366,7 @@ impl GpuImages {
                 id: TextureId(self.ids.get_next()),
                 image: data.clone(),
                 size,
+                is_video,
                 tile: self.tile,
             };
             self.lent.insert(data.id, lent);
@@ -624,14 +648,16 @@ impl GpuImages {
         });
         self.sent
             .extend(self.new.iter().filter_map(|image| image.of));
+        let (videos, lent): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lent)
+            .into_values()
+            .partition(|lent| lent.is_video);
+        let lent_image = |Lent { id, image, .. }| LentImage { id: id.0, image };
         ImageChanges {
             gone: std::mem::take(&mut self.gone),
             new: std::mem::take(&mut self.new),
             drawn: std::mem::take(&mut self.batch_draws),
-            lent: std::mem::take(&mut self.lent)
-                .into_values()
-                .map(|Lent { id, image, .. }| LentImage { id: id.0, image })
-                .collect(),
+            lent: lent.into_iter().map(lent_image).collect(),
+            videos: videos.into_iter().map(lent_image).collect(),
         }
     }
 

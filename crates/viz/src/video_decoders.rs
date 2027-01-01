@@ -9,6 +9,7 @@
 //! never come back from one: the other videos, and Viz, go on meanwhile. The IO
 //! thread, which reads what the renderers send, never waits for any of them.
 
+use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -21,12 +22,13 @@ use ipc::LiveTicks;
 #[cfg(windows)]
 use media_platform::D3d11Device;
 use protocol::BoundedBigBuffer;
+use protocol::gpu_raster::LentVideo;
 use protocol::video_decoder::{
     DecodedBy, DecodedPictureInfo, FromVideoDecoder, MAX_BYTES_ON_THE_WAY, MAX_PACKETS_ON_THE_WAY,
     MAX_PICTURES_HELD, PictureSamples, ToVideoDecoder, VideoCodec, VideoDecoderClientMsg,
     VideoDecoderConfig, VideoDecoderMsg,
 };
-use protocol::viz::{ChildProcessId, DecodedPictureId, VideoDecoderId};
+use protocol::viz::{ChildProcessId, DecodedPictureId, HeldForBatch, VideoDecoderId};
 
 use crate::decoded_pictures::{DecodedPicture, DecodingDevice};
 use crate::wgpu_renderer::GpuSharedImages;
@@ -221,7 +223,7 @@ impl AllVideoDecoders {
     }
 
     /// Where their pictures are: in one place, whichever it was.
-    fn images(&self) -> Option<&Arc<GpuSharedImages>> {
+    pub(crate) fn images(&self) -> Option<&Arc<GpuSharedImages>> {
         let any = self.hardware.as_ref().or(self.software.as_ref())?;
         Some(&any.images)
     }
@@ -550,6 +552,17 @@ impl ClientVideoDecoders {
             }
         }
         Ok(())
+    }
+
+    /// The pictures of `videos`, which the client may say next that it is done with.
+    pub(crate) fn hold(&self, videos: &[LentVideo]) -> HeldForBatch {
+        let images = self.all.images();
+        let held = |video: &LentVideo| {
+            let picture = images?.decoded_picture_to_read(self.process, video.picture)?;
+            let picture: Arc<dyn Any + Send + Sync> = Arc::new(picture);
+            Some(picture)
+        };
+        HeldForBatch(videos.iter().map(held).collect())
     }
 
     fn create(&mut self, id: VideoDecoderId, config: VideoDecoderConfig) -> Result<(), PastRoom> {

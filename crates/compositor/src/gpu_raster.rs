@@ -18,18 +18,18 @@ use protocol::control_channel::SendError;
 use protocol::frame_sink_channel::TILE_REGION_LEN;
 use protocol::gpu_raster::{
     BatchImage, BatchTile, DrawnOver, GLYPH_PAGE_SIDE, GLYPH_PAGES, GpuRasterClientMsg,
-    GpuRasterMsg, ImagePart, ImagePixels, LAYER_TEXTURES, MAX_BATCH_BYTES, MAX_BATCH_COMMANDS,
-    MAX_BATCH_IMAGES, MAX_BATCH_LENT, MAX_BATCH_REGIONS, MAX_BATCH_TILES, MAX_IMAGE_PARTS,
-    MAX_IMAGES, RasterRecorder, TileBatch, ToGpuRaster,
+    GpuRasterMsg, ImagePart, ImagePixels, LAYER_TEXTURES, LentVideo, MAX_BATCH_BYTES,
+    MAX_BATCH_COMMANDS, MAX_BATCH_IMAGES, MAX_BATCH_LENT, MAX_BATCH_REGIONS, MAX_BATCH_TILES,
+    MAX_BATCH_VIDEOS, MAX_IMAGE_PARTS, MAX_IMAGES, RasterRecorder, TileBatch, ToGpuRaster,
 };
 use protocol::viz::{FrameSinkId, MAX_TEXTURE_SIZE, NoRegion};
 use protocol::{BoundedVec, RegionBuffer, SharedBufferWriter};
 use raster::{
-    DrawnImage, GpuRasterLimits, ImageChanges, ImageDecodeRequest, NewImage, NotRecorded,
-    PlaybackOptions, RasterCache, TileRecorder,
+    DrawnImage, GpuRasterLimits, ImageChanges, ImageDecodeRequest, LentImage, NewImage,
+    NotRecorded, PlaybackOptions, RasterCache, TileRecorder,
 };
 
-use self::canvases::{GpuCanvases, lent_pictures};
+use self::canvases::{GpuCanvases, VideoOnGpu, lent_pictures};
 use crate::SharedImages;
 use crate::layer_tree_host_impl::{DrawnHere, PartOfTile, RasterJob, Rastered, scan};
 
@@ -62,6 +62,7 @@ fn limits(recorder: RasterRecorder, image_bytes: usize) -> GpuRasterLimits {
         images: MAX_IMAGES,
         batch_images: MAX_BATCH_IMAGES,
         batch_lent: MAX_BATCH_LENT,
+        batch_videos: MAX_BATCH_VIDEOS,
     }
 }
 
@@ -173,12 +174,15 @@ impl Recording {
     }
 
     /// Ends the batch, and sends it by `link` as `tiles` of `sink`'s, or as canvases'
-    /// pictures, after what has to be done before it is drawn. If it can't, there is nothing to build on.
-    fn send_batch(
+    /// pictures, after what has to be done before it is drawn. What the GPU process has the
+    /// images of videos as that it is drawn with, `video` says by their ids. If it can't be
+    /// sent, there is nothing to build on.
+    fn send_batch<'a>(
         &mut self,
         link: &GpuRasterLink,
         sink: Option<FrameSinkId>,
         tiles: Vec<BatchTile>,
+        video: impl Fn(u64) -> Option<&'a VideoOnGpu>,
     ) -> Result<(), NotSent> {
         self.words.clear();
         let changes = self.recorder.finish(&mut self.words);
@@ -187,6 +191,7 @@ impl Recording {
             new,
             drawn,
             lent,
+            videos,
         } = changes;
         if !std::mem::replace(&mut self.begun, true) {
             link.send(self.of, GpuRasterMsg::Begin)?;
@@ -204,11 +209,21 @@ impl Recording {
             after,
         };
         let drawn = drawn.iter().map(image).collect();
+        let lent_video = |LentImage { id, image }: &LentImage| {
+            let video = video(image.id)?;
+            Some(LentVideo {
+                picture: video.picture,
+                conversion: video.conversion,
+                image: *id,
+            })
+        };
+        let videos = videos.iter().filter_map(lent_video).collect();
         let batch = TileBatch {
             sink,
             tiles: BoundedVec::try_new(tiles).expect("no more than a batch has"),
             images: BoundedVec::try_new(drawn).expect("no more than a batch draws"),
             lent: BoundedVec::try_new(lent_pictures(&lent)).expect("no more than are lent to one"),
+            videos: BoundedVec::try_new(videos).expect("no more than are lent to one"),
             words: words.expect("a recorder's batch is no longer than its limit"),
             commands,
         };
@@ -530,7 +545,9 @@ impl GpuRaster {
     ) {
         let tiles = recorded.iter().map(|recorded| recorded.tile).collect();
         let sent = match (&mut self.recording, &self.link) {
-            (Some(recording), Some(link)) => recording.send_batch(link, Some(sink), tiles),
+            (Some(recording), Some(link)) => {
+                recording.send_batch(link, Some(sink), tiles, |_| None)
+            }
             _ => Ok(()),
         };
         if sent.is_err() {

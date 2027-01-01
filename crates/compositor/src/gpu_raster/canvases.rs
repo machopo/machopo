@@ -11,8 +11,10 @@
 //!
 //! One canvas is drawn on another by its picture there ([`GpuCanvas::snapshot`]), which
 //! the batch names: its pixels stay where they are. A thread that draws what another
-//! has drawn waits till that is sent, before it takes its turn to record.
+//! has drawn waits till that is sent, before it takes its turn to record. Videos' pictures
+//! that a decoder left there are named too ([`VideoOnGpu`]).
 
+use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
@@ -23,7 +25,10 @@ use protocol::gpu_raster::{
     BatchTile, CanvasRead, DrawnOver, GpuRasterClientMsg, GpuRasterMsg, LentPicture,
     MAX_BATCH_TILES, MAX_CANVAS_PIXELS, RasterRecorder,
 };
-use protocol::viz::{CANVAS_IMAGES_PER_PROCESS, CANVAS_PICTURES, MAX_TEXTURE_SIZE, Mailbox};
+use protocol::viz::{
+    CANVAS_IMAGES_PER_PROCESS, CANVAS_PICTURES, DecodedPictureId, MAX_TEXTURE_SIZE, Mailbox,
+};
+use protocol::webgl::VideoConversion;
 use raster::{CanvasDrawing, LentImage, NotRecorded, RasterCache};
 
 use super::{GpuRasterLink, Recording};
@@ -41,11 +46,24 @@ const LEAST_PIXELS: u64 = 128 * 128;
 /// The most bytes of a canvas's pixels that go to the GPU process as one image.
 const MAX_WRITTEN_BYTES: usize = 8 << 20;
 
+/// What the GPU process has an image as that is a video's picture, for canvases to be drawn
+/// with it there.
+pub struct VideoOnGpu {
+    pub picture: DecodedPictureId,
+    pub conversion: VideoConversion,
+    /// Has its decoder not have it back. It goes once what is drawn with it is sent.
+    pub held: Box<dyn Any + Send + Sync>,
+}
+
+/// What says what the GPU process has an image as, if it is a video's picture that is there.
+type VideoOf = dyn Fn(&ImageData) -> Option<VideoOnGpu> + Send + Sync;
+
 /// What the canvases of a renderer process are drawn by in the GPU process, for every
 /// thread that has some.
 pub struct GpuCanvases {
     link: GpuRasterLink,
     read: Box<dyn Fn(CanvasRead, Size) -> Option<Vec<u8>> + Send + Sync>,
+    video: Box<VideoOf>,
     on_lost: Box<dyn Fn() + Send + Sync>,
     /// What their pictures are called there.
     mailboxes: AtomicSequenceNumber<u64>,
@@ -88,16 +106,19 @@ impl There {
 impl GpuCanvases {
     /// None is drawn there till the GPU process that `link` goes to says so. `read` gives
     /// the pixels of a picture so large there, the rows from that on, in order with what
-    /// `link` sends: it waits for them. `on_lost` is called each time some are lost
+    /// `link` sends: it waits for them. `video` says what an image is that is a video's
+    /// picture, if that is there. `on_lost` is called each time some are lost
     /// ([`GpuCanvas::is_lost`]), by the thread that tells: it is not to wait.
     pub fn new(
         link: GpuRasterLink,
         read: impl Fn(CanvasRead, Size) -> Option<Vec<u8>> + Send + Sync + 'static,
+        video: impl Fn(&ImageData) -> Option<VideoOnGpu> + Send + Sync + 'static,
         on_lost: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             link,
             read: Box::new(read),
+            video: Box::new(video),
             on_lost: Box::new(on_lost),
             mailboxes: AtomicSequenceNumber::<u64>::starting_at(1),
             state: Mutex::default(),
@@ -257,7 +278,10 @@ impl GpuCanvases {
         }
         let _span = trace_event::trace_event!("GpuCanvases::Draw", canvases = canvases.len());
         tracing::debug!(canvases_on_gpu = canvases.len(), "canvases drawn");
-        let jobs: VecDeque<_> = canvases.into_iter().map(Job::new).collect();
+        let jobs: VecDeque<_> = canvases
+            .into_iter()
+            .map(|canvas| Job::new(canvas, &self.video))
+            .collect();
         // What other threads have drawn is sent first. Once this one has its turn, they
         // may wait for that.
         for picture in jobs.iter().flat_map(|job| &job.pictures) {
@@ -403,8 +427,9 @@ impl GpuCanvases {
         let Batch {
             tiles, pictures, ..
         } = std::mem::take(batch);
+        let video = |image| jobs.iter().find_map(|job| job.videos.get(&image));
         recording
-            .send_batch(&self.link, None, tiles)
+            .send_batch(&self.link, None, tiles, video)
             .map_err(|_| Stopped::NotSent)?;
         for (job, picture) in jobs.iter_mut().zip(pictures) {
             job.start = job.ends.pop().unwrap_or(job.start);
@@ -482,10 +507,13 @@ struct Job {
     /// as: but for those it lost.
     on_gpu: Vec<ImageData>,
     pictures: Vec<ClientSharedImage>,
+    /// As those, of videos, and what it has each as, by the image's id.
+    video_images: Vec<ImageData>,
+    videos: HashMap<u64, VideoOnGpu>,
 }
 
 impl Job {
-    fn new(canvas: CanvasToDraw) -> Self {
+    fn new(canvas: CanvasToDraw, video_of: &VideoOf) -> Self {
         let CanvasToDraw {
             picture,
             over,
@@ -493,12 +521,22 @@ impl Job {
             opaque,
         } = canvas;
         let mut on_gpu = HashMap::new();
+        let mut generated = HashMap::new();
         for op in &ops {
             compositor_paint::images_of(op, &mut |image| {
                 if image.backing::<Picture>().is_some() {
                     on_gpu.entry(image.id).or_insert_with(|| image.clone());
+                } else if image.generator().is_some() {
+                    generated.entry(image.id).or_insert_with(|| image.clone());
                 }
             });
+        }
+        let (mut video_images, mut videos) = (Vec::new(), HashMap::new());
+        for (id, image) in generated {
+            if let Some(video) = video_of(&image) {
+                videos.insert(id, video);
+                video_images.push(image);
+            }
         }
         let pictures = on_gpu.values().filter_map(ImageData::backing::<Picture>);
         let pictures = pictures.map(|it| it.image.clone()).collect();
@@ -509,6 +547,8 @@ impl Job {
         Self {
             pictures,
             on_gpu: on_gpu.into_values().filter(is_there).collect(),
+            video_images,
+            videos,
             size: picture.size,
             picture,
             opaque,
@@ -529,6 +569,7 @@ impl Job {
             opaque: self.opaque,
             has_picture: self.over.is_some(),
             on_gpu: &self.on_gpu,
+            videos: &self.video_images,
         }
     }
 

@@ -24,7 +24,7 @@ use viz_platform::DeviceNeeds;
 use crate::display::{PixelBytes, Pixels};
 use crate::picture_reader::PlanePipelines;
 use crate::video::{PICTURE_WGSL, UploadedVideo, VIDEO_WGSL};
-use crate::video_converter::ConverterPipelines;
+use crate::video_converter::{CONVERTED_FORMAT, ConverterPipelines};
 use crate::wgpu_renderer::{
     AlphaType, QUAD_WGSL, QuadShader, SHADER, SurfaceOrigin, UploadedResource, Vertex,
 };
@@ -492,6 +492,11 @@ pub(crate) const DRAWN_ON: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BI
     .union(wgpu::TextureUsages::RENDER_ATTACHMENT)
     .union(wgpu::TextureUsages::COPY_SRC)
     .union(wgpu::TextureUsages::COPY_DST);
+
+/// Those that a video's picture is made RGB on, for canvases to be drawn with: the only
+/// ones of the pool's that are made for just this, which may be of another format.
+const CONVERTED: wgpu::TextureUsages =
+    wgpu::TextureUsages::TEXTURE_BINDING.union(wgpu::TextureUsages::RENDER_ATTACHMENT);
 
 /// Those that a client's batches draw images on, for its tiles to be drawn with.
 const DRAWN_IMAGE: wgpu::TextureUsages =
@@ -1183,6 +1188,14 @@ impl GpuContext {
     fn drawn_on(&self, size: Size) -> UploadedResource {
         let texture = texture(&self.device, size, RENDER_PASS_FORMAT, DRAWN_ON);
         self.sampled(size, texture)
+    }
+
+    /// A texture that a video's picture of `size` is made RGB on, of the pool's.
+    pub(crate) fn converted(&self, size: Size) -> UploadedResource {
+        self.pool.take(size, CONVERTED).unwrap_or_else(|| {
+            let texture = texture(&self.device, size, CONVERTED_FORMAT, CONVERTED);
+            self.sampled(size, texture)
+        })
     }
 
     /// A texture that an image of a client's is drawn on, for its tiles to be

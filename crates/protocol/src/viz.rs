@@ -5,6 +5,8 @@
 //! (textures) those quads reference. Viz aggregates the frames of every
 //! surface into one and draws it.
 
+use std::any::Any;
+use std::fmt;
 use std::sync::Arc;
 
 use crate::bounded::{checked_add, checked_mul, varint_max_len};
@@ -2078,6 +2080,18 @@ impl SinkGrant {
     }
 }
 
+/// The pictures of [`TileBatch::videos`](crate::gpu_raster::TileBatch::videos), in their
+/// order, each if it is there. Whoever reads the batch takes them: what its process says
+/// next may be that it is done with them. They never leave the GPU process.
+#[derive(Clone, Default)]
+pub struct HeldForBatch(pub Vec<Option<Arc<dyn Any + Send + Sync>>>);
+
+impl fmt::Debug for HeldForBatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HeldForBatch").field(&self.0.len()).finish()
+    }
+}
+
 /// Everything the Viz thread receives. In Chromium these arrive on separate
 /// mojo pipes; here they share one channel so the Viz thread has a single
 /// place to block.
@@ -2103,7 +2117,7 @@ pub enum VizMsg {
     /// ([`ToGpuRaster::check`]) as it was read: Viz takes them as their sink's
     /// if the browser let the process have it. Those of a sink that is gone are
     /// drawn for no one: the next batch builds on what glyphs they left.
-    GpuRasterFrom(ChildProcessId, ToGpuRaster),
+    GpuRasterFrom(ChildProcessId, ToGpuRaster, #[serde(skip)] HeldForBatch),
     /// What the browser lets a renderer process do, or no longer.
     Grant(ChildProcessId, SinkGrant),
     /// Whether there may be the WebGL context that the GPU process asked for

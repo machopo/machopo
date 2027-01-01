@@ -2397,10 +2397,12 @@ impl RenderThread {
                 )
             };
             let readback = self.thread.scheduler.canvas_readback().cloned();
+            let video_decoders = self.thread.scheduler.video_decoders().cloned();
             let scheduler = Arc::downgrade(&self.thread.scheduler);
             let canvases = compositor::GpuCanvases::new(
                 link(),
                 move |first, size| readback.as_ref()?.read(first, size),
+                move |image| video_decoders.as_ref()?.on_gpu(image),
                 move || {
                     if let Some(scheduler) = scheduler.upgrade() {
                         scheduler.canvases_lost();

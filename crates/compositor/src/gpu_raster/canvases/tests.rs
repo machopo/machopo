@@ -1,10 +1,14 @@
 //! What canvases are recorded as and the GPU process is sent, with none there: what it
 //! draws of that is Viz's to test, and what a recording says is `raster`'s.
 
+use std::sync::Weak;
+
 use compositor_paint::{BlendMode, PaintFlags};
-use gfx::{Color, RRectF, RectF, SizeF};
-use protocol::gpu_raster::{GpuRasterMsg, MAX_BATCH_LENT, ToGpuRaster};
-use protocol::viz::{Mailbox, SharedImage, SharedImageOf};
+use gfx::{Color, ImageGenerator, RRectF, RectF, SizeF};
+use protocol::gpu_raster::{GpuRasterMsg, MAX_BATCH_LENT, MAX_BATCH_VIDEOS, ToGpuRaster};
+use protocol::viz::{
+    Mailbox, SharedImage, SharedImageOf, VideoDecoderId, YuvColorSpace, YuvMatrix, YuvRange,
+};
 use raster::TileRecorder;
 
 use super::*;
@@ -42,8 +46,16 @@ impl Page {
         msg: GpuRasterClientMsg,
         read: impl Fn(CanvasRead, Size) -> Option<Vec<u8>> + Send + Sync + 'static,
     ) -> Self {
+        Self::with(msg, read, |_| None)
+    }
+
+    fn with(
+        msg: GpuRasterClientMsg,
+        read: impl Fn(CanvasRead, Size) -> Option<Vec<u8>> + Send + Sync + 'static,
+        video: impl Fn(&ImageData) -> Option<VideoOnGpu> + Send + Sync + 'static,
+    ) -> Self {
         let sent = Gpu::of(RasterRecorder::Canvases);
-        let canvases = GpuCanvases::new(sent.link(), read, || ());
+        let canvases = GpuCanvases::new(sent.link(), read, video, || ());
         canvases.told(msg);
         Self {
             canvases,
@@ -249,6 +261,7 @@ fn what_the_gpu_process_has_no_room_for_is_drawn_here() {
             opaque,
             has_picture: true,
             on_gpu: &[],
+            videos: &[],
         };
         rest.draw_into(&page.cache, &mut by_cpu);
         let row = WIDTH as usize * 4;
@@ -275,6 +288,7 @@ fn what_the_gpu_process_has_no_room_for_is_drawn_here() {
             opaque,
             has_picture,
             on_gpu: &[],
+            videos: &[],
         };
         let recorded = recorded(&[
             drawing(&first, 0..1, false, false),
@@ -344,7 +358,7 @@ fn a_new_canvas_that_is_drawn_here_isnt_read() {
 #[test]
 fn canvases_are_the_gpu_processs_while_it_draws_them() {
     let sent = Gpu::of(RasterRecorder::Canvases);
-    let canvases = GpuCanvases::new(sent.link(), |_, _| None, || ());
+    let canvases = GpuCanvases::new(sent.link(), |_, _| None, |_| None, || ());
     assert!(canvases.canvas(LEAST).is_none());
     canvases.told(ON);
     assert!(canvases.canvas(LEAST).is_some());
@@ -458,6 +472,7 @@ fn a_canvas_is_drawn_over_what_it_was() {
         opaque: false,
         has_picture,
         on_gpu: &[],
+        videos: &[],
     };
     let sent: Vec<_> = page.batches().iter().map(|batch| words(batch)).collect();
     let first = square(1);
@@ -568,6 +583,7 @@ fn a_picture_too_much_for_a_batch_is_drawn_in_parts() {
         opaque: false,
         has_picture: true,
         on_gpu: &[],
+        videos: &[],
     };
     let parts = [part(0..middle), part(middle..ops.len())];
     // As the recorder has them that drew the one before, and first tried it whole.
@@ -642,6 +658,7 @@ fn a_canvas_is_recorded_as_what_it_is() {
             opaque,
             has_picture: false,
             on_gpu: &[],
+            videos: &[],
         }]);
         assert_eq!(words(&page.batches()[0]), theirs[0], "{size:?} {opaque}");
     }
@@ -982,6 +999,7 @@ fn a_canvas_is_drawn_with_anothers_picture() {
         opaque: false,
         has_picture: false,
         on_gpu,
+        videos: &[],
     };
     let (drawn, kept) = (square(1), [snapshot.clone()]);
     let theirs = recorded(&[drawing(&drawn, &[]), drawing(&twice, &kept)]);
@@ -1022,6 +1040,154 @@ fn a_canvas_drawn_with_many_pictures_is_drawn_in_parts() {
         batches.last().unwrap().tiles[0].mailbox,
         canvas.picture().mailbox()
     );
+}
+
+/// A video's picture that isn't made here as long as nobody asks for that.
+struct OfVideo(Mutex<usize>);
+
+impl ImageGenerator for OfVideo {
+    fn pixels(&self) -> Option<Vec<u8>> {
+        *self.0.lock().unwrap() += 1;
+        Some(vec![9; 20 * 10 * 4])
+    }
+}
+
+/// For each time that a video's picture was held, what is gone once it no longer is.
+type Holds = Arc<Mutex<Vec<Weak<()>>>>;
+
+/// A page, and `count` videos' pictures that are on the GPU, one that isn't after them.
+fn with_videos(count: u64) -> (Page, Vec<(ImageData, Arc<OfVideo>)>, Holds) {
+    let videos: Vec<_> = (0..count + 1)
+        .map(|_| {
+            let made = Arc::new(OfVideo(Mutex::new(0)));
+            let size = Size::new(20, 10);
+            let image = ImageData::generated(size, ImageData::next_id(), made.clone());
+            (image, made)
+        })
+        .collect();
+    let on_gpu: Vec<_> = videos[..videos.len() - 1]
+        .iter()
+        .map(|(image, _)| image.id)
+        .collect();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let holds = held.clone();
+    let video = move |image: &ImageData| {
+        let number = on_gpu.iter().position(|id| *id == image.id)?;
+        let held = Arc::new(());
+        holds.lock().unwrap().push(Arc::downgrade(&held));
+        Some(VideoOnGpu {
+            picture: nth(number as u64),
+            conversion: TURNED,
+            held: Box::new(held),
+        })
+    };
+    let page = Page::with(ON, |read, _| panic!("{read:?}"), video);
+    (page, videos, held)
+}
+
+fn nth(number: u64) -> DecodedPictureId {
+    let decoder = VideoDecoderId(3);
+    DecodedPictureId { decoder, number }
+}
+
+const TURNED: VideoConversion = VideoConversion {
+    color_space: YuvColorSpace {
+        matrix: YuvMatrix::Bt709,
+        range: YuvRange::Limited,
+    },
+    rotation: gfx::VideoRotation::Quarter,
+    is_flipped: false,
+};
+
+/// A video's picture that the GPU process has is lent to each batch that is drawn with it,
+/// once, and its decoder may have it back when that is sent, not before. One that it doesn't
+/// have is made here, and sent.
+#[test]
+fn a_canvas_is_drawn_with_a_videos_picture_there() {
+    let (page, videos, held) = with_videos(2);
+    let [(one_video, _), (other_video, _), (here, made_here)] = &videos[..] else {
+        unreachable!()
+    };
+    let are_held = || held.lock().unwrap().iter().any(|it| it.strong_count() > 0);
+    let (mut one, mut other) = (page.canvas(LEAST), page.canvas(LEAST));
+    let job = one.drawn(vec![shown(one_video)]);
+    let job = Job::new(job, &page.canvases.video);
+    assert!(are_held());
+    drop(job);
+    assert!(!are_held());
+    for _ in 0..2 {
+        page.draw(vec![
+            one.drawn(vec![shown(one_video), shown(one_video)]),
+            other.drawn(vec![shown(other_video)]),
+        ]);
+        assert!(!are_held());
+        let (batches, images) = page.sent.batches_and_images();
+        assert_eq!((batches.len(), images.len()), (1, 0));
+        let mut lent = batches[0].videos.to_vec();
+        lent.sort_by_key(|video| video.picture.number);
+        let its: Vec<_> = lent.iter().map(|it| (it.picture, it.conversion)).collect();
+        assert_eq!(its, [(nth(0), TURNED), (nth(1), TURNED)]);
+        assert!(batches[0].lent.is_empty());
+        let over = batches[0].tiles.iter().filter_map(|tile| match tile.over {
+            DrawnOver::Picture(under) => Some(under.image),
+            _ => None,
+        });
+        let mut called: Vec<_> = lent.iter().map(|video| video.image).chain(over).collect();
+        called.sort_unstable();
+        assert!(called.windows(2).all(|two| two[0] != two[1]), "{called:?}");
+    }
+    let made = |of: &OfVideo| *of.0.lock().unwrap();
+    assert!(videos.iter().all(|(_, of)| made(of) == 0));
+    page.draw(vec![one.drawn(vec![shown(here)])]);
+    let (batches, images) = page.sent.batches_and_images();
+    assert!(batches.iter().all(|batch| batch.videos.is_empty()));
+    assert_eq!((images.len(), made(made_here)), (1, 1));
+}
+
+/// What a video's picture is lent as is what the commands call it.
+#[test]
+fn a_video_is_called_as_it_was_recorded() {
+    let (page, videos, _) = with_videos(1);
+    let mut canvas = page.canvas(LEAST);
+    let ops = vec![shown(&videos[0].0)];
+    page.draw(vec![canvas.drawn(ops.clone())]);
+    let batches = page.batches();
+    let drawing = CanvasDrawing {
+        ops: &ops,
+        part: 0..1,
+        size: LEAST,
+        opaque: false,
+        has_picture: false,
+        on_gpu: &[],
+        videos: std::slice::from_ref(&videos[0].0),
+    };
+    let mut recorder = TileRecorder::new(&limits(RasterRecorder::Canvases, 1 << 20));
+    let recorded = recorder.record_canvas(0, &drawing, &RasterCache::default());
+    assert_eq!(recorded, Ok(None));
+    let mut theirs = Vec::new();
+    let changes = recorder.finish(&mut theirs);
+    assert_eq!(words(&batches[0]), theirs);
+    assert_eq!(batches[0].videos[0].image, changes.videos[0].id);
+}
+
+/// What is drawn with more videos than a batch has room for is drawn in parts.
+#[test]
+fn a_canvas_drawn_with_many_videos_is_drawn_in_parts() {
+    let (page, videos, _) = with_videos(MAX_BATCH_VIDEOS as u64 + 1);
+    let (_, on_gpu) = videos.split_last().unwrap();
+    let mut canvas = page.canvas(LEAST);
+    page.draw(vec![
+        canvas.drawn(on_gpu.iter().map(|(image, _)| shown(image)).collect()),
+    ]);
+    let batches = page.batches();
+    let mut pictures = Vec::new();
+    for batch in &batches {
+        assert!(batch.videos.len() <= MAX_BATCH_VIDEOS);
+        pictures.extend(batch.videos.iter().map(|video| video.picture.number));
+    }
+    assert!(pictures.is_sorted() && pictures.len() == on_gpu.len());
+    let last = batches.last().unwrap().tiles[0].mailbox;
+    assert_eq!(last, canvas.picture().mailbox());
 }
 
 /// What of it is needed here is read from there, once it was sent: nothing, if it is lost.
@@ -1203,7 +1369,12 @@ fn a_snapshot_has_room_of_its_own() {
 fn it_is_told_that_canvases_are_lost() {
     let sent = Gpu::of(RasterRecorder::Canvases);
     let (lost, losses) = crossbeam_channel::unbounded();
-    let canvases = GpuCanvases::new(sent.link(), |_, _| None, move || lost.send(()).unwrap());
+    let canvases = GpuCanvases::new(
+        sent.link(),
+        |_, _| None,
+        |_| None,
+        move || lost.send(()).unwrap(),
+    );
     let times = || losses.try_iter().count();
     canvases.told(ON);
     assert_eq!(times(), 0);

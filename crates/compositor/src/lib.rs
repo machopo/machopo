@@ -62,7 +62,7 @@ mod video_stream;
 pub use begin_frame_observers::{BeginFrameNotify, BeginFrameRegistrar, BeginFrameSubscription};
 pub use frame_sink::LayerTreeFrameSink;
 pub use gpu_raster::GpuRasterLink;
-pub use gpu_raster::canvases::{CanvasToDraw, GpuCanvas, GpuCanvases, PictureToCome};
+pub use gpu_raster::canvases::{CanvasToDraw, GpuCanvas, GpuCanvases, PictureToCome, VideoOnGpu};
 pub use image_decode_pool::{
     DecodeCancelToken, DecodePriority, ImageDecodePool, ImageDecodeScheduler,
     MAX_IMAGE_DECODE_THREADS, default_image_decode_threads,

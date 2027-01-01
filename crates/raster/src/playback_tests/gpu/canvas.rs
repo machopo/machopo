@@ -13,6 +13,7 @@ struct Canvas {
     picture: Option<wgpu::Texture>,
     /// The images that the GPU has without being sent them.
     on_gpu: Vec<ImageData>,
+    videos: Vec<ImageData>,
     by_cpu: Vec<u8>,
     /// How many batches its pictures were drawn in, and over the one before.
     drawn: usize,
@@ -27,6 +28,7 @@ impl Canvas {
             opaque,
             picture: None,
             on_gpu: Vec::new(),
+            videos: Vec::new(),
             by_cpu: nothing.repeat((SIDE * SIDE) as usize),
             drawn: 0,
             over: 0,
@@ -46,6 +48,7 @@ impl Canvas {
                 opaque: self.opaque,
                 has_picture: self.picture.is_some(),
                 on_gpu: &self.on_gpu,
+                videos: &self.videos,
             };
             let recorder = &mut self.halves.recorder;
             match recorder.record_canvas(0, &drawing, &self.halves.cache) {
@@ -585,6 +588,9 @@ fn what_the_gpu_has_is_drawn_without_its_pixels() {
         _ => [255; 4],
     });
     let stripes = of_another(side, stripes.collect());
+    // As a video's picture is.
+    canvas.on_gpu.retain(|image| image.id != stripes.id);
+    canvas.videos.push(stripes.clone());
     let mut draws = draws_of(&even);
     for (width, height) in [
         (41.0, 23.0),
@@ -611,6 +617,7 @@ fn what_the_gpu_has_is_drawn_without_its_pixels() {
             opaque: false,
             has_picture: false,
             on_gpu: &canvas.on_gpu,
+            videos: &canvas.videos,
         };
         recorder.record_canvas(0, &drawing, &cache).unwrap();
         assert!(recorder.finish(&mut Vec::new()).new.is_empty());
@@ -694,6 +701,7 @@ fn a_part_of_a_canvas_is_drawn_by_the_cpu() {
             opaque,
             has_picture: true,
             on_gpu: &[],
+            videos: &[],
         };
         let nothing = [0, 0, 0, if opaque { 255 } else { 0 }].repeat((SIDE * SIDE) as usize);
         let mut whole = nothing.clone();
@@ -732,6 +740,7 @@ fn a_canvas_is_cut_between_its_draws() {
             opaque: false,
             has_picture: false,
             on_gpu: &[],
+            videos: &[],
         };
         drawing.middle()
     };
@@ -799,6 +808,7 @@ fn draws_that_dont_meet_share_a_layer() {
             opaque: false,
             has_picture: true,
             on_gpu: &[],
+            videos: &[],
         };
         let Halves {
             recorder, cache, ..

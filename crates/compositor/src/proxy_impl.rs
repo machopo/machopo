@@ -4207,7 +4207,7 @@ pub(crate) mod tests {
         count: u64,
     ) -> Vec<crate::shared_image::ToCome> {
         let link = crate::GpuRasterLink::new(|_| Ok(()), |_| Err(protocol::viz::NoRegion::Gone));
-        let canvases = crate::GpuCanvases::new(link, |_, _| None, || ());
+        let canvases = crate::GpuCanvases::new(link, |_, _| None, |_| None, || ());
         let to_come = (0..count).map(|_| canvases.to_come(()));
         let (textures, to_come): (Vec<_>, Vec<_>) = to_come.unzip();
         let canvas = |(id, image)| {

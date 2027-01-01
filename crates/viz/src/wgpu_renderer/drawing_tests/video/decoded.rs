@@ -2,7 +2,18 @@
 //! picture is in the decoder's textures, and nothing of what is around it;
 //! and when the decoder has the textures again.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+
+#[cfg(target_os = "linux")]
+use viz_platform::linux::test_decoder::{HeldQueue, SlowWork};
+#[cfg(target_os = "macos")]
+use viz_platform::macos::test_decoder::HeldQueue;
+#[cfg(windows)]
+use viz_platform::windows::test_decoder::HeldQueue;
+
 use super::*;
+use crate::picture_reader::PictureToRead;
 use crate::{DecodedPlanes, DecodingDevice, TellClient};
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -210,6 +221,83 @@ pub(super) fn create_each(
             mailbox
         })
         .collect()
+}
+
+/// The part `visible` of what a decoder left on the GPU in `textures`, for who reads it
+/// after its process is done with it: the decoder has it back once `held` is dropped.
+pub(crate) fn on_gpu_till(
+    images: &GpuSharedImages,
+    textures: &Textures,
+    visible: Rect,
+    held: impl Send + Sync + 'static,
+) -> PictureToRead {
+    let device = images.decoding_device().unwrap();
+    let picture = device.picture(textures.planes(), visible, held).unwrap();
+    let (process, id) = (ChildProcessId(7), picture_id(1));
+    images.add_decoded_picture(process, id, picture);
+    let picture = images.decoded_picture_to_read(process, id).unwrap();
+    images.release_decoded_picture(process, id);
+    picture
+}
+
+/// A decoder of `process` has left a small picture on the GPU as `id`, which it has back once
+/// `held` is dropped.
+pub(crate) fn leave(
+    images: &GpuSharedImages,
+    process: ChildProcessId,
+    id: DecodedPictureId,
+    held: impl Send + Sync + 'static,
+) {
+    let device = images.decoding_device().unwrap();
+    let picture = Picture::solid(Size::new(8, 8), HD, [126, 128, 128]);
+    let textures = &Textures::each(&device, &picture)[0];
+    let whole = Rect::new(0, 0, 8, 8);
+    let picture = device.picture(textures.planes(), whole, held).unwrap();
+    images.add_decoded_picture(process, id, picture);
+}
+
+/// What a device is given next it does later. Too early, and nothing is seen here.
+pub(crate) struct Later {
+    is_now: Box<dyn Fn() -> bool>,
+    goes_on: Option<JoinHandle<()>>,
+}
+
+impl Later {
+    pub(crate) fn new(gpu: &GpuContext) -> Self {
+        // A queue that is held holds as well who has another driver wait for it.
+        #[cfg(target_os = "linux")]
+        if let Some(slow) = SlowWork::new(&gpu.adapter).unwrap() {
+            slow.holds(&gpu.device, &gpu.queue).unwrap();
+            return Self {
+                is_now: Box::new(move || slow.is_done()),
+                goes_on: None,
+            };
+        }
+        let held = HeldQueue::new(&gpu.queue).unwrap();
+        let is_now = Arc::new(AtomicBool::new(false));
+        let its = Arc::clone(&is_now);
+        let goes_on = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            its.store(true, Ordering::Release);
+            drop(held);
+        });
+        Self {
+            is_now: Box::new(move || is_now.load(Ordering::Acquire)),
+            goes_on: Some(goes_on),
+        }
+    }
+
+    pub(crate) fn is_now(&self) -> bool {
+        (self.is_now)()
+    }
+}
+
+impl Drop for Later {
+    fn drop(&mut self) {
+        if let Some(goes_on) = self.goes_on.take() {
+            goes_on.join().unwrap();
+        }
+    }
 }
 
 /// The numbers of the pictures whose textures their decoder has again, as it

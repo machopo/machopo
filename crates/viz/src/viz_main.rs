@@ -29,14 +29,14 @@ use protocol::gpu_channel::{
     self, BufferId, BufferReleased, GpuDebug, GpuInit, GpuOutput, GpuRasterDrivers,
     RendererChannel, ToClient, ToGpu, to_browser, to_gpu,
 };
-use protocol::gpu_raster::{GpuRasterClient, InvalidGpuRasterMsg, ToGpuRaster};
+use protocol::gpu_raster::{GpuRasterClient, GpuRasterMsg, InvalidGpuRasterMsg, ToGpuRaster};
 use protocol::message_name::Named;
 use protocol::video_decoder::ToVideoDecoder;
 #[cfg(target_os = "macos")]
 use protocol::viz::CaContextId;
 use protocol::viz::{
-    ChildProcessId, DisplayMsg, FrameSinkBadMessage, FrameSinkClient, FrameSinkId, SinkGrant,
-    ToSink, VizHostMsg, VizMsg,
+    ChildProcessId, DisplayMsg, FrameSinkBadMessage, FrameSinkClient, FrameSinkId, HeldForBatch,
+    SinkGrant, ToSink, VizHostMsg, VizMsg,
 };
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use protocol::webgl::ToWebGl;
@@ -502,7 +502,11 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
                     self.refused = Some(FrameSinkBadMessage::GpuRaster);
                     return Err(BadMessage::Rejected);
                 }
-                VizMsg::GpuRasterFrom(self.process, to_raster)
+                let held = match &to_raster.msg {
+                    GpuRasterMsg::Draw(batch) => self.video_decoders.hold(&batch.videos),
+                    _ => HeldForBatch::default(),
+                };
+                VizMsg::GpuRasterFrom(self.process, to_raster, held)
             }
             // Past Viz, whose threads have no part in it.
             frame_sink_channel::to_gpu::VIDEO_DECODER => {
@@ -1206,7 +1210,8 @@ mod tests {
     use ipc::core::channel::{MAX_QUEUED_BYTES, waiting_len};
     use ipc::local::{self, Local};
     use protocol::gpu_raster::{
-        CanvasRead, CanvasRows, DrawnOver, GpuRasterClientMsg, GpuRasterMsg, RasterRecorder,
+        CanvasRead, CanvasRows, DrawnOver, GpuRasterClientMsg, GpuRasterMsg, LentVideo,
+        RasterRecorder,
     };
     use protocol::video_decoder::{
         DecodedBy, FromVideoDecoder, VideoCodec, VideoDecoderClientMsg, VideoDecoderConfig,
@@ -1723,6 +1728,7 @@ mod tests {
             tiles: protocol::BoundedVec::try_new(vec![tile]).unwrap(),
             images: Default::default(),
             lent: Default::default(),
+            videos: Default::default(),
             words: 0,
             commands: Default::default(),
         }))
@@ -1774,7 +1780,7 @@ mod tests {
         client.give(rows.clone());
         assert_eq!(next(&heard), Heard::CanvasRows(rows));
         let next_from = |of| {
-            let VizMsg::GpuRasterFrom(PROCESS, ToGpuRaster { recorder, msg }) = next(&gpu.viz)
+            let VizMsg::GpuRasterFrom(PROCESS, ToGpuRaster { recorder, msg }, _) = next(&gpu.viz)
             else {
                 panic!("not what a recorder sent");
             };
@@ -1803,6 +1809,80 @@ mod tests {
             next(&gpu.viz),
             VizMsg::Grant(PROCESS, SinkGrant::ChannelGone)
         ));
+    }
+
+    /// Canvases are drawn with a video's picture though the renderer says next that it is done
+    /// with that: it is held from when the batch is read till it was drawn. One that the
+    /// process doesn't have is none.
+    #[test]
+    fn a_batch_has_its_videos_pictures_though_they_are_done_with() {
+        let (decoders, device) = video_decoders();
+        let images = decoders.images().unwrap().clone();
+        let gpu = Gpu::serving(BesideViz {
+            video_decoders: decoders,
+            ..BesideViz::default()
+        });
+        let (renderer, _heard) = gpu.renderer(PROCESS, true, None);
+        create_decoder(&renderer, 1, 360);
+        let id = |number| protocol::viz::DecodedPictureId {
+            decoder: VideoDecoderId(1),
+            number,
+        };
+        let (give_back, given_back) = crossbeam_channel::bounded::<()>(0);
+        drawing_tests::video::decoded::leave(&images, PROCESS, id(5), give_back);
+        drawing_tests::video::decoded::leave(&images, ChildProcessId(8), id(6), ());
+
+        let mut picture = tiles(gfx::Size::new(256, 256));
+        picture.recorder = RasterRecorder::Canvases;
+        let GpuRasterMsg::Draw(batch) = &mut picture.msg else {
+            unreachable!()
+        };
+        batch.sink = None;
+        let video = |number| LentVideo {
+            picture: id(number),
+            conversion: protocol::webgl::VideoConversion {
+                color_space: drawing_tests::video::HD,
+                rotation: gfx::VideoRotation::None,
+                is_flipped: false,
+            },
+            image: number,
+        };
+        batch.videos = protocol::BoundedVec::try_new(vec![video(6), video(5)]).unwrap();
+        renderer
+            .send(frame_sink_channel::to_gpu::GPU_RASTER, &picture)
+            .unwrap();
+        let release = ToVideoDecoder {
+            decoder: VideoDecoderId(1),
+            msg: VideoDecoderMsg::Release { picture: 5 },
+        };
+        renderer
+            .send(frame_sink_channel::to_gpu::VIDEO_DECODER, &release)
+            .unwrap();
+        // All that was before is done by then.
+        renderer
+            .send(
+                frame_sink_channel::to_gpu::GPU_RASTER,
+                &of_tiles(GpuRasterMsg::LetGo),
+            )
+            .unwrap();
+        let VizMsg::GpuRasterFrom(PROCESS, _, HeldForBatch(held)) = gpu.next_for_viz() else {
+            panic!("not the batch");
+        };
+        let VizMsg::GpuRasterFrom(PROCESS, _, HeldForBatch(none)) = gpu.next_for_viz() else {
+            panic!("not what is after it");
+        };
+        assert!(none.is_empty());
+        assert!(images.decoded_picture_to_read(PROCESS, id(5)).is_none());
+        let [None, Some(its)] = &held[..] else {
+            panic!("{}", held.len());
+        };
+        assert!(its.is::<crate::picture_reader::PictureToRead>());
+        let is_back =
+            || given_back.try_recv() == Err(crossbeam_channel::TryRecvError::Disconnected);
+        assert!(!is_back());
+        drop(held);
+        assert!(is_back());
+        drop((gpu, device));
     }
 
     /// What Viz tells a renderer process's sink's client goes by its
