@@ -286,6 +286,34 @@ MotionMark 裡用 2D 畫布的四項（版本和跑法同 [RFC 0282 量的](../0
 - `worker` 每格的 CPU 時間比 Chrome 多 8 % 到 28 %，`bitmap` 比 Chrome 少 23 % 到 54 %。Chrome 的 `bitmap` 為什麼比它的 `worker` 多，沒有查。
 - 記憶體在 4K 上不到 Chrome 的一半。
 
+### 看不到的分頁留著多少
+
+2027-01-01，同一台筆電。很多個和視窗一樣大、畫好就不動的畫布，開另一個分頁蓋過去 15 秒。GPU 的記憶體，MiB：
+
+| | 空的 | 看得到 | 看不到 | 每個畫布留著 |
+| --- | --- | --- | --- | --- |
+| Chrome，30 個 3840×2178 的 | 284 | 1,716 | 1,242 | 31.9，剛好一張 |
+| 這裡，8 個 3840×2178 的 | 84 | 639 | 646 | 70，約兩張 |
+| Chrome，8 個 2560×1452 的 | 136 | 329 | 222 | 11，比一張（14）少，因為空的那部分也變小了 |
+| 這裡，8 個 2560×1452 的 | 80 | 343 | 348 | 33，約兩張 |
+
+- Chromium 看不到時不再重用，把多的放掉（`CanvasRenderingContext2D::PageVisibilityChanged` 的 `SetResourceRecyclingEnabled`）。
+- Firefox 和 WebKit 只讀了原始碼，畫布的程式裡沒看到針對看不到的處理；Firefox 是系統說記憶體不夠時才放（`CanvasRenderingContext2D::OnMemoryPressure`）。
+
+### 超過上限時
+
+2027-01-01，同一台筆電。很多個 3840×2178 的畫布疊在一起，每一格各畫 20 個長方形，量 4 秒：
+
+| 幾個 | 這裡，fps | 這裡，每格的 CPU | 這裡，GPU 的記憶體 | Chrome，fps | Chrome，每格的 CPU | Chrome，GPU 的記憶體 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 8 | 60 | 2.1 ms | 1,231 MiB | 60 | 2.3 ms | 739 MiB |
+| 9 | 45 | 33.0 ms | 1,324 MiB | | | |
+| 12 | 12 | 128.8 ms | 1,691 MiB | 60 | 3.0 ms | 1,415 MiB |
+
+- 第 9 個起由 CPU 畫，第一個就讓每格的 CPU 時間從 2.1 變成 33 ms。
+- Chrome 沒有上限：30 個都在 GPU 上，用了 1.4 GiB。讀到的程式裡只限制一個畫布的面積（`CanvasRenderingContextHost`）。
+- Firefox 限制數量，不限制記憶體：一個 context 最多 200 個（`gfx.canvas.accelerated.max-draw-target-count`），只讀了原始碼。
+
 ### 要先讀底色的模式
 
 2026-12-31 的原型之後還剩 14 種模式，每一筆要先讀它底下的顏色，所以要一個圖層。很多重疊時太慢，第 1 段這樣解決（2027-01-01）：
