@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use compositor_paint::{
-    DisplayItemList, FilterQuality, PaintFlags, PaintOp, ShaderImage, TiledShader,
+    ColorInterpolation, DisplayItemList, FilterQuality, GradientShader, GradientShaderKind,
+    GradientStop, PaintFlags, PaintOp, ShaderImage, TileMode, TiledShader,
 };
 use crossbeam_channel::{Receiver, Sender};
-use gfx::{Color, ImageData, RRectF, RectF, SizeF, Vector2dF};
+use gfx::{Affine, Color, ImageData, PointF, RRectF, RectF, SizeF, Vector2dF};
 use ipc::core::channel::Gone;
 use ipc::core::frame::BadMessage;
 use ipc::endpoint::{Handler, IoLoop, Received};
@@ -408,6 +409,38 @@ fn intricate() -> RasterJob {
     job((0..3600).map(dot).collect())
 }
 
+/// One of `count` gradients that none of another `first` has, each of which
+/// takes a ramp of colors, 4 KiB of the batch.
+fn gradients(first: usize, count: usize) -> RasterJob {
+    let strip = |at: usize| {
+        let [.., r, g, b] = (first * count + at).to_be_bytes();
+        let color = Color::rgb(r, g, b);
+        let colors = [color, Color::WHITE, color, Color::BLACK, color];
+        let stop = |(at, &color): (usize, &Color)| GradientStop {
+            offset: at as f32 / 4.0,
+            color,
+        };
+        let shader = GradientShader {
+            kind: GradientShaderKind::Linear {
+                start: PointF::new(0.0, 0.0),
+                end: PointF::new(64.0, 0.0),
+            },
+            stops: colors.iter().enumerate().map(stop).collect(),
+            tile_mode: TileMode::Clamp,
+            transform: Affine::IDENTITY,
+            interpolation: ColorInterpolation::Premultiplied,
+        };
+        PaintOp::DrawRect {
+            rect: RectF::new(0.0, (at % 64) as f32, 64.0, 1.0),
+            flags: PaintFlags {
+                shader: Some(Arc::new(shader.into())),
+                ..PaintFlags::fill(Color::BLACK)
+            },
+        }
+    };
+    job((0..count).map(strip).collect())
+}
+
 /// One that breaks the recorder: it has no such op.
 fn breaking() -> RasterJob {
     RasterJob {
@@ -569,6 +602,99 @@ fn what_a_batch_has_no_room_for_goes_in_the_next() {
             assert_eq!(GpuRasterMsg::Draw(batch.batch).check(), Ok(()));
         }
     }
+}
+
+/// A page whose gradients change with every frame sends no more with each: the
+/// ramps of those it had are let go of.
+#[test]
+fn batches_stay_small_however_many_gradients_a_page_had() {
+    /// All of them together are more than a batch has room for.
+    const FRAMES: usize = 50;
+    const GRADIENTS: usize = MAX_BATCH_BYTES / 4096 / 40;
+    let mut page = Compositor::new();
+    let regions = (0..FRAMES).map(|frame| {
+        assert!(page.drawn(&[gradients(frame, GRADIENTS)])[0].is_some());
+        let batches = page.sent.batches();
+        assert_eq!(batches.len(), 1);
+        batches[0].commands.len()
+    });
+    let regions: Vec<_> = regions.collect();
+    assert!(
+        regions.iter().all(|&len| len <= MAX_BATCH_REGIONS / 8),
+        "{regions:?}"
+    );
+}
+
+/// A tile with more gradients than a batch has room for is the CPU's, and goes
+/// as an image with those around it.
+#[test]
+fn a_tile_with_more_gradients_than_a_batch_takes_is_the_cpus() {
+    let mut page = Compositor::with_images(64 * 64 * 4);
+    let many = gradients(0, MAX_BATCH_BYTES / 4096 + 1);
+    let mut rastered = page.raster(&[square(0), many, square(1)]);
+    let is_drawn: Vec<_> = rastered.iter().map(Option::is_some).collect();
+    assert_eq!(is_drawn, [true, false, true]);
+    let drawn = vec![(1, drawn_here(64, 1))];
+    page.gpu
+        .raster_pixels(Some(SINK), &page.viz.images, drawn, &mut rastered);
+    assert!(matches!(rastered[1], Some(Rastered::Pixels { .. })));
+    let sent = page.sent.take().into_iter();
+    let regions = sent.filter_map(|msg| match msg {
+        GpuRasterMsg::Draw(batch) => Some(batch.commands.len()),
+        _ => None,
+    });
+    // That before it, that after it, and the image.
+    assert_eq!(regions.collect::<Vec<_>>(), [1, 1, 1]);
+    assert!(page.gpu.draws_for(Some(SINK)));
+}
+
+/// A recorder whose batch is longer than the GPU process takes is as one that
+/// broke: nothing of the batch goes, and the CPU draws its tiles.
+#[test]
+fn tiles_of_a_batch_that_is_too_long_are_the_cpus() {
+    let mut page = Compositor::with_images(64 * 64 * 4);
+    let too_long = |page: &mut Compositor| {
+        let limits = GpuRasterLimits {
+            batch_bytes: 8 * MAX_BATCH_BYTES,
+            ..limits(64 * 64 * 4)
+        };
+        page.gpu.recording = Some(Recording {
+            recorder: TileRecorder::new(&limits),
+            begun: false,
+        });
+        gradients(0, MAX_BATCH_BYTES / 4096 + 1)
+    };
+    let jobs = [square(0), too_long(&mut page)];
+    assert!(page.drawn(&jobs).iter().all(Option::is_none));
+    assert!(matches!(
+        page.sent.take()[..],
+        [GpuRasterMsg::Begin, GpuRasterMsg::LetGo]
+    ));
+    // What comes after is another recorder's.
+    assert!(page.drawn(&[square(0)])[0].is_some());
+    assert!(page.sent.batches()[0].first);
+
+    // What the CPU drew has nowhere else to go.
+    let many = too_long(&mut page);
+    let recorder = &mut page.gpu.recording.as_mut().unwrap().recorder;
+    let options = PlaybackOptions::default();
+    recorder
+        .record(0, &many.list, &many.ops, &many.params, &page.cache, options)
+        .unwrap();
+    let mut rastered = vec![None];
+    let drawn = vec![(0, drawn_here(64, 1))];
+    page.gpu
+        .raster_pixels(Some(SINK), &page.viz.images, drawn, &mut rastered);
+    assert!(rastered[0].is_none());
+    assert!(!page.gpu.draws_for(Some(SINK)));
+    assert!(matches!(
+        page.sent.take()[..],
+        [
+            GpuRasterMsg::Begin,
+            GpuRasterMsg::Images(_),
+            GpuRasterMsg::LetGo
+        ]
+    ));
 }
 
 /// What the CPU drew of a batch's tiles.

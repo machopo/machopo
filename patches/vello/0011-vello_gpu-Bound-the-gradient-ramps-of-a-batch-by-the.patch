@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wu Yu Wei <yuweiwu@pm.me>
+Date: Fri, 1 Jan 2027 20:12:26 +0900
+Subject: [PATCH] vello_gpu: Bound the gradient ramps of a batch by their size
+
+All of the ramps go with a batch that has a new one, and only their
+count was limited, to what the largest texture has room for. With
+gradients that change every frame they outgrew the batch itself: no
+scene was recorded any more, and a batch of nothing but ramps was longer
+than its limit. A `Recorder` keeps no more than a sixteenth of a batch of
+them now.
+
+A scene that fails takes its ramps with it, as it does its textures.
+---
+ vello_gpu/src/gradient_cache.rs  | 153 ++++++++++++++++++++++++++++++-
+ vello_gpu/src/remote/recorder.rs |   9 +-
+ vello_tests/tests/wgpu_remote.rs |  82 +++++++++++++++++
+ 3 files changed, 241 insertions(+), 3 deletions(-)
+
+diff --git a/vello_gpu/src/gradient_cache.rs b/vello_gpu/src/gradient_cache.rs
+index 30241939f72c8b1ce6a610429b46603d0c36bae3..b6e08697d36f8faf7d5429d6e59afacc73466d77 100644
+--- a/vello_gpu/src/gradient_cache.rs
++++ b/vello_gpu/src/gradient_cache.rs
+@@ -26,6 +26,9 @@ pub(crate) struct GradientRampCache {
+     has_changed: bool,
+     /// Maximum number of gradient cache entries to retain.
+     retained_count: u32,
++    /// Maximum size in bytes of the packed luts to retain.
++    // machopo: there was only the count, which is what the largest texture has room for.
++    retained_size: usize,
+     /// SIMD level used for gradient LUT generation.
+     level: Level,
+     /// Scratch space for maintaining the cache.
+@@ -62,11 +65,19 @@ impl GradientRampCache {
+             luts: Vec::new(),
+             has_changed: false,
+             retained_count,
++            retained_size: usize::MAX,
+             level,
+             scratch: ScratchSpace::default(),
+         }
+     }
+ 
++    /// Retain no more than `size` bytes of packed luts, however many entries they are: they are
++    /// uploaded together whenever one is new.
++    pub(crate) fn with_retained_size(mut self, size: usize) -> Self {
++        self.retained_size = size;
++        self
++    }
++
+     /// Get or generate a gradient ramp, returning its offset in the packed luts.
+     #[allow(
+         clippy::cast_possible_truncation,
+@@ -99,12 +110,56 @@ impl GradientRampCache {
+             .cache
+             .len()
+             .saturating_sub(self.retained_count as usize);
+-        self.evict(entries_to_remove_count);
++        self.evict(entries_to_remove_count.max(self.count_past_size()));
++    }
++
++    /// How many of the least recently used entries are to go for the packed luts to be within the
++    /// retained size: for them to be within half of it once they are past it, so that gradients
++    /// that change all the time don't have some go every time.
++    fn count_past_size(&self) -> usize {
++        if self.luts.len() <= self.retained_size {
++            return 0;
++        }
++        let mut entries: Vec<_> = self
++            .cache
++            .values()
++            .map(|(ramp, last_used)| (*last_used, (ramp.width * BYTES_PER_TEXEL) as usize))
++            .collect();
++        entries.sort_unstable();
++        let mut left = self.luts.len();
++        entries
++            .iter()
++            .take_while(|(_, size)| {
++                let goes = left > self.retained_size / 2;
++                left -= size;
++                goes
++            })
++            .count()
++    }
++
++    /// What [`take_back`](Self::take_back) goes back to.
++    pub(crate) fn mark(&self) -> GradientMark {
++        GradientMark {
++            luts: self.luts.len(),
++            has_changed: self.has_changed,
++        }
++    }
++
++    /// Remove the ramps created after `mark`, since which there was no maintenance: nothing that
++    /// was drawn with them is to be rendered.
++    pub(crate) fn take_back(&mut self, mark: GradientMark) {
++        if self.luts.len() == mark.luts {
++            return;
++        }
++        self.luts.truncate(mark.luts);
++        self.cache
++            .retain(|_, (ramp, _)| ((ramp.lut_start * BYTES_PER_TEXEL) as usize) < mark.luts);
++        self.has_changed = mark.has_changed;
+     }
+ 
+     /// Remove all entries and free the memory of the packed luts.
+     pub(crate) fn clear(&mut self) {
+-        *self = Self::new(self.retained_count, self.level);
++        *self = Self::new(self.retained_count, self.level).with_retained_size(self.retained_size);
+     }
+ 
+     /// Get the size of the packed luts.
+@@ -264,6 +319,13 @@ fn reuse_vec<T, U>(mut v: Vec<T>) -> Vec<U> {
+     v.into_iter().map(|_x| unreachable!()).collect()
+ }
+ 
++/// Where a [`GradientRampCache`] was before a scene.
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct GradientMark {
++    luts: usize,
++    has_changed: bool,
++}
++
+ /// Cached gradient ramp data with metadata.
+ #[derive(Debug, Clone)]
+ pub(crate) struct CachedRamp {
+@@ -403,6 +465,93 @@ mod tests {
+         assert_eq!(cache.cache.len(), 5);
+     }
+ 
++    #[test]
++    fn test_eviction_over_size() {
++        // From 1, so that all have a lut as large.
++        let gradients: Vec<_> = (1..=9).map(|i| create_gradient(i as f32 / 10.0)).collect();
++        let mut one = GradientRampCache::new(100, Level::baseline());
++        insert_entry(&mut one, gradients[0].clone());
++        let size = one.luts_size();
++
++        let mut cache = GradientRampCache::new(100, Level::baseline()).with_retained_size(8 * size);
++        for gradient in &gradients[..8] {
++            insert_entry(&mut cache, gradient.clone());
++        }
++        cache.mark_synced();
++        cache.maintain();
++        assert_eq!(cache.cache.len(), 8);
++        assert!(!cache.has_changed());
++
++        // The first was used after the others: half of what is retained stays, the newest.
++        insert_entry(&mut cache, gradients[0].clone());
++        insert_entry(&mut cache, gradients[8].clone());
++        cache.maintain();
++        assert!(cache.has_changed());
++        assert_eq!(cache.luts_size(), 4 * size);
++        for (i, gradient) in gradients.iter().enumerate() {
++            let gradient = create_encoded_gradient(gradient.clone());
++            let stays = [0, 6, 7, 8].contains(&i);
++            assert_eq!(cache.cache.contains_key(&gradient.cache_key), stays, "{i}");
++        }
++
++        // None is as small.
++        cache = cache.with_retained_size(1);
++        cache.maintain();
++        assert!(cache.is_empty() && cache.cache.is_empty());
++
++        // Clearing it changes nothing of that.
++        cache.clear();
++        insert_entry(&mut cache, gradients[0].clone());
++        cache.maintain();
++        assert!(cache.is_empty());
++    }
++
++    #[test]
++    fn test_eviction_over_size_counts_the_oldest() {
++        let mut cache = GradientRampCache::new(100, Level::baseline());
++        // Of two stops, whose lut is half as large as those of three.
++        let mut gradient = create_gradient(0.5);
++        gradient.stops.0.remove(1);
++        insert_entry(&mut cache, gradient);
++        let small = cache.luts_size();
++        for i in 1..=3 {
++            insert_entry(&mut cache, create_gradient(i as f32 / 10.0));
++        }
++        let large = (cache.luts_size() - small) / 3;
++        assert_eq!(small * 2, large);
++
++        // That the small one goes leaves it to two of the large to.
++        let size = cache.luts_size() - 1;
++        cache = cache.with_retained_size(size);
++        cache.maintain();
++        assert_eq!(cache.luts_size(), large);
++    }
++
++    #[test]
++    fn test_take_back() {
++        let mut cache = GradientRampCache::new(5, Level::baseline());
++        insert_entries(&mut cache, 2);
++        cache.mark_synced();
++        let (luts, mark) = (cache.luts().to_vec(), cache.mark());
++        insert_entries(&mut cache, 2);
++        cache.take_back(mark);
++        assert!(!cache.has_changed());
++
++        insert_entry(&mut cache, create_gradient(0.7));
++        assert!(cache.has_changed());
++        cache.take_back(mark);
++        assert!(!cache.has_changed());
++        assert_eq!((cache.luts(), cache.cache.len()), (&luts[..], 2));
++
++        // One that is new before the mark is still to be uploaded.
++        insert_entry(&mut cache, create_gradient(0.7));
++        let mark = cache.mark();
++        insert_entry(&mut cache, create_gradient(0.8));
++        cache.take_back(mark);
++        assert!(cache.has_changed());
++        assert_eq!(cache.cache.len(), 3);
++    }
++
+     #[test]
+     fn test_lut_compaction_and_offset_updates() {
+         let mut cache = GradientRampCache::new(2, Level::baseline());
+diff --git a/vello_gpu/src/remote/recorder.rs b/vello_gpu/src/remote/recorder.rs
+index 5b69991285078a33ad934c5502d794774f1a202f..c514d77e06dd61ebcbca60ecf2cef56c85f338bb 100644
+--- a/vello_gpu/src/remote/recorder.rs
++++ b/vello_gpu/src/remote/recorder.rs
+@@ -115,7 +115,12 @@ impl Recorder {
+         };
+         let layers = &mut settings.memory_settings.layers_config;
+         layers.max_textures.get_or_insert(MAX_LAYER_TEXTURES);
+-        let (scene_preparer, resources) = ScenePreparer::new(&mut settings, &device_limits);
++        let (mut scene_preparer, resources) = ScenePreparer::new(&mut settings, &device_limits);
++        // All of the ramps are part of a batch that has a new one: with colors that change all the
++        // time, every batch has as many as are retained.
++        scene_preparer.gradient_cache = scene_preparer
++            .gradient_cache
++            .with_retained_size(limits.bytes / 16);
+         let recorder = Self {
+             texture_size: scene_preparer.layers_config.min_texture_size,
+             scene_preparer,
+@@ -290,6 +295,7 @@ impl Recorder {
+ 
+         let mark = recording.batch.mark();
+         let textures = (recording.texture_size, recording.allocations);
++        let ramps = recording.scene_preparer.gradient_cache.mark();
+         recording.batch.commands += 1;
+         recording
+             .batch
+@@ -314,6 +320,7 @@ impl Recorder {
+             // Nothing of this scene: what came before it is in the atlas now.
+             recording.batch.truncate(mark);
+             (recording.texture_size, recording.allocations) = textures;
++            recording.scene_preparer.gradient_cache.take_back(ramps);
+         }
+ 
+         #[cfg(feature = "text")]
+diff --git a/vello_tests/tests/wgpu_remote.rs b/vello_tests/tests/wgpu_remote.rs
+index 5fe68e8dff0113da76fd63417ff34a30ef384a91..f9adbe3b15dd200945bb1714a77bf98a07a69f42 100644
+--- a/vello_tests/tests/wgpu_remote.rs
++++ b/vello_tests/tests/wgpu_remote.rs
+@@ -8,6 +8,7 @@ use crate::util::{filter_chain, layout_glyphs_noto_colr, layout_glyphs_roboto};
+ use glifo::Glyph;
+ use std::sync::Arc;
+ use vello_common::TextureId;
++use vello_common::color::AlphaColor;
+ use vello_common::color::palette::css::{BLUE, GOLD, REBECCA_PURPLE, TOMATO, TRANSPARENT, WHITE};
+ use vello_common::draw::{FillDraw, Layer};
+ use vello_common::filter_effects::{EdgeMode, FilterPrimitive};
+@@ -281,6 +282,20 @@ fn many_edges() -> Scene {
+     scene
+ }
+ 
++/// A scene of `count` gradients that no other `first` has, each with a ramp of its own.
++fn gradients(first: u32, count: u32) -> Scene {
++    let mut scene = Scene::new(SIZE, SIZE);
++    for i in 0..count {
++        let [_, r, g, b] = (first * count + i).to_be_bytes();
++        let color = AlphaColor::from_rgb8(r, g, b);
++        let gradient = Gradient::new_linear((0.0, 0.0), (100.0, 0.0))
++            .with_stops(&[color, GOLD, TOMATO, BLUE, color][..]);
++        let y = f64::from(i % u32::from(SIZE));
++        scene.fill(FillDraw::new(Rect::new(0.0, y, 100.0, y + 1.0), &gradient));
++    }
++    scene
++}
++
+ fn record_scene(
+     recorder: &mut Recorder,
+     resources: &mut Resources,
+@@ -428,6 +443,73 @@ fn remote_halves_agree_on_how_large_a_batch_is() {
+     assert_eq!(play(commands, bytes - 1), Err(PlayError::TooLarge));
+ }
+ 
++#[test]
++fn remote_batches_stay_small_however_many_gradients_there_were() {
++    /// As many bytes as 64 of the gradients' ramps, which a batch has a few of.
++    const LIMITS: BatchLimits = BatchLimits {
++        commands: 1000,
++        bytes: 64 * 4096,
++    };
++    const GRADIENTS: u32 = 3;
++    let gpu = Gpu::new();
++    let settings = RenderSettings::default();
++    let (mut recorder, mut resources) = Recorder::new(settings.clone(), LIMITS, gpu.max_side());
++    let mut player = Player::new(&gpu.programs, settings, LIMITS);
++    let mut sizes = Vec::new();
++    for batch in 0..100 {
++        // One that is there all along, whose ramp moves as others go.
++        record_one(&mut recorder, &mut resources, 0, 0).unwrap();
++        let changing = gradients(batch, GRADIENTS);
++        record_scene(&mut recorder, &mut resources, 1, &changing).unwrap();
++        let mut words = Vec::new();
++        recorder.finish(&mut words);
++        sizes.push(size_of_val(&words[..]));
++        let targets = gpu.targets(2);
++        gpu.play(&mut player, &words, &targets).unwrap();
++        if batch % 33 == 0 {
++            assert_rendered(&gpu, 0, &targets[0]);
++        }
++    }
++    let largest = *sizes.iter().max().unwrap();
++    assert!(largest < LIMITS.bytes / 4, "{sizes:?}");
++}
++
++#[test]
++fn remote_recorder_takes_back_the_ramps_of_a_scene_that_is_too_much() {
++    let gpu = Gpu::new();
++    let limits = BatchLimits {
++        commands: 1000,
++        bytes: 64 * 4096,
++    };
++    let new = || Recorder::new(RenderSettings::default(), limits, gpu.max_side());
++    let finish = |recorder: &mut Recorder| {
++        let mut words = Vec::new();
++        recorder.finish(&mut words);
++        words
++    };
++    let (mut recorder, mut resources) = new();
++    let (mut other, mut other_resources) = new();
++    // Before and after the player has the ramps of the first.
++    for _ in 0..2 {
++        for (recorder, resources) in [
++            (&mut recorder, &mut resources),
++            (&mut other, &mut other_resources),
++        ] {
++            record_one(recorder, resources, 0, 0).unwrap();
++        }
++        let size = recorder.size();
++        let result = record_scene(&mut recorder, &mut resources, 1, &gradients(0, 100));
++        assert!(matches!(result, Err(RenderError::BatchTooLarge)));
++        assert_eq!(recorder.size(), size);
++        // As if there had only been the first, and so is what is drawn with new ramps.
++        assert_eq!(finish(&mut recorder), finish(&mut other));
++        let few = gradients(1, 3);
++        record_scene(&mut recorder, &mut resources, 0, &few).unwrap();
++        record_scene(&mut other, &mut other_resources, 0, &few).unwrap();
++        assert_eq!(finish(&mut recorder), finish(&mut other));
++    }
++}
++
+ #[test]
+ fn remote_recorder_takes_back_a_scene_that_is_too_much() {
+     /// The scene with the most kinds of data and passes.

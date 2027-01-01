@@ -2399,7 +2399,7 @@ dependencies = [
 [[package]]
 name = "glifo"
 version = "0.6.0"
-source = "git+https://github.com/wusyong/vello?rev=cf63c046bfc0da29e9d0a3f5671006ac8d81447f#cf63c046bfc0da29e9d0a3f5671006ac8d81447f"
+source = "git+https://github.com/wusyong/vello?rev=2ff9e725c58e8a17edd26037f466822cbbf51049#2ff9e725c58e8a17edd26037f466822cbbf51049"
 dependencies = [
  "bytemuck",
  "foldhash",
@@ -7190,7 +7190,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 [[package]]
 name = "vello_common"
 version = "0.5.0"
-source = "git+https://github.com/wusyong/vello?rev=cf63c046bfc0da29e9d0a3f5671006ac8d81447f#cf63c046bfc0da29e9d0a3f5671006ac8d81447f"
+source = "git+https://github.com/wusyong/vello?rev=2ff9e725c58e8a17edd26037f466822cbbf51049#2ff9e725c58e8a17edd26037f466822cbbf51049"
 dependencies = [
  "bytemuck",
  "etagere",
@@ -7207,7 +7207,7 @@ dependencies = [
 [[package]]
 name = "vello_cpu"
 version = "0.5.0"
-source = "git+https://github.com/wusyong/vello?rev=cf63c046bfc0da29e9d0a3f5671006ac8d81447f#cf63c046bfc0da29e9d0a3f5671006ac8d81447f"
+source = "git+https://github.com/wusyong/vello?rev=2ff9e725c58e8a17edd26037f466822cbbf51049#2ff9e725c58e8a17edd26037f466822cbbf51049"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -7221,7 +7221,7 @@ dependencies = [
 [[package]]
 name = "vello_gpu"
 version = "0.5.0"
-source = "git+https://github.com/wusyong/vello?rev=cf63c046bfc0da29e9d0a3f5671006ac8d81447f#cf63c046bfc0da29e9d0a3f5671006ac8d81447f"
+source = "git+https://github.com/wusyong/vello?rev=2ff9e725c58e8a17edd26037f466822cbbf51049#2ff9e725c58e8a17edd26037f466822cbbf51049"
 dependencies = [
  "bytemuck",
  "glifo",
@@ -7236,7 +7236,7 @@ dependencies = [
 [[package]]
 name = "vello_gpu_shaders"
 version = "0.5.0"
-source = "git+https://github.com/wusyong/vello?rev=cf63c046bfc0da29e9d0a3f5671006ac8d81447f#cf63c046bfc0da29e9d0a3f5671006ac8d81447f"
+source = "git+https://github.com/wusyong/vello?rev=2ff9e725c58e8a17edd26037f466822cbbf51049#2ff9e725c58e8a17edd26037f466822cbbf51049"
 dependencies = [
  "naga",
  "wesl",
