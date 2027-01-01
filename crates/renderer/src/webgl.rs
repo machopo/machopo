@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use base::{AtomicSequenceNumber, SequenceNumber};
-use compositor::GpuCanvases;
+use compositor::{CanvasesOfWebGl, GpuCanvases};
 use gfx::{ImageData, Size};
 use ipc::endpoint::Platform;
 use media::{LeftPixels, left_picture};
@@ -519,16 +519,16 @@ pub struct WebGlContext {
     opened: Arc<Opened>,
     /// Its pictures' numbers.
     shown: AtomicSequenceNumber<u64>,
-    /// Of whom other canvases are drawn with what it draws, and textures made of theirs, if
-    /// that is the GPU process.
-    canvases: Option<Arc<GpuCanvases>>,
+    /// The canvases that are drawn with what it draws, and that its textures are made of, if
+    /// the GPU process has them.
+    canvases: Option<CanvasesOfWebGl>,
 }
 
 impl WebGlContext {
     /// Others may be drawn with what it draws by `canvases`, if there are any, and its
     /// textures be made of theirs.
     pub(crate) fn with_canvases(mut self, canvases: Option<Arc<GpuCanvases>>) -> Self {
-        self.canvases = canvases;
+        self.canvases = canvases.map(CanvasesOfWebGl::new);
         self
     }
 
@@ -575,7 +575,7 @@ impl WebGlContext {
     /// many yet to draw. None too if the context is lost.
     pub fn snapshot(&self, size: Size) -> Option<ImageData> {
         let canvases = self.canvases.as_ref()?;
-        canvases.of_webgl(size, || self.give_picture(WebGlMsg::Copy))
+        canvases.picture(size, || self.give_picture(WebGlMsg::Copy))
     }
 
     /// Has it present what it drew till now, wherever its canvas is on the screen, once that
@@ -623,7 +623,7 @@ impl WebGlContext {
         let Some(canvases) = &self.canvases else {
             return false;
         };
-        canvases.for_webgl(image, |picture, size| {
+        canvases.give(image, |picture, size| {
             let has_room = self.waits_for_room(canvas_on_the_way(size));
             if has_room {
                 self.opened.tell(WebGlMsg::Canvas {
@@ -1124,7 +1124,8 @@ mod tests {
             is_unpremultiplied: false,
         };
         let context = gpu.create();
-        let image = canvases.of_webgl(Size::new(200, 300), || {
+        let others = CanvasesOfWebGl::new(Arc::clone(canvases));
+        let image = others.picture(Size::new(200, 300), || {
             Some(WebGlPictureId {
                 context: context.opened.context.id,
                 number: 9,

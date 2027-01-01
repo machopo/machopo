@@ -39,8 +39,8 @@ use protocol::webgl::{CanvasForWebGl, VideoConversion, WebGlPictureId};
 use raster::{CanvasDrawing, LentImage, NotRecorded, RasterCache};
 
 use super::{GpuRasterLink, Recording};
-use crate::ClientSharedImage;
 use crate::shared_image::ToCome;
+use crate::{ClientSharedImage, Texture};
 
 #[cfg(test)]
 mod tests;
@@ -79,15 +79,11 @@ pub struct GpuCanvases {
     /// What those are called that are shown past their pages.
     presented: AtomicSequenceNumber<u64>,
     state: Mutex<State>,
-    /// Once [`State::to_give`] is none again.
-    all_given: Condvar,
     there: Mutex<There>,
 }
 
 #[derive(Default)]
 struct State {
-    /// How many pictures WebGL contexts wait for that are yet to be sent.
-    to_give: usize,
     /// How many bytes of images the GPU process keeps for them.
     image_bytes: usize,
     /// How many bytes their pictures may take there: none, and it draws none.
@@ -141,7 +137,6 @@ impl GpuCanvases {
             for_webgl: AtomicSequenceNumber::<u64>::starting_at(1),
             presented: AtomicSequenceNumber::<u64>::starting_at(1),
             state: Mutex::default(),
-            all_given: Condvar::default(),
             there: Mutex::default(),
         })
     }
@@ -307,85 +302,50 @@ impl GpuCanvases {
         })
     }
 
-    /// What a WebGL context drew, of `size`, as an image to draw, as [`GpuCanvas::snapshot`]
-    /// gives one: `copy` has the context give it ([`WebGlMsg::Copy`]), if there is room for
-    /// it. `None` if there isn't, or `copy` gives none.
-    ///
-    /// Any thread's: the GPU process hears of it at once, and waits for it to be drawn. But
-    /// what contexts wait for of canvases ([`Self::for_webgl`]) is sent first, if it isn't
-    /// yet: after this, it would wait for the context, and the context for it.
-    ///
-    /// [`WebGlMsg::Copy`]: protocol::webgl::WebGlMsg::Copy
-    pub fn of_webgl(
-        self: &Arc<Self>,
-        size: Size,
-        copy: impl FnOnce() -> Option<WebGlPictureId>,
-    ) -> Option<ImageData> {
-        let sides = [size.width, size.height];
-        let is_one = |side| (1..=MAX_TEXTURE_SIZE).contains(side);
-        if !sides.iter().all(is_one) {
-            return None;
-        }
-        let (room, lost) = self.room(size, 1)?;
-        let all_given = self.all_given.wait_while(self.state(), |it| it.to_give > 0);
-        drop(all_given.unwrap_or_else(PoisonError::into_inner));
-        let picture = copy()?;
-        let image = ClientSharedImage::of_canvas(self, self.next_mailbox());
-        let made = PictureOfWebGl {
-            mailbox: image.mailbox(),
-            picture,
-            size,
-        };
-        let sent = self
-            .link
-            .send(RasterRecorder::Canvases, GpuRasterMsg::WebGl(made));
-        sent.ok()?;
-        let picture = Picture {
-            image,
-            size,
-            lost,
-            room,
-        };
-        Some(ImageData::on_gpu(size, picture))
-    }
-
-    /// Has the GPU process give `image` to a WebGL context that is told to wait for it by
-    /// `tell` ([`WebGlMsg::Canvas`]), if it is a canvas's picture that is there: false if not.
-    /// `tell` says whether the context was told. The thread that has the picture drawn has it
-    /// given, as soon as it is sent: this one goes on.
-    ///
-    /// [`WebGlMsg::Canvas`]: protocol::webgl::WebGlMsg::Canvas
-    pub fn for_webgl(
+    /// Has `on` show `image` from now on, or a new one if it is none yet, as
+    /// [`GpuCanvas::present`] does. `None` if it is no picture of a canvas's that is there.
+    pub fn present(
         self: &Arc<Self>,
         image: &ImageData,
-        tell: impl FnOnce(CanvasForWebGl, Size) -> bool,
-    ) -> bool {
-        let picture = image.backing::<Picture>().filter(|it| !it.is_lost());
-        let Some(Picture { image, size, .. }) = picture else {
-            return false;
-        };
-        let number = CanvasForWebGl(self.for_webgl.get_next());
-        if tell(number, *size) {
-            let mut state = self.state();
-            state.to_give = state.to_give.saturating_add(1);
-            drop(state);
-            let (canvases, its) = (Arc::clone(self), image.clone());
-            image.once_sent(move || canvases.give_to_webgl(&its, number));
-        }
-        true
+        on: Option<Arc<PresentedCanvas>>,
+    ) -> Option<Arc<PresentedCanvas>> {
+        let picture = image.backing::<Picture>().filter(|it| !it.is_lost())?;
+        let shown = (picture.image.clone(), picture.size);
+        let held = Shown::Image(image.clone());
+        Some(self.show_on(on, shown, held))
     }
 
-    /// `image` was sent, and is what a context waits for by this number.
-    fn give_to_webgl(&self, image: &ClientSharedImage, number: CanvasForWebGl) {
-        self.send_or_gone(GpuRasterMsg::ForWebGl(PictureForWebGl {
-            mailbox: image.mailbox(),
-            picture: number,
-        }));
-        let mut state = self.state();
-        state.to_give = state.to_give.saturating_sub(1);
-        if state.to_give == 0 {
-            self.all_given.notify_all();
+    /// Has `on`, or a new one, show a picture of this size from now on, if it doesn't yet.
+    fn show_on(
+        self: &Arc<Self>,
+        on: Option<Arc<PresentedCanvas>>,
+        (picture, size): (ClientSharedImage, Size),
+        by: Shown,
+    ) -> Arc<PresentedCanvas> {
+        let on = on.unwrap_or_else(|| {
+            Arc::new(PresentedCanvas {
+                id: PresentedCanvasId(self.presented.get_next()),
+                shown: Mutex::default(),
+            })
+        });
+        let mut shown = on.shown();
+        if shown.as_ref().is_some_and(|(its, _)| *its == picture) {
+            drop(shown);
+            return on;
         }
+        let before = shown.replace((picture.clone(), by));
+        drop(shown);
+        let msg = GpuRasterMsg::Present(PresentedPicture {
+            canvas: on.id,
+            mailbox: picture.mailbox(),
+            size,
+        });
+        let canvases = Arc::clone(self);
+        picture.once_sent(move || {
+            canvases.send_or_gone(msg);
+            drop(before);
+        });
+        on
     }
 
     /// Has the GPU process draw `canvases`, each as its next picture: in batches, each
@@ -785,7 +745,8 @@ impl GpuCanvas {
                 image: picture.clone(),
                 size: self.size,
                 lost,
-                room,
+                canvases: Arc::clone(&self.room.canvases),
+                _room: Some(room),
             };
             ImageData::on_gpu(self.size, picture)
         })
@@ -799,49 +760,26 @@ impl GpuCanvas {
         picture: &ClientSharedImage,
         on: Option<Arc<PresentedCanvas>>,
     ) -> Arc<PresentedCanvas> {
+        let shown = (picture.clone(), self.size);
         let canvases = &self.room.canvases;
-        let on = on.unwrap_or_else(|| {
-            Arc::new(PresentedCanvas {
-                id: PresentedCanvasId(canvases.presented.get_next()),
-                shown: Mutex::default(),
-            })
-        });
-        let mut shown = on.shown();
-        if shown.as_ref().is_some_and(|it| it.picture == *picture) {
-            drop(shown);
-            return on;
-        }
-        let before = shown.replace(Shown {
-            canvas: self.clone(),
-            picture: picture.clone(),
-        });
-        drop(shown);
-        let msg = GpuRasterMsg::Present(PresentedPicture {
-            canvas: on.id,
-            mailbox: picture.mailbox(),
-            size: self.size,
-        });
-        let canvases = Arc::clone(canvases);
-        picture.once_sent(move || {
-            canvases.send_or_gone(msg);
-            drop(before);
-        });
-        on
+        canvases.show_on(on, shown, Shown::Canvas(self.clone()))
     }
 }
 
 /// A canvas that is shown past its page, for whoever shows it: in Viz it shows whatever was
-/// presented on it last ([`GpuCanvas::present`]; in Chromium it is a frame sink of its own,
-/// by its `CanvasResourceDispatcher`), for as long as anybody has this. The thread that
-/// draws it and the one of its page each have it, so a lock.
+/// presented on it last ([`GpuCanvas::present`], [`GpuCanvases::present`]; in Chromium it is a
+/// frame sink of its own, by its `CanvasResourceDispatcher`), for as long as anybody has this.
+/// The thread that draws it and the one of its page each have it, so a lock.
 pub struct PresentedCanvas {
     id: PresentedCanvasId,
-    shown: Mutex<Option<Shown>>,
+    shown: Mutex<Option<(ClientSharedImage, Shown)>>,
 }
 
-struct Shown {
-    canvas: GpuCanvas,
-    picture: ClientSharedImage,
+/// Whose the picture is that is shown.
+enum Shown {
+    Canvas(GpuCanvas),
+    /// Nobody draws on it: an `ImageBitmap`'s.
+    Image(ImageData),
 }
 
 impl PresentedCanvas {
@@ -850,17 +788,16 @@ impl PresentedCanvas {
         self.id
     }
 
-    fn shown(&self) -> MutexGuard<'_, Option<Shown>> {
+    fn shown(&self) -> MutexGuard<'_, Option<(ClientSharedImage, Shown)>> {
         self.shown.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// What it shows, as an image to draw (Blink's `OffscreenCanvasPlaceholder`'s): `None` if
     /// that is lost. Waits for the GPU if there is no room to keep it there.
     pub fn image(&self) -> Option<ImageData> {
-        let (canvas, picture) = {
-            let shown = self.shown();
-            let Shown { canvas, picture } = shown.as_ref()?;
-            (canvas.clone(), picture.clone())
+        let (canvas, picture) = match self.shown().as_ref()? {
+            (_, Shown::Image(image)) => return (!image.is_lost()).then(|| image.clone()),
+            (picture, Shown::Canvas(canvas)) => (canvas.clone(), picture.clone()),
         };
         canvas.snapshot(&picture).or_else(|| {
             picture.wait_until_sent();
@@ -877,24 +814,149 @@ impl std::fmt::Debug for PresentedCanvas {
     }
 }
 
+/// What a layer shows `image` by, if it is a picture that the GPU process has for a canvas,
+/// and is there (Blink's `ImageBitmapRenderingContext` has a `cc::TextureLayer` of its own).
+pub fn texture_of(image: &ImageData) -> Option<Texture> {
+    let picture = image.backing::<Picture>().filter(|it| !it.is_lost())?;
+    Some(Texture::Image {
+        image: picture.image.clone(),
+        size: picture.size,
+    })
+}
+
+/// A WebGL context's way to the canvases of its renderer process: others are drawn with what
+/// it draws, and its textures are made of theirs. For the thread that has the context.
+pub struct CanvasesOfWebGl {
+    canvases: Arc<GpuCanvases>,
+    to_give: Arc<ToGive>,
+}
+
+/// How many pictures a context waits for that are yet to be sent: by the threads that have
+/// them drawn.
+#[derive(Default)]
+struct ToGive {
+    count: Mutex<usize>,
+    /// Once there are none again.
+    all_given: Condvar,
+}
+
+impl ToGive {
+    fn count(&self) -> MutexGuard<'_, usize> {
+        self.count.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_until_none(&self) {
+        let none = self.all_given.wait_while(self.count(), |count| *count > 0);
+        drop(none.unwrap_or_else(PoisonError::into_inner));
+    }
+}
+
+impl CanvasesOfWebGl {
+    pub fn new(canvases: Arc<GpuCanvases>) -> Self {
+        Self {
+            canvases,
+            to_give: Arc::default(),
+        }
+    }
+
+    /// What the context drew, of `size`, as an image to draw, as [`GpuCanvas::snapshot`]
+    /// gives one: `copy` has the context give it ([`WebGlMsg::Copy`]), if there is room for
+    /// it. `None` if there isn't, or `copy` gives none.
+    ///
+    /// The GPU process hears of it at once, and waits for it to be drawn. But what the
+    /// context waits for of canvases ([`Self::give`]) is sent first, if it isn't yet: after
+    /// this, it would wait for the context, and the context for it. What others wait for
+    /// holds up nobody else.
+    ///
+    /// [`WebGlMsg::Copy`]: protocol::webgl::WebGlMsg::Copy
+    pub fn picture(
+        &self,
+        size: Size,
+        copy: impl FnOnce() -> Option<WebGlPictureId>,
+    ) -> Option<ImageData> {
+        let sides = [size.width, size.height];
+        let is_one = |side| (1..=MAX_TEXTURE_SIZE).contains(side);
+        if !sides.iter().all(is_one) {
+            return None;
+        }
+        let canvases = &self.canvases;
+        let (room, lost) = canvases.room(size, 1)?;
+        self.to_give.wait_until_none();
+        let picture = copy()?;
+        let image = ClientSharedImage::of_webgl(canvases, canvases.next_mailbox(), room);
+        let made = PictureOfWebGl {
+            mailbox: image.mailbox(),
+            picture,
+            size,
+        };
+        let sent = canvases
+            .link
+            .send(RasterRecorder::Canvases, GpuRasterMsg::WebGl(made));
+        sent.ok()?;
+        let picture = Picture {
+            image,
+            size,
+            lost,
+            canvases: Arc::clone(canvases),
+            _room: None,
+        };
+        Some(ImageData::on_gpu(size, picture))
+    }
+
+    /// Has the GPU process give `image` to the context, which is told to wait for it by
+    /// `tell` ([`WebGlMsg::Canvas`]), if it is a canvas's picture that is there: false if not.
+    /// `tell` says whether the context was told. The thread that has the picture drawn has it
+    /// given, as soon as it is sent: this one goes on.
+    ///
+    /// [`WebGlMsg::Canvas`]: protocol::webgl::WebGlMsg::Canvas
+    pub fn give(&self, image: &ImageData, tell: impl FnOnce(CanvasForWebGl, Size) -> bool) -> bool {
+        let picture = image.backing::<Picture>().filter(|it| !it.is_lost());
+        let Some(Picture { image, size, .. }) = picture else {
+            return false;
+        };
+        let number = CanvasForWebGl(self.canvases.for_webgl.get_next());
+        if tell(number, *size) {
+            let mut count = self.to_give.count();
+            *count = count.saturating_add(1);
+            drop(count);
+            let given = PictureForWebGl {
+                mailbox: image.mailbox(),
+                picture: number,
+            };
+            let (canvases, to_give) = (Arc::clone(&self.canvases), Arc::clone(&self.to_give));
+            image.once_sent(move || {
+                canvases.send_or_gone(GpuRasterMsg::ForWebGl(given));
+                let mut count = to_give.count();
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    to_give.all_given.notify_all();
+                }
+            });
+        }
+        true
+    }
+}
+
 /// What the GPU process has the pixels of a canvas's snapshot as, whoever drew it.
 struct Picture {
     image: ClientSharedImage,
     size: Size,
     /// [`State::lost`] as its canvas began.
     lost: u64,
-    // Given back after Viz is told that the image is let go of, as the canvas has its own.
-    room: Room,
+    canvases: Arc<GpuCanvases>,
+    /// What it takes besides what its canvas has for its own. The image of what WebGL drew
+    /// has that itself. Given back after Viz is told that the image is let go of.
+    _room: Option<Room>,
 }
 
 impl TextureBacking for Picture {
     fn read(&self) -> Option<Vec<u8>> {
         self.image.wait_until_sent();
-        (!self.is_lost()).then(|| self.room.canvases.read(&self.image, self.size))?
+        (!self.is_lost()).then(|| self.canvases.read(&self.image, self.size))?
     }
 
     fn is_lost(&self) -> bool {
-        self.room.canvases.state().lost != self.lost
+        self.canvases.state().lost != self.lost
     }
 }
 
@@ -912,7 +974,7 @@ pub(super) fn lent_pictures(lent: &[LentImage]) -> Vec<LentPicture> {
 
 /// What pictures may take in the GPU process: a canvas's, given back with the last that
 /// holds it, the canvas or a picture that is shown after it is gone; or one that another
-/// holds ([`GpuCanvas::snapshot`]).
+/// holds ([`GpuCanvas::snapshot`], [`CanvasesOfWebGl::picture`]).
 struct Room {
     bytes: u64,
     images: usize,

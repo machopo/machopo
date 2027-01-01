@@ -28,7 +28,7 @@
 | 3 worker 的 `OffscreenCanvas` | 🚧 | |
 | 3a　`OffscreenCanvas` 由 GPU 畫，在 worker 裡和 main thread 上都是；每個 worker 自己的 `CanvasRaster` thread | ✅ | 2027-01-01 |
 | 3b　畫好的直接給 Viz，不經過頁面的 main thread | ✅ | 2027-01-01 |
-| 3c　worker 裡的來源也不讀回來：WebGL、`ImageBitmap` | | |
+| 3c　worker 裡的來源也不讀回來：WebGL、`ImageBitmap`；`bitmaprenderer` 直接顯示 | ✅ | 2027-01-01 |
 | 3d　收尾：`bench.py canvas`、整個階段的檢查 | | |
 | 4 記憶體和三個平台 | | |
 
@@ -43,6 +43,7 @@
 | 影片畫到用 GPU 的畫布：CPU 解碼的和 CPU 畫的一樣；顯示卡解碼的也一樣（顏色的邊緣除外），而且一次都不讀回來 | `cargo test -p shell --test it gpu_raster::canvases_are_drawn_with_videos`；顯示卡解碼的要手動跑：`cargo test -p shell --test it gpu_raster::canvases_are_drawn_with_the_gpus_videos_where_they_are -- --ignored` |
 | WebGL 畫的畫到 2D 的畫布，和 CPU 畫的一樣，一次都不讀回來 | `cargo test -p shell --test it gpu_raster::canvases_are_drawn_with_what_webgl_drew_where_it_is` |
 | 2D 的畫布當 WebGL 的 texture，和讀成像素的一樣，兩種畫布都不讀回來 | `cargo test -p shell --test it gpu_raster::webgl_has_textures_of_canvases_where_they_are` |
+| worker 裡 2D 和 WebGL 互相畫、畫好的用 `ImageBitmap` 送給頁面放到 `bitmaprenderer` 上、worker 自己的 `bitmaprenderer`，和 CPU 畫的一樣，一次都不讀回來 | `cargo test -p shell --test it gpu_raster::what_a_worker_draws_is_shown_where_it_is` |
 | 小的畫布畫了 GPU 上的東西，也不讀回來 | `cargo test -p shell --test it gpu_raster::small_canvases_are_drawn_with_what_the_gpu_process_has_where_it_is` |
 | GPU process 當掉時，它畫的畫布清空，網頁和 worker 聽到 `contextlost` 和 `contextrestored`，重畫後和原來一樣；CPU 畫的還在 | `cargo test -p shell --test it gpu_raster::canvases_are_lost_with_the_gpu_process` |
 | worker 畫的，頁面忙的時候照樣換上畫面；頁面自己的 `OffscreenCanvas` 換圖時，頁面不用跟著交 frame | `cargo test -p shell --test it gpu_raster::a_workers_canvas_is_shown_past_its_page` |
@@ -229,3 +230,12 @@
 - mutation test 41 個都抓到（`mutants-presented.toml`）。第一輪漏掉 5 個，補了三處的測試：頁面自己的 `OffscreenCanvas` 也這樣交、worker 交出去的一張算一格、Viz 還沒畫到交來的那張時不發下一個 `BeginFrame`（其中 2 個第一輪寫得編不過，改了寫法才看得出來漏掉）。
 - WPT：`html/canvas/element`、`html/canvas/offscreen` 和 `the-canvas-element` 共 3,439 項，沒有打開開關的，和把下限暫時改成 1、由 GPU 畫的（畫了 1,305 次），都沒有和預期不同的。跑完還原。reftest 的 `canvas`、`effects`、`images` 也都過。
 - 模糊測試：`test.py browser fuzz` 五個目標各 3 分鐘，沒有找到問題。
+
+**3c，worker 裡的來源也不讀回來**（2027-01-01）。一樣要 `--gpu-canvas`：
+
+- 怎麼做和為什麼在 `details.md` 的「`ImageBitmap` 和 `bitmaprenderer`」。worker 的 WebGL 用的是和頁面同一段程式，只差沒有接上。
+- 順便改對一處：WebGL 的 context 等畫布時，一開始是整個 process 一起數，頁面會跟著等 worker 的；改成每個 context 只等自己的。
+- GPU process 不見時，`bitmaprenderer` 上的圖也跟著不見，網頁放下一張就有了。加進原本的測試（`canvases_are_lost_with_the_gpu_process`）。
+- 測試：`compositor` 377、`dom` 47 + 566、`dom_api` 91 + 333、`dom_js` 11 + 1,339 + 1、`renderer` 553、`viz` 568、`browser` 425 + 605、`shell` 225 + 26 + 1,359 個都過；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。新的整個瀏覽器的測試在 Radeon 和 lavapipe 上都過。
+- mutation test 21 個都抓到（`mutants-bitmaps.toml`）。第一輪漏掉 1 個：worker 的圖改走頁面，畫面看不出來，由 `renderer` 新的測試抓。
+- WPT：`html/canvas/element`、`html/canvas/offscreen`、`the-canvas-element` 和 `imagebitmap-renderingcontext` 共 3,473 項，沒有打開開關的，和把下限暫時改成 1、由 GPU 畫的（畫了 1,338 次），都沒有和預期不同的。跑完還原。reftest 的 `canvas`、`effects`、`images` 也都過。

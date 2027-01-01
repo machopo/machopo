@@ -423,7 +423,7 @@ WebGL 在 GPU process 的另一條 thread 上畫，renderer 送出指令就走�
 - **為什麼要複製一份**：WebGL 的圖上下顛倒，可能沒有乘上 alpha，也可能是 `display-p3`。轉成和別的畫布一樣，錄、借、讀回像素的程式都不用分。
 - **WebGL 那一側**：交出去的是原本那張，自己複製一份接著畫，和 `preserveDrawingBuffer` 時顯示一個 frame 一樣（`DrawingBuffer::hand_over`）。
 - **不讓它堆起來**：頁面可以在同一格裡一直「畫一點、拿一張」。顯示的圖有 frame 在擋，這種沒有，所以 Viz 用完之前都算在路上，一個 context 最多四張，再多就等。
-- **哪些還是讀回來**：`toDataURL()` 這些要像素的；`createImageBitmap()` 和 `transferToImageBitmap()` 遇到沒有乘上 alpha 或 `display-p3` 的畫布時，因為它們之後可能再變成 texture，要原來的值；worker 裡的 WebGL，等第 3 段。
+- **哪些還是讀回來**：`toDataURL()` 這些要像素的；`createImageBitmap()` 和 `transferToImageBitmap()` 遇到沒有乘上 alpha 或 `display-p3` 的畫布時，因為它們之後可能再變成 texture，要原來的值。
 - **不見了的和新的**：context 不見時 renderer 說「之前的都丟掉」，但 WebGL 的圖不是由畫布的那條 thread 送的，新的第一張可能比這句話先到。所以這句話帶一個編號，只丟比它小的。
 
 ### 2D 的畫布當 WebGL 的 texture
@@ -439,10 +439,27 @@ WebGL 在 GPU process 的另一條 thread 上畫，renderer 送出指令就走�
 
 - **哪些用法**：和影片一樣，只有整張、`TEXTURE_2D`、`RGB` 或 `RGBA`、`UNSIGNED_BYTE`、`unpackColorSpace` 是 `srgb` 的。其他的照舊讀像素。Chromium 的格式多得多。
 - **網頁不等畫布送出去**：`texImage2D()` 只叫 context 等，算形狀的那條 thread 把畫布送出去之後，接著把它交給 context。
-- **但是把 WebGL 畫的拿去畫 2D 畫布之前，要先等前面交給 WebGL 的都送出去**，不然兩邊可能互相等：2D 那一串指令停著等 WebGL 的圖，那個 context 又停著等一張畫布，而那張畫布排在 2D 那一串的後面。等的是算形狀，不是 GPU。
+- **但是把 WebGL 畫的拿去畫 2D 畫布之前，要先等前面交給 WebGL 的都送出去**，不然兩邊可能互相等：2D 那一串指令停著等 WebGL 的圖，那個 context 又停著等一張畫布，而那張畫布排在 2D 那一串的後面。等的是算形狀，不是 GPU。每個 context 只等自己的：一開始是整個 process 一起數，3c 加入 worker 之後，那樣頁面會停下來等 worker 算形狀。Viz 那邊 context 本來就各排各的，所以別人等著的不會擋到它。
 - **一開始是每次 `texImage2D()` 都等**，比較簡單；量了之後才改：一次平均等 1.8 ms（4K 是 2.4 ms），Chrome 是 0.1 和 0.3 ms。改了之後是 0.03 ms。
 - **誰交給誰**：context 先聽到編號，做出一個「等的」和一個「給的」。「給的」跟著 Viz 收到的那一則走，到 `CrGpuMain` 才把圖放進去。走到哪裡被丟掉都一樣：context 聽到沒有這張圖，接著往下做。沒有圖的時候，`texImage2D()` 得到一張透明的，`texSubImage2D()` 不改原來的。
 - **記憶體**：context 拿著的圖，畫布可能早就放掉、不算了。讓 WebGL 停著，一直畫新的、給它、再放掉，GPU 的記憶體就沒有上限。所以另外數 context 拿著多少，和畫布用同一個上限，超過的就不給。在路上的也算，一張至少算 64 KiB，所以一個 context 最多等 256 張。
+
+### `ImageBitmap` 和 `bitmaprenderer`
+
+3c，2027-01-01。常見的寫法是 worker 用沒有放在頁面上的 `OffscreenCanvas` 畫，`transferToImageBitmap()` 之後送給頁面，頁面放到 `bitmaprenderer` 上。圖一直在 GPU 上，以前到最後一步才讀回來畫進 tile。三家（讀原始碼）：
+
+| | 頁面的 `bitmaprenderer` | `OffscreenCanvas` 的 |
+|---|---|---|
+| Chromium | 自己一層，就是 `ImageBitmap` 的那張圖；在 CPU 上的先送上去（`ImageBitmapRenderingContext::PrepareTransferableResource`） | 在 GPU 上畫到另一張，交給那個畫布的 frame sink（`GetResourceForPushFrame`） |
+| Firefox | 自己的 `ImageContainer`（`UpdateWebRenderCanvasData`） | 和 2D 一樣直接交給合成器（`Redraw`） |
+| WebKit | 畫進頁面的那一層（`canvasCompositingStrategy` 的 `CanvasPaintedToEnclosingLayer`） | 把它那塊 buffer 交給畫布的那一層（`OffscreenCanvas::commitToPlaceholderCanvas` 的 `setPlaceholderBuffer`） |
+| 這裡 | 在 GPU 上的自己一層，就是那張圖；在 CPU 上的畫進 tile | 在 GPU 上的直接交給 Viz，不複製；在 CPU 上的經過頁面的 main thread |
+
+- **照已決定的事項 1 分**：在 GPU 上的畫布自己一層，CPU 的畫進 tile。這裡沒有新的選擇。
+- **多小都自己一層**。圖已經在 GPU 上了，畫進 tile 要先讀回來，比多一層貴。
+- **不照 Chromium 再畫一張**：`ImageBitmap` 交出去之後沒有人會再改它，直接顯示就好。
+- **圖佔的記憶體跟著圖走**。WebGL 做的圖以前算在 `ImageBitmap` 上，現在 `ImageBitmap` 沒了、畫面上可能還在用它，所以改成算在圖本身。
+- **GPU process 不見時沒有事件**：規範的 `contextlost` 只給 2D。畫布是空的，等網頁放下一張。
 
 ### 小的畫布
 

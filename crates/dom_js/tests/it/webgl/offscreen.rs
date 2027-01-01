@@ -451,6 +451,66 @@ fn what_is_drawn_offscreen_is_on_the_element() {
     assert!(!dom.read(|cx| cx.has_dirty_offscreen_placeholders()));
 }
 
+/// An `ImageBitmap` on such a canvas is shown past the page if the GPU process has it, where
+/// the one before was; and with the page's frame if not, as is that there is none.
+#[test]
+fn a_bitmap_that_is_on_the_gpu_is_shown_past_the_page() {
+    let mut page = Page::new(true);
+    page.gpu.0.lock().unwrap().has_room = true;
+    page.eval(
+        "var c = canvas(); c.width = 3; c.height = 2;
+         var to = c.transferControlToOffscreen().getContext('bitmaprenderer');
+         var gives = options => {
+             const o = new OffscreenCanvas(3, 2);
+             o.getContext('webgl', options);
+             to.transferFromImageBitmap(o.transferToImageBitmap());
+             return 0;
+         }; 0",
+    );
+    // What the GPU process was told, and what the element has if it heard of something: the
+    // canvas that is past the page, and whether there is an image for the page.
+    let flush = |page: &mut Page| {
+        page.told();
+        page.engine.flush_dirty_placeholders(PlaceholderFlush::Task);
+        let dom = page.engine.dom_mut();
+        let has_changed = dom.mutate(|cx| cx.apply_placeholder_frames());
+        let has = has_changed.then(|| {
+            dom.read(|cx| {
+                let changed = cx.take_canvas_draws();
+                let canvas = cx.node_by_id(changed[0]).unwrap();
+                let by = cx.canvas_presented(canvas).map(|by| match by {
+                    dom::PresentedBy::Canvas { canvas, opaque } => (canvas.id(), opaque),
+                    by => panic!("{by:?}"),
+                });
+                let frame = cx.canvas_placeholder_snapshot(canvas).unwrap();
+                (by, frame.image.is_some())
+            })
+        });
+        (page.told().join(", "), has)
+    };
+    let past = Some((Some((7, false)), false));
+    let shows = |on: &str| format!("shows Size {{ width: 3, height: 2 }} on {on}");
+    for (gives, on, has) in [
+        ("gives({})", shows("None"), past),
+        ("gives({})", shows("Some(7)"), None),
+        // It has to be read.
+        (
+            "gives({ premultipliedAlpha: false })",
+            String::new(),
+            Some((None, true)),
+        ),
+        ("gives({})", shows("None"), past),
+        (
+            "to.transferFromImageBitmap(null); 0",
+            String::new(),
+            Some((None, false)),
+        ),
+    ] {
+        page.eval(gives);
+        assert_eq!(flush(&mut page), (on, has), "{gives}");
+    }
+}
+
 /// What a page reads of an element whose canvas another draws on is what was presented there
 /// last, whoever that is, from the GPU process.
 #[test]

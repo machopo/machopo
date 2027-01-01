@@ -554,6 +554,16 @@ impl ClientSharedImage {
         Self::of_canvas_once(None, canvases, mailbox, None)
     }
 
+    /// The picture that the GPU process, which was told to, has of what WebGL drew. `held` is
+    /// let go of with it, once Viz is told.
+    pub(crate) fn of_webgl(
+        canvases: &Arc<GpuCanvases>,
+        mailbox: Mailbox,
+        held: impl Send + Sync + 'static,
+    ) -> Self {
+        Self::of_canvas_once(None, canvases, mailbox, Some(Box::new(held)))
+    }
+
     /// One that another thread is to have it draw, and what that has till it did, or never
     /// will. `held` is let go of with the picture, once Viz is told.
     pub(crate) fn of_canvas_to_come(

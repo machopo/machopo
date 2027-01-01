@@ -381,6 +381,20 @@ impl Gpu for Fake {
     }
 }
 
+/// A canvas that is shown past its page, with an image on it.
+#[derive(Debug)]
+struct Past(u64);
+
+impl canvas::PresentedCanvas for Past {
+    fn id(&self) -> u64 {
+        self.0
+    }
+
+    fn image(&self) -> Option<gfx::ImageData> {
+        None
+    }
+}
+
 /// A frame's layout that styles nothing, and has a GPU process or none.
 struct Layout {
     /// None for a worker.
@@ -454,6 +468,18 @@ impl dom_api::FrameLayout for Layout {
             is_antialiased: wanted.buffer.antialias,
         };
         Ok((Box::new(gpu), created))
+    }
+    /// On the one that is there, or number 7.
+    fn present_image(
+        &mut self,
+        image: &gfx::ImageData,
+        on: Option<&dyn canvas::PresentedCanvas>,
+    ) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+        let on = on.map(|on| on.id());
+        let gpu = self.gpu.as_ref()?;
+        let told = format!("shows {:?} on {on:?}", image.decoded?);
+        gpu.0.lock().unwrap().told.push(told);
+        Some(Arc::new(Past(on.unwrap_or(7))))
     }
     /// Tells what it is to be made of. It is as large as that, or 2 by 1 if a file says how
     /// large, and its bytes are 1, 2, 3 and so on, whatever is in it: but a file of nothing

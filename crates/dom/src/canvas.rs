@@ -97,8 +97,8 @@ pub struct PlaceholderFrame {
 pub enum PresentedBy {
     /// What a WebGL context draws.
     WebGl(Arc<dyn webgl::Presented>),
-    /// What the GPU draws for a 2D context.
-    Context2d {
+    /// What the GPU draws for a 2D context, or has of an `ImageBitmap`.
+    Canvas {
         canvas: Arc<dyn canvas::PresentedCanvas>,
         /// Whether it has no alpha.
         opaque: bool,
@@ -110,8 +110,8 @@ impl PresentedBy {
         match (self, other) {
             (Self::WebGl(one), Self::WebGl(other)) => one.context() == other.context(),
             (
-                Self::Context2d { canvas, opaque },
-                Self::Context2d {
+                Self::Canvas { canvas, opaque },
+                Self::Canvas {
                     canvas: other,
                     opaque: its,
                 },
@@ -211,7 +211,7 @@ impl PlaceholderSink {
         let state = self.shared.state.lock();
         let state = state.unwrap_or_else(PoisonError::into_inner);
         match state.latest.as_ref()?.presented.as_ref()? {
-            PresentedBy::Context2d { canvas, .. } => Some(Arc::clone(canvas)),
+            PresentedBy::Canvas { canvas, .. } => Some(Arc::clone(canvas)),
             PresentedBy::WebGl(_) => None,
         }
     }
@@ -823,8 +823,8 @@ impl<'gc> Cx<'_, 'gc> {
         }
     }
 
-    /// What `canvas`'s linked placeholder `<canvas>` was told last to show of its 2D context,
-    /// if that is drawn past the page: the next goes there too.
+    /// What `canvas`'s linked placeholder `<canvas>` was told last to show past the page, if it
+    /// isn't WebGL's: the next goes there too.
     pub fn offscreen_presented(
         &self,
         canvas: Gc<'gc, EventTargetImpl>,
@@ -2262,7 +2262,7 @@ mod tests {
         };
         let by_2d = |id, opaque| {
             let canvas = Arc::new(Shown(id));
-            frame(Some(PresentedBy::Context2d { canvas, opaque }))
+            frame(Some(PresentedBy::Canvas { canvas, opaque }))
         };
         let by_webgl = |id| {
             let context = Arc::new(Drawn(webgl::WebGlContextId(id)));

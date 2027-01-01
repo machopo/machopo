@@ -828,6 +828,7 @@ const LOST: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
     <canvas id=gone width=160 height=140></canvas><br>\
     <canvas id=near width=160 height=140></canvas>\
     <canvas id=far width=160 height=140></canvas>\
+    <canvas id=still width=160 height=140></canvas>\
     <script>\
     function draw(context) {\
         context.fillStyle = '#07c8'; context.fillRect(10, 10, 60, 60);\
@@ -873,8 +874,15 @@ const LOST: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
         return has(context);\
     }\
     const shown = () => until(() => shows('near') && shows('far'));\
+    const still = document.getElementById('still').getContext('bitmaprenderer');\
+    const its = new OffscreenCanvas(160, 140).getContext('2d');\
+    function bitmap() {\
+        draw(its);\
+        still.transferFromImageBitmap(its.canvas.transferToImageBitmap());\
+    }\
     function drawn() {\
         all.forEach(draw);\
+        bitmap();\
         worker.postMessage(null);\
         return shown();\
     }\
@@ -887,6 +895,9 @@ const LOST: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
         await until(() => log.length >= expected.length);\
         draw(all[2]);\
         await shown();\
+        if (shows('still')) throw new Error('its bitmap was there, too');\
+        await until(() => !its.isContextLost());\
+        bitmap();\
         const are = all.map(context => [context.isContextLost(), has(context)].join());\
         const told = [...log].sort().join() == [...expected].sort().join();\
         if (!told || are.join(' ') != 'false,true false,true true,false false,true')\
@@ -895,7 +906,8 @@ const LOST: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
     </script>";
 
 /// Canvases go with the GPU process that has them: their pages hear of it, and draw them
-/// again. What the CPU drew stays.
+/// again. What the CPU drew stays. Nobody hears of an `ImageBitmap`, which is as if there was
+/// none.
 #[test]
 fn canvases_are_lost_with_the_gpu_process() {
     let server = server(&[("/", Route::ok("text/html", LOST))]);
@@ -914,6 +926,181 @@ fn canvases_are_lost_with_the_gpu_process() {
     let off = farthest(&after, &before);
     assert!(off <= 8, "{off}");
     assert!(machopo.browser.end().success());
+}
+
+/// A worker with canvases of its own, drawn with each other: `flat`'s and `gl`'s are on two of
+/// the page's, which are drawn with theirs, and go to the page as `ImageBitmap`s, or to a third
+/// that shows such. Each of those has a mark of the time in its corner.
+const DRAWS: &str = "\
+    const context = (canvas, kind) => canvas.getContext(kind);\
+    const flat = context(new OffscreenCanvas(150, 130), '2d');\
+    const gl = context(new OffscreenCanvas(150, 130), 'webgl2');\
+    const small = context(new OffscreenCanvas(60, 50), '2d');\
+    let lit, scene, kept;\
+    function begin(canvases) {\
+        [lit, scene, kept] = ['webgl', '2d', 'bitmaprenderer']\
+            .map((kind, i) => context(canvases[i], kind));\
+        const program = lit.createProgram();\
+        for (const [kind, text] of [[lit.VERTEX_SHADER, `attribute vec2 corner;\
+            varying vec2 at; void main() {\
+                at = corner; gl_Position = vec4(corner * 1.8 - 0.9, 0, 1); }`],\
+            [lit.FRAGMENT_SHADER, `precision highp float; uniform sampler2D all;\
+            varying vec2 at; void main() { gl_FragColor = texture2D(all, at); }`]]) {\
+            const shader = lit.createShader(kind);\
+            lit.shaderSource(shader, text);\
+            lit.compileShader(shader);\
+            lit.attachShader(program, shader);\
+        }\
+        lit.linkProgram(program);\
+        lit.useProgram(program);\
+        lit.bindBuffer(lit.ARRAY_BUFFER, lit.createBuffer());\
+        lit.bufferData(lit.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), lit.STATIC_DRAW);\
+        lit.enableVertexAttribArray(0);\
+        lit.vertexAttribPointer(0, 2, lit.FLOAT, false, 0, 0);\
+        lit.bindTexture(lit.TEXTURE_2D, lit.createTexture());\
+        for (const name of ['MIN_FILTER', 'MAG_FILTER'])\
+            lit.texParameteri(lit.TEXTURE_2D, lit['TEXTURE_' + name], lit.NEAREST);\
+        for (const name of ['WRAP_S', 'WRAP_T'])\
+            lit.texParameteri(lit.TEXTURE_2D, lit['TEXTURE_' + name], lit.CLAMP_TO_EDGE);\
+        lit.pixelStorei(lit.UNPACK_FLIP_Y_WEBGL, true);\
+        lit.pixelStorei(lit.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);\
+    }\
+    function box(gl, x, y, width, height, ...color) {\
+        gl.enable(gl.SCISSOR_TEST);\
+        gl.scissor(x, y, width, height);\
+        gl.clearColor(...color);\
+        gl.clear(gl.COLOR_BUFFER_BIT);\
+        gl.disable(gl.SCISSOR_TEST);\
+    }\
+    function shapes(n) {\
+        flat.fillStyle = `rgb(${60 + 70 * n} 130 200 / 0.6)`;\
+        flat.fillRect(10 + 15 * n, 10, 90, 70);\
+        flat.fillStyle = '#c36';\
+        flat.beginPath();\
+        flat.arc(60, 75 + 10 * n, 32, 0, 7);\
+        flat.fill();\
+        box(gl, 20 + 20 * n, 15, 90, 70, 0.1 + 0.2 * n, 0.3, 0.4, 0.5);\
+        box(gl, 60, 50 + 10 * n, 60, 60, 0.8, 0.2, 0.4, 1);\
+    }\
+    function mark(to, n) {\
+        to.fillStyle = `rgb(${40 + 60 * n} 0 0)`;\
+        to.fillRect(0, 0, 12, 12);\
+    }\
+    const red = n => (40 + 60 * n) / 255;\
+    function draw(n) {\
+        flat.clearRect(0, 0, 150, 130);\
+        shapes(n);\
+        scene.clearRect(0, 0, 400, 200);\
+        scene.drawImage(gl.canvas, 5, 5);\
+        scene.drawImage(flat.canvas, 160 + 5 * n, 5, 120, 100);\
+        scene.fillStyle = scene.createPattern(gl.canvas, 'repeat');\
+        scene.fillRect(5, 140, 390, 55);\
+        lit.texImage2D(lit.TEXTURE_2D, 0, lit.RGBA, lit.RGBA, lit.UNSIGNED_BYTE, flat.canvas);\
+        lit.clear(lit.COLOR_BUFFER_BIT);\
+        lit.drawArrays(lit.TRIANGLE_STRIP, 0, 4);\
+        scene.drawImage(lit.canvas, 290, 5, 100, 90);\
+        box(lit, 0, 188, 12, 12, red(n), 0, 0, 1);\
+        mark(scene, n);\
+        small.fillStyle = `rgb(40 ${80 * n} 90)`;\
+        small.fillRect(5, 5, 50, 40);\
+        const bitmaps = [flat, gl, small].map(it => it.canvas.transferToImageBitmap());\
+        shapes(2 - n);\
+        mark(flat, n);\
+        box(gl, 0, 118, 12, 12, red(n), 0, 0, 1);\
+        kept.transferFromImageBitmap((n % 2 ? gl : flat).canvas.transferToImageBitmap());\
+        postMessage(bitmaps, bitmaps);\
+    }\
+    onmessage = ({ data }) => { data.length ? begin(data) : draw(data); };";
+
+const SHOWS: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
+    body { margin: 8px; background: #eef; }\
+    canvas { margin: 3px; vertical-align: top; }\
+    #second { opacity: 0.8; }\
+    #own { width: 200px; height: 90px; object-fit: contain; }\
+    </style><p>Sphinx of black quartz<p>\
+    <canvas id=first></canvas>\
+    <canvas id=second></canvas>\
+    <canvas id=third></canvas>\
+    <canvas id=own></canvas>\
+    <canvas id=mine></canvas><p>\
+    <canvas id=lit width=220 height=200></canvas>\
+    <canvas id=scene width=400 height=200></canvas>\
+    <canvas id=kept width=150 height=130></canvas>\
+    <script>\
+    const of = id => document.getElementById(id);\
+    const shown = ['first', 'second', 'third'].map(id => of(id).getContext('bitmaprenderer'));\
+    const own = of('own').getContext('bitmaprenderer');\
+    const mine = of('mine').transferControlToOffscreen().getContext('bitmaprenderer');\
+    const its = new OffscreenCanvas(150, 130).getContext('2d');\
+    const worker = new Worker('worker.js');\
+    const theirs = ['lit', 'scene', 'kept'];\
+    const canvases = theirs.map(id => of(id).transferControlToOffscreen());\
+    worker.postMessage(canvases, canvases);\
+    async function draw(n) {\
+        const drawn = new Promise(done => { worker.onmessage = done; });\
+        worker.postMessage(n);\
+        (await drawn).data.forEach((bitmap, i) => shown[i].transferFromImageBitmap(bitmap));\
+        its.fillStyle = `rgb(200 ${100 * n} 40 / 0.7)`;\
+        its.fillRect(10, 10 + 20 * n, 120, 70);\
+        own.transferFromImageBitmap(its.canvas.transferToImageBitmap());\
+        its.fillStyle = `rgb(${90 * n} 60 200 / 0.6)`;\
+        its.fillRect(0, 10, 50 + 40 * n, 100);\
+        mine.transferFromImageBitmap(its.canvas.transferToImageBitmap());\
+    }\
+    function has(id, n) {\
+        const context = new OffscreenCanvas(12, 12).getContext('2d');\
+        context.drawImage(of(id), 0, 0);\
+        const [red, , , alpha] = context.getImageData(6, 6, 1, 1).data;\
+        return alpha == 255 && Math.abs(red - 40 - 60 * n) < 3;\
+    }\
+    async function comes(n) {\
+        while (!theirs.every(id => has(id, n)))\
+            await new Promise(done => setTimeout(done, 5));\
+    }\
+    </script>";
+
+/// What a worker draws is where the GPU process has it, whoever draws with it or shows it: 2D
+/// canvases and WebGL's, each drawn with the other, and as `ImageBitmap`s, which the page has,
+/// or a canvas of the worker's. None of it is read back.
+#[test]
+fn what_a_worker_draws_is_shown_where_it_is() {
+    let server = server(&[
+        ("/", Route::ok("text/html", SHOWS)),
+        ("/worker.js", Route::ok("text/javascript", DRAWS)),
+    ]);
+    let url = server.url("/");
+    let started = |name: &str, by: &str| {
+        let mut machopo = Machopo::start(name, &[by, "--gpu-canvas", ANY_WEBGL]);
+        let session = machopo.browser.attach();
+        machopo.browser.navigate(&session, &url);
+        (machopo, session)
+    };
+    let (mut cpu, its) = started("canvas-bitmaps-off", "--gpu-raster=off");
+    let (mut gpu, session) = started("canvas-bitmaps-any", "--gpu-raster=any");
+    gpu.capture_after(0);
+    let mut before = Vec::new();
+    for n in [0, 1, 2] {
+        cpu.change(&its, &format!("draw({n}).then(() => comes({n}))"));
+        let (_, by_cpu) = cpu.browser.capture();
+        assert!(by_cpu != before);
+        gpu.change(&session, &format!("draw({n})"));
+        // Nothing of the page's says when what goes past it is there.
+        let start = Instant::now();
+        loop {
+            let (_, by_gpu) = gpu.browser.capture();
+            let off = farthest(&by_gpu, &by_cpu);
+            if off <= 8 {
+                break;
+            }
+            assert!(start.elapsed() < LONG, "{n}: {off}");
+        }
+        before = by_cpu;
+    }
+    assert!(cpu.browser.end().success());
+    assert!(gpu.logged("canvases_on_gpu=") > 0);
+    assert_eq!(gpu.logged("canvases_read="), 0);
+    assert_eq!(gpu.logged("webgl_read="), 0);
+    assert!(gpu.browser.end().success());
 }
 
 /// A worker that draws on the page's canvas, which the page shows with its next frame; and then

@@ -875,6 +875,18 @@ pub trait FrameLayout: Any {
         None
     }
 
+    /// Has `image`, if the GPU process has it, be shown past the page, as
+    /// [`Self::present_canvas_data`] does what a context draws: for an `ImageBitmap` that is on
+    /// an `OffscreenCanvas` now. `None` by default.
+    fn present_image(
+        &mut self,
+        image: &gfx::ImageData,
+        on: Option<&dyn canvas::PresentedCanvas>,
+    ) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+        let _ = (image, on);
+        None
+    }
+
     /// The bitmaps of `OffscreenCanvas`es that the GPU process had and lost. None by
     /// default.
     fn lost_canvases(&self) -> Vec<Arc<canvas::CanvasResource>> {
