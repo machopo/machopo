@@ -24,6 +24,7 @@ use protocol::viz::{
     LocalSurfaceId, Mailbox, Material, SinkGrant, VideoFrame, VideoStreamId, VizHostMsg, VizMsg,
     YuvColorSpace, YuvMatrix, YuvRange,
 };
+use renderer::canvas_readback::CanvasReadback;
 use renderer::video_decoder::{
     GpuPicture, GpuVideoDecoder, GpuVideoDecoders, HeldPicture, Over, Received as Answer, Sent,
 };
@@ -69,6 +70,7 @@ impl Handler<Channel> for FromTest {
                     viz,
                     decoders,
                     &contexts,
+                    &CanvasReadback::new(viz.clone()),
                     to_compositor,
                 )
                 .ok_or(BadMessage::Rejected)?;

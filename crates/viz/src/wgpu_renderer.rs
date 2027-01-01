@@ -49,6 +49,7 @@ use crate::gpu_context::{
     GpuContext, GpuError, QUAD_UNIFORM_SIZE, RENDER_PASS_FORMAT, UPLOADED, needs_backdrop,
 };
 use crate::gpu_raster::GpuRaster;
+use crate::picture_reader::CanvasReading;
 use crate::surface_aggregator::AggregatedFrame;
 use crate::video::{PlaneConfig, UploadedVideo, VideoPicture};
 
@@ -2745,6 +2746,10 @@ impl DirectRenderer for WgpuRenderer {
 
     fn no_more_tiles(&mut self, process: ChildProcessId, why: NoMoreTiles) {
         self.gpu_raster.no_more_tiles(process, why);
+    }
+
+    fn read_canvas(&mut self, picture: &SharedImageHandle, reading: CanvasReading) {
+        reading.start(&self.context, picture);
     }
 
     fn compiling(&self) -> Option<&Receiver<Infallible>> {

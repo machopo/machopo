@@ -18,7 +18,7 @@ use ipc::platform::Channel;
 use protocol::control_channel::{self, BrowserSender, to_renderer};
 use protocol::frame_sink_channel::{self, FromBrowser, VizChannel};
 use protocol::gpu_channel::ToClient;
-use protocol::gpu_raster::GpuRasterClientMsg;
+use protocol::gpu_raster::{CanvasRows, GpuRasterClientMsg};
 use protocol::message_name::Named;
 use protocol::renderer::{CompositorMsg, RendererMsg, Routed};
 use protocol::video_decoder::{FromVideoDecoder, PictureSamples};
@@ -26,6 +26,7 @@ use protocol::viz::CompositorFrameSinkSender;
 use protocol::webgl::FromWebGl;
 use serde::{Deserialize, Serialize};
 
+use crate::canvas_readback::CanvasReadback;
 use crate::video_decoder::GpuVideoDecoders;
 use crate::webgl::WebGlContexts;
 use crate::{
@@ -91,6 +92,7 @@ struct ChildHandler {
     viz: VizChannel<Channel>,
     video_decoders: GpuVideoDecoders,
     webgl: WebGlContexts,
+    canvases: CanvasReadback,
     /// The channel to the browser, which the way to Viz takes once no GPU
     /// process runs.
     link: control_channel::ChannelLink,
@@ -140,6 +142,7 @@ impl Handler<Channel> for ChildHandler {
                         &self.viz,
                         &self.video_decoders,
                         &self.webgl,
+                        &self.canvases,
                         self.to_compositor.clone(),
                     )
                     .ok_or(BadMessage::Rejected)?;
@@ -208,8 +211,9 @@ pub struct NewVizChannel<P: Platform> {
 
 /// Serves the renderer's end of its channel to the GPU process, that of `new`, on
 /// `io`, its IO thread, from now on: `viz` sends by it, what Viz tells the renderer's
-/// sinks goes to `to_compositor`, and what its decoders and its WebGL contexts there
-/// say to `video_decoders` and `webgl`. The channel's number ([`VizChannel::connect`]).
+/// sinks goes to `to_compositor`, what its decoders and its WebGL contexts there
+/// say to `video_decoders` and `webgl`, and what it reads of its 2D canvases to
+/// `canvases`. The channel's number ([`VizChannel::connect`]).
 /// `None` when the end isn't one this process was given. On a platform of their own, a
 /// test or a fuzzer is the browser, the GPU process and the compositor thread around it.
 pub fn serve_viz_channel<P: Platform>(
@@ -218,6 +222,7 @@ pub fn serve_viz_channel<P: Platform>(
     viz: &VizChannel<P>,
     video_decoders: &GpuVideoDecoders,
     webgl: &WebGlContexts,
+    canvases: &CanvasReadback,
     to_compositor: CompositorSender,
 ) -> Option<u64> {
     let NewVizChannel {
@@ -233,6 +238,7 @@ pub fn serve_viz_channel<P: Platform>(
             viz: viz.clone(),
             video_decoders: video_decoders.clone(),
             webgl: webgl.clone(),
+            canvases: canvases.clone(),
             channel,
             to_compositor,
         },
@@ -246,11 +252,13 @@ pub fn serve_viz_channel<P: Platform>(
 /// root whose sink it is, as does whether the GPU process draws tiles, which
 /// is for all of them; and the GPU process saying how many of the browser's
 /// grants Viz has lets what waits for them go. What a decoder or a WebGL
-/// context says is noted, for whoever plays its video or draws with it.
+/// context says is noted, for whoever plays its video or draws with it, and whoever
+/// reads a 2D canvas is given it.
 struct FromGpu<P: Platform> {
     viz: VizChannel<P>,
     video_decoders: GpuVideoDecoders,
     webgl: WebGlContexts,
+    canvases: CanvasReadback,
     /// Which of the process's channels to Viz it is.
     channel: u64,
     to_compositor: CompositorSender,
@@ -292,6 +300,10 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
                     tracing::debug!(?error, "Viz's message after the compositor thread");
                 }
             }
+            frame_sink_channel::to_renderer::CANVAS_ROWS => {
+                self.canvases
+                    .received(self.channel, message.decode::<CanvasRows>()?);
+            }
             _ => return Err(BadMessage::Rejected),
         }
         Ok(())
@@ -309,6 +321,7 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
         // Now that no other is made there.
         self.video_decoders.gone(self.channel);
         self.webgl.gone(self.channel);
+        self.canvases.gone(self.channel);
     }
 }
 
@@ -394,6 +407,8 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
     scheduler.set_video_decoders(video_decoders.clone());
     let webgl = WebGlContexts::new(viz.clone());
     scheduler.set_webgl(webgl.clone());
+    let canvases = CanvasReadback::new(viz.clone());
+    scheduler.set_canvas_readback(canvases.clone());
     io_handle.serve(
         endpoint,
         ChildHandler {
@@ -404,6 +419,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
             viz: viz.clone(),
             video_decoders,
             webgl,
+            canvases,
             link: link.clone(),
         },
     );

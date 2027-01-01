@@ -505,11 +505,8 @@ fn pixels_are_written_as_they_are() {
     assert_eq!(recorded, Err(NotRecorded::CpuOnly));
 }
 
-/// More than a batch has room for is drawn in parts, each over the last, and is
-/// what it would be drawn at once.
-#[test]
-fn a_canvas_too_large_for_a_batch_is_drawn_in_parts() {
-    let gpu = gpu();
+/// Much drawn in a clip, each thing with a matrix of its own, and some of it on layers.
+fn much() -> Vec<PaintOp> {
     let layer = |blend_mode| PaintOp::SaveLayer {
         bounds: None,
         flags: LayerFlags {
@@ -546,6 +543,15 @@ fn a_canvas_too_large_for_a_batch_is_drawn_in_parts() {
             ops.extend([PaintOp::Restore, PaintOp::Restore]);
         }
     }
+    ops
+}
+
+/// More than a batch has room for is drawn in parts, each over the last, and is
+/// what it would be drawn at once.
+#[test]
+fn a_canvas_too_large_for_a_batch_is_drawn_in_parts() {
+    let gpu = gpu();
+    let ops = much();
     let mut whole = Canvas::new(&gpu, &LIMITS, false);
     whole.draw(&gpu, &ops).unwrap();
     assert_eq!(whole.drawn, 1);
@@ -591,6 +597,44 @@ fn a_canvas_too_large_for_a_batch_is_drawn_in_parts() {
         .unwrap();
     assert_eq!((canvas.drawn, canvas.over), (4, 2));
     assert!(canvas.off(&gpu) <= 1);
+}
+
+/// A part that the CPU draws is as it is among the others.
+#[test]
+fn a_part_of_a_canvas_is_drawn_by_the_cpu() {
+    let (ops, cache) = (much(), RasterCache::default());
+    for opaque in [false, true] {
+        let drawing = |part| CanvasDrawing {
+            ops: &ops,
+            part,
+            size: SIZE,
+            opaque,
+            has_picture: true,
+        };
+        let nothing = [0, 0, 0, if opaque { 255 } else { 0 }].repeat((SIDE * SIDE) as usize);
+        let mut whole = nothing.clone();
+        crate::draw_into(&list_of(ops.clone()), &cache, SIZE, opaque, &mut whole);
+        let mut ends = vec![ops.len()];
+        for _ in 0..3 {
+            let start = |end: usize| ends.iter().copied().filter(|&it| it < end).max();
+            let parts: Vec<_> = ends
+                .iter()
+                .map(|&end| start(end).unwrap_or(0)..end)
+                .collect();
+            let middles = parts.into_iter().filter_map(|part| drawing(part).middle());
+            ends = ends.iter().copied().chain(middles).collect();
+        }
+        ends.sort_unstable();
+        assert!(ends.len() > 5, "{ends:?}");
+        let (mut in_parts, mut start) = (nothing, 0);
+        for end in ends {
+            drawing(start..end).draw_into(&cache, &mut in_parts);
+            start = end;
+        }
+        // What is between 0 and 255 is rounded once a part.
+        let off = farthest(&in_parts, &whole);
+        assert!(off <= 4, "{off}");
+    }
 }
 
 /// A recording is cut after half of what it draws, and never in a layer.

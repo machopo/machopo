@@ -11,9 +11,9 @@
 
 use canvas::{CanvasData, CanvasFlush};
 use compositor_paint::{DisplayItemList, PaintOp};
-use gfx::{ImageData, Size};
+use gfx::Size;
 
-use crate::canvas_raster::{CanvasRaster, Item};
+use crate::canvas_raster::{BitmapInfo, CanvasRaster, Item};
 
 /// Draws what a context made with `settings` recorded in its `data` onto
 /// its bitmap, or adds it to `items` for the thread that has the bitmap,
@@ -39,12 +39,23 @@ pub(crate) fn flush_data(
         draw_here(data, ops, !settings.alpha, background, raster);
         return;
     }
+    let info = BitmapInfo {
+        size: size(data),
+        opaque: !settings.alpha,
+        background,
+    };
+    // One of another local root's, from which the canvas was moved to this one's: what it
+    // had stays there, and it begins anew.
+    if data.resource.as_ref().is_some_and(|it| !raster.has(it)) {
+        data.resource = None;
+        data.snapshot = None;
+    }
     let id = match &data.resource {
         Some(resource) => resource.id(),
         None if ops.is_empty() || !data.has_valid_size() => return,
         // Moved to the thread or the GPU process, with the pixels it had here, if any.
         None => {
-            let size = size(data);
+            let size = info.size;
             let on_gpu = is_shown.then(|| raster.new_resource_on_gpu(size)).flatten();
             let pixels = data.pixels.take();
             let resource = match on_gpu {
@@ -61,7 +72,7 @@ pub(crate) fn flush_data(
                     items.push(Item::Create {
                         id: resource.id(),
                         size,
-                        opaque: !settings.alpha,
+                        opaque: info.opaque,
                         background,
                         pixels,
                     });
@@ -76,16 +87,10 @@ pub(crate) fn flush_data(
     };
     if !ops.is_empty() {
         data.snapshot = None;
-        raster.draw(id, ops, !settings.alpha, background, items);
+        raster.draw(id, ops, info, is_shown, items);
     }
     if flush == CanvasFlush::Read && data.snapshot.is_none() {
-        if raster.texture(id).is_some() {
-            tracing::error!("a canvas that the GPU draws can't be read yet");
-            return;
-        }
-        let (snapshot, filler) = ImageData::pending(size(data));
-        items.push(Item::Snapshot { id, filler });
-        data.snapshot = Some(snapshot);
+        data.snapshot = Some(raster.snapshot(id, info, items));
     }
 }
 
@@ -142,7 +147,7 @@ mod tests {
     use protocol::gpu_raster::GpuRasterClientMsg;
 
     use super::*;
-    use crate::canvas_raster::tests::on_gpu;
+    use crate::canvas_raster::tests::{on_gpu, on_gpu_that_has};
 
     /// A 2×1 canvas's context's data.
     fn data() -> CanvasData {
@@ -398,8 +403,36 @@ mod tests {
         assert!(data.pixels.is_none());
     }
 
+    /// One that is moved to another window's page has nothing there of what it had, nor is
+    /// it drawn on any of that page's own, whose ids are the same.
+    #[test]
+    fn a_canvas_of_another_local_root_begins_anew() {
+        const LEFT: [u8; 8] = [128, 0, 0, 128, 0, 0, 0, 0];
+        let settings = CanvasSettings::default();
+        let (mut one, mut other) = (CanvasRaster::default(), CanvasRaster::default());
+        let (mut moved, mut its) = (data(), data());
+        let right = PaintOp::DrawRect {
+            rect: RectF::new(1.0, 0.0, 1.0, 1.0),
+            flags: PaintFlags::fill(Color::BLACK),
+        };
+        moved.ops.push(right.clone());
+        assert_ne!(read_back(&mut moved, settings, &mut one)[4..], [0; 4]);
+        record_red(&mut its);
+        assert_eq!(read_back(&mut its, settings, &mut other), LEFT);
+        let id = |data: &CanvasData| data.resource.as_ref().unwrap().id();
+        assert_eq!(id(&moved), id(&its));
+
+        flush(&mut moved, settings, CanvasFlush::Read, &mut other);
+        assert!(moved.resource.is_none() && moved.snapshot.is_none());
+        record_red(&mut moved);
+        assert_eq!(read_back(&mut moved, settings, &mut other), LEFT);
+        its.ops.push(right);
+        assert_eq!(read_back(&mut its, settings, &mut other)[..4], LEFT[..4]);
+        assert_eq!((one.releases().len(), other.releases().len()), (1, 0));
+    }
+
     /// One that the GPU process lost begins again with nothing on it: there, or on the thread
-    /// once it draws none any more, and there it stays.
+    /// once it draws none any more, till it does again.
     #[test]
     fn a_canvas_that_was_lost_begins_anew() {
         let (mut raster, canvases, _) = on_gpu();
@@ -448,8 +481,37 @@ mod tests {
         canvases.told(on);
         assert!(matches!(
             draw(&mut raster, &mut data)[..],
-            [Item::Draw { .. }]
+            [Item::MoveToGpu { .. }]
         ));
+    }
+
+    /// Script reads what the GPU process has of a canvas, and the second time it is drawn
+    /// here from then on, over that: on no layer of its own any more.
+    #[test]
+    fn a_canvas_that_is_read_often_comes_back_from_the_gpu_process() {
+        let (mut raster, _, _) = on_gpu_that_has(|_, size| {
+            Some([0, 255, 0, 255].repeat(size.checked_byte_size().unwrap() / 4))
+        });
+        let settings = CanvasSettings::default();
+        let mut data = CanvasData::new((200, 100));
+        record_red(&mut data);
+        drawn_on_gpu(flushed(&mut data, settings, true, &mut raster));
+        for is_last in [false, true] {
+            let pixels = read_back(&mut data, settings, &mut raster);
+            assert_eq!(pixels[..4], [0, 255, 0, 255]);
+            let taken = canvas::pixels::count_readback(&mut data);
+            assert_eq!(taken.is_some(), is_last);
+            if let Some(snapshot) = taken {
+                canvas::pixels::take_back(&mut data, &snapshot);
+            }
+            assert_eq!(picture(&data, &raster).is_none(), is_last);
+        }
+        record_red(&mut data);
+        assert!(flushed(&mut data, settings, true, &mut raster).is_empty());
+        assert_eq!(
+            data.pixels.unwrap()[..8],
+            [128, 127, 0, 255, 0, 255, 0, 255]
+        );
     }
 
     #[test]

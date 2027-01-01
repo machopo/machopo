@@ -7,7 +7,7 @@ use std::convert::Infallible;
 use gfx::Rect;
 use protocol::BoundedVec;
 use protocol::gpu_raster::{
-    BatchImage, DrawnOver, ImagePart, PictureUnder, RasterRecorder, TilePart,
+    BatchImage, CanvasRows, DrawnOver, ImagePart, PictureUnder, RasterRecorder, TilePart,
 };
 use protocol::viz::{SharedImageLimits, SinkGrant};
 
@@ -26,6 +26,8 @@ struct Tiling {
     /// What comes of each batch.
     results: VecDeque<Result<(), TilesNotDrawn>>,
     did: Sender<Did>,
+    /// How wide each tile that is read is, for the test to do so.
+    reads: Sender<(u32, CanvasReading)>,
     lost: bool,
     new: bool,
 }
@@ -143,6 +145,10 @@ impl DirectRenderer for Tiling {
         self.did.send(did).unwrap();
         is_made
     }
+    fn read_canvas(&mut self, picture: &SharedImageHandle, reading: CanvasReading) {
+        let Tile(width, _) = picture.downcast_ref().unwrap();
+        self.reads.send((*width, reading)).unwrap();
+    }
     fn compiling(&self) -> Option<&Receiver<Infallible>> {
         self.shaders.front().filter(|_| self.compiling)
     }
@@ -157,6 +163,7 @@ impl DirectRenderer for Tiling {
 #[derive(Debug, PartialEq)]
 enum Told {
     GpuRaster(ChildProcessId, GpuRasterClientMsg),
+    Rows(ChildProcessId, CanvasRows),
     ContextLost(FrameSinkId),
     BadMessage(ChildProcessId, FrameSinkBadMessage),
 }
@@ -177,6 +184,7 @@ struct Viz {
     /// Each device's shaders are compiled as the first of these goes.
     shaders: VecDeque<Sender<Infallible>>,
     did: Receiver<Did>,
+    reads: Receiver<(u32, CanvasReading)>,
     tell: Sender<Told>,
     told: Receiver<Told>,
     thread: JoinHandle<()>,
@@ -191,6 +199,7 @@ impl Viz {
     ) -> Self {
         let (tx, rx) = bounded(MOST);
         let (did_tx, did) = bounded(MOST);
+        let (reads_tx, reads) = bounded(MOST);
         let (tell, told) = bounded(MOST);
         let (senders, receivers) = (0..2).map(|_| bounded(0)).unzip();
         let renderer = Tiling {
@@ -199,6 +208,7 @@ impl Viz {
             compiles,
             results: results.into(),
             did: did_tx,
+            reads: reads_tx,
             lost: false,
             new: false,
         };
@@ -218,6 +228,7 @@ impl Viz {
             tx,
             shaders: senders,
             did,
+            reads,
             tell,
             told,
             thread,
@@ -246,10 +257,11 @@ impl Viz {
 
     /// `process`'s channel is there.
     fn connect(&self, process: ChildProcessId) {
-        let told = self.tell.clone();
-        let client = GpuRasterClient::new(move |msg| {
-            told.send(Told::GpuRaster(process, msg)).unwrap();
-        });
+        let (told, read) = (self.tell.clone(), self.tell.clone());
+        let client = GpuRasterClient::new(
+            move |msg| told.send(Told::GpuRaster(process, msg)).unwrap(),
+            move |rows| read.send(Told::Rows(process, rows)).unwrap(),
+        );
         self.send(VizMsg::GpuRasterClient(process, Some(client)));
     }
 
@@ -368,6 +380,25 @@ impl Viz {
     fn says_as(&self, RecorderId { process, recorder }: RecorderId, msg: GpuRasterMsg) {
         let msg = ToGpuRaster { recorder, msg };
         self.send(VizMsg::GpuRasterFrom(process, msg));
+    }
+
+    /// It reads `read`.
+    fn asks(&self, process: ChildProcessId, read: CanvasRead) {
+        let recorder = RasterRecorder::Canvases;
+        self.says_as(RecorderId { process, recorder }, GpuRasterMsg::Read(read));
+    }
+
+    /// The renderer is to read for it a tile this wide.
+    fn reads(&self, width: u32) -> CanvasReading {
+        let (read, reading) = self.reads.recv_timeout(BUSY).unwrap();
+        assert_eq!(read, width);
+        reading
+    }
+
+    /// It is given `rows`.
+    fn told_rows(&self, process: ChildProcessId, read: CanvasRead, rows: Option<&[u8]>) {
+        let rows = rows.map(|rows| protocol::BoundedBigBuffer::try_new(rows.to_vec()).unwrap());
+        self.told(Told::Rows(process, CanvasRows { read, rows }));
     }
 
     /// `process` begins anew, and its renderer with it.
@@ -543,6 +574,104 @@ fn a_part_is_of_what_its_sink_had() {
         destroy(sink, number);
         viz.did(Did::Drop(40));
     }
+    viz.end();
+}
+
+/// Rows of a picture.
+fn rows(sink: FrameSinkId, picture: u64, from: u32) -> CanvasRead {
+    let picture = Mailbox(picture);
+    CanvasRead {
+        sink,
+        picture,
+        from,
+    }
+}
+
+/// A process reads what it had drawn, one after another, and hears of each: that there is
+/// nothing of one that isn't there, wasn't drawn, is another sink's, or that fails.
+#[test]
+fn a_process_hears_of_each_picture_that_it_reads() {
+    let viz = Viz::new(true, SharedImageLimits::default(), []);
+    viz.connect(ONE);
+    viz.connect(OTHER);
+    viz.parts(ONE, TAB, &[(1, 10, None), (2, 20, Some(77))]);
+    viz.drew_parts(ONE, &[10, 20], &[None]);
+    for from in [0, 3] {
+        let read = rows(TAB, 1, from);
+        viz.asks(ONE, read);
+        viz.reads(10).done(Some(vec![7; 40]));
+        viz.told_rows(ONE, read, Some(&[7; 40]));
+    }
+    let fails = rows(TAB, 1, 4);
+    viz.asks(ONE, fails);
+    drop(viz.reads(10));
+    viz.told_rows(ONE, fails, None);
+    for (sink, picture) in [(TAB, 2), (TAB, 77), (SUBFRAME, 1)] {
+        let read = rows(sink, picture, 0);
+        viz.asks(ONE, read);
+        viz.told_rows(ONE, read, None);
+    }
+    // Nobody is there to hear of it, and then another.
+    viz.send(VizMsg::GpuRasterClient(ONE, None));
+    viz.did(Did::NoMore(ONE, NoMoreTiles::Gone));
+    viz.asks(ONE, fails);
+    viz.connect(ONE);
+    viz.asks(ONE, fails);
+    viz.reads(10).done(Some(vec![1]));
+    viz.told_rows(ONE, fails, Some(&[1]));
+    assert!(viz.reads.is_empty());
+    viz.end();
+}
+
+/// A process that reads another before it has heard of the last sends what no renderer does;
+/// it hears of the last all the same. Others read at the same time.
+#[test]
+fn a_process_reads_one_at_a_time() {
+    let viz = Viz::new(true, SharedImageLimits::default(), []);
+    viz.connect(ONE);
+    viz.connect(OTHER);
+    viz.tiles(ONE, TAB, &[(1, 10)]);
+    viz.drew(ONE, &[10]);
+    viz.tiles(OTHER, OTHERS, &[(1, 20)]);
+    viz.drew(OTHER, &[20]);
+    let (its, others) = (rows(TAB, 1, 0), rows(OTHERS, 1, 0));
+    viz.asks(ONE, its);
+    viz.asks(OTHER, others);
+    let (reading, other) = (viz.reads(10), viz.reads(20));
+    viz.asks(ONE, rows(TAB, 1, 1));
+    viz.told(Told::BadMessage(ONE, FrameSinkBadMessage::GpuRaster));
+    other.done(Some(vec![2]));
+    viz.told_rows(OTHER, others, Some(&[2]));
+    reading.done(Some(vec![1]));
+    viz.told_rows(ONE, its, Some(&[1]));
+    assert!(viz.reads.is_empty());
+    viz.end();
+}
+
+/// A process whose tiles aren't drawn any more hears of what it reads, and not that they are
+/// drawn again on another device.
+#[test]
+fn a_process_that_failed_hears_of_what_it_reads() {
+    let failed = Err(TilesNotDrawn::Failed);
+    let mut viz = Viz::new(true, SharedImageLimits::default(), [failed, failed]);
+    viz.connect(ONE);
+    viz.compile();
+    viz.told(Told::GpuRaster(ONE, ON));
+    viz.tiles(ONE, TAB, &[(1, 10)]);
+    viz.tiles(ONE, TAB, &[(2, 20)]);
+    viz.drew(ONE, &[10]);
+    viz.drew(ONE, &[20]);
+    // Once.
+    viz.told(Told::GpuRaster(ONE, OFF));
+    viz.told_of_lost([TAB, SUBFRAME]);
+    viz.asks(ONE, rows(TAB, 1, 0));
+    viz.told_rows(ONE, rows(TAB, 1, 0), None);
+    viz.send(VizMsg::Display(DisplayMsg::LoseContext));
+    draw(&viz);
+    viz.told_of_lost([TAB, SUBFRAME, OTHERS]);
+    viz.compile();
+    viz.connect(OTHER);
+    viz.told(Told::GpuRaster(OTHER, ON));
     viz.end();
 }
 

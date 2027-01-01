@@ -172,6 +172,29 @@ impl Gpu {
 
     /// The batches sent since last asked, and nothing else was.
     pub(crate) fn batches(&self) -> Vec<Batch> {
+        Self::batches_of(self.take())
+    }
+
+    /// The batches sent since last asked, and the pixels of each image that was.
+    pub(crate) fn batches_and_images(&self) -> (Vec<Batch>, Vec<Vec<u8>>) {
+        let (mut kept, mut images, mut others) = (Kept::default(), Vec::new(), Vec::new());
+        for msg in self.take() {
+            match msg {
+                GpuRasterMsg::LetGoOfImages(_) => {}
+                GpuRasterMsg::Images(_) => {
+                    kept.take(vec![msg]);
+                    if kept.coming.is_none() {
+                        let came = std::mem::take(&mut kept.images);
+                        images.extend(came.into_values().map(|(_, pixels)| pixels));
+                    }
+                }
+                msg => others.push(msg),
+            }
+        }
+        (Self::batches_of(others), images)
+    }
+
+    fn batches_of(messages: Vec<GpuRasterMsg>) -> Vec<Batch> {
         let mut first = false;
         let batch = |msg| match msg {
             GpuRasterMsg::Begin => {
@@ -184,7 +207,7 @@ impl Gpu {
             }),
             msg => panic!("{msg:?}"),
         };
-        self.take().into_iter().filter_map(batch).collect()
+        messages.into_iter().filter_map(batch).collect()
     }
 
     /// Since last asked, all it was told is that what it has is let go of.
@@ -375,6 +398,7 @@ impl Kept {
                     }
                     self.count();
                 }
+                GpuRasterMsg::Read(read) => panic!("{read:?} of tiles"),
             }
         }
         (regions, batches)

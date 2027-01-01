@@ -14,8 +14,9 @@ use protocol::bounded::{MAX_MESSAGE_WIRE_LEN, ROUTED_ENVELOPE_MAX_LEN, WireBudge
 use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostRequest};
 use protocol::gpu_channel::{GpuInit, ToClient, ToGpu, VSyncTick};
 use protocol::gpu_raster::{
-    BatchImage, BatchTile, DrawnOver, GpuRasterClientMsg, GpuRasterMsg, MAX_BATCH_IMAGES,
-    MAX_BATCH_TILES, MAX_IMAGES, PictureUnder, RasterRecorder, TileBatch, TilePart, ToGpuRaster,
+    BatchImage, BatchTile, CanvasRead, CanvasRows, DrawnOver, GpuRasterClientMsg, GpuRasterMsg,
+    MAX_BATCH_IMAGES, MAX_BATCH_TILES, MAX_IMAGES, MAX_READ_BYTES, PictureUnder, RasterRecorder,
+    TileBatch, TilePart, ToGpuRaster,
 };
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
@@ -104,6 +105,7 @@ fn the_messages_across_the_boundary_can_be_serialized() {
     // Renderer <-> what draws its tiles in the GPU process.
     crosses_wire::<ToGpuRaster>();
     crosses_wire::<GpuRasterClientMsg>();
+    crosses_wire::<CanvasRows>();
     // Viz -> browser.
     crosses_wire::<VizHostMsg>();
     crosses_wire::<CopyOutputRequestId>();
@@ -534,6 +536,31 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
     for told in [on, GpuRasterClientMsg::Off] {
         assert_eq!(round_trip(&told), told);
     }
+    let read = CanvasRead {
+        sink: batch.sink,
+        picture: Mailbox(9),
+        from: 11,
+    };
+    let GpuRasterMsg::Read(came) = round_trip(&GpuRasterMsg::Read(read)) else {
+        panic!("not what was sent");
+    };
+    assert_eq!(came, read);
+    for (len, is_taken) in [
+        (3, true),
+        (MAX_READ_BYTES, true),
+        (MAX_READ_BYTES + 1, false),
+    ] {
+        let rows = vec![5; len];
+        // As it is on the wire, without its limit.
+        let wire = encode(&(read, Some(BigBuffer::from(rows.clone()))));
+        let came = decode::<CanvasRows>(&wire);
+        assert_eq!(came.is_ok(), is_taken, "{len}");
+        if let Ok(came) = came {
+            assert!(came.read == read && came.rows.unwrap().as_bytes()[..] == rows[..]);
+        }
+    }
+    let none = CanvasRows { read, rows: None };
+    assert_eq!(round_trip(&none), none);
 
     /// `GpuRasterMsg` as it is on the wire, without its limits.
     #[derive(Serialize)]

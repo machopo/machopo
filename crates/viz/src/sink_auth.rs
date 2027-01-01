@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use protocol::gpu_raster::GpuRasterMsg;
+use protocol::gpu_raster::{CanvasRead, GpuRasterMsg, TileBatch};
 use protocol::retirement::RetiredSet;
 use protocol::viz::{
     ChildProcessId, CompositorFrameSinkMsg, EmbedToken, FrameSinkBadMessage, FrameSinkId,
@@ -359,7 +359,10 @@ impl SinkGrants {
                 match &to_raster.msg {
                     // For a sink that is gone too: the tiles after are drawn
                     // with the glyphs that it brings.
-                    GpuRasterMsg::Draw(batch) if !auth.had(batch.sink) => {
+                    GpuRasterMsg::Draw(TileBatch { sink, .. })
+                    | GpuRasterMsg::Read(CanvasRead { sink, .. })
+                        if !auth.had(*sink) =>
+                    {
                         refuse(auth, process, FrameSinkBadMessage::UnknownFrameSink)
                     }
                     _ => Checked::Take(VizMsg::GpuRasterFrom(process, to_raster)),
@@ -1099,7 +1102,8 @@ mod tests {
     }
 
     /// Tiles for the GPU to draw go on as the process's if they are for a sink
-    /// that it was let have, or had: later ones build on them. For any other
+    /// that it was let have, or had: later ones build on them. So does what it reads of
+    /// its canvases. For any other
     /// they are its bad message, and nothing more of it is taken. That it lets
     /// go of what it keeps names no sink.
     #[test]
@@ -1137,8 +1141,17 @@ mod tests {
         let retire = |sink, epoch| SinkGrant::Retire { sink, epoch };
         grant(&mut grants, PROCESS, retire(CHILD, Some(1)));
         grant(&mut grants, PROCESS, retire(OTHER_CHILD, None));
+        let reads = |sink| {
+            let picture = protocol::viz::Mailbox(1);
+            GpuRasterMsg::Read(CanvasRead {
+                sink,
+                picture,
+                from: 0,
+            })
+        };
         for sink in [PARENT, CHILD, OTHER_CHILD] {
             assert_eq!(send(&mut grants, PROCESS, tiles(sink)), Done::Taken);
+            assert_eq!(send(&mut grants, PROCESS, reads(sink)), Done::Taken);
         }
         for msg in [GpuRasterMsg::Begin, GpuRasterMsg::LetGo] {
             assert_eq!(send(&mut grants, PROCESS, msg), Done::Taken);
@@ -1149,16 +1162,18 @@ mod tests {
             send(&mut grants, PROCESS, tiles(CHILD)),
             Done::Refused(PROCESS, FrameSinkBadMessage::UnknownFrameSink)
         );
-        for msg in [tiles(PARENT), GpuRasterMsg::LetGo] {
+        for msg in [tiles(PARENT), reads(PARENT), GpuRasterMsg::LetGo] {
             assert_eq!(send(&mut grants, PROCESS, msg), Done::Dropped);
         }
 
         // Another's, and one past what is kept of those that are gone.
-        let process = ChildProcessId(5);
-        assert_eq!(
-            send(&mut grants, process, tiles(PARENT)),
-            Done::Refused(process, FrameSinkBadMessage::UnknownFrameSink)
-        );
+        for (process, msg) in [(5, tiles(PARENT)), (7, reads(PARENT))] {
+            let process = ChildProcessId(process);
+            assert_eq!(
+                send(&mut grants, process, msg),
+                Done::Refused(process, FrameSinkBadMessage::UnknownFrameSink)
+            );
+        }
         let process = ChildProcessId(6);
         for sink in [PARENT, CHILD] {
             grant(&mut grants, process, SinkGrant::Own(sink));

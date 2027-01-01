@@ -253,6 +253,15 @@ WebGL 的 canvas 已經是自己的 layer，所以拿它看「怎麼顯示」這
 
 選在 renderer 等（2027-01-01，1d）。README 原本寫照 WebGL。WebGL 不能這樣做，因為它的圖是 GPU process 自己畫的，renderer 不知道什麼時候好；這裡的形狀是 renderer 自己算的，送出去之後 GPU process 又照順序做，所以知道什麼時候不用再等。
 
+### 怎麼讀回來
+
+1e，2027-01-01。畫布由 `CanvasRaster` thread 畫，讀也由它讀，所以和畫的順序一定對。
+
+- **回答不經過 compositor thread**。GPU process 說的其他事（tile 畫不畫、context 還在不在）都先到 compositor thread，照那條路做的話會互相等：compositor thread 在等畫布的圖送出去，要送的那條 thread 在等 compositor thread 轉交像素。所以由 IO thread 直接交給等的那條。
+- **每次讀一定有一個回答**，不管圖在不在、GPU 還能不能畫。沒有時間上限：GPU process 卡住時由它的 watchdog 結束，通道斷掉就等於回答「沒有」。
+- **一次最多 8 MiB，一個 renderer process 同時只有一個在讀**。4K 的畫布是 33 MB，分成幾次要；沒有這個限制的話，renderer 可以叫 GPU process 同時準備很多份。
+- **只讀得到自己的**：圖要屬於那個 process 有過的 frame sink，和畫的時候同一個檢查。別的網站的畫布在別的 process 的 sink 裡。
+
 ### 字和圖片的快取
 
 畫布在 `CanvasRaster` thread 上算形狀，tile 在 compositor thread 上，原型裡各有一個記錄器，字和圖片的快取也就各一份。多出來的是照設定算的，沒有量：

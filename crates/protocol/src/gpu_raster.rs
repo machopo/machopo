@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::frame_sink_channel::TILE_REGION_LEN;
 use crate::viz::{FrameSinkId, MAX_TEXTURE_SIZE, Mailbox};
-use crate::{BoundedVec, MaxWireLen, RegionBuffer};
+use crate::{BoundedBigBuffer, BoundedVec, MaxWireLen, RegionBuffer};
 
 /// The largest tile there is, whatever the screen's size. Each costs the GPU
 /// some time however small it is, so smaller ones take longer together; with
@@ -73,6 +73,10 @@ pub const MAX_IMAGE_PARTS: usize = 256;
 /// it draws a batch on, whether or not it is anyone's after.
 pub const MAX_CANVAS_PIXELS: usize = 8192 * 8192;
 
+/// The most bytes of a canvas's picture that are read back at a time: more are asked for
+/// in several.
+pub const MAX_READ_BYTES: usize = 8 << 20;
+
 /// What a renderer process records with, each of its own: what it draws needn't
 /// wait for the others, which are on other threads. The GPU process keeps as many
 /// glyph caches, and as many images, for each.
@@ -120,10 +124,35 @@ pub enum GpuRasterMsg {
     Images(ImagePixels),
     /// @boundary size=region(16MiB); retain=viz-surface; auth=sink-grants
     Draw(TileBatch),
+    /// Asks for rows of a canvas's picture, once what came before is drawn. Each is
+    /// answered, whatever becomes of the picture, and there is no other till it is.
+    /// @boundary size=fixed; reply=CanvasRows; retain=none; auth=sink-grants
+    Read(CanvasRead),
     /// The renderer keeps nothing of the glyph cache or of the images any more
     /// (none of its pages is on a screen, or what they were on is lost), and
     /// what the GPU process has of them may go.
     LetGo,
+}
+
+/// Rows of a canvas's picture: from `from` on, counted from the uppermost, as many as go
+/// into [`MAX_READ_BYTES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct CanvasRead {
+    /// Whose it is.
+    pub sink: FrameSinkId,
+    pub picture: Mailbox,
+    pub from: u32,
+}
+
+/// GPU process -> renderer
+/// ([`to_renderer::CANVAS_ROWS`](crate::frame_sink_channel::to_renderer::CANVAS_ROWS)):
+/// what it asked for with a [`GpuRasterMsg::Read`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct CanvasRows {
+    pub read: CanvasRead,
+    /// Premultiplied RGBA of a byte each, with nothing between them. None if the picture
+    /// isn't there, or went with the GPU, or has no such rows.
+    pub rows: Option<BoundedBigBuffer<MAX_READ_BYTES>>,
 }
 
 /// Pixels of images that the next batches draw, premultiplied RGBA8: whole
@@ -269,6 +298,11 @@ impl ToGpuRaster {
             GpuRasterMsg::Begin | GpuRasterMsg::LetGoOfImages(_) | GpuRasterMsg::LetGo => Ok(()),
             GpuRasterMsg::Images(images) => images.check(),
             GpuRasterMsg::Draw(batch) => batch.check(self.recorder),
+            // Tiles aren't read.
+            GpuRasterMsg::Read(_) => match self.recorder {
+                RasterRecorder::Canvases => Ok(()),
+                RasterRecorder::Tiles => Err(InvalidGpuRasterMsg),
+            },
         }
     }
 }
@@ -345,19 +379,33 @@ pub enum GpuRasterClientMsg {
 }
 
 /// A renderer process's end that Viz tells it by whether the GPU process
-/// draws its tiles, as [`FrameSinkClient`](crate::viz::FrameSinkClient) is a
-/// sink's client's: a callback, which doesn't cross a process.
+/// draws its tiles, and gives it what it reads of its canvases, as
+/// [`FrameSinkClient`](crate::viz::FrameSinkClient) is a
+/// sink's client's: callbacks, which don't cross a process.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct GpuRasterClient {
     #[serde(skip)]
     send: Option<Arc<dyn Fn(GpuRasterClientMsg) + Send + Sync>>,
+    #[serde(skip)]
+    give: Option<Arc<dyn Fn(CanvasRows) + Send + Sync>>,
 }
 
 impl GpuRasterClient {
-    /// `send` is called on Viz's thread, so it only posts the message.
-    pub fn new(send: impl Fn(GpuRasterClientMsg) + Send + Sync + 'static) -> Self {
+    /// `send` is called on Viz's thread, so it only posts the message. `give` is called on
+    /// whichever has the rows.
+    pub fn new(
+        send: impl Fn(GpuRasterClientMsg) + Send + Sync + 'static,
+        give: impl Fn(CanvasRows) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             send: Some(Arc::new(send)),
+            give: Some(Arc::new(give)),
+        }
+    }
+
+    pub fn give(&self, rows: CanvasRows) {
+        if let Some(give) = &self.give {
+            give(rows);
         }
     }
 
@@ -491,6 +539,22 @@ mod tests {
                 "{x}, {y}: {width} by {height}"
             );
         }
+    }
+
+    /// Canvases are read, and no tiles.
+    #[test]
+    fn what_is_read_is_a_canvas() {
+        let read = CanvasRead {
+            sink: FrameSinkId {
+                client_id: 1,
+                sink_id: 1,
+            },
+            picture: Mailbox(3),
+            from: u32::MAX,
+        };
+        let read = || GpuRasterMsg::Read(read);
+        assert_eq!(read().check_as(RasterRecorder::Canvases), Ok(()));
+        assert_eq!(read().check(), Err(InvalidGpuRasterMsg));
     }
 
     /// A canvas is as large as a texture, those of a batch no larger together than

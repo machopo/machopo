@@ -40,6 +40,7 @@ mod broadcast_channel;
 mod canvas;
 mod canvas_encoder;
 mod canvas_raster;
+pub mod canvas_readback;
 mod child_process;
 mod clock;
 mod compositing;

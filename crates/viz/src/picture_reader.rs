@@ -1,18 +1,21 @@
 //! Reads a picture that is only on the GPU back into memory: one that a decoder
 //! left there, for a script that draws it on a canvas (Chromium's
 //! `RasterInterface::ReadbackYUVPixelsAsync`, for a `media::VideoFrame` of
-//! textures), or one that WebGL drew, for a thread that has no hold on the
-//! context (`ReadbackARGBPixelsAsync`).
+//! textures), one that WebGL drew, for a thread that has no hold on the
+//! context (`ReadbackARGBPixelsAsync`), or what a 2D canvas has on it.
 //!
 //! Each of its planes is drawn into a texture of Viz's own, and copied from
 //! there: what is around the picture in the decoder's textures stays behind, and
 //! those are only ever sampled, whatever kind they are.
 
 use std::any::Any;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
 use gfx::{PredefinedColorSpace, Rect, Size};
+use protocol::BoundedBigBuffer;
+use protocol::gpu_raster::{CanvasRead, CanvasRows, GpuRasterClient, MAX_READ_BYTES};
 use protocol::viz::chroma_size;
 
 use crate::decoded_pictures::DecodingDevice;
@@ -329,7 +332,7 @@ pub(crate) fn read_rows(
             [last.checked_sub(first)?, -1]
         }
     };
-    let (buffer, error) = gpu.scoped("reading what WebGL drew", || {
+    let (buffer, error) = gpu.scoped("reading a picture of colors", || {
         let pipelines = gpu.plane_pipelines();
         let corner = pipelines.corner(gpu, [0, first, 0, next]);
         let mut copying = Copying::new(gpu, len);
@@ -354,6 +357,61 @@ pub(crate) fn read_rows(
         bytes,
         are_last: count == left,
     })
+}
+
+/// A process reads rows of a canvas's picture, and is given them, if any, as this is
+/// dropped: whatever comes of it, it doesn't wait for ever.
+pub struct CanvasReading {
+    read: CanvasRead,
+    rows: Option<Vec<u8>>,
+    client: GpuRasterClient,
+    is_reading: Arc<AtomicBool>,
+}
+
+impl CanvasReading {
+    /// `is_reading` is set, until `client` is given them.
+    pub(crate) fn new(
+        read: CanvasRead,
+        client: GpuRasterClient,
+        is_reading: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            read,
+            rows: None,
+            client,
+            is_reading,
+        }
+    }
+
+    /// Reads them of `picture`, once `gpu` has drawn that, on a thread of its own, as it
+    /// waits for the GPU.
+    pub(crate) fn start(self, gpu: &Arc<GpuContext>, picture: &SharedImageHandle) {
+        let (gpu, picture) = (Arc::clone(gpu), Arc::clone(picture));
+        let thread = std::thread::Builder::new().name("CanvasReadback".into());
+        let spawned = thread.spawn(move || {
+            let rows = read_rows(&gpu, &picture, self.read.from, MAX_READ_BYTES);
+            self.done(rows.map(|rows| rows.bytes));
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "viz: no thread to read a canvas");
+        }
+    }
+
+    pub(crate) fn done(mut self, rows: Option<Vec<u8>>) {
+        self.rows = rows;
+    }
+}
+
+impl Drop for CanvasReading {
+    fn drop(&mut self) {
+        let rows = self.rows.take();
+        // Before it hears, as it may ask for the next at once.
+        self.is_reading.store(false, Ordering::Release);
+        self.client.give(CanvasRows {
+            read: self.read,
+            rows: rows.and_then(|rows| BoundedBigBuffer::try_new(rows).ok()),
+        });
+    }
 }
 
 /// A plane's rows in the buffer that they are copied into.

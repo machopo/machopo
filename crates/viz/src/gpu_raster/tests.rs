@@ -1,7 +1,7 @@
 //! Batches that `raster` records with the limits that both ends share, drawn on
 //! the process's adapter, and held to what the CPU draws.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -12,9 +12,10 @@ use gfx::{Affine, Color, FontData, ImageData, PointF, RectF, Size, SizeF, Vector
 use protocol::SharedBuffer;
 use protocol::frame_sink_channel::TILE_REGION_LEN;
 use protocol::gpu_raster::{
-    IMAGE_MEMORY_PER_CLIENT, MAX_BATCH_IMAGES, MAX_IMAGES, PictureUnder, TilePart,
+    CanvasRead, GpuRasterClient, IMAGE_MEMORY_PER_CLIENT, MAX_BATCH_IMAGES, MAX_IMAGES,
+    MAX_READ_BYTES, PictureUnder, TilePart,
 };
-use protocol::viz::{MAX_TEXTURE_SIZE, Mailbox};
+use protocol::viz::{FrameSinkId, MAX_TEXTURE_SIZE, Mailbox};
 use raster::{
     CanvasDrawing, DrawnImage, GpuRasterLimits, ImageChanges, NewImage, PlaybackOptions,
     PlaybackParams, RasterCache, TileRecorder,
@@ -23,7 +24,7 @@ use raster::{
 use super::*;
 use crate::display::DirectRenderer;
 use crate::wgpu_renderer::drawing_tests;
-use crate::{GpuSharedImages, WgpuRenderer};
+use crate::{CanvasReading, GpuSharedImages, WgpuRenderer};
 
 static LATO: &[u8] = include_bytes!("../../../../resources/test_fonts/Lato-Medium.ttf");
 
@@ -1052,6 +1053,62 @@ fn a_canvas_is_drawn_over_its_picture() {
     canvas.assert_is_drawn(&images);
     let drawn = tiles.draw(&mut renderer, &tile);
     assert_eq!(drawn.err(), Some(TilesNotDrawn::Dropped));
+}
+
+/// A process is given the pixels of what was drawn, as many rows as go into an answer at a
+/// time, and may ask for the next as it hears; and nothing of rows or of a picture that
+/// aren't there.
+#[test]
+fn a_canvas_is_read_in_parts() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let mut process = Process::new(CANVASES);
+    // Some rows more than go into one.
+    let mut canvas = Canvas::new(Size::new(2100, 1010));
+    let ops = [0.0, 700.0, 2000.0].map(|x| half(x, Color::rgb(0, 90, 200)));
+    canvas.draw(&mut renderer, &mut process, &ops);
+    let (told, heard) = crossbeam_channel::bounded(1);
+    let is_reading = Arc::new(AtomicBool::new(false));
+    let was_reading = is_reading.clone();
+    let client = GpuRasterClient::new(
+        |msg| panic!("{msg:?}"),
+        move |rows| {
+            told.send((rows, was_reading.load(Ordering::Acquire)))
+                .unwrap()
+        },
+    );
+    let mut read = |picture: &SharedImageHandle, from| {
+        is_reading.store(true, Ordering::Release);
+        let read = CanvasRead {
+            sink: FrameSinkId {
+                client_id: 1,
+                sink_id: 1,
+            },
+            picture: Mailbox(4),
+            from,
+        };
+        let reading = CanvasReading::new(read, client.clone(), is_reading.clone());
+        renderer.read_canvas(picture, reading);
+        let (answer, is_reading) = heard.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!((answer.read, is_reading), (read, false));
+        answer.rows.map(protocol::BoundedBigBuffer::into_bytes)
+    };
+    let picture = canvas.picture.as_ref().unwrap();
+    let first = read(picture, 0).unwrap();
+    let count = MAX_READ_BYTES / (2100 * 4);
+    assert_eq!(first.len(), count * 2100 * 4);
+    let rest = read(picture, u32::try_from(count).unwrap()).unwrap();
+    let pixels = [first, rest].concat();
+    assert_eq!(pixels.len(), canvas.pixels.len());
+    let off = pixels
+        .iter()
+        .zip(&canvas.pixels)
+        .map(|(a, b)| a.abs_diff(*b));
+    assert!(off.max().unwrap() <= 2);
+    assert!(read(picture, 1010).is_none());
+    let none: SharedImageHandle = Arc::new(());
+    assert!(read(&none, 0).is_none());
 }
 
 /// What a batch calls a picture is that one for as long as it is drawn: the next may

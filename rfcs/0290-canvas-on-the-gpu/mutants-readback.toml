@@ -1,0 +1,387 @@
+# What of a canvas comes back from the GPU process, what goes there from the CPU, and what
+# the CPU draws of it in place of the GPU: `compositor`, `raster`, `renderer`, `protocol`,
+# `viz` and `browser`.
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+timeout = 240
+
+[[mutant]]
+name = "what the CPU drew is drawn by it again"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''        if job.is_drawn_here {
+            return false;
+        }
+'''
+to = '''        if job.is_drawn_here {
+            return job.start == 0;
+        }
+'''
+
+[[mutant]]
+name = "what there is isn't read first"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''Some(over) => self.read(over, job.size),'''
+to = '''Some(_) => job.blank(),'''
+
+[[mutant]]
+name = "all of a canvas is drawn here again"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''            part: job.start..job.ops.len(),
+            size: job.size,'''
+to = '''            part: 0..job.ops.len(),
+            size: job.size,'''
+
+[[mutant]]
+name = "only the next part is drawn here"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''            part: job.start..job.ops.len(),
+            size: job.size,'''
+to = '''            part: job.start..job.end(),
+            size: job.size,'''
+
+[[mutant]]
+name = "what is drawn here has alpha"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''            size: job.size,
+            opaque: job.opaque,
+            has_picture: job.over.is_some(),
+        };
+        drawing.draw_into'''
+to = '''            size: job.size,
+            opaque: false,
+            has_picture: job.over.is_some(),
+        };
+        drawing.draw_into'''
+
+[[mutant]]
+name = "the pixels go as one image"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''image_bytes.min(MAX_WRITTEN_BYTES)'''
+to = '''usize::MAX'''
+
+[[mutant]]
+name = "the pixels go as large as images may be"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''image_bytes.min(MAX_WRITTEN_BYTES)'''
+to = '''image_bytes.saturating_mul(2)'''
+
+[[mutant]]
+name = "a new canvas with no alpha is transparent"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''                *alpha = u8::MAX;'''
+to = '''                *alpha = 0;'''
+
+[[mutant]]
+name = "the rows are all written at the top"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''            y = y.saturating_add(height);'''
+to = '''            y = y.saturating_add(0);'''
+
+[[mutant]]
+name = "the pixels are drawn over what there was"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''        self.over = None;
+        self.start = 0;'''
+to = '''        self.start = 0;'''
+
+[[mutant]]
+name = "an image too large is left out"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''Err(NotRecorded::TooLarge | NotRecorded::CpuOnly)
+'''
+to = '''Err(NotRecorded::TooLarge)
+'''
+
+[[mutant]]
+name = "one thing that is too much is left out"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''Err(NotRecorded::TooLarge | NotRecorded::CpuOnly)
+'''
+to = '''Err(NotRecorded::CpuOnly)
+'''
+
+[[mutant]]
+name = "another picture is read"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''            picture: picture.mailbox(),
+            from: 0,'''
+to = '''            picture: protocol::viz::Mailbox(1),
+            from: 0,'''
+
+[[mutant]]
+name = "a part drawn here has none of the clips before"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''            if let Some(op) = left_by(op) {
+                list.push(op.into_owned(), None);'''
+to = '''            if let Some(op) = left_by(op).filter(|_| false) {
+                list.push(op.into_owned(), None);'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "canvas"]
+
+[[mutant]]
+name = "a layer before a part is put back empty"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''            Some(Cow::Owned(PaintOp::Save))'''
+to = '''            Some(Cow::Borrowed(op))'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "canvas"]
+
+[[mutant]]
+name = "what was drawn before is drawn again"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        op => is_state(op).then_some(Cow::Borrowed(op)),'''
+to = '''        op => Some(Cow::Borrowed(op)),'''
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "canvas"]
+
+[[mutant]]
+name = "each part begins at the top"
+file = "crates/renderer/src/canvas_readback.rs"
+from = '''let from = first.from.checked_add(so_far)?;'''
+to = '''let from = first.from.checked_add(so_far.min(0))?;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "a part may be more than is left"
+file = "crates/renderer/src/canvas_readback.rs"
+from = '''rows.is_empty() || rows.len() > left || !are_rows'''
+to = '''rows.is_empty() || !are_rows'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "a part may end in a row"
+file = "crates/renderer/src/canvas_readback.rs"
+from = '''rows.is_empty() || rows.len() > left || !are_rows'''
+to = '''rows.is_empty() || rows.len() > left'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "no rows are asked for again"
+file = "crates/renderer/src/canvas_readback.rs"
+from = '''rows.is_empty() || rows.len() > left || !are_rows'''
+to = '''rows.len() > left || !are_rows'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "an answer to another question is taken"
+file = "crates/renderer/src/canvas_readback.rs"
+from = '''(asked.channel, asked.read) == (channel, read);'''
+to = '''asked.channel == channel;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "an answer of another GPU process is taken"
+file = "crates/renderer/src/canvas_readback.rs"
+from = '''(asked.channel, asked.read) == (channel, read);'''
+to = '''asked.read == read;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "whoever reads isn't told that the GPU process is gone"
+file = "crates/renderer/src/canvas_readback.rs"
+from = '''drop(self.asked().take_if(|asked| asked.channel == channel));'''
+to = '''drop(self.asked().take_if(|asked| asked.channel != channel));'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "what wasn't sent is waited for"
+file = "crates/renderer/src/canvas_readback.rs"
+from = '''            *self.asked() = None;
+            return None;'''
+to = '''            tracing::trace!("waits");'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "a bitmap of another local root's is taken for its own"
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''std::ptr::eq(its.held.as_ptr(), Arc::as_ptr(resource))'''
+to = '''true'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "a bitmap that isn't shown goes to the GPU process"
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''} else if on_gpu.is_none() && is_shown {'''
+to = '''} else if on_gpu.is_none() {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "a bitmap stays on the thread"
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''            is_moved = on_gpu.is_some();'''
+to = '''            *on_gpu = None;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "a bitmap goes to the GPU process without its pixels"
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''}) = bitmaps.remove(&id) {'''
+to = '''}) = bitmaps.remove(&id).filter(|_| false) {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "the pixels are written over what is drawn"
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''            .insert(0, PaintOp::WritePixels { x, y, size, pixels });'''
+to = '''            .push(PaintOp::WritePixels { x, y, size, pixels });'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "a canvas that is lost has no pixels"
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''            if let Some(pixels) = pixels.or_else(|| filled(size, background)) {
+                filler.fill(Arc::new(pixels));'''
+to = '''            if let Some(pixels) = pixels {
+                filler.fill(Arc::new(pixels));'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "a snapshot of the GPU process's is the thread's"
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''            None => Item::Snapshot { id, filler },
+        });'''
+to = '''            None => Item::Snapshot { id, filler },
+        });
+        if let Some(Item::SnapshotOfGpu { picture, .. }) = items.last_mut() {
+            *picture = None;
+        }'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "a canvas that begins anew shows its last snapshot"
+file = "crates/renderer/src/canvas.rs"
+from = '''        data.resource = None;
+        data.snapshot = None;
+    }
+    let id'''
+to = '''        data.resource = None;
+    }
+    let id'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "tiles are read"
+file = "crates/protocol/src/gpu_raster.rs"
+from = '''                RasterRecorder::Tiles => Err(InvalidGpuRasterMsg),
+            },'''
+to = '''                RasterRecorder::Tiles => Ok(()),
+            },'''
+test = ["cargo", "test", "-q", "-p", "protocol"]
+
+[[mutant]]
+name = "a larger answer is taken"
+file = "crates/protocol/src/gpu_raster.rs"
+from = '''pub rows: Option<BoundedBigBuffer<MAX_READ_BYTES>>'''
+to = '''pub rows: Option<BoundedBigBuffer<{ MAX_READ_BYTES + 1 }>>'''
+test = ["cargo", "test", "-q", "-p", "protocol"]
+
+[[mutant]]
+name = "a question goes to whatever GPU process there is"
+file = "crates/protocol/src/frame_sink_channel.rs"
+from = '''        if state.channel != channel {
+            return Err(SendError::Gone);
+        }
+        state.send(Waiting::GpuRaster'''
+to = '''        if channel == 0 {
+            return Err(SendError::Gone);
+        }
+        state.send(Waiting::GpuRaster'''
+test = ["cargo", "test", "-q", "-p", "protocol"]
+
+[[mutant]]
+name = "any process's canvas may be read"
+file = "crates/viz/src/sink_auth.rs"
+from = '''                    | GpuRasterMsg::Read(CanvasRead { sink, .. })
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+
+[[mutant]]
+name = "a process that failed hears nothing of what it reads"
+file = "crates/viz/src/thread.rs"
+from = '''        let Some(its) = self.clients.get(&process) else {
+            return Ok(None);'''
+to = '''        let Some(its) = self.clients.get(&process).filter(|its| !its.has_failed) else {
+            return Ok(None);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+
+[[mutant]]
+name = "a process reads as many as it likes"
+file = "crates/viz/src/thread.rs"
+from = '''if its.is_reading.swap(true, Ordering::AcqRel) {'''
+to = '''if its.is_reading.swap(true, Ordering::AcqRel) && its.has_failed {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+
+[[mutant]]
+name = "a process that failed is told that its tiles are drawn"
+file = "crates/viz/src/thread.rs"
+from = '''for its in self.clients.values().filter(|its| !its.has_failed) {'''
+to = '''for its in self.clients.values() {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+
+[[mutant]]
+name = "a process hears again and again that it failed"
+file = "crates/viz/src/thread.rs"
+from = '''        if let Some(its) = its.filter(|its| !its.has_failed) {'''
+to = '''        if let Some(its) = its {'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+
+[[mutant]]
+name = "nobody hears that a process reads another"
+file = "crates/viz/src/thread.rs"
+from = '''                                    if core.tell_bad_message(process) {
+                                        let bad = FrameSinkBadMessage::GpuRaster;'''
+to = '''                                    if core.tell_bad_message(process) && false {
+                                        let bad = FrameSinkBadMessage::GpuRaster;'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+
+[[mutant]]
+name = "a process may ask for the next only later"
+file = "crates/viz/src/picture_reader.rs"
+from = '''        self.is_reading.store(false, Ordering::Release);
+        self.client.give('''
+to = '''        self.is_reading.store(true, Ordering::Release);
+        self.client.give('''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+
+[[mutant]]
+name = "the rows are always the first"
+file = "crates/viz/src/picture_reader.rs"
+from = '''read_rows(&gpu, &picture, self.read.from, MAX_READ_BYTES)'''
+to = '''read_rows(&gpu, &picture, self.read.from.min(0), MAX_READ_BYTES)'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+
+[[mutant]]
+name = "the rows may be more than an answer has"
+file = "crates/viz/src/picture_reader.rs"
+from = '''read_rows(&gpu, &picture, self.read.from, MAX_READ_BYTES)'''
+to = '''read_rows(&gpu, &picture, self.read.from, 2 * MAX_READ_BYTES)'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+
+[[mutant]]
+name = "the rows are never given"
+file = "crates/viz/src/picture_reader.rs"
+from = '''        self.rows = rows;'''
+to = '''        drop(rows);'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+
+[[mutant]]
+name = "the rows go as another message"
+file = "crates/viz/src/viz_main.rs"
+from = '''                    frame_sink_channel::to_renderer::CANVAS_ROWS,
+                    &rows,'''
+to = '''                    frame_sink_channel::to_renderer::GPU_RASTER,
+                    &rows,'''
+test = ["cargo", "test", "-q", "-p", "viz", "--lib"]
+
+[[mutant]]
+name = "no one is given the rows that come"
+file = "crates/renderer/src/child_process.rs"
+from = '''                self.canvases
+                    .received(self.channel, message.decode::<CanvasRows>()?);'''
+to = '''                drop(message.decode::<CanvasRows>()?);'''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_to_renderer_fuzz"]
+
+[[mutant]]
+name = "no one hears that the GPU process is gone"
+file = "crates/renderer/src/child_process.rs"
+from = '''        self.canvases.gone(self.channel);
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "browser", "--test", "it", "gpu_to_renderer_fuzz"]

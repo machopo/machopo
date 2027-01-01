@@ -21,6 +21,7 @@ use protocol::webgl::{
 };
 use protocol::{BoundedBigBuffer, LocalFrameToken};
 use renderer::NewVizChannel;
+use renderer::canvas_readback::CanvasReadback;
 use renderer::video_decoder::GpuVideoDecoders;
 use renderer::webgl::{Loss, News, NoContext, Wanted, WebGlContext, WebGlContexts};
 use viz::{GpuSharedImages, WebGl, WgpuRenderer};
@@ -155,6 +156,7 @@ impl Processes {
             &self.viz,
             &GpuVideoDecoders::new(self.viz.clone()),
             &self.contexts,
+            &CanvasReadback::new(self.viz.clone()),
             compositor::channel().0,
         )
         .unwrap();

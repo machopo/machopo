@@ -343,6 +343,12 @@ impl Gpu {
                     );
                     self.outcome.tiles_taken += 1;
                 }
+                if let GpuRasterMsg::Read(read) = &msg.msg {
+                    assert!(
+                        self.owned_ever.contains(&read.sink),
+                        "Viz reads a canvas of a sink the renderer was never given: {read:?}"
+                    );
+                }
             }
             Checked::Take(msg) => panic!("Viz took what no renderer's message is: {msg:?}"),
             Checked::Drop => {}

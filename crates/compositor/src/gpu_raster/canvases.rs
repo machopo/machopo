@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use compositor_paint::PaintOp;
 use gfx::Size;
 use protocol::gpu_raster::{
-    BatchTile, DrawnOver, GpuRasterClientMsg, MAX_BATCH_TILES, MAX_CANVAS_PIXELS, PictureUnder,
-    RasterRecorder,
+    BatchTile, CanvasRead, DrawnOver, GpuRasterClientMsg, MAX_BATCH_TILES, MAX_CANVAS_PIXELS,
+    PictureUnder, RasterRecorder,
 };
 use protocol::viz::{CANVAS_PICTURES, CANVASES_PER_PROCESS, FrameSinkId, MAX_TEXTURE_SIZE};
 use raster::{CanvasDrawing, NotRecorded, RasterCache};
@@ -31,10 +31,14 @@ mod tests;
 /// a layer of its own costs more than the CPU takes to draw it.
 const LEAST_PIXELS: u64 = 128 * 128;
 
+/// The most bytes of a canvas's pixels that go to the GPU process as one image.
+const MAX_WRITTEN_BYTES: usize = 8 << 20;
+
 /// What the canvases of a renderer process are drawn by in the GPU process, for every
 /// thread that has some.
 pub struct GpuCanvases {
     link: GpuRasterLink,
+    read: Box<dyn Fn(CanvasRead, Size) -> Option<Vec<u8>> + Send + Sync>,
     state: Mutex<State>,
     /// What they are recorded with. None: the next batch begins anew there.
     recording: Mutex<Option<Recorded>>,
@@ -60,10 +64,16 @@ struct Recorded {
 }
 
 impl GpuCanvases {
-    /// None is drawn there till the GPU process that `link` goes to says so.
-    pub fn new(link: GpuRasterLink) -> Arc<Self> {
+    /// None is drawn there till the GPU process that `link` goes to says so. `read` gives
+    /// the pixels of a picture so large there, the rows from that on, in order with what
+    /// `link` sends: it waits for them.
+    pub fn new(
+        link: GpuRasterLink,
+        read: impl Fn(CanvasRead, Size) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             link,
+            read: Box::new(read),
             state: Mutex::default(),
             recording: Mutex::default(),
         })
@@ -194,6 +204,18 @@ impl CanvasSink {
         self.canvases.let_go_if_unused();
     }
 
+    /// The pixels of `picture`, which [`Self::draw`] had drawn with a size of `size`:
+    /// premultiplied RGBA8, tightly packed. `None` if it is lost. Waits for the GPU, so
+    /// it isn't for the main thread nor the compositor's.
+    pub fn read(&self, picture: &ClientSharedImage, size: Size) -> Option<Vec<u8>> {
+        let first = CanvasRead {
+            sink: self.sink,
+            picture: picture.mailbox(),
+            from: 0,
+        };
+        (self.canvases.read)(first, size)
+    }
+
     fn draw_all(&self, mut jobs: VecDeque<Job>, cache: &RasterCache) {
         let mut recorded = self.canvases.recording();
         loop {
@@ -279,6 +301,9 @@ impl CanvasSink {
                 Err(NotRecorded::TooLarge) if let Some(middle) = drawing.middle() => {
                     job.ends.push(middle);
                 }
+                // What it is over is there: this batch hasn't that.
+                Err(NotRecorded::TooLarge | NotRecorded::CpuOnly)
+                    if self.draw_rest_here(job, cache) => {}
                 Err(why) => {
                     tracing::error!(?why, "some of a canvas isn't drawn");
                     if !job.leave_out() {
@@ -294,6 +319,36 @@ impl CanvasSink {
             self.send(recording, jobs, &mut batch)?;
         }
         Ok(())
+    }
+
+    /// Has the CPU draw all that is left of `job`, over what there is, which is read back
+    /// for it, and the GPU process have the pixels: once, and not if they can't be read.
+    /// For what is too much for a batch on its own, or an image larger than the GPU process
+    /// keeps, which a canvas seldom has; the more so as this waits for the GPU.
+    fn draw_rest_here(&self, job: &mut Job, cache: &RasterCache) -> bool {
+        if job.is_drawn_here {
+            return false;
+        }
+        let _span = trace_event::trace_event!("CanvasSink::DrawHere");
+        let pixels = match &job.over {
+            Some(over) => self.read(over, job.size),
+            None => job.blank(),
+        };
+        let Some(mut pixels) = pixels else {
+            return false;
+        };
+        let drawing = CanvasDrawing {
+            ops: &job.ops,
+            part: job.start..job.ops.len(),
+            size: job.size,
+            opaque: job.opaque,
+            has_picture: job.over.is_some(),
+        };
+        drawing.draw_into(cache, &mut pixels);
+        // No larger than an image may be there.
+        let image_bytes = self.canvases.state().image_bytes;
+        job.begin_with(&pixels, image_bytes.min(MAX_WRITTEN_BYTES));
+        true
     }
 
     /// Sends `batch`, the pictures of the first of `jobs`: each is what that goes on
@@ -380,6 +435,8 @@ struct Job {
     /// Where what is recorded at once ends, the next last: more than one if it is too
     /// much for a batch.
     ends: Vec<usize>,
+    /// What is recorded are the pixels that the CPU drew.
+    is_drawn_here: bool,
 }
 
 impl Job {
@@ -398,7 +455,47 @@ impl Job {
             start: 0,
             ends: vec![ops.len()],
             ops,
+            is_drawn_here: false,
         }
+    }
+
+    /// The pixels of one that nothing was drawn on, if there is the memory for them.
+    fn blank(&self) -> Option<Vec<u8>> {
+        let len = self.size.checked_byte_size()?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(len).ok()?;
+        pixels.resize(len, 0);
+        if self.opaque {
+            for [_, _, _, alpha] in pixels.as_chunks_mut::<4>().0 {
+                *alpha = u8::MAX;
+            }
+        }
+        Some(pixels)
+    }
+
+    /// Begins anew with `pixels`, all of it, as the only thing to be recorded: in rows of
+    /// no more than `most` bytes at a time.
+    fn begin_with(&mut self, pixels: &[u8], most: usize) {
+        let Size { width, .. } = self.size;
+        let row = usize::try_from(width).map_or(usize::MAX, |width| width.saturating_mul(4));
+        let rows = most.checked_div(row).unwrap_or(0).max(1);
+        let mut y: u32 = 0;
+        self.ops.clear();
+        for pixels in pixels.chunks(rows.saturating_mul(row).max(1)) {
+            let height = pixels.len().checked_div(row).unwrap_or(0);
+            let height = u32::try_from(height).unwrap_or(u32::MAX);
+            self.ops.push(PaintOp::WritePixels {
+                x: 0,
+                y,
+                size: Size::new(width, height),
+                pixels: pixels.into(),
+            });
+            y = y.saturating_add(height);
+        }
+        self.over = None;
+        self.start = 0;
+        self.ends = vec![self.ops.len()];
+        self.is_drawn_here = true;
     }
 
     fn end(&self) -> usize {
