@@ -191,14 +191,23 @@ impl dom_api::FrameLayout for WorkerCanvasLayout {
         raster.send(items, false);
     }
 
+    fn present_canvas_data(
+        &mut self,
+        data: &mut canvas::CanvasData,
+        settings: canvas::CanvasSettings,
+        on: Option<&dyn canvas::PresentedCanvas>,
+    ) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+        self.flush_canvas_data(data, settings, canvas::CanvasFlush::Draw);
+        self.canvas_raster.present(data.resource.as_ref()?.id(), on)
+    }
+
     fn lost_canvases(&self) -> Vec<Arc<canvas::CanvasResource>> {
         let lost = self.canvas_raster.lost().into_iter();
         lost.map(|(_, bitmap)| bitmap).collect()
     }
 
     fn release_canvases(&mut self) {
-        let items = self.canvas_raster.releases();
-        self.canvas_raster.send(items, false);
+        self.canvas_raster.end_task();
     }
 
     fn shape_canvas_text(
@@ -4574,6 +4583,7 @@ mod tests {
     struct Draws2d {
         layout: Option<Box<dyn dom_api::FrameLayout>>,
         canvas: Option<canvas::CanvasData>,
+        presented: Option<Arc<dyn canvas::PresentedCanvas>>,
     }
 
     impl Draws2d {
@@ -4599,6 +4609,11 @@ mod tests {
             layout.flush_canvas_data(&mut data, canvas::CanvasSettings::default(), flush);
             let (is_there, is_here) = (data.resource.is_some(), data.pixels.is_some());
             Self::says(format!("draws: {is_there}, {is_here}"));
+            data.ops.push(compositor_paint::PaintOp::Save);
+            let settings = canvas::CanvasSettings::default();
+            self.presented = layout.present_canvas_data(&mut data, settings, None);
+            let drawn = (self.presented.is_some(), data.ops.len());
+            Self::says(format!("presents: {}, {}", drawn.0, drawn.1));
             self.canvas = Some(data);
             ScriptRunOutcome::Ran
         }
@@ -4606,13 +4621,47 @@ mod tests {
         fn canvases_lost(&mut self) {
             let lost = self.layout.as_ref().unwrap().lost_canvases();
             Self::says(format!("lost: {}", lost.len()));
-            self.canvas = None;
+            (self.canvas, self.presented) = (None, None);
         }
 
         fn release_canvases(&mut self) {
             self.layout.as_mut().unwrap().release_canvases();
             Self::says("releases");
         }
+    }
+
+    /// What a worker's task presents is a frame that its thread has to draw as that ends, so
+    /// that the worker doesn't get far ahead of it.
+    #[test]
+    fn what_a_workers_task_presents_is_a_frame() {
+        use dom_api::FrameLayout;
+
+        let (_raster, canvases, _) = crate::canvas_raster::tests::on_gpu();
+        let scheduler = Arc::new(MainThreadScheduler::default());
+        scheduler.set_gpu_canvases(&canvases);
+        let (to_browser, _from_renderer) = crossbeam_channel::unbounded();
+        let fonts = WorkerFonts::new(true, Arc::new(SystemFontSource::None), Default::default());
+        let mut layout = WorkerCanvasLayout::new(fonts, to_browser.into(), scheduler, None, None);
+        let mut data = canvas::CanvasData::new((200, 100));
+        let settings = canvas::CanvasSettings::default();
+        let mut on = None;
+        let mut present = |layout: &mut WorkerCanvasLayout| {
+            data.ops.push(compositor_paint::PaintOp::Save);
+            let before = on.take();
+            on = layout.present_canvas_data(&mut data, settings, before.as_deref());
+            assert!(on.is_some());
+        };
+        present(&mut layout);
+        let resume = crate::canvas_raster::tests::pause(&mut layout.canvas_raster);
+        let frames = |layout: &WorkerCanvasLayout| layout.canvas_raster.backlog_for_testing().1;
+        for count in [1, 1, 2] {
+            if count > frames(&layout) {
+                present(&mut layout);
+            }
+            layout.release_canvases();
+            assert_eq!(frames(&layout), count);
+        }
+        drop(resume);
     }
 
     /// The GPU process draws a worker's canvas, which the worker hears is lost as a task. It
@@ -4651,8 +4700,15 @@ mod tests {
         let (mut workers, _to_browser) =
             make_shared_workers(|_, _| Box::new(Draws2d::default()), scheduler);
         workers.create(make_shared_init(SharedWorkerToken([8; 16]), 1, b"1"));
-        assert_eq!([next(), next()], ["draws: true, false", "releases"]);
-        sent.recv_timeout(LONG).expect("its thread recorded it");
+        let says = [next(), next(), next()];
+        assert_eq!(
+            says,
+            ["draws: true, false", "presents: true, 0", "releases"]
+        );
+        let is_presented = |msg: &protocol::gpu_raster::ToGpuRaster| {
+            matches!(msg.msg, protocol::gpu_raster::GpuRasterMsg::Present(_))
+        };
+        while !is_presented(&sent.recv_timeout(LONG).expect("its thread has it drawn")) {}
         let size = gfx::Size::new(200, 100);
         assert!(canvases.canvas(size).is_none());
 

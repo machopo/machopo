@@ -16,8 +16,8 @@ use protocol::gpu_channel::{GpuInit, ToClient, ToGpu, VSyncTick};
 use protocol::gpu_raster::{
     BatchImage, BatchTile, CanvasRead, CanvasRows, DrawnOver, GpuRasterClientMsg, GpuRasterMsg,
     LentPicture, LentVideo, MAX_BATCH_IMAGES, MAX_BATCH_LENT, MAX_BATCH_TILES, MAX_BATCH_VIDEOS,
-    MAX_IMAGES, MAX_READ_BYTES, PictureForWebGl, PictureOfWebGl, RasterRecorder, TileBatch,
-    TilePart, ToGpuRaster,
+    MAX_IMAGES, MAX_READ_BYTES, PictureForWebGl, PictureOfWebGl, PresentedCanvasId,
+    PresentedPicture, RasterRecorder, TileBatch, TilePart, ToGpuRaster,
 };
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
@@ -583,6 +583,15 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
         panic!("not what was sent");
     };
     assert_eq!(came, for_webgl);
+    let presented = PresentedPicture {
+        canvas: PresentedCanvasId(u64::MAX),
+        mailbox: Mailbox(6),
+        size: gfx::Size::new(300, 150),
+    };
+    let GpuRasterMsg::Present(came) = round_trip(&GpuRasterMsg::Present(presented)) else {
+        panic!("not what was sent");
+    };
+    assert_eq!(came, presented);
     for recorder in [RasterRecorder::Tiles, RasterRecorder::Canvases] {
         let msg = GpuRasterMsg::LetGo;
         let came = round_trip(&ToGpuRaster { recorder, msg });

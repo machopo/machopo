@@ -8,7 +8,7 @@ use base::SequenceNumber;
 use crossbeam_channel::Receiver;
 use gfx::Size;
 use ipc::TimeTicks;
-use protocol::gpu_raster::{BatchImage, DrawnOver, ImagePart, RasterRecorder};
+use protocol::gpu_raster::{BatchImage, DrawnOver, ImagePart, PresentedPicture, RasterRecorder};
 use protocol::viz::{
     AggregatedHitTestRegion, ChildProcessId, CompositorFrame, CompositorFrameSinkClientMsg,
     CopyOutputRequestId, CopyOutputResult, DecodedPictureId, FrameSinkBadMessage, FrameSinkClient,
@@ -176,12 +176,13 @@ pub type HitTestObserver = Arc<dyn Fn(Arc<[AggregatedHitTestRegion]>) + Send + S
 
 use crate::hit_test::HitTestAggregator;
 use crate::picture_reader::{CanvasReading, PictureToRead};
+use crate::presented::{DrawnPictures, PresentedCanvases};
 use crate::raster_images::{ImagesRefused, RasterImages};
 use crate::surface_aggregator::{
     ActivatedSurface, AggregatedFrame, OwnedAggregatedFrame, SurfaceAggregator, SurfaceManager,
 };
 use crate::video_streams::{Picture, Refresh};
-use crate::webgl_images::{ContextOf, LetGo, PromisedImageLease, WebGlImages};
+use crate::webgl_images::{LetGo, PromisedImageLease, WebGlImages};
 
 /// `viz::DirectRenderer`: draws an aggregated frame to some output.
 pub trait DirectRenderer {
@@ -542,9 +543,11 @@ pub(crate) struct DisplayCore {
     /// The videos the last frame drawn has, each with the picture it shows
     /// there: another needs a new draw.
     videos: HashMap<(FrameSinkId, VideoStreamId), Option<Mailbox>>,
-    /// The same of the WebGL contexts whose pictures it has, by their
-    /// numbers.
-    webgl: HashMap<ContextOf, Option<u64>>,
+    /// The same of the canvases that it has and that are shown past their
+    /// pages, by their pictures' numbers.
+    presented: DrawnPictures,
+    /// What is presented of those, but for WebGL's.
+    presented_canvases: PresentedCanvases,
     /// What the clients' WebGL contexts draw, on their thread.
     webgl_images: Arc<WebGlImages>,
     /// What the last hold here on one of those goes by.
@@ -590,7 +593,8 @@ impl DisplayCore {
             aggregator: SurfaceAggregator::default(),
             embedded: HashSet::new(),
             videos: HashMap::new(),
-            webgl: HashMap::new(),
+            presented: DrawnPictures::default(),
+            presented_canvases: PresentedCanvases::default(),
             webgl_images,
             let_go,
             shared_images: HashMap::new(),
@@ -1109,7 +1113,7 @@ impl DisplayCore {
         }
         match self.shared_images.remove(&(owner, mailbox)) {
             Some((_, charge)) => {
-                self.no_video_shows(owner, mailbox, charge);
+                self.nothing_shows(owner, mailbox, charge);
                 self.failed(charge, failure)
             }
             None => TellClient::Nothing,
@@ -1142,7 +1146,7 @@ impl DisplayCore {
     pub(crate) fn destroy_shared_image(&mut self, owner: ImageOwner, mailbox: Mailbox) {
         if let Some((_, charge)) = self.shared_images.remove(&(owner, mailbox)) {
             self.usage.remove(charge);
-            self.no_video_shows(owner, mailbox, charge);
+            self.nothing_shows(owner, mailbox, charge);
         }
         if let Some(process) = self.process_of(owner) {
             self.usage.destroyed(process);
@@ -1161,16 +1165,38 @@ impl DisplayCore {
             of == owner && before.is_none_or(|before| mailbox.0 < before.0)
         };
         let gone = self.shared_images.extract_if(|its, _| is_gone(its));
-        for (_, (_, charge)) in gone {
+        for ((_, mailbox), (_, charge)) in gone {
             self.usage.remove(charge);
+            if let ImageOwner::Canvases(process) = owner {
+                self.presented_canvases.let_go(process, mailbox);
+            }
         }
     }
 
     /// `mailbox`, counted as `charge`, is the client's no more: no video of
-    /// its shows it, or comes to it.
-    fn no_video_shows(&mut self, owner: ImageOwner, mailbox: Mailbox, charge: SharedImageCharge) {
-        if let (ImageKind::Video, ImageOwner::Sink(sink)) = (charge.kind, owner) {
-            self.surfaces.videos.image_gone(sink, mailbox);
+    /// its shows it, or comes to it, and no canvas that is drawn past its
+    /// page does.
+    fn nothing_shows(&mut self, owner: ImageOwner, mailbox: Mailbox, charge: SharedImageCharge) {
+        match (charge.kind, owner) {
+            (ImageKind::Video, ImageOwner::Sink(sink)) => {
+                self.surfaces.videos.image_gone(sink, mailbox);
+            }
+            (_, ImageOwner::Canvases(process)) => {
+                self.presented_canvases.let_go(process, mailbox);
+            }
+            _ => {}
+        }
+    }
+
+    /// A canvas of `process`'s shows this picture of its from now on, past
+    /// its page, if there is that one.
+    pub(crate) fn present_canvas(&mut self, process: ChildProcessId, picture: PresentedPicture) {
+        match self.canvas(process, picture.mailbox) {
+            Some((image, _)) => {
+                let image = Arc::clone(image);
+                self.presented_canvases.present(process, picture, image);
+            }
+            None => tracing::debug!(?process, ?picture, "viz: no such picture to present"),
         }
     }
 
@@ -1230,7 +1256,7 @@ impl DisplayCore {
     /// then than it does, or none.
     pub(crate) fn pick_pictures(&mut self, seen: TimeTicks) -> bool {
         self.surfaces.videos.pick(seen);
-        self.videos_changed() || self.webgl_changed()
+        self.videos_changed() || self.presented_changed()
     }
 
     /// Whether a video on the screen shows another picture than the last
@@ -1241,10 +1267,11 @@ impl DisplayCore {
             .any(|(&video, &drawn)| self.shown_in(video) != drawn)
     }
 
-    /// Whether a WebGL context whose picture is on the screen presented
-    /// another since, or has none any more.
-    fn webgl_changed(&self) -> bool {
-        !self.webgl_images.are_shown(&self.webgl)
+    /// Whether a canvas that is drawn past its page, and is on the screen,
+    /// has another picture since, or none any more.
+    fn presented_changed(&self) -> bool {
+        self.presented
+            .is_any_another(&self.webgl_images, &self.presented_canvases)
     }
 
     /// Whether a video on the screen, or a canvas that is drawn past its
@@ -1256,7 +1283,7 @@ impl DisplayCore {
             .keys()
             .any(|&(sink, stream)| videos.has_next(sink, stream))
             || self.videos_changed()
-            || self.webgl_changed()
+            || self.presented_changed()
     }
 
     fn shown_in(&self, (sink, stream): (FrameSinkId, VideoStreamId)) -> Option<Mailbox> {
@@ -1282,10 +1309,7 @@ impl DisplayCore {
             }
         }
         self.videos = drawn;
-        let webgl = &self.surfaces.webgl;
-        let number_of = |context| webgl.get(context).map(|picture| picture.number);
-        let drawn = self.aggregator.webgl();
-        self.webgl = drawn.map(|context| (context, number_of(context))).collect();
+        self.presented = DrawnPictures::new(self.aggregator.presented(), &self.surfaces.presented);
         told.into_iter()
             .filter_map(|(sink, frames)| {
                 // No more than a client's streams with a picture are.
@@ -1357,6 +1381,16 @@ impl DisplayCore {
         self.needs_draw
     }
 
+    /// Whether something that was drawn by the GPU to be seen isn't on the
+    /// screen yet: a client's frame, or a canvas's picture, which comes with
+    /// none. (WebGL waits for the GPU itself.)
+    pub(crate) fn is_behind(&self) -> bool {
+        self.needs_draw
+            || self
+                .presented
+                .is_any_canvas_another(&self.presented_canvases)
+    }
+
     fn should_defer_root_resize(&self) -> bool {
         if let Some(output_size) = self.output_size
             && self.surfaces.pending_size(self.root_frame_sink) == Some(output_size)
@@ -1388,18 +1422,22 @@ impl DisplayCore {
             .aggregate(&self.surfaces, self.root_frame_sink);
         if frame.is_none() {
             self.videos.clear();
-            self.webgl.clear();
+            self.presented.clear();
         }
         Some(frame?.into_owned())
     }
 
     /// Which pictures a frame has that is seen at `seen`: each video's, and
-    /// those that the WebGL contexts present.
+    /// those of the canvases that are drawn past their pages.
     fn settle_pictures(&mut self, seen: TimeTicks) {
         self.surfaces.videos.pick(seen);
         let mut ids = || self.aggregator.next_resource_id();
-        let webgl = &mut self.surfaces.webgl;
-        webgl.look(&self.webgl_images, &self.let_go, &mut ids);
+        self.surfaces.presented.look(
+            &self.webgl_images,
+            &self.presented_canvases,
+            &self.let_go,
+            &mut ids,
+        );
     }
 
     /// The frame just made, to be seen at `seen`, goes to the screen: what
@@ -1810,7 +1848,7 @@ impl<R: DirectRenderer> Display<R> {
             }
             None => {
                 self.core.videos.clear();
-                self.core.webgl.clear();
+                self.core.presented.clear();
                 false
             }
         }
@@ -1923,9 +1961,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use gfx::{Color, RectF};
+    use protocol::gpu_raster::PresentedCanvasId;
     use protocol::viz::{
         CompositorFrameMetadata, CompositorRenderPass, DrawQuad, MAX_TEXTURE_SIZE, Material,
-        RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
+        Presenter, RenderPassId, SharedQuadState, SurfaceId, SurfaceRange,
     };
     use protocol::webgl::WebGlContextId;
 
@@ -3176,9 +3215,10 @@ mod tests {
         drawn.render_pass_list[0].quad_list = vec![DrawQuad {
             rect: uv_rect,
             shared_quad_state: 0,
-            material: Material::WebGl {
-                context: WebGlContextId(context),
+            material: Material::Presented {
+                by: Presenter::WebGl(WebGlContextId(context)),
                 uv_rect,
+                nearest_neighbor: false,
             },
         }];
         drawn
@@ -3253,6 +3293,106 @@ mod tests {
         core.remove_frame_sink(ROOT);
         assert!(core.aggregate_owned(now).is_none());
         assert!(!core.awaits_picture());
+    }
+
+    /// A canvas that is drawn past its page is drawn again once another picture of it is
+    /// there, or none any more, if the frame drawn last has it; and the clients that wait for
+    /// a frame to draw wait till it is. What isn't there is presented by nobody, and a
+    /// picture is on one canvas.
+    #[test]
+    fn what_a_canvas_presents_is_drawn_with_no_new_frame() {
+        let (one, other) = (ChildProcessId(1), ChildProcessId(2));
+        let (lets_go, let_go) = crossbeam_channel::bounded(8);
+        let mut core = DisplayCore::new(
+            ROOT,
+            Arc::default(),
+            Arc::new(move |image| lets_go.send(image).unwrap()),
+        );
+        core.add_frame_sink(ROOT, one);
+        let now = TimeTicks::now();
+        for (process, mailbox) in [(one, 1), (one, 2), (one, 3), (other, 4)] {
+            let (owner, mailbox) = (ImageOwner::Canvases(process), Mailbox(mailbox));
+            let charge = core.validate_drawn_image(owner, mailbox, PIXEL).unwrap();
+            core.insert_shared_image(owner, mailbox, Arc::new(mailbox), charge);
+        }
+        let present = |core: &mut DisplayCore, process, canvas, mailbox| {
+            let picture = PresentedPicture {
+                canvas: PresentedCanvasId(canvas),
+                mailbox: Mailbox(mailbox),
+                size: Size::new(4, 4),
+            };
+            core.present_canvas(process, picture);
+        };
+        let destroy = |core: &mut DisplayCore, mailbox| {
+            core.destroy_shared_image(ImageOwner::Canvases(one), Mailbox(mailbox));
+        };
+        let submit = |core: &mut DisplayCore, canvas| {
+            let mut drawn = frame_of_webgl(0);
+            let material = &mut drawn.render_pass_list[0].quad_list[0].material;
+            let Material::Presented { by, .. } = material else {
+                unreachable!("such a frame");
+            };
+            *by = Presenter::Canvas(PresentedCanvasId(canvas));
+            core.submit_compositor_frame(ROOT, LocalSurfaceId::default(), drawn);
+        };
+        // What the frame that is drawn now has of the canvas.
+        let drawn = |core: &mut DisplayCore| {
+            let made = core.aggregate_owned(now).unwrap();
+            core.finish_draw(made.embedded.clone(), now);
+            core.needs_draw = false;
+            assert!(!core.awaits_picture() && !core.pick_pictures(now) && !core.is_behind());
+            let mut images = made.images.values();
+            let image = images
+                .next()
+                .map(|it| it.downcast_ref::<Mailbox>().unwrap().0);
+            assert!(images.next().is_none());
+            image
+        };
+        let changed = |core: &mut DisplayCore| {
+            assert_eq!(core.awaits_picture(), core.pick_pictures(now));
+            assert_eq!(core.awaits_picture(), core.is_behind());
+            core.awaits_picture()
+        };
+        present(&mut core, one, 7, 1);
+        assert!(!changed(&mut core), "in no frame");
+        submit(&mut core, 7);
+        assert_eq!(drawn(&mut core), Some(1));
+
+        // Another canvas, another process's of the same number, and what isn't there.
+        present(&mut core, one, 8, 2);
+        present(&mut core, other, 7, 4);
+        present(&mut core, one, 7, 4);
+        assert!(!changed(&mut core));
+        present(&mut core, one, 7, 3);
+        destroy(&mut core, 1);
+        assert!(changed(&mut core));
+        assert_eq!(drawn(&mut core), Some(3));
+        // It goes to another canvas, where the one before was.
+        present(&mut core, one, 8, 3);
+        assert!(changed(&mut core));
+        assert_eq!(drawn(&mut core), None);
+        destroy(&mut core, 2);
+        submit(&mut core, 8);
+        assert_eq!(drawn(&mut core), Some(3));
+        destroy(&mut core, 3);
+        assert!(changed(&mut core));
+        assert_eq!(drawn(&mut core), None);
+
+        // With all that its process has.
+        submit(&mut core, 9);
+        for mailbox in [5, 6].map(Mailbox) {
+            let owner = ImageOwner::Canvases(one);
+            let charge = core.validate_drawn_image(owner, mailbox, PIXEL).unwrap();
+            core.insert_shared_image(owner, mailbox, Arc::new(mailbox), charge);
+            present(&mut core, one, 9, mailbox.0);
+            assert_eq!(drawn(&mut core), Some(mailbox.0));
+        }
+        core.destroy_canvases(one, Some(Mailbox(6)));
+        assert!(!changed(&mut core));
+        core.destroy_canvases(one, None);
+        assert!(changed(&mut core));
+        assert_eq!(drawn(&mut core), None);
+        assert!(let_go.is_empty(), "what WebGL has go back to it");
     }
 
     /// The display a test or headless drives says when it is to be ticked

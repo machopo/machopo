@@ -68,6 +68,17 @@ impl Default for CanvasSettings {
     }
 }
 
+/// What a canvas shows that is drawn past its page, for another thread than the one that
+/// draws: the page's, which has the canvas (Blink's `OffscreenCanvasPlaceholder` has the last
+/// frame's image). It is there for as long as anybody has this, though nobody draws it any
+/// more.
+pub trait PresentedCanvas: std::any::Any + std::fmt::Debug + Send + Sync {
+    /// The one that a frame names it by.
+    fn id(&self) -> u64;
+    /// What it shows by now, as an image to draw: none if it is lost.
+    fn image(&self) -> Option<gfx::ImageData>;
+}
+
 /// The pixel a bitmap is all of before anything is drawn on it: opaque
 /// black without alpha, transparent black with.
 pub fn background(settings: CanvasSettings) -> [u8; 4] {

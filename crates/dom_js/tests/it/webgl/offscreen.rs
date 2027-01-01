@@ -405,7 +405,11 @@ fn what_is_drawn_offscreen_is_on_the_element() {
             let changed = cx.take_canvas_draws().into_iter();
             let states = changed.map(|canvas| {
                 let canvas = cx.node_by_id(canvas).unwrap();
-                (cx.canvas_size(canvas), cx.canvas_presented(canvas))
+                let by = cx.canvas_presented(canvas).map(|by| match by {
+                    dom::PresentedBy::WebGl(by) => by.context(),
+                    by => panic!("{by:?}"),
+                });
+                (cx.canvas_size(canvas), by)
             });
             states.collect::<Vec<_>>()
         })

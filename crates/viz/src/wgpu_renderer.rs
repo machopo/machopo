@@ -3689,7 +3689,7 @@ impl WgpuRenderer {
                 }
                 // The aggregator has replaced them: with the surface's quads,
                 // and with a `Texture`.
-                Material::Surface { .. } | Material::WebGl { .. } => return None,
+                Material::Surface { .. } | Material::Presented { .. } => return None,
             };
             Some(ResolvedQuad {
                 rect: quad.rect,

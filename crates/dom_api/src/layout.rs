@@ -861,6 +861,20 @@ pub trait FrameLayout: Any {
         let _ = (data, settings, flush);
     }
 
+    /// Draws what an `OffscreenCanvas` 2D context recorded in `data`, as
+    /// [`Self::flush_canvas_data`] does, and has that shown past the page: on the canvas
+    /// that `on` is, or a new one. `None` if the GPU process doesn't draw it, or it has
+    /// nothing yet, and by default.
+    fn present_canvas_data(
+        &mut self,
+        data: &mut canvas::CanvasData,
+        settings: canvas::CanvasSettings,
+        on: Option<&dyn canvas::PresentedCanvas>,
+    ) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+        let _ = (data, settings, on);
+        None
+    }
+
     /// The bitmaps of `OffscreenCanvas`es that the GPU process had and lost. None by
     /// default.
     fn lost_canvases(&self) -> Vec<Arc<canvas::CanvasResource>> {

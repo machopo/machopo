@@ -340,6 +340,18 @@ MotionMark 裡用 2D 畫布的四項（版本和跑法同 [RFC 0282 量的](../0
 
 選在 renderer 等（2027-01-01，1d）。README 原本寫照 WebGL。WebGL 不能這樣做，因為它的圖是 GPU process 自己畫的，renderer 不知道什麼時候好；這裡的形狀是 renderer 自己算的，送出去之後 GPU process 又照順序做，所以知道什麼時候不用再等。
 
+### worker 畫好的怎麼到畫面上
+
+3b，2027-01-01。照這裡的 WebGL 已經有的做法：頁面的 frame 只說那裡是哪一個畫布，Viz 畫的時候用它最新的一張。
+
+- **不照 Chromium 給每個畫布一個 frame sink**。那樣每換一張要交一個 frame，也要多管一組 `BeginFrame` 和 surface 的號碼。WebGL 在這裡用的是編號，2D 用另一種做法的話，同一件事就有兩套。
+- **由算形狀的 thread 送，排在圖的後面**。worker 自己不知道圖什麼時候送出去。同一條通道照順序做，所以 Viz 收到時那張圖一定在了；前面有 WebGL 還沒畫好的圖時，這一則也跟著排在後面。
+- **上一張等下一張交出去才放掉**。先放的話，Viz 剛好在中間畫就是空的。
+- **不是新的 frame，所以要另外擋**。頁面的 frame 和 Viz 的 `BeginFrame` 互相等，這條路兩邊都沒有。做法是 Viz 還沒畫到交來的那張時，不發下一個 `BeginFrame`。WebGL 不用：它的 `Present` 到 GPU 畫完才算結束。
+- **第一張還是要經過 main thread 一次**：頁面要先知道那裡改由誰畫，換大小也是。Chromium 也一樣：`transferControlToOffscreen()` 時先放一層透明的（`HTMLCanvasElement::CreateLayer`），main thread 收到 surface 的編號才換成真的（`SurfaceLayerBridge::EmbedSurface`）。
+
+量的時候頁面忙 3 秒、worker 每格畫一個數字：直接給 Viz 的每秒照樣約 60 張；由 CPU 畫、經過頁面的，3 秒都停著。頁面的 compositor 也不用再跟著每張交一個 frame，9 秒裡只交了 18 個。
+
 ### 怎麼讀回來
 
 1e，2027-01-01。畫布由 `CanvasRaster` thread 畫，讀也由它讀，所以和畫的順序一定對。
@@ -473,8 +485,8 @@ WebGL 在 GPU process 的另一條 thread 上畫，renderer 送出指令就走�
 2026-12-31 讀 `main`：
 
 - **worker 的 `OffscreenCanvas`**：三家都用 GPU 畫。Chromium 的 `OffscreenCanvas::ShouldAccelerate2dContext` 只看 GPU 能不能用，沒有面積的下限；Firefox 是 `gfx.canvas.remote.allow-offscreen`，預設打開；WebKit 和頁面的畫布共用 `CanvasBase::shouldAccelerate`。
-- **worker 畫好的怎麼到畫面上**（2027-01-01 讀 `main`）：三家都直接交給合成器，不經過頁面的 main thread。Chromium 是那個畫布自己的 frame sink（`CanvasResourceDispatcher::DispatchFrame`），Firefox 是 `ImageBridgeChild`（`OffscreenCanvasDisplayHelper::CommitFrameToCompositor`），WebKit 是 `PlaceholderLayerContents::copyFrame`。用 Chrome 160 試過：main thread 卡住 2 秒，worker 的 2D 畫布照樣每秒換 60 張。這裡的 WebGL 已經是這樣，2D 的還要等 main thread。
-- **形狀在哪裡算**：三家的 worker 都只記下畫了什麼，在 GPU process 裡才算。Chromium 是 GPU process 的 main thread，Firefox 是 `CanvasRenderThread`，都是大家共用一條；WebKit 是每個 `RemoteRenderingBackend` 一條，每個 worker 有自己的。這裡在 renderer 算，頁面的畫布有 `CanvasRaster` 這條 thread；worker 現在是自己算、自己畫。
+- **worker 畫好的怎麼到畫面上**（2027-01-01 讀 `main`）：三家都直接交給合成器，不經過頁面的 main thread。Chromium 是那個畫布自己的 frame sink（`CanvasResourceDispatcher::DispatchFrame`），Firefox 是 `ImageBridgeChild`（`OffscreenCanvasDisplayHelper::CommitFrameToCompositor`），WebKit 是 `PlaceholderLayerContents::copyFrame`。用 Chrome 160 試過：main thread 卡住 2 秒，worker 的 2D 畫布照樣每秒換 60 張。這裡怎麼做在 3b（上面的 worker 畫好的怎麼到畫面上）。
+- **形狀在哪裡算**：三家的 worker 都只記下畫了什麼，在 GPU process 裡才算。Chromium 是 GPU process 的 main thread，Firefox 是 `CanvasRenderThread`，都是大家共用一條；WebKit 是每個 `RemoteRenderingBackend` 一條，每個 worker 有自己的。這裡在 renderer 算，頁面的畫布有 `CanvasRaster` 這條 thread，worker 由 GPU 畫時也有自己的一條（已決定的事項 7）。
 - **算形狀比 script 久**：2560×1452、由 GPU 畫，每格 script 和算形狀各花 chart 0.8 / 1.9 ms、shapes 2.3 / 4.3 ms、fills 0.4 / 1.3 ms、multiply 1.2 / 3.5 ms。
 - **影片畫進畫布**：三家都有留在 GPU 上的路。Chromium 是 `HTMLVideoElement::CreateStaticBitmapImage` 的 `CreateAcceleratedImageFromVideoFrame`；Firefox 把解碼的 process 裡那張畫面的編號直接交給 `CanvasTranslator`（`MaybeGetSurfaceDescriptorForRemoteCanvas`）；WebKit 是 `GraphicsContext::drawVideoFrame`。
 

@@ -33,9 +33,9 @@ use crate::scroll_animator::{
 use crate::synced_scroll_offset::SyncedScrollOffset;
 use crate::{
     ClipNodeId, EffectNode, EffectNodeId, ElementId, Layer, LayerProperties, LayerTreeFrameSink,
-    LayerTreeSettings, PictureLayer, PropertyTrees, RenderSurfaceReason, ScrollNode, ScrollNodeId,
-    ScrollOffsets, ScrollTreeNode, SurfaceLayer, SwapPromise, Texture, TextureLayer,
-    TransformNodeId, VideoLayer,
+    LayerTreeSettings, PictureLayer, PresentedTexture, PropertyTrees, RenderSurfaceReason,
+    ScrollNode, ScrollNodeId, ScrollOffsets, ScrollTreeNode, SurfaceLayer, SwapPromise, Texture,
+    TextureLayer, TransformNodeId, VideoLayer,
 };
 
 /// Outcome of [`LayerTreeHostImpl::scroll_from`] or smooth scroll: whether any
@@ -696,6 +696,17 @@ impl LayerTreeImpl {
         let is_video = |layer: &LayerImpl| matches!(layer, LayerImpl::Video(_));
         self.layers.iter().any(is_video)
     }
+
+    /// The canvases it has that are shown past the page.
+    fn presented(&self) -> impl Iterator<Item = &PresentedTexture> {
+        self.layers.iter().filter_map(|layer| match layer {
+            LayerImpl::Texture(TextureLayerImpl { layer, .. }) => match &layer.texture {
+                Some(Texture::Presented(presented)) => Some(presented),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
 }
 
 /// Process-wide tile raster worker pool (`cc::CategorizedWorkerPool`),
@@ -769,6 +780,9 @@ pub struct LayerTreeHostImpl {
     drawn_document: Option<DocumentId>,
     /// The commit (its source frame number) of the last frame submitted.
     drawn_commit: Option<u64>,
+    /// The canvases that the frame submitted last has past the page: Viz draws it again till
+    /// it has another, so what they show is to be there.
+    presented: Vec<PresentedTexture>,
     /// The videos the last frame submitted has; none while it is hidden.
     videos_on_screen: HashSet<VideoStreamId>,
     /// The viewport's scroll offset: the main thread's, and what the impl
@@ -1089,6 +1103,7 @@ impl LayerTreeHostImpl {
             swap_promises: Vec::new(),
             drawn_document: None,
             drawn_commit: None,
+            presented: Vec::new(),
             videos_on_screen: HashSet::new(),
             scroll: SyncedScrollOffset::default(),
             container_scrolls: HashMap::new(),
@@ -3783,6 +3798,7 @@ impl LayerTreeHostImpl {
             } else {
                 HashSet::new()
             };
+            let presented = tree.presented().cloned().collect();
             // A frame Viz didn't get is one the user doesn't see: what was
             // drawn last stays what input is aimed at, and the promises
             // hear of no frame.
@@ -3795,6 +3811,8 @@ impl LayerTreeHostImpl {
             self.drawn_document = Some(document);
             self.drawn_commit = Some(commit);
             self.set_videos_on_screen(videos);
+            // What only the frame before has goes now that Viz has this one.
+            self.presented = presented;
             // With Viz's "frame drawn" of the same token: how long a
             // frame takes from here to the screen.
             tracing::debug!(frame_token = token, "frame submitted");
@@ -5455,9 +5473,10 @@ impl Drawing<'_> {
                             nearest_neighbor: layer.layer.nearest_neighbor,
                         }
                     }
-                    Texture::Presented(context) => Material::WebGl {
-                        context: *context,
+                    Texture::Presented(crate::PresentedTexture { by, .. }) => Material::Presented {
+                        by: *by,
                         uv_rect: part_of(&bounds, &rect),
+                        nearest_neighbor: layer.layer.nearest_neighbor,
                     },
                 };
                 out.states.push(state(bounds));
@@ -6274,7 +6293,7 @@ mod tests {
 
     use compositor_paint::{DisplayItemList, PaintFlags, PaintOp};
     use gfx::{Color, RectF, Size, SizeF, VideoRotation};
-    use protocol::viz::{CompositorFrame, LocalSurfaceId, Material};
+    use protocol::viz::{CompositorFrame, LocalSurfaceId, Material, Presenter};
     use protocol::webgl::WebGlContextId;
 
     use crate::{
@@ -6329,7 +6348,7 @@ mod tests {
                     Material::Surface { .. } => panic!("no surface"),
                     Material::RenderPass { .. } => panic!("no render pass"),
                     Material::Video { .. } => panic!("no video"),
-                    Material::WebGl { .. } => panic!("no canvas"),
+                    Material::Presented { .. } => panic!("no canvas"),
                 }
             }
             background.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -9230,6 +9249,50 @@ mod tests {
         assert_eq!(*part, RectF::new(7.5, 0.0, 15.0, 20.0));
     }
 
+    /// What is presented on a canvas is held till Viz has a frame without it: it draws the one
+    /// before till then.
+    #[test]
+    fn what_a_frame_shows_past_the_page_is_there_till_the_next() {
+        let held = Arc::new(());
+        let canvas = Presenter::Canvas(protocol::gpu_raster::PresentedCanvasId(1));
+        // What is shown so by each frame that is sent, and how many have it as that is.
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let (sends, held_by) = (sent.clone(), Arc::downgrade(&held));
+        let send = move |_: LocalSurfaceId, frame: CompositorFrame| {
+            let quads = frame.root_pass().unwrap().quad_list.iter();
+            let presented = quads.filter_map(|quad| match quad.material {
+                Material::Presented {
+                    by,
+                    nearest_neighbor,
+                    ..
+                } => Some((by, nearest_neighbor)),
+                _ => None,
+            });
+            let presented: Vec<_> = presented.collect();
+            let is_held = held_by.strong_count() > 1;
+            sends.lock().unwrap().push((presented, is_held));
+        };
+        let mut host =
+            LayerTreeHost::new_single_threaded(LayerTreeSettings::default(), Box::new(send));
+        let texture = crate::Texture::Presented(crate::PresentedTexture {
+            by: canvas,
+            held: held.clone(),
+        });
+        let page = page_of_dots();
+        let layer = crate::TextureLayer {
+            nearest_neighbor: true,
+            ..texture_layer()
+        };
+        let trees = PropertyTrees::default;
+        draw_with_texture(&mut host, &page, layer, Some(&texture), trees());
+        drop(texture);
+        host.set_layers([crate::Layer::from(page)], trees());
+        host.composite();
+        let all = [(vec![(canvas, true)], true), (vec![], true)];
+        assert_eq!(*sent.lock().unwrap(), all);
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
+
     /// What a context presents is one quad that names it, which all of the picture fills,
     /// whatever its size, and no resource of the frame's. Another context is damage where the
     /// layer is, and the same is none.
@@ -9238,7 +9301,12 @@ mod tests {
         let page = page_of_dots();
         let (mut host, frames) = host_with(LayerTreeSettings::default().shared_images);
         let mut draw = |layer: crate::TextureLayer, context: Option<u64>, trees: PropertyTrees| {
-            let texture = context.map(|id| crate::Texture::Presented(WebGlContextId(id)));
+            let texture = context.map(|id| {
+                crate::Texture::Presented(crate::PresentedTexture {
+                    by: Presenter::WebGl(WebGlContextId(id)),
+                    held: Arc::new(()),
+                })
+            });
             draw_with_texture(&mut host, &page, layer, texture.as_ref(), trees);
             let frames = frames.lock().unwrap();
             let frame = frames.last().unwrap();
@@ -9247,9 +9315,11 @@ mod tests {
                 .quad_list
                 .iter()
                 .filter_map(|quad| match quad.material {
-                    Material::WebGl { context, uv_rect } => {
-                        Some((context.0, drawn_at(pass, quad), uv_rect))
-                    }
+                    Material::Presented {
+                        by: Presenter::WebGl(context),
+                        uv_rect,
+                        ..
+                    } => Some((context.0, drawn_at(pass, quad), uv_rect)),
                     _ => None,
                 });
             let quads: Vec<_> = quads.collect();

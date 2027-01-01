@@ -121,7 +121,7 @@ pub trait Gpu: Send {
 /// What a context presents, for another thread than the one that draws: the page's, which has
 /// the canvas (Blink's `OffscreenCanvasPlaceholder` has the last frame's image). It is there
 /// for as long as anybody has this, though nobody draws with the context any more.
-pub trait Presented: std::fmt::Debug + Send + Sync {
+pub trait Presented: std::any::Any + std::fmt::Debug + Send + Sync {
     /// The one that a frame names it by.
     fn context(&self) -> WebGlContextId;
     /// The rows of the last from this one on, as [`PresentedRows`] has them, once all is done

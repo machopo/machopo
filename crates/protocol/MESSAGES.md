@@ -17,7 +17,7 @@
 | `FromBrowser` | Browser -> Renderer (Viz's way) | 3 | 1 | 0 |
 | `VideoDecoderMsg` | Renderer -> GPU process (video) | 7 | 3 | 0 |
 | `VideoDecoderClientMsg` | GPU process -> Renderer (video) | 4 | 0 | 0 |
-| `GpuRasterMsg` | Renderer -> GPU process (tiles) | 10 | 6 | 0 |
+| `GpuRasterMsg` | Renderer -> GPU process (tiles) | 11 | 7 | 0 |
 | `GpuRasterClientMsg` | GPU process -> Renderer (tiles) | 2 | 0 | 0 |
 | `WebGlMsg` | Renderer -> GPU process (WebGL) | 12 | 10 | 0 |
 | `WebGlClientMsg` | GPU process -> Renderer (WebGL) | 5 | 2 | 0 |
@@ -359,6 +359,7 @@
 | `Read` | `fixed` | CanvasRows | none | renderer->gpu |
 | `WebGl` | `fixed` | — | viz-surface | renderer->gpu |
 | `ForWebGl` | `fixed` | — | webgl-context | renderer->gpu |
+| `Present` | `fixed` | — | viz-surface | renderer->gpu |
 | `DestroyPicture` | `fixed` | — | — | — |
 | `DestroyPictures` | `fixed` | — | — | — |
 | `LetGo` | `fixed` | — | — | — |

@@ -27,8 +27,8 @@ use dom::{
     CanvasContext2dRef, CanvasGradient, CanvasHost, CanvasPattern, CanvasRenderingContext2d,
     CanvasStyleObject, EventTargetImpl, ExecutionContext, ImageBitmap, ImageBitmapRenderingContext,
     ImageData, ImageForCanvas, NodeRef, NodeRoot, OffscreenCanvasMode,
-    OffscreenCanvasRenderingContext2d, Path2d, PlaceholderFlush, PlaceholderFrame, SvgForCanvas,
-    TargetRoot, Window, WorkerGlobalScope, names,
+    OffscreenCanvasRenderingContext2d, Path2d, PlaceholderFlush, PlaceholderFrame, PresentedBy,
+    SvgForCanvas, TargetRoot, Window, WorkerGlobalScope, names,
 };
 use elise::{Gc, Persistent};
 use gfx::{AlphaType, Color, FillRule};
@@ -232,20 +232,26 @@ fn placeholder_frame_size(image: &gfx::ImageData, fallback: (u32, u32)) -> (u32,
         .map_or(fallback, |decoded| (decoded.width, decoded.height))
 }
 
-/// The last frame that is on `canvas`, if another draws on it: with an image of what WebGL has
-/// presented there by now, once the GPU process has drawn it.
+/// The last frame that is on `canvas`, if another draws on it: with an image of what is
+/// presented there by now, if it is shown past the page.
 fn placeholder_snapshot<'gc>(
     cx: &ApiCx<'_, 'gc>,
     canvas: NodeRef<'gc>,
 ) -> Option<PlaceholderFrame> {
     let mut frame = cx.canvas_placeholder_snapshot(canvas)?;
-    if let Some(presented) = frame.presented.take() {
-        let image = crate::webgl::presented_image(&*presented);
-        let image = image.and_then(|(image, alpha)| {
-            let mut bitmap = webgl_bitmap(image, alpha);
-            bitmap.premultiplied_for_draw()
-        });
-        frame.image = image.map(|image| (image, false));
+    match frame.presented.take() {
+        Some(PresentedBy::WebGl(presented)) => {
+            let image = crate::webgl::presented_image(&*presented);
+            let image = image.and_then(|(image, alpha)| {
+                let mut bitmap = webgl_bitmap(image, alpha);
+                bitmap.premultiplied_for_draw()
+            });
+            frame.image = image.map(|image| (image, false));
+        }
+        Some(PresentedBy::Context2d { canvas, opaque }) => {
+            frame.image = canvas.image().map(|image| (image, opaque));
+        }
+        None => {}
     }
     Some(frame)
 }
@@ -1435,8 +1441,21 @@ pub fn flush_dirty_placeholders(cx: &ApiCx<'_, '_>, time: PlaceholderFlush) {
                 let Some(context) = cx.offscreen_canvas_context_2d(canvas) else {
                     continue;
                 };
-                flush(cx, context, CanvasFlush::Read);
                 let settings = cx.canvas_2d_settings(context.as_2d());
+                if let Some(presented) = present(cx, context, canvas) {
+                    let frame = PlaceholderFrame {
+                        size: placeholder_size,
+                        image: None,
+                        origin_clean: with_data(cx, context, |data| data.origin_clean),
+                        presented: Some(PresentedBy::Context2d {
+                            canvas: presented,
+                            opaque: !settings.alpha,
+                        }),
+                    };
+                    cx.commit_offscreen_placeholder(canvas, frame);
+                    continue;
+                }
+                flush(cx, context, CanvasFlush::Read);
                 let background = canvas::background(settings);
                 let (snapshot, origin_clean) = with_data(cx, context, |data| {
                     (data.snapshot(background), data.origin_clean)
@@ -1478,11 +1497,30 @@ pub fn flush_dirty_placeholders(cx: &ApiCx<'_, '_>, time: PlaceholderFlush) {
                 size: placeholder_size,
                 image: None,
                 origin_clean: true,
-                presented: cx.present_webgl(canvas),
+                presented: cx.present_webgl(canvas).map(PresentedBy::WebGl),
             },
         };
         cx.commit_offscreen_placeholder(canvas, frame);
     }
+}
+
+/// Has what `context` of `canvas` draws be shown on the canvas's linked `<canvas>` past the
+/// page: `None` if the GPU process doesn't draw it.
+fn present<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    context: Gc<'gc, OffscreenCanvasRenderingContext2d>,
+    canvas: Gc<'gc, EventTargetImpl>,
+) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+    let this = CanvasContext2dRef::Offscreen(context);
+    let settings = cx.canvas_2d_settings(this);
+    let on = cx.offscreen_presented(canvas);
+    let execution_context = cx.offscreen_canvas_execution_context(canvas);
+    let document = execution_context.and_then(|it| cx.context_document_id(it));
+    cx.with_canvas_2d_data(this, |data| {
+        cx.lend_frame_layout(document, |layout| {
+            layout.present_canvas_data(data, settings, on.as_deref())
+        })
+    })?
 }
 
 fn opaque_blank_frame(size: (u32, u32), alpha: bool) -> Option<(gfx::ImageData, bool)> {

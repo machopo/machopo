@@ -3,7 +3,7 @@
 //! ops recorded, the path), and the canvases that drew. The renderer
 //! draws the ops (`shell`'s tests check the pixels).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -345,9 +345,37 @@ pub(crate) struct Drawing {
 
 /// Those of them that [`Drawing`] says are lost come first, as many as that.
 #[derive(Clone, Default)]
-pub(crate) struct Bitmaps(Rc<RefCell<(Vec<Arc<CanvasResource>>, usize)>>);
+pub(crate) struct Bitmaps(
+    Rc<RefCell<(Vec<Arc<CanvasResource>>, usize)>>,
+    Rc<Cell<Option<u64>>>,
+);
+
+/// What the GPU process draws, 3 by 2 of one color.
+#[derive(Debug)]
+struct Shown(u64);
+
+impl Shown {
+    fn pixels(&self) -> Vec<u8> {
+        [u8::try_from(self.0).unwrap(), 0, 0, 255].repeat(6)
+    }
+}
+
+impl canvas::PresentedCanvas for Shown {
+    fn id(&self) -> u64 {
+        self.0
+    }
+    fn image(&self) -> Option<gfx::ImageData> {
+        Some(gfx::ImageData::decoded(gfx::Size::new(3, 2), self.pixels()))
+    }
+}
 
 impl Bitmaps {
+    /// What an `OffscreenCanvas` draws for an element is shown past the page from now on, the
+    /// next that wasn't before by this number; or it isn't any more.
+    fn present(&self, next: Option<u64>) {
+        self.1.set(next);
+    }
+
     pub(crate) fn lose(&self, first: usize) {
         self.0.borrow_mut().1 = first;
     }
@@ -434,7 +462,7 @@ impl dom_api::FrameLayout for Drawing {
     ) {
         data.ops.clear();
         data.matrix = None;
-        if let Some(Bitmaps(bitmaps)) = &self.bitmaps {
+        if let Some(Bitmaps(bitmaps, _)) = &self.bitmaps {
             let (all, _) = &mut *bitmaps.borrow_mut();
             let id = u64::try_from(all.len()).unwrap();
             let bitmap = || {
@@ -446,11 +474,21 @@ impl dom_api::FrameLayout for Drawing {
         }
         let _ = data.pixels_mut(canvas::background(settings));
     }
+    fn present_canvas_data(
+        &mut self,
+        data: &mut canvas::CanvasData,
+        settings: canvas::CanvasSettings,
+        on: Option<&dyn canvas::PresentedCanvas>,
+    ) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+        let next = self.bitmaps.as_ref()?.1.get()?;
+        self.flush_canvas_data(data, settings, canvas::CanvasFlush::Draw);
+        Some(Arc::new(Shown(on.map_or(next, |on| on.id()))))
+    }
     fn lost_canvases(&self) -> Vec<Arc<CanvasResource>> {
         self.bitmaps.as_ref().map(Bitmaps::lost).unwrap_or_default()
     }
     fn release_canvases(&mut self) {
-        if let Some(Bitmaps(bitmaps)) = &self.bitmaps {
+        if let Some(Bitmaps(bitmaps, _)) = &self.bitmaps {
             let (all, _) = &mut *bitmaps.borrow_mut();
             all.retain(|bitmap| Arc::strong_count(bitmap) > 1);
         }
@@ -2853,6 +2891,79 @@ fn offscreen_contexts_that_are_gone_are_forgotten() {
         env.dom().read(|cx| cx.offscreen_contexts_for_testing())
     };
     assert_eq!([made(16), made(1)], [16, 1]);
+}
+
+/// The canvas of an element that isn't in charge of it any more: what the GPU process draws on
+/// it is shown past the page, which only hears of it if that is another canvas, or of another
+/// size or kind. What the page draws with it is what is there by then.
+#[test]
+fn what_the_gpu_draws_offscreen_is_on_the_element() {
+    let mut page = Page::new();
+    let bitmaps = Bitmaps::default();
+    bitmaps.present(Some(7));
+    page.engine.set_layout(bitmaps.layout());
+    page.run(
+        "var shown = document.createElement('canvas'); shown.width = 3; shown.height = 2;
+         document.body.appendChild(shown); shown.setAttribute('id', 'shown');
+         var o = shown.transferControlToOffscreen(), its = o.getContext('2d');
+         its.fillRect(0, 0, 9, 9);",
+    );
+    // What the element heard of, if it did: how large it is, and what is shown there.
+    let flush = |page: &mut Page| {
+        page.engine.flush_dirty_placeholders(PlaceholderFlush::Task);
+        let document = &page.document;
+        page.engine.dom_mut().mutate(|cx| {
+            let canvas = cx.element_by_id(document.get(cx.gc), "shown").unwrap();
+            cx.apply_placeholder_frames().then(|| {
+                let on = cx.canvas_presented(canvas).map(|by| match by {
+                    dom::PresentedBy::Context2d { canvas, opaque } => (canvas.id(), opaque),
+                    by => panic!("{by:?}"),
+                });
+                (cx.canvas_size(canvas), on)
+            })
+        })
+    };
+    assert_eq!(flush(&mut page), Some(((3, 2), Some((7, false)))));
+    bitmaps.present(Some(8));
+    page.run("its.fillRect(0, 0, 9, 9)");
+    assert_eq!(flush(&mut page), None, "it is where the last was");
+
+    page.run("ctx.drawImage(shown, 0, 0)");
+    let drawn = page.data(|data| {
+        let images = data.ops.iter().filter_map(|op| match op {
+            compositor_paint::PaintOp::DrawImage { image, .. } => Some(image.as_bytes().to_vec()),
+            _ => None,
+        });
+        images.collect::<Vec<_>>()
+    });
+    assert_eq!(drawn, [Shown(7).pixels()]);
+
+    // Another origin's image is on it from now on.
+    page.run(
+        "var img = document.createElement('img'); img.src = 'a.png';
+         log.push(error(() => shown.toDataURL()));",
+    );
+    image_fetched(&mut page, "https://example.test/a.png", (6, 4), false);
+    page.run("its.drawImage(img, 0, 0)");
+    assert_eq!(flush(&mut page), Some(((3, 2), Some((7, false)))));
+    page.run("log.push(error(() => shown.toDataURL()))");
+    assert_eq!(page.log(), "no error / SecurityError");
+
+    page.run("o.width = 5; its.fillRect(0, 0, 9, 9)");
+    assert_eq!(flush(&mut page), Some(((5, 2), Some((7, false)))));
+    bitmaps.present(None);
+    page.run("its.fillRect(0, 0, 9, 9)");
+    assert_eq!(flush(&mut page), Some(((5, 2), None)));
+    bitmaps.present(Some(9));
+    page.run("its.fillRect(0, 0, 9, 9)");
+    assert_eq!(flush(&mut page), Some(((5, 2), Some((9, false)))));
+    page.run(
+        "shown.remove(); shown = document.createElement('canvas');
+         document.body.appendChild(shown); shown.setAttribute('id', 'shown');
+         o = shown.transferControlToOffscreen(); its = o.getContext('2d', { alpha: false });
+         its.fillRect(0, 0, 9, 9)",
+    );
+    assert_eq!(flush(&mut page), Some(((300, 150), Some((9, true)))));
 }
 
 /// An `OffscreenCanvas` of a page's hears of it as a `<canvas>` does.

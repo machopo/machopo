@@ -27,7 +27,7 @@
 | 2f　收尾：`bench.py canvas`、整個階段的檢查 | ✅ | 2027-01-01 |
 | 3 worker 的 `OffscreenCanvas` | 🚧 | |
 | 3a　`OffscreenCanvas` 由 GPU 畫，在 worker 裡和 main thread 上都是；每個 worker 自己的 `CanvasRaster` thread | ✅ | 2027-01-01 |
-| 3b　畫好的直接給 Viz，不經過頁面的 main thread | | |
+| 3b　畫好的直接給 Viz，不經過頁面的 main thread | ✅ | 2027-01-01 |
 | 3c　worker 裡的來源也不讀回來：WebGL、`ImageBitmap` | | |
 | 3d　收尾：`bench.py canvas`、整個階段的檢查 | | |
 | 4 記憶體和三個平台 | | |
@@ -45,6 +45,7 @@
 | 2D 的畫布當 WebGL 的 texture，和讀成像素的一樣，兩種畫布都不讀回來 | `cargo test -p shell --test it gpu_raster::webgl_has_textures_of_canvases_where_they_are` |
 | 小的畫布畫了 GPU 上的東西，也不讀回來 | `cargo test -p shell --test it gpu_raster::small_canvases_are_drawn_with_what_the_gpu_process_has_where_it_is` |
 | GPU process 當掉時，它畫的畫布清空，網頁和 worker 聽到 `contextlost` 和 `contextrestored`，重畫後和原來一樣；CPU 畫的還在 | `cargo test -p shell --test it gpu_raster::canvases_are_lost_with_the_gpu_process` |
+| worker 畫的，頁面忙的時候照樣換上畫面；頁面自己的 `OffscreenCanvas` 換圖時，頁面不用跟著交 frame | `cargo test -p shell --test it gpu_raster::a_workers_canvas_is_shown_past_its_page` |
 
 ## 做過的檢查
 
@@ -219,3 +220,12 @@
 - `compositor` 372、`dom` 46 + 566、`dom_api` 91 + 333、`dom_js` 11 + 1,337 + 1、`renderer` 548 個測試都過，`shell` 的 `gpu_raster` 也過；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。
 - mutation test 17 個都抓到（`mutants-offscreen.toml`）。第一輪漏掉 1 個：DOM 記著的 context 裡，沒有人用的沒有清掉；補了測試。
 - WPT 的 `html/canvas/element`、`html/canvas/offscreen` 和 `the-canvas-element` 共 3,439 項，沒有打開開關的，和把下限暫時改成 1、由 GPU 畫的，都沒有和預期不同的。跑完還原。
+
+**3b，畫好的直接給 Viz**（2027-01-01）。一樣要 `--gpu-canvas`：
+
+- 怎麼做和為什麼在 `details.md` 的「worker 畫好的怎麼到畫面上」，量到的也在那裡。
+- 順便改對一處：`transferControlToOffscreen()` 的畫布由 WebGL 畫時，`image-rendering: pixelated` 之前沒有作用。
+- 測試：`protocol` 159 + 28、`viz` 568、`compositor` 375、`dom` 47 + 566、`dom_api` 91 + 333、`dom_js` 11 + 1,338 + 1、`renderer` 551、`browser` 425 + 605、`shell` 225 + 26 + 1,358 個都過；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。
+- mutation test 41 個都抓到（`mutants-presented.toml`）。第一輪漏掉 5 個，補了三處的測試：頁面自己的 `OffscreenCanvas` 也這樣交、worker 交出去的一張算一格、Viz 還沒畫到交來的那張時不發下一個 `BeginFrame`（其中 2 個第一輪寫得編不過，改了寫法才看得出來漏掉）。
+- WPT：`html/canvas/element`、`html/canvas/offscreen` 和 `the-canvas-element` 共 3,439 項，沒有打開開關的，和把下限暫時改成 1、由 GPU 畫的（畫了 1,305 次），都沒有和預期不同的。跑完還原。reftest 的 `canvas`、`effects`、`images` 也都過。
+- 模糊測試：`test.py browser fuzz` 五個目標各 3 分鐘，沒有找到問題。
