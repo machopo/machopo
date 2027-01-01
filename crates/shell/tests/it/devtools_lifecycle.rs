@@ -375,8 +375,9 @@ fn the_lifecycle_so_far_is_told_as_it_is_turned_on() {
     evaluate(&mut page, "0", None);
     assert!(!page.came("Page.lifecycleEvent"));
     enable(&mut page);
-    page.take_events("Page.");
     page.call(None, "Page.disable", json!({}));
+    // Till then they were live: the page's network may have gone quiet just now.
+    page.take_events("Page.");
     page.call(None, "Page.enable", json!({}));
     page.call(None, "Page.navigate", json!({ "url": server.url("/") }));
     std::thread::sleep(Duration::from_millis(300));
