@@ -25,11 +25,11 @@
 | 2d　2D 的畫布當 WebGL 的 texture | ✅ | 2027-01-01 |
 | 2e　小的畫布畫了 GPU 上的東西時，改用 GPU | ✅ | 2027-01-01 |
 | 2f　收尾：`bench.py canvas`、整個階段的檢查 | ✅ | 2027-01-01 |
-| 3 worker 的 `OffscreenCanvas` | 🚧 | |
+| 3 worker 的 `OffscreenCanvas` | ✅ | 2027-01-01 |
 | 3a　`OffscreenCanvas` 由 GPU 畫，在 worker 裡和 main thread 上都是；每個 worker 自己的 `CanvasRaster` thread | ✅ | 2027-01-01 |
 | 3b　畫好的直接給 Viz，不經過頁面的 main thread | ✅ | 2027-01-01 |
 | 3c　worker 裡的來源也不讀回來：WebGL、`ImageBitmap`；`bitmaprenderer` 直接顯示 | ✅ | 2027-01-01 |
-| 3d　收尾：`bench.py canvas`、整個階段的檢查 | | |
+| 3d　收尾：`bench.py canvas`、整個階段的檢查 | ✅ | 2027-01-01 |
 | 4 記憶體和三個平台 | | |
 
 ## 驗收
@@ -239,3 +239,12 @@
 - 測試：`compositor` 377、`dom` 47 + 566、`dom_api` 91 + 333、`dom_js` 11 + 1,339 + 1、`renderer` 553、`viz` 568、`browser` 425 + 605、`shell` 225 + 26 + 1,359 個都過；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。新的整個瀏覽器的測試在 Radeon 和 lavapipe 上都過。
 - mutation test 21 個都抓到（`mutants-bitmaps.toml`）。第一輪漏掉 1 個：worker 的圖改走頁面，畫面看不出來，由 `renderer` 新的測試抓。
 - WPT：`html/canvas/element`、`html/canvas/offscreen`、`the-canvas-element` 和 `imagebitmap-renderingcontext` 共 3,473 項，沒有打開開關的，和把下限暫時改成 1、由 GPU 畫的（畫了 1,338 次），都沒有和預期不同的。跑完還原。reftest 的 `canvas`、`effects`、`images` 也都過。
+
+**3d，第 3 段的收尾**（2027-01-01）：
+
+- 數字在 `details.md` 的「第 3 段做完量到的」：worker 畫的在兩種大小上都到 60 fps，CPU 時間是由 CPU 畫時的 1/3 到 1/7。`bench.py canvas` 多了 `worker` 和 `bitmap` 兩種；工具自己的測試（`canvas_test.py`）過。
+- `cargo test --workspace` 12,782 個裡 12,781 個過（14 個平常就略過）。沒過的是 `shell` 的 `devtools_lifecycle::the_lifecycle_so_far_is_told_as_it_is_turned_on`，和畫布無關：網路安靜 500 ms 之後才來的 `networkIdle`，在機器忙時落在測試收掉事件和 `Page.disable` 之間。把等待改成 480 和 495 ms 就能重現（144 次全部失敗）；改成先關掉再收，同樣的等待 288 次都過，這個檔案的 11 個測試也都過。
+- 格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。
+- `test.py boundary` 84 個情境和 20 個新的 seed 都和預期一樣。`test.py browser fuzz` 五個目標各 3 分鐘，沒有找到問題。
+- 沒有打開開關的 reftest 和 WPT、把下限改成 1 由 GPU 畫的 WPT，是 3c 跑的（3c 的紀錄），之後瀏覽器的程式沒有再改。
+- 準備第 4 段時發現草稿寫的 Chromium 不對：把看不到的分頁的畫布壓縮起來的那個功能預設關著。「待決定」改了。

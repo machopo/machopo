@@ -245,7 +245,7 @@ GPU process 的檢查和 RFC 0282 的一樣：先複製再檢查、每個編號�
 
 各段開始前決定。
 
-1. **畫布的記憶體上限，和看不到的分頁怎麼辦**（第 4 段前）：Chromium 把看不到的分頁的畫布讀回來壓縮，放掉 GPU 上的。畫布的圖片快取和暫存的圖層要算進去：原型裡它們的上限和 tile 的分開算，等於多一倍。留著重用的 texture 也是：4K 的畫布畫 WebGL 畫的時不夠用（`details.md` 的「第 2 段做完量到的」）。
+1. **畫布的記憶體上限，和看不到的分頁怎麼辦**（第 4 段前）：Chromium 有把看不到的分頁的畫布讀回來壓縮、放掉 GPU 上的程式，但是預設關著（2027-01-01 讀 `main`：`kCanvas2DHibernation`，註解說因為 PDF 預覽空白和 ARM64 的 macOS 上畫布壞掉）；打開著的只有看不到時不留重用的 texture（`CanvasRenderingContext2D::PageVisibilityChanged`）。畫布的圖片快取和暫存的圖層要算進去：原型裡它們的上限和 tile 的分開算，等於多一倍。留著重用的 texture 也是：4K 的畫布畫 WebGL 畫的時不夠用（`details.md` 的「第 2 段做完量到的」）。
 
 ## 之後的可能
 
