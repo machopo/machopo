@@ -28,9 +28,48 @@ to = '''GpuRasterMsg::Begin | GpuRasterMsg::LetGoOfImages(_) | GpuRasterMsg::Let
 name = "a canvas that isn't drawn yet is given"
 test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
 file = "crates/compositor/src/gpu_raster/canvases.rs"
-from = '''        image.wait_until_sent();
-        let number = CanvasForWebGl'''
-to = '''        let number = CanvasForWebGl'''
+from = '''image.once_sent(move || canvases.give_to_webgl(&its, number));'''
+to = '''canvases.give_to_webgl(&its, number);'''
+
+[[mutant]]
+name = "a canvas that is sent already is never given"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+file = "crates/compositor/src/shared_image.rs"
+from = '''            waiting.push(Box::new(and_then));
+            return;
+        }
+        and_then();'''
+to = '''            waiting.push(Box::new(and_then));
+        }'''
+
+[[mutant]]
+name = "a canvas that is yet to be sent is never given"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+file = "crates/compositor/src/shared_image.rs"
+from = '''            waiting.push(Box::new(and_then));
+            return;'''
+to = '''            return;'''
+
+[[mutant]]
+name = "what WebGL draws is sent before what it waits for"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''|it| it.to_give > 0'''
+to = '''|_| false'''
+
+[[mutant]]
+name = "one that is given is all that are waited for"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''state.to_give = state.to_give.saturating_sub(1);'''
+to = '''state.to_give = 0;'''
+
+[[mutant]]
+name = "nobody hears that all are given"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib"]
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''            self.all_given.notify_all();'''
+to = '''            '''
 
 [[mutant]]
 name = "a canvas that is lost is given"

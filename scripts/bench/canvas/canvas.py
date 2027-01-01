@@ -5,8 +5,10 @@ and in Chrome.
 A page (`page.html`) has one canvas as large as the window and draws on it
 anew each frame, one kind of thing (`KINDS`) a run: nearly nothing; lines and
 labels, as a chart; 1,500 small circles; 800 small pictures; 30 large
-gradients; and 500 circles that overlap, by `lighter`, `multiply` and
-`darken`. Each browser (`BROWSERS`) runs it headless, one after the other,
+gradients; 500 circles that overlap, by `lighter`, `multiply` and `darken`;
+and another canvas as large, a video (`--video FILE`) and what WebGL drew,
+each once over all of it and 20 times smaller. In `texture` the page's canvas
+is WebGL's, which draws the chart, a texture made of a 2D canvas. Each browser (`BROWSERS`) runs it headless, one after the other,
 `--runs` times over: machopo with its canvases drawn by its renderer's CPU and
 by its GPU process, and Chrome for Testing, with the GPU. After `SETTLE`
 seconds the tool looks for `--seconds` at the frames the page drew, the CPU
@@ -18,7 +20,8 @@ The report (`target/bench/canvas/canvas.md`, and `canvas.json`) has each
 number a frame, the runs' median, for each of `--scales`, the device scale
 factor: 2 is a high-DPI laptop's screen (2560×1452), 3 a 4K one. A run fails
 if the canvas isn't drawn by what it is to be (machopo's log, Chrome's
-`SystemInfo`), as its numbers would be the other's.
+`SystemInfo`), as its numbers would be the other's, or if what the GPU process
+has is read back for it to draw.
 
 It needs a machine that does nothing else, and its power plugged in.
 
@@ -35,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -42,7 +46,8 @@ import common  # noqa: E402
 
 RESULTS = common.ROOT / "target" / "bench" / "canvas"
 PAGE = Path(__file__).resolve().parent / "page.html"
-KINDS = ("blank", "chart", "shapes", "sprites", "fills", "lighter", "multiply", "darken")
+KINDS = ("blank", "chart", "shapes", "sprites", "fills", "lighter", "multiply", "darken", "canvas", "webgl", "texture",
+         "video")
 
 # machopo's window, CSS px, and Chrome's, whose page is as large: what is above it is higher.
 WINDOW = (1280, 800)
@@ -52,6 +57,10 @@ SETTLE = 2.5
 
 # What machopo says each time the GPU process was given some canvases to draw.
 ON_GPU = re.compile(r"canvases_on_gpu=[1-9]")
+# And each time it read what the GPU process has of these.
+READ = re.compile(r"(?:canvases|videos|webgl)_read=")
+LOG = ",".join(["error", "compositor::gpu_raster=debug",
+                *(f"renderer::{name}=debug" for name in ("canvas_readback", "video_decoder", "webgl"))])
 SWITCHES = {
     "machopo, CPU": ["--gpu-raster=gpu"],
     "machopo, GPU": ["--gpu-raster=gpu", "--gpu-canvas"],
@@ -104,9 +113,10 @@ def gpu_use(root: int, proc: Path = Path("/proc")) -> tuple[float, int] | None:
     return sum(busy for busy, _ in clients.values()) / 1e9, sum(memory for _, memory in clients.values())
 
 
-def measure(browser: str, binary: Path, kind: str, scale: float, seconds: float) -> dict:
+def measure(browser: str, binary: Path, kind: str, scale: float, seconds: float, video: Path | None = None) -> dict:
     """`kind` in a new `browser`: its frames a second, and what one took."""
-    env = {**os.environ, "RUST_LOG": "error,compositor::gpu_raster=debug", "NO_COLOR": "1"}
+    env = {**os.environ, "RUST_LOG": LOG, "NO_COLOR": "1"}
+    drawn = f"{kind} {video.resolve().as_uri()}" if kind == "video" else kind
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as made, \
             tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
         if browser == CHROME:
@@ -123,7 +133,7 @@ def measure(browser: str, binary: Path, kind: str, scale: float, seconds: float)
             if browser != CHROME:
                 bounds = {"width": WINDOW[0], "height": WINDOW[1]}
                 pipe.call("Browser.setWindowBounds", {"windowId": 1, "bounds": bounds})
-            session = pipe.navigate(f"{PAGE.as_uri()}#{kind}")
+            session = pipe.navigate(f"{PAGE.as_uri()}#{urllib.parse.quote(drawn)}")
             time.sleep(SETTLE)
 
             def now() -> tuple:
@@ -139,7 +149,10 @@ def measure(browser: str, binary: Path, kind: str, scale: float, seconds: float)
                 on_gpu, should_be = status.startswith("enabled"), True
             else:
                 log.seek(0)
-                on_gpu, should_be = ON_GPU.search(log.read()) is not None, "--gpu-canvas" in arguments
+                logged = log.read()
+                on_gpu, should_be = ON_GPU.search(logged) is not None, "--gpu-canvas" in arguments
+                if should_be and READ.search(logged):
+                    raise SystemExit(f"{browser}: what the GPU process has was read for {kind}")
         finally:
             pipe.close()
     if on_gpu != should_be:
@@ -195,12 +208,16 @@ def report(results: dict[str, dict[str, dict]], env: dict, runs: int, seconds: f
 
 
 def cmd_canvas(args) -> int:
-    kinds = args.kinds.split(",") if args.kinds else KINDS
+    kinds = args.kinds.split(",") if args.kinds else [kind for kind in KINDS if kind != "video" or args.video]
     browsers = [browser for browser in BROWSERS if browser != CHROME or not args.no_chrome]
     for kind in kinds:
         if kind not in KINDS:
             print(f"no {kind}; there are: {', '.join(KINDS)}")
             return 2
+    if "video" in kinds and not args.video:
+        print("video: which? (--video FILE)")
+        return 2
+    video = args.video and Path(args.video)
     env = common.environment(args.profile)
     if env["power"] == "battery":
         print("warning: on battery power, the times may not be comparable")
@@ -215,7 +232,7 @@ def cmd_canvas(args) -> int:
     for run in range(1, args.runs + 1):
         for kind, scale in cases:
             for browser in browsers:
-                got = measure(browser, binaries[browser], kind, scale, args.seconds)
+                got = measure(browser, binaries[browser], kind, scale, args.seconds, video)
                 row = found[f"{kind} {scale:g}"]
                 row[browser].append(got)
                 if got["size"] != row[browsers[0]][0]["size"]:

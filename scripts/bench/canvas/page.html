@@ -7,12 +7,18 @@
 </style>
 <canvas></canvas>
 <script>
-  // `#KIND`: what is drawn. Lengths are in the screen's pixels at a device scale factor of 1.
+  // `#KIND`, or `#KIND VIDEO`: what is drawn, and the address of the video that it is drawn
+  // with. Lengths are in the screen's pixels at a device scale factor of 1.
   const canvas = document.querySelector("canvas");
   const scale = devicePixelRatio;
   const width = (canvas.width = Math.round(innerWidth * scale));
   const height = (canvas.height = Math.round(innerHeight * scale));
-  const x = canvas.getContext("2d");
+  const [kind, file] = decodeURIComponent(location.hash.slice(1)).split(" ");
+  // A canvas on no page, as large. For `texture` it has what is drawn, and WebGL the page's.
+  const other = document.createElement("canvas");
+  [other.width, other.height] = [width, height];
+  const x = (kind === "texture" ? other : canvas).getContext("2d");
+  const gl = { texture: canvas, webgl: other }[kind]?.getContext("webgl");
 
   // The same numbers each frame, so that what moves is the same too.
   let seed = 1;
@@ -29,13 +35,13 @@
     on.fillRect(20, 20, 10, 10);
   }
 
-  function circles(n, count, radius, color) {
+  function circles(n, count, radius, color, on = x) {
     seed = 5;
     for (let i = 0; i < count; i++) {
-      x.fillStyle = color();
-      x.beginPath();
-      x.arc((random() * width + n * 2) % width, random() * height, radius * scale, 0, 7);
-      x.fill();
+      on.fillStyle = color();
+      on.beginPath();
+      on.arc((random() * width + n * 2) % width, random() * height, radius * scale, 0, 7);
+      on.fill();
     }
   }
 
@@ -92,13 +98,92 @@
     lighter: (n) => blended(n, "lighter", "#000", () => `rgb(${random() * 90} ${random() * 90} 60)`),
     multiply: (n) => blended(n, "multiply", "#fff", () => `rgb(${random() * 255} ${random() * 255} 200)`),
     darken: (n) => blended(n, "darken", "#fff", () => `rgb(${random() * 255} ${random() * 255} 200)`),
+    // What another canvas has: all of it, and some of it, smaller, 20 times.
+    canvas(n) {
+      const on = (kinds.canvas.on ??= other.getContext("2d"));
+      on.clearRect(0, 0, width, height);
+      circles(n, 300, 8, () => `rgb(${random() * 255} ${random() * 255} 90)`, on);
+      shown(other, n);
+    },
+    video: (n) => shown(video, n),
+    webgl(n) {
+      boxes(n);
+      shown(other, n);
+    },
+    // A chart is made a texture, which is all that WebGL draws.
+    texture(n) {
+      kinds.chart(n);
+      const { TEXTURE_2D, RGBA, UNSIGNED_BYTE } = gl;
+      if (!kinds.texture.is_ready) textured();
+      kinds.texture.is_ready = true;
+      gl.texImage2D(TEXTURE_2D, 0, RGBA, RGBA, UNSIGNED_BYTE, other);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    },
   };
 
-  const draw = kinds[location.hash.slice(1)];
+  function shown(what, n) {
+    x.clearRect(0, 0, width, height);
+    x.drawImage(what, 0, 0, width, height);
+    for (let i = 0; i < 20; i++) {
+      x.drawImage(what, 50 + i * 10, 40, 400, 300, (i / 20) * width, (n + i * 20) % height, width / 24, height / 24);
+    }
+  }
+
+  // 200 boxes of one color each.
+  function boxes(n) {
+    seed = 3;
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.enable(gl.SCISSOR_TEST);
+    for (let i = 0; i < 200; i++) {
+      gl.scissor((random() * width + n * 2) % width, random() * height, 40 * scale, 40 * scale);
+      gl.clearColor(random(), random(), 0.4, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+  }
+
+  // Has WebGL draw the texture that is bound over all of its canvas.
+  function textured() {
+    const program = gl.createProgram();
+    for (const [type, text] of [
+      [gl.VERTEX_SHADER, "attribute vec2 at; varying vec2 from;" +
+        "void main() { from = at; gl_Position = vec4(at.x * 2. - 1., 1. - at.y * 2., 0, 1); }"],
+      [gl.FRAGMENT_SHADER, "precision mediump float; varying vec2 from; uniform sampler2D image;" +
+        "void main() { gl_FragColor = texture2D(image, from); }"],
+    ]) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, text);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+    }
+    gl.linkProgram(program);
+    gl.useProgram(program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 2, 0, 0, 2]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    for (const name of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) {
+      gl.texParameteri(gl.TEXTURE_2D, name, gl.NEAREST);
+    }
+    for (const name of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) {
+      gl.texParameteri(gl.TEXTURE_2D, name, gl.CLAMP_TO_EDGE);
+    }
+  }
+
+  const draw = kinds[kind];
+  const video = document.createElement("video");
+  async function played() {
+    if (!file) return;
+    [video.src, video.muted, video.loop] = [file, true, true];
+    await video.play();
+  }
   let image;
   // How many frames were drawn.
   let frames = 0;
-  createImageBitmap(dot).then((bitmap) => {
+  Promise.all([createImageBitmap(dot), played()]).then(([bitmap]) => {
     image = bitmap;
     requestAnimationFrame(function frame() {
       draw(frames++);

@@ -24,7 +24,7 @@
 | 2c　WebGL 畫到 2D 的畫布 | ✅ | 2027-01-01 |
 | 2d　2D 的畫布當 WebGL 的 texture | ✅ | 2027-01-01 |
 | 2e　小的畫布畫了 GPU 上的東西時，改用 GPU | ✅ | 2027-01-01 |
-| 2f　收尾：`bench.py canvas`、整個階段的檢查 | | |
+| 2f　收尾：`bench.py canvas`、整個階段的檢查 | ✅ | 2027-01-01 |
 | 3 worker 的 `OffscreenCanvas` | | |
 | 4 記憶體和三個平台 | | |
 
@@ -37,6 +37,9 @@
 | 網頁的效果蓋到 GPU 畫的畫布，和蓋到 CPU 畫的一樣：`opacity`、`filter`、`mask`、混色、`clip-path`、圓角、捲動、透視、上面有 `backdrop-filter` | `cargo test -p shell --test it gpu_raster::effects_are_on_the_canvases_that_the_gpu_process_draws` |
 | 畫布畫到別的畫布，和 CPU 畫的一樣，一次都不讀回來：原樣、一部分、縮很小、當圖案、畫到自己、不在頁面上的、同源 `<iframe>` 裡的，還有已經關掉的視窗的（用 `ImageBitmap` 和圖案留著） | `cargo test -p shell --test it gpu_raster::canvases_are_drawn_on_others_where_they_are` |
 | 影片畫到用 GPU 的畫布：CPU 解碼的和 CPU 畫的一樣；顯示卡解碼的也一樣（顏色的邊緣除外），而且一次都不讀回來 | `cargo test -p shell --test it gpu_raster::canvases_are_drawn_with_videos`；顯示卡解碼的要手動跑：`cargo test -p shell --test it gpu_raster::canvases_are_drawn_with_the_gpus_videos_where_they_are -- --ignored` |
+| WebGL 畫的畫到 2D 的畫布，和 CPU 畫的一樣，一次都不讀回來 | `cargo test -p shell --test it gpu_raster::canvases_are_drawn_with_what_webgl_drew_where_it_is` |
+| 2D 的畫布當 WebGL 的 texture，和讀成像素的一樣，兩種畫布都不讀回來 | `cargo test -p shell --test it gpu_raster::webgl_has_textures_of_canvases_where_they_are` |
+| 小的畫布畫了 GPU 上的東西，也不讀回來 | `cargo test -p shell --test it gpu_raster::small_canvases_are_drawn_with_what_the_gpu_process_has_where_it_is` |
 | GPU process 當掉時，它畫的畫布清空，網頁聽到 `contextlost` 和 `contextrestored`，重畫後和原來一樣；CPU 畫的還在 | `cargo test -p shell --test it gpu_raster::canvases_are_lost_with_the_gpu_process` |
 
 ## 做過的檢查
@@ -189,3 +192,13 @@
 - 查了 Chrome 之後改了 `details.md` 的比較表：它搬的是畫了「在 GPU 上的 canvas」的畫布，影片不算。它的小畫布一開始就在 GPU 上，結果和這裡一樣。
 - `canvas` 34、`compositor` 371、`dom_api` 91 + 333、`dom_js` 11 + 1,334 + 1、`renderer` 546、`shell` 225 + 26 + 1 + 1,357、`viz` 565 + 1、`webgl` 177 個測試，除了 `shell` 的 `event_loop::a_parser_parses_on_while_responses_keep_coming` 都過。那一個在機器很忙時會逾時，以前就有；單獨跑三次都過。
 - mutation test 7 個都抓到（`mutants-small.toml`）。用整個瀏覽器的那一個在 overlay 裡開不起瀏覽器，直接在工作目錄裡弄壞、跑完再還原。
+
+**2f，第 2 段的收尾**（2027-01-01）：
+
+- 數字在 `details.md` 的「第 2 段做完量到的」：四種來源在兩種大小上都到 60 fps，CPU 時間是由 CPU 畫時的 1/5 到 1/100。`bench.py canvas` 多了 `canvas`、`webgl`、`video` 和 `texture` 四種。
+- 量了之後改了 2d 的一件事：網頁把畫布交給 WebGL 時不再等它送出去，一次從平均 1.8 ms（4K 是 2.4 ms）降到 0.03 ms。等的那幾個測試 24 個一起跑，共 2,000 次，沒有失敗。mutation test 換掉 1 個、多了 5 個，這兩個檔案的 10 個都抓到，其中 2 個是等到逾時才發現；第一輪漏掉 1 個，是測試靠時間差看有沒有在等，改成直接看還有幾張沒交。
+- 找到但沒有改：4K 的畫布畫 WebGL 畫的，GPU process 每兩格向驅動要一次 texture。留到第 4 段和記憶體的上限一起決定。
+- `cargo test --workspace` 12,759 個都過（14 個平常就略過）；顯示卡解碼的影片畫到畫布的那個測試手動跑，也過。格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。
+- `test.py boundary` 84 個情境和 20 個新的 seed 都和預期一樣。模糊測試是改 2d 那件事之前跑的（2d 的紀錄），之後訊息和 GPU process 都沒有再改。
+- 沒有打開開關時：reftest 的 `canvas`、`effects`、`images` 都過；WPT 的 `html/canvas/element`、`html/canvas/offscreen` 和 `the-canvas-element` 沒有和預期不同的。
+- 把下限暫時改成 1，同樣的 WPT 由 GPU 畫再跑一次（3,439 項，由 GPU 畫了 943 次），也沒有和預期不同的。跑完還原。

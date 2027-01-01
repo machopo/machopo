@@ -18,7 +18,7 @@
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use base::AtomicSequenceNumber;
 use compositor_paint::PaintOp;
@@ -72,11 +72,15 @@ pub struct GpuCanvases {
     /// What those are called that WebGL's textures are made of, each time.
     for_webgl: AtomicSequenceNumber<u64>,
     state: Mutex<State>,
+    /// Once [`State::to_give`] is none again.
+    all_given: Condvar,
     there: Mutex<There>,
 }
 
 #[derive(Default)]
 struct State {
+    /// How many pictures WebGL contexts wait for that are yet to be sent.
+    to_give: usize,
     /// How many bytes of images the GPU process keeps for them.
     image_bytes: usize,
     /// How many bytes their pictures may take there: none, and it draws none.
@@ -129,6 +133,7 @@ impl GpuCanvases {
             mailboxes: AtomicSequenceNumber::<u64>::starting_at(1),
             for_webgl: AtomicSequenceNumber::<u64>::starting_at(1),
             state: Mutex::default(),
+            all_given: Condvar::default(),
             there: Mutex::default(),
         })
     }
@@ -298,7 +303,9 @@ impl GpuCanvases {
     /// gives one: `copy` has the context give it ([`WebGlMsg::Copy`]), if there is room for
     /// it. `None` if there isn't, or `copy` gives none.
     ///
-    /// Any thread's: the GPU process hears of it at once, and waits for it to be drawn.
+    /// Any thread's: the GPU process hears of it at once, and waits for it to be drawn. But
+    /// what contexts wait for of canvases ([`Self::for_webgl`]) is sent first, if it isn't
+    /// yet: after this, it would wait for the context, and the context for it.
     ///
     /// [`WebGlMsg::Copy`]: protocol::webgl::WebGlMsg::Copy
     pub fn of_webgl(
@@ -312,6 +319,8 @@ impl GpuCanvases {
             return None;
         }
         let (room, lost) = self.room(size, 1)?;
+        let all_given = self.all_given.wait_while(self.state(), |it| it.to_give > 0);
+        drop(all_given.unwrap_or_else(PoisonError::into_inner));
         let picture = copy()?;
         let image = ClientSharedImage::of_canvas(self, self.next_mailbox());
         let made = PictureOfWebGl {
@@ -334,16 +343,12 @@ impl GpuCanvases {
 
     /// Has the GPU process give `image` to a WebGL context that is told to wait for it by
     /// `tell` ([`WebGlMsg::Canvas`]), if it is a canvas's picture that is there: false if not.
-    /// `tell` says whether the context was told.
-    ///
-    /// Waits till the picture is sent, which takes the thread that records it no longer than
-    /// it would take this one. Else what this one has the context draw next, for a canvas
-    /// ([`Self::of_webgl`]), would be before it among what the GPU process does for canvases:
-    /// that would wait for the context, and the context for this.
+    /// `tell` says whether the context was told. The thread that has the picture drawn has it
+    /// given, as soon as it is sent: this one goes on.
     ///
     /// [`WebGlMsg::Canvas`]: protocol::webgl::WebGlMsg::Canvas
     pub fn for_webgl(
-        &self,
+        self: &Arc<Self>,
         image: &ImageData,
         tell: impl FnOnce(CanvasForWebGl, Size) -> bool,
     ) -> bool {
@@ -351,15 +356,28 @@ impl GpuCanvases {
         let Some(Picture { image, size, .. }) = picture else {
             return false;
         };
-        image.wait_until_sent();
         let number = CanvasForWebGl(self.for_webgl.get_next());
         if tell(number, *size) {
-            self.send_or_gone(GpuRasterMsg::ForWebGl(PictureForWebGl {
-                mailbox: image.mailbox(),
-                picture: number,
-            }));
+            let mut state = self.state();
+            state.to_give = state.to_give.saturating_add(1);
+            drop(state);
+            let (canvases, its) = (Arc::clone(self), image.clone());
+            image.once_sent(move || canvases.give_to_webgl(&its, number));
         }
         true
+    }
+
+    /// `image` was sent, and is what a context waits for by this number.
+    fn give_to_webgl(&self, image: &ClientSharedImage, number: CanvasForWebGl) {
+        self.send_or_gone(GpuRasterMsg::ForWebGl(PictureForWebGl {
+            mailbox: image.mailbox(),
+            picture: number,
+        }));
+        let mut state = self.state();
+        state.to_give = state.to_give.saturating_sub(1);
+        if state.to_give == 0 {
+            self.all_given.notify_all();
+        }
     }
 
     /// Has the GPU process draw `canvases`, each as its next picture: in batches, each

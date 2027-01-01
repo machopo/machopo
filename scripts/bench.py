@@ -134,7 +134,9 @@ def main() -> int:
         "in Chrome for Testing: the CPU's and the GPU's time a frame (target/bench/canvas/canvas.md)",
     )
     canvas.add_argument("--kinds", help="only these (comma-separated): blank, chart, shapes, sprites, fills, lighter, "
-                        "multiply, darken")
+                        "multiply, darken; with another canvas, what WebGL drew or a video: canvas, webgl, video; "
+                        "and as a texture of WebGL's: texture")
+    canvas.add_argument("--video", help="the file that video is drawn with, which Chrome plays too; not drawn without")
     canvas.add_argument("--scales", default="2,3", help="the device scale factors (default 2,3: a high-DPI laptop's "
                         "screen and a 4K one)")
     canvas.add_argument("--runs", type=int, default=3, help="runs of each, the median taken (default 3)")
