@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<!-- `overflow-clip-margin`, for clip-margin.txt: a box that clips, with a
+     badge over its top right corner that the margin lets show; the same
+     margin on what is in a scroller, which scrolls as far as that shows.
+     #says counts the clicks on the badge and on the page, and has how far the
+     scroller is; "More" and "Less" change the margin, in a transition. -->
+<title>overflow-clip-margin</title>
+<style>
+  :root { --margin: 20px }
+  body { margin: 0; height: 100vh }
+  .clips { overflow: clip; overflow-clip-margin: var(--margin);
+           transition: overflow-clip-margin 0.2s linear }
+  #box { position: absolute; left: 50px; top: 50px; width: 100px; height: 100px;
+         border-radius: 12px; background: #ceead6 }
+  #badge { position: absolute; left: 60px; top: -40px; width: 120px; height: 80px;
+           background: #1a73e8 }
+  #scroller { position: absolute; left: 300px; top: 50px; width: 150px; height: 100px;
+              overflow: auto; background: #e8f0fe }
+  #wide { width: 500px; height: 60px; background: linear-gradient(to right, #1a73e8, #d93025) }
+  #controls { position: absolute; left: 50px; top: 250px }
+</style>
+<div id="box" class="clips"><div id="badge"></div></div>
+<div id="scroller"><div id="inner" class="clips"><div id="wide"></div></div></div>
+<div id="controls">
+  <button id="more">More</button>
+  <button id="less">Less</button>
+  <span id="says"></span>
+</div>
+<script>
+  const clicks = { badge: 0, page: 0 };
+  const scroller = document.getElementById("scroller");
+  const say = () => {
+    document.getElementById("says").textContent =
+      `badge ${clicks.badge}, page ${clicks.page}, scrolled ${Math.round(scroller.scrollLeft)}`;
+  };
+  document.addEventListener("click", event => {
+    if (event.target.id == "badge") clicks.badge += 1;
+    else if (event.target == document.body) clicks.page += 1;
+    say();
+  });
+  scroller.addEventListener("scroll", say);
+  const to = margin => () => {
+    document.documentElement.style.setProperty("--margin", margin);
+    document.getElementById("box").addEventListener("transitionend", () => {
+      document.getElementById("says").textContent = `margin ${margin}`;
+    }, { once: true });
+  };
+  document.getElementById("more").onclick = to("60px");
+  document.getElementById("less").onclick = to("-20px");
+</script>

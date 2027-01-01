@@ -1236,7 +1236,7 @@ pub fn hit_test(layout_view: &BoxFragment, pre: &PrePaint, point: PointF) -> Hit
 /// `(owner, child_css_point)` if and only if the topmost hit target is one of
 /// the live remote `<iframe>` elements in `remote_owners` AND `point` falls
 /// inside that `<iframe>`'s content box and `properties.contents` clip chain
-/// (including `border-radius` `InnerClip` and `clip-path`, excluding borders
+/// (including its overflow clip's `border-radius` and `clip-path`, excluding borders
 /// and padding).
 pub fn hit_test_remote_frame(
     layout_view: &BoxFragment,

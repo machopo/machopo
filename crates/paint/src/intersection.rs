@@ -208,14 +208,10 @@ impl Walk<'_> {
                 fragment.size.height,
             );
             let as_root = self.roots.contains(&node).then(|| {
-                let rect = if layout::clips_content(&fragment.style) {
-                    let b = &fragment.border;
-                    RectF::new(
-                        border_box.x + b.left,
-                        border_box.y + b.top,
-                        border_box.width - b.left - b.right,
-                        border_box.height - b.top - b.bottom,
-                    )
+                // One that clips a single axis counts as one that doesn't
+                // (Blink's `InitializeRootRect`).
+                let rect = if layout::clips_both_axes(&fragment.style) {
+                    layout::overflow_clip_rect(fragment).offset(origin.x, origin.y)
                 } else {
                     border_box
                 };

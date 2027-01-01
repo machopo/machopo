@@ -38,6 +38,7 @@ mod animation;
 mod calc;
 mod color_space;
 mod mask;
+mod overflow_clip_margin;
 mod path_data;
 mod scroll_insets;
 mod scrollbar;
@@ -63,6 +64,7 @@ pub use crate::color_space::{
     missing_bit, normalize_hue, srgb_u8,
 };
 pub use crate::mask::{CompositingOperator, CoordBox, MaskClip, MaskLayer, MaskMode, Masks};
+pub use crate::overflow_clip_margin::OverflowClipMargin;
 pub use crate::scroll_insets::{OverscrollBehavior, ScrollInsets};
 pub use crate::scrollbar::{ScrollbarColor, ScrollbarGutter, ScrollbarWidth};
 pub use crate::style_image::{ImageUrl, ImageUrlData, StyleImage};
@@ -4127,6 +4129,7 @@ pub struct RareNonInherited {
     pub resize: Resize,
     pub scroll_behavior: ScrollBehavior,
     pub overflow_anchor: OverflowAnchor,
+    pub overflow_clip_margin: OverflowClipMargin,
     pub overscroll_behavior_x: OverscrollBehavior,
     pub overscroll_behavior_y: OverscrollBehavior,
     /// `scroll-margin` and `scroll-padding`, the initial ones shared.
@@ -4835,6 +4838,7 @@ impl ComputedStyle {
                 resize: Resize::None,
                 scroll_behavior: ScrollBehavior::Auto,
                 overflow_anchor: OverflowAnchor::Auto,
+                overflow_clip_margin: OverflowClipMargin::initial(),
                 overscroll_behavior_x: OverscrollBehavior::Auto,
                 overscroll_behavior_y: OverscrollBehavior::Auto,
                 scroll_insets: Arc::new(ScrollInsets::initial()),
@@ -5135,6 +5139,7 @@ impl ComputedStyle {
                         resize: Resize::None,
                         scroll_behavior: ScrollBehavior::Auto,
                         overflow_anchor: OverflowAnchor::Auto,
+                        overflow_clip_margin: OverflowClipMargin::initial(),
                         overscroll_behavior_x: OverscrollBehavior::Auto,
                         overscroll_behavior_y: OverscrollBehavior::Auto,
                         scroll_insets: Arc::clone(&r.scroll_insets),

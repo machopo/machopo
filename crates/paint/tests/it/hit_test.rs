@@ -367,6 +367,36 @@ fn clipped_content_is_not_hit() {
     assert_eq!(page.at(10.0, 100.0), Some("next"));
 }
 
+/// What an `overflow-clip-margin` lets show past a box is hit there, within
+/// its curve.
+#[test]
+fn what_a_clip_margin_shows_is_hit() {
+    let page = lay_out(&format!(
+        "{RESET}<body id=body style='height: 400px'>
+         <div id=clip style='margin-left: 50px; width: 50px; height: 50px; overflow: clip;
+           overflow-clip-margin: 20px'>
+           <div id=big style='margin-left: -50px; width: 200px; height: 200px'></div>
+         </div>
+         <div id=round style='margin: 50px; width: 50px; height: 50px; border-radius: 50%;
+           overflow: clip; overflow-clip-margin: 20px'>
+           <div id=in style='margin-left: -50px; width: 200px; height: 200px'></div>
+         </div>"
+    ));
+    for (x, y, name) in [
+        (31.0, 10.0, "big"),
+        (29.0, 10.0, "body"),
+        (119.0, 69.0, "big"),
+        (119.0, 71.0, "body"),
+        // The circle: 45 around (75, 125).
+        (31.0, 125.0, "in"),
+        (35.0, 85.0, "body"),
+        (75.0, 169.0, "in"),
+        (75.0, 171.0, "body"),
+    ] {
+        assert_eq!(page.at(x, y), Some(name), "{x}, {y}");
+    }
+}
+
 #[test]
 fn scroll_offsets_and_scroll_containers() {
     let page = lay_out(&format!(

@@ -362,6 +362,20 @@ fn scroll_margins_and_paddings() {
     }
 }
 
+/// `overflow-clip-margin`: the margin from the same box's edges, below 0 too;
+/// from one box's to another's it steps (css-overflow 4).
+#[test]
+fn overflow_clip_margins() {
+    let property = "overflow-clip-margin";
+    let cases = [(-0.5, "-5px"), (0.3, "3px"), (2.0, "20px")];
+    assert_at(property, "0px", "10px", &cases);
+    let cases = [(0.5, "border-box 15px")];
+    assert_at(property, "border-box 10px", "border-box 20px", &cases);
+    let cases = [(0.4, "10px"), (0.6, "content-box 20px")];
+    assert_at(property, "10px", "content-box 20px", &cases);
+    assert!(!interpolates(property, "10px", "content-box 20px"));
+}
+
 /// Numbers, clamped to the property's range; integers rounded, halves up.
 #[test]
 fn numbers_and_integers() {

@@ -36,13 +36,14 @@ use crate::serialize::{
     display_name, empty_cells_name, fill_rule_name, flex_direction_name, flex_wrap_name,
     float_name, font_smoothing_name, font_style_name, forced_color_adjust_name, hyphens_name,
     image_rendering_name, item_alignment_to_css, list_style_position_name, list_style_type,
-    outline_style_name, overflow_anchor_name, overflow_wrap_name, overscroll_behavior_name,
-    percent_to_css, pointer_events_name, position_name, print_color_adjust_name, resize_name,
-    scroll_behavior_name, scrollbar_gutter_name, scrollbar_width_name, stroke_linecap_name,
-    stroke_linejoin_name, table_layout_name, text_align_name, text_decoration_line_to_css,
-    text_overflow_name, text_rendering_name, text_transform_name, text_wrap_mode_name,
-    touch_action_to_css, unicode_bidi_name, user_modify_name, user_select_name,
-    vertical_align_name, visibility_name, white_space_collapse_name, word_break_name,
+    outline_style_name, overflow_anchor_name, overflow_clip_margin_to_css, overflow_wrap_name,
+    overscroll_behavior_name, percent_to_css, pointer_events_name, position_name,
+    print_color_adjust_name, resize_name, scroll_behavior_name, scrollbar_gutter_name,
+    scrollbar_width_name, stroke_linecap_name, stroke_linejoin_name, table_layout_name,
+    text_align_name, text_decoration_line_to_css, text_overflow_name, text_rendering_name,
+    text_transform_name, text_wrap_mode_name, touch_action_to_css, unicode_bidi_name,
+    user_modify_name, user_select_name, vertical_align_name, visibility_name,
+    white_space_collapse_name, word_break_name,
 };
 use crate::svg::{d_to_css, url_to_css};
 use crate::values::write_number;
@@ -1098,6 +1099,17 @@ fn longhand_to_css(style: &ComputedStyle, id: LonghandId, dest: &mut String) {
         }),
         ScrollBehavior => dest.push_str(scroll_behavior_name(style.rare.scroll_behavior)),
         OverflowAnchor => dest.push_str(overflow_anchor_name(style.rare.overflow_anchor)),
+        OverflowClipMargin => {
+            let computed_style::OverflowClipMargin {
+                reference_box,
+                margin,
+            } = style.rare.overflow_clip_margin;
+            overflow_clip_margin_to_css(
+                reference_box,
+                (margin != 0.0).then_some(|dest: &mut String| px_to_css(margin, dest)),
+                dest,
+            );
+        }
         ScrollMarginTop => px_to_css(style.rare.scroll_insets.margin.top, dest),
         ScrollMarginRight => px_to_css(style.rare.scroll_insets.margin.right, dest),
         ScrollMarginBottom => px_to_css(style.rare.scroll_insets.margin.bottom, dest),

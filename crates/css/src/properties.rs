@@ -272,6 +272,8 @@ pub enum LonghandId {
     Resize,
     ScrollBehavior,
     OverflowAnchor,
+    /// `overflow-clip-margin` (css-overflow 4).
+    OverflowClipMargin,
     ScrollMarginTop,
     ScrollMarginRight,
     ScrollMarginBottom,
@@ -627,7 +629,7 @@ impl LonghandId {
     }
 
     /// Every longhand, in declaration order.
-    pub const ALL: [Self; 310] = [
+    pub const ALL: [Self; 311] = [
         Display,
         BoxSizing,
         Position,
@@ -845,6 +847,7 @@ impl LonghandId {
         Resize,
         ScrollBehavior,
         OverflowAnchor,
+        OverflowClipMargin,
         ScrollMarginTop,
         ScrollMarginRight,
         ScrollMarginBottom,
@@ -1183,6 +1186,7 @@ impl LonghandId {
             "resize" => Resize,
             "scroll-behavior" => ScrollBehavior,
             "overflow-anchor" => OverflowAnchor,
+            "overflow-clip-margin" => OverflowClipMargin,
             "scroll-margin-top" => ScrollMarginTop,
             "scroll-margin-right" => ScrollMarginRight,
             "scroll-margin-bottom" => ScrollMarginBottom,
@@ -1500,6 +1504,7 @@ impl LonghandId {
             Resize => "resize",
             ScrollBehavior => "scroll-behavior",
             OverflowAnchor => "overflow-anchor",
+            OverflowClipMargin => "overflow-clip-margin",
             ScrollMarginTop => "scroll-margin-top",
             ScrollMarginRight => "scroll-margin-right",
             ScrollMarginBottom => "scroll-margin-bottom",
@@ -2822,6 +2827,22 @@ impl LonghandId {
                     _ => return Option::None,
                 })
             })?),
+            // `<visual-box> || <length>`.
+            OverflowClipMargin => {
+                let mut reference_box = input.try_parse(parse_box).ok();
+                // One of the two has to be there.
+                let margin = match input.try_parse(|i| Length::parse(i, true)) {
+                    Err(error) if reference_box.is_none() => return Err(error),
+                    margin => margin.ok(),
+                };
+                if reference_box.is_none() {
+                    reference_box = input.try_parse(parse_box).ok();
+                }
+                Value::OverflowClipMargin(Box::new((
+                    reference_box.unwrap_or(computed_style::BackgroundBox::PaddingBox),
+                    margin.unwrap_or(Length::px(0.0)),
+                )))
+            }
             ScrollMarginTop | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft => {
                 Value::Length(Length::parse(input, true)?)
             }
@@ -3958,6 +3979,7 @@ pub enum Value {
     Resize(computed_style::Resize),
     ScrollBehavior(computed_style::ScrollBehavior),
     OverflowAnchor(computed_style::OverflowAnchor),
+    OverflowClipMargin(Box<(computed_style::BackgroundBox, Length)>),
     OverscrollBehavior(computed_style::OverscrollBehavior),
     ScrollbarWidth(computed_style::ScrollbarWidth),
     /// `scrollbar-color`: the thumb's and the track's; `None` is `auto`.
@@ -4026,6 +4048,7 @@ impl Value {
             | Self::ContainIntrinsicLength(len)
             | Self::ContainIntrinsicAutoLength(len)
             | Self::TabSize(SpecifiedTabSize::Length(len)) => len.any_unit(pred),
+            Self::OverflowClipMargin(margin) => margin.1.any_unit(pred),
             Self::Perspective(len) => len.as_deref().is_some_and(|l| l.any_unit(pred)),
             Self::Spacing(len) => len.as_ref().is_some_and(|l| l.any_unit(pred)),
             Self::BoxShadows(shadows) => shadows.iter().any(|s| s.any_unit(pred)),
@@ -6722,6 +6745,13 @@ pub fn apply(
         (Resize, Value::Resize(v)) => style.rare_mut().resize = v,
         (ScrollBehavior, Value::ScrollBehavior(v)) => style.rare_mut().scroll_behavior = v,
         (OverflowAnchor, Value::OverflowAnchor(v)) => style.rare_mut().overflow_anchor = v,
+        (OverflowClipMargin, Value::OverflowClipMargin(v)) => {
+            let margin = computed_style::OverflowClipMargin {
+                reference_box: v.0,
+                margin: v.1.to_px(cx),
+            };
+            set_rare!(style, overflow_clip_margin, margin);
+        }
         (
             ScrollMarginTop | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft,
             Value::Length(v),
@@ -7296,6 +7326,9 @@ fn copy(id: LonghandId, from: &ComputedStyle, to: &mut ComputedStyle) {
         Resize => to.rare_mut().resize = from.rare.resize,
         ScrollBehavior => to.rare_mut().scroll_behavior = from.rare.scroll_behavior,
         OverflowAnchor => to.rare_mut().overflow_anchor = from.rare.overflow_anchor,
+        OverflowClipMargin => {
+            set_rare!(to, overflow_clip_margin, from.rare.overflow_clip_margin)
+        }
         OverscrollBehaviorX => {
             set_rare!(to, overscroll_behavior_x, from.rare.overscroll_behavior_x)
         }

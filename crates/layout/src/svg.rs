@@ -484,7 +484,7 @@ pub fn svg_image_fragment(
     let style = root.computed_style().unwrap_or_else(|| initial.clone());
     let (stacked, stacking_context) = (style.is_stacked(), style.is_stacking_context());
     let mut svg = BoxFragment {
-        reach: crate::Reach::of_box(size, false, &style, &[], &[]),
+        reach: crate::Reach::of_box(size, false, &style, none, none, &[], &[]),
         ink: RectF::default(),
         pseudo: None,
         node: Some(root.id()),
@@ -539,7 +539,7 @@ pub fn svg_image_fragment(
     }];
     let stacked_below = crate::fragment::stacked_below(&children, &[]);
     let mut view = BoxFragment {
-        reach: crate::Reach::of_box(size, false, &initial, &[], &children),
+        reach: crate::Reach::of_box(size, false, &initial, none, none, &[], &children),
         ink: RectF::default(),
         pseudo: None,
         node: None,

@@ -3542,6 +3542,34 @@
         </div>
       </div>
     </div>
+    <div class="script" id="clip-margin-demo">
+      <style>
+        #clip-margin-demo { --cm: 12px }
+        #clip-margin-demo .cm-box { position: relative; width: 120px; height: 60px; flex: none;
+          border-radius: 10px; background: #ceead6; overflow: clip;
+          overflow-clip-margin: var(--cm) }
+        #clip-margin-demo .cm-badge { position: absolute; left: 60px; top: -40px; width: 120px;
+          height: 60px; background: #1a73e8 }
+        #clip-margin-demo img { width: 120px; height: 60px; flex: none; object-fit: none;
+          border-radius: 10px; overflow-clip-margin: content-box var(--cm) }
+      </style>
+      <p>What a box clips, shown a little past it (<code>overflow-clip-margin</code>), with its
+         corners' curve: a blue badge over a box's corner, and an image larger than its box.
+         Move the slider; below 0 it cuts inside the box.</p>
+      <p><label>Margin <input id="cm-margin" type="range" min="-20" max="40" value="12"></label>
+         <output id="cm-value">12px</output></p>
+      <div style="display: flex; gap: 90px; padding: 45px 10px">
+        <div class="cm-box"><div class="cm-badge"></div></div>
+        <img alt="Rings, larger than their box" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='180'%3E%3Crect width='240' height='180' fill='%23e6f4ea'/%3E%3Cg fill='none' stroke='%23188038' stroke-width='8'%3E%3Ccircle cx='120' cy='90' r='15'/%3E%3Ccircle cx='120' cy='90' r='35'/%3E%3Ccircle cx='120' cy='90' r='55'/%3E%3Ccircle cx='120' cy='90' r='75'/%3E%3Ccircle cx='120' cy='90' r='95'/%3E%3C/g%3E%3C/svg%3E">
+      </div>
+    </div>
+    <script>
+      document.getElementById("cm-margin").addEventListener("input", event => {
+        const margin = `${event.target.value}px`;
+        document.getElementById("clip-margin-demo").style.setProperty("--cm", margin);
+        document.getElementById("cm-value").textContent = margin;
+      });
+    </script>
     <div class="script" id="at-property-demo">
       <p>CSS Properties and Values API (<code>@property</code> &amp; <code>CSS.registerProperty()</code>):
          typed <code>&lt;angle&gt;</code> and <code>&lt;color&gt;</code> custom properties animate a

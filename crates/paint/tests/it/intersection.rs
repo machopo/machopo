@@ -319,7 +319,8 @@ fn transforms() {
     assert_eq!(page.implicit("u").intersection, None);
 }
 
-/// An element root: its padding box if it clips, else its border box;
+/// An element root: if it clips both axes, its padding box or where its
+/// `overflow-clip-margin` has it, else its border box;
 /// only its descendants meet it, cut by the clips between them, not by
 /// those around the root.
 #[test]
@@ -363,6 +364,27 @@ fn an_element_as_the_root() {
     assert_eq!(found[2].intersection, rect(2.0, 102.0, 10.0, 10.0));
     // Paint containment clips: its padding box.
     assert_eq!(found[3].root, rect(2.0, 152.0, 36.0, 36.0));
+    // One that clips a single axis counts as one that doesn't.
+    for (style, root) in [
+        ("overflow: clip", rect(10.0, 10.0, 100.0, 100.0)),
+        ("overflow-x: clip", rect(0.0, 0.0, 120.0, 120.0)),
+        (
+            "overflow: clip; overflow-clip-margin: 20px",
+            rect(-10.0, -10.0, 140.0, 140.0),
+        ),
+        (
+            "overflow: hidden; overflow-clip-margin: 20px",
+            rect(10.0, 10.0, 100.0, 100.0),
+        ),
+    ] {
+        let html = format!(
+            "<style>body {{ margin: 0 }}</style><div id=r style='width: 100px; height: 100px; \
+             border: 10px solid; {style}'><div id=t style='height: 300px'></div></div>"
+        );
+        let page = Page::new(&html, PointF::new(0.0, 0.0), &[]);
+        let request = request(page.id("t"), IntersectionRoot::Element(page.id("r")));
+        assert_eq!(page.geometry(&[request])[0].root, root, "{style}");
+    }
     // A root with no box: nothing.
     let page = Page::new(
         "<div id=r style='display: none'><div id=t></div></div><div id=u></div>",

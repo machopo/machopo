@@ -1103,6 +1103,18 @@ fn a_kept_fragments_reach_moves_with_its_box() {
     // Clipped on the way up, it reaches nowhere past the box that clips.
     set_style(&mut page, "mid", "height: 5px; overflow: hidden");
     assert_eq!(layout::document_size(&page.view()), VIEWPORT);
+    // As far as that box's `overflow-clip-margin` then, which changes with
+    // nothing laid out.
+    set_style(&mut page, "mid", "height: 5px; overflow: clip");
+    for (margin, height) in [(1000.0, 1115.0), (900.0, 1015.0)] {
+        let before = page.view();
+        let style = format!("height: 5px; overflow: clip; overflow-clip-margin: {margin}px");
+        set_style(&mut page, "mid", &style);
+        assert_eq!(page.laid_out().0, 0);
+        assert_eq!(kept(&page, &before), ["above", "deep"]);
+        let size = layout::document_size(&page.view());
+        assert_eq!(size.height, height, "{margin}");
+    }
 }
 
 #[test]

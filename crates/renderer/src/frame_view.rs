@@ -3839,8 +3839,8 @@ impl FrameView {
 
     /// Exact hit test for `RendererMsg::HitTestAt`: returns `(owner, child_point)`
     /// iff `point` (viewport CSS px) hits the content box of one of the live
-    /// remote `<iframe>` owners in `remote_owners`, respecting `border-radius`
-    /// `InnerClip`, `clip-path`, CSS transforms, and overlapping local content.
+    /// remote `<iframe>` owners in `remote_owners`, respecting its overflow
+    /// clip's `border-radius`, `clip-path`, CSS transforms, and overlapping local content.
     pub(crate) fn hit_test_remote_frame(
         &mut self,
         point: PointF,

@@ -242,6 +242,60 @@ fn scrollable_overflow_of_a_scroll_container() {
     );
 }
 
+/// How far a box that clips lets what is in it scroll the container around
+/// it, in Chrome 159: nowhere past its border box; with an
+/// `overflow-clip-margin`, to there; an axis it leaves `visible`, all the way,
+/// and the margin does nothing then; nor with layout containment, or if it
+/// scrolls itself.
+#[test]
+fn a_clip_margin_is_how_far_a_boxs_contents_can_be_scrolled_to() {
+    let scrolls = |style: &str, child: &str| {
+        let laid = lay_out(&format!(
+            "<style>html, body {{ margin: 0 }}</style>\
+             <div id=o style='overflow: hidden; width: 150px; height: 150px'>\
+             <div style='width: 100px; height: 100px; padding: 10px; border: 5px solid; {style}'>\
+             <div style='{child}'></div></div></div>"
+        ));
+        let size = layout::scrollable_overflow(laid.fragment("o")).size();
+        (size.width, size.height)
+    };
+    let big = "width: 300px; height: 400px";
+    let margin = "overflow-clip-margin:";
+    for (style, expected) in [
+        ("", (315.0, 415.0)),
+        ("overflow: clip", (150.0, 150.0)),
+        ("overflow: clip; M 60px", (185.0, 185.0)),
+        ("overflow: clip; M -60px", (150.0, 150.0)),
+        ("overflow: clip; M content-box 60px", (175.0, 175.0)),
+        ("overflow: clip; M border-box 60px", (190.0, 190.0)),
+        ("overflow: clip; M 1000px", (315.0, 415.0)),
+        ("overflow-x: clip", (150.0, 415.0)),
+        ("overflow-y: clip", (315.0, 150.0)),
+        ("overflow-x: clip; M 60px", (150.0, 415.0)),
+        ("contain: paint", (150.0, 150.0)),
+        ("contain: paint; M 60px", (185.0, 185.0)),
+        ("contain: layout; M 60px", (150.0, 150.0)),
+        ("contain: layout paint; M 60px", (150.0, 150.0)),
+        ("overflow-x: clip; contain: paint; M 60px", (185.0, 185.0)),
+        ("overflow: hidden; M 60px", (150.0, 150.0)),
+        ("overflow: hidden; contain: paint; M 60px", (150.0, 150.0)),
+        ("display: grid; overflow: clip; M 60px", (185.0, 185.0)),
+    ] {
+        let style = style.replace("M", margin);
+        assert_eq!(scrolls(&style, big), expected, "{style}");
+    }
+    // Only as far as the contents go, with the box itself; above it and left
+    // of it, nowhere.
+    let style = format!("overflow: clip; {margin} 60px");
+    // Contents the clip hides whole count as far as it is.
+    let far = "width: 10px; height: 10px; margin: 500px 0 0 500px";
+    assert_eq!(scrolls(&style, far), (185.0, 185.0));
+    let small = "width: 160px; height: 20px";
+    assert_eq!(scrolls(&style, small), (175.0, 150.0));
+    let before = "width: 20px; height: 20px; margin: -80px 0 0 -80px";
+    assert_eq!(scrolls(&style, before), (150.0, 150.0));
+}
+
 /// An axis whose scroll origin is at its end (an `rtl` box's horizontal
 /// one, a flex container's reversed axes) has its content overflow toward
 /// its start, with the start padding around it, and the scroll origin

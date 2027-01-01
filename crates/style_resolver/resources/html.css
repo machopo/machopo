@@ -1384,11 +1384,16 @@ img::-internal-broken-image:-internal-image-is-broken {
   display: flow-root;
 }
 
-/* Replaced elements clip their content (Chrome's: with
-   `overflow-clip-margin: content-box`, which machopo has no property for and
-   gives a replaced element's clip always) */
-img, video, canvas, embed, object {
+/* Replaced elements clip their content to their content box; for these
+   three the page may say otherwise */
+img, video, canvas {
   overflow: clip;
+  overflow-clip-margin: content-box;
+}
+
+iframe, embed, object {
+  overflow: clip !important;
+  overflow-clip-margin: content-box !important;
 }
 
 video {
@@ -1410,6 +1415,11 @@ svg|svg:root {
 svg|svg:not(:root), svg|symbol, svg|image, svg|marker, svg|pattern,
 svg|foreignObject {
   overflow: hidden;
+}
+
+/* An outermost one to its content box (Chrome's `svg.css`) */
+svg|svg {
+  overflow-clip-margin: content-box;
 }
 
 /* SVG: an element's transform is about its viewport's origin, but for an

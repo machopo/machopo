@@ -14,7 +14,7 @@
 | 1d WPT、情境、`about:demo` | ✅ | 2027-01-01 |
 | 2a `scrollbar-width`、`scrollbar-color`、`scrollbar-gutter` | ✅ | 2027-01-01 |
 | 2b `::-webkit-scrollbar` | ✅ | 2027-01-01 |
-| 3 `overflow-clip-margin` | | |
+| 3 `overflow-clip-margin` | ✅ | 2027-01-01 |
 
 ## 驗收
 
@@ -38,6 +38,11 @@
 | 整頁的捲軸照誰的；只改捲軸、排版沒變時也更新；`<fieldset>` | `cargo test -p renderer --lib scrollbars` |
 | `<textarea>` 和多行的 `<select>` 留多寬 | `cargo test -p layout --test it scrollbar` |
 | 在視窗裡：五種捲軸、點軌道和點內容、滑鼠在把手上換色、整頁的捲軸拿掉再換成頁面的 | `python3 scripts/test.py scenarios scrollbar-styles` |
+| `overflow-clip-margin` 的解析、讀回來、繼承、動畫、UA 的值 | `cargo test -p style_resolver --test it overflow_clip_margin`；`cargo test -p style --test it overflow_clip_margin` |
+| 從哪個框量、圓角怎麼往外擴 | `cargo test -p computed_style --lib overflow_clip_margin`；`cargo test -p gfx --lib` |
+| 外面的容器捲得到哪裡、畫到哪裡，數字照 Chrome；margin 改了不重排 | `cargo test -p layout --test it`（`block::a_clip_margin`、`ink::a_clip_margin`、`ink::a_replaced`、`update::a_kept_fragments_reach`）；`<fieldset>`：`fieldset::a_fieldset_has_no` |
+| 裁在哪裡、圓角、replaced element、`<svg>`、點不點得到、`IntersectionObserver` 的 root | `cargo test -p paint --test it`（`artifact::a_clip_margin`、`artifact::a_replaced_elements_clip`、`artifact::an_svgs_clip`、`hit_test::what_a_clip_margin`、`intersection::an_element_as_the_root`） |
+| 在視窗裡：伸出去的部分點得到、捲得到，改 margin 時跟著變，動畫會結束 | `python3 scripts/test.py scenarios clip-margin` |
 | WPT | `python3 scripts/test.py wpt css/css-overscroll-behavior/ css/css-scroll-snap/ css/css-scroll-anchoring/ css/cssom-view/`、`css/css-scrollbars/`、`css/css-overflow/`、`html/rendering/` |
 
 ## 做過的檢查
@@ -87,3 +92,33 @@
 | `css/css-overflow/`、`css/css-pseudo/`、`css/css-ui/`、`css/css-nesting/`、`css/selectors/`、`html/rendering/` 的其他 | 和這一段無關的差異照舊（預期結果過時的七份） |
 
 **整段的檢查**（2027-01-01，Windows）：`cargo test --workspace`（12,638 個通過）、clippy、`cargo fmt --check`、`sanity.py` 八項、`protocol_overview.py --check` 都過。情境跑了和捲動、列表框、選取有關的 15 項，都過。macOS 和 Linux 上還沒跑。
+
+### 第 3 段
+
+**和 Chrome 159 比**（同一份頁面在兩邊跑），表在 `details.md` 的「`overflow-clip-margin`」：
+
+- 裁在哪裡和圓角，60 組（`<div>`、`<img>`、`<canvas>`、`<svg>`、`<iframe>`，逐條掃描線看畫到哪裡）：59 組一樣，另一組是整圓，最上和最下那條線左右各差 1px。
+- 外面的容器捲得到哪裡，27 組：26 組一樣，另一組是 machopo 沒有的 `content-visibility: auto`。另外 15 組內容整個在裁切線外面的也一樣。
+- 點得到的範圍、`IntersectionObserver` 的 root、`<fieldset>`、`<button>`、`<td>`、根元素：範圍都一樣，只有 Chrome 的 `<fieldset>` 左邊多 1px。
+
+比的時候看到兩件 `main` 上就有、和這一段無關的差別，記進 `docs/limitations.md`，沒有修：寬或高是 0 的盒子也算進捲動的範圍，行內元素超出文字的 padding 不算。
+
+**做的時候改掉的**：
+
+- 先推的是「內容和裁切線沒有重疊就不算」，Chrome 是連盒子自己的範圍一起裁，所以整個被裁掉的內容也讓外面捲得到裁切線。
+- `<fieldset>` 有 legend 時本來就不理 margin（內容的盒子沒有它），沒有 legend 時會理；照 Chrome 都不理。
+
+**弄壞程式**（`mutants-3.toml`）：56 條，都抓到。第一輪（59 條）漏了 7 條：4 條是測試不夠，補上了（沒有值的宣告、`lh` 單位、沒有大小的圓角矩形、整個被裁掉的內容）；2 條是多餘的程式，刪掉了；1 條改壞的方式沒有改變行為，拿掉。
+
+**WPT**（2027-01-01，Windows）：
+
+| 目錄 | 結果 |
+| --- | --- |
+| `css/css-overflow/` 的 `overflow-clip-margin-*`（新加 37 份） | 過 34 份。`-018`、`-019`、`-020` 要捲動容器往內縮，Chrome 也沒有做，標成預期失敗 |
+| `css/css-overflow/overflow-clip-scroll-size` | 從過不了變成通過 |
+| `css/css-overflow/overflow-no-interpolation` | 10 項從過不了變成通過；其他的期望一步換，標成預期失敗（正文的「`overflow-clip-margin`」） |
+| `css/css-backgrounds/`、`css-borders/`、`css-contain/`、`css-images/`、`css-masking/`、`css-tables/`、`css-transforms/`、`css-ui/`、`css/filter-effects/`、`html/rendering/`、`html/semantics/embedded-content/`、`intersection-observer/`、`svg/` | 這一段沒有讓哪一份變差。和預期不同的是 `main` 上就有的（過時的預期，和 `filter-effects` 三份、`input-type-button-clip`） |
+
+`css/css-typed-om/` 的那一份沒有加：machopo 沒有 CSS Typed OM。
+
+**整段的檢查**（2027-01-01，Windows）：`cargo test --workspace`（12,652 個通過）、clippy、`cargo fmt --check`、`sanity.py` 八項、`protocol_overview.py --check` 都過。情境跑了和裁切、圓角、圖片、`<svg>`、iframe、捲動有關的 35 項，都過。macOS 和 Linux 上還沒跑。

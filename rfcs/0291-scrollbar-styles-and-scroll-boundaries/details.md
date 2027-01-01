@@ -190,7 +190,39 @@ B 做出來的捲軸和 Chrome 看得出來的差別：不動時會淡出、內�
 | `contain: paint` 加 `10px` | 100 到 240 |
 | `contain: paint` 和 `overflow: hidden` 加 `10px` | 110 到 230 |
 
-UA stylesheet：`<img>`、`<canvas>`、`<video>`、`<iframe>`、`<embed>`、`<object>` 是 `overflow: clip` 和 `content-box`，`<svg>` 是 `hidden` 和 `content-box`。`<img>` 寫 `overflow-clip-margin: 30px` 時，從 padding box 往外 30px 都畫得出來。
+裁切線對齊整數的像素：`3.4px` 是 107 到 233，`3.6px` 是 106 到 234。
+
+**圓角**：padding box 的圓角往外擴。15px 的圓角、`border-box 5px`、邊框 10px 時擴成 15.55px（WPT 的 `overflow-clip-margin-visual-box-and-value-with-border-radius`）。Blink 是 `FloatRoundedRect::OutsetWithCornerCorrection`：半徑 r、往外 w、圓角佔邊長的比例 c（兩個方向取小的，乘以 2）；r 不小於 w 或 c 大於 1 時擴 w，否則擴 `w * (1 - (1 - r/w)^3 * (1 - c^3))`。
+
+**replaced element**：UA stylesheet 裡 `<img>`、`<canvas>`、`<video>`、`<iframe>`、`<embed>`、`<object>` 是 `overflow: clip` 和 `content-box`，後三個是 `!important`；`<svg>` 是 `hidden` 和 `content-box`，巢狀的也是。
+
+| 寫在 `<img>` 上的 | 內容裁在哪裡 |
+| --- | --- |
+| 沒寫，或 `overflow: hidden`、`scroll`、`auto` | content box |
+| `overflow-clip-margin: 30px` | padding box 往外 30px，`hidden` 也是 |
+| `overflow: visible` | 不裁，有 `border-radius` 也是 |
+| `overflow: clip visible` | 那個方向裁在 padding box，沒有圓角 |
+| `contain: paint` 加 `overflow: visible` | content box |
+
+**外面的容器捲得到哪裡**：150×150、`overflow: hidden` 的容器裡放一個 border box 130×130 的盒子（padding 10px、邊框 5px），裡面的東西 300×400。
+
+| 寫在盒子上的 | 容器的 `scrollWidth` × `scrollHeight` |
+| --- | --- |
+| 沒寫，或 `clip` 加 `1000px` | 315×415 |
+| `clip`、`contain: paint`、`hidden` 加 `60px` | 150×150 |
+| `clip` 加 `60px`；`contain: paint` 加 `60px` | 185×185 |
+| `clip` 加 `content-box 60px` | 175×175 |
+| `clip` 加 `border-box 60px` | 190×190 |
+| `overflow-x: clip`，加不加 `60px` 都是 | 150×415 |
+| `overflow-y: clip` | 315×150 |
+| `contain: layout` 加 `60px`，再加 `paint` 也是 | 150×150 |
+| `overflow-x: clip` 和 `contain: paint` 加 `60px` | 185×185 |
+
+`<fieldset>` 加 `60px` 還是裁在 padding box；`<button>`、`<td>` 有作用。`overflow: clip` 寫在根元素上會傳給 viewport，頁面還是捲得動，margin 沒有作用。
+
+**`IntersectionObserver`**：root 的 border box 是 100 到 240、邊框 10px 時，`clip` 加 `20px` 的 root 是 90 到 250，`hidden` 加 `20px` 是 110 到 230，只有 `overflow-x: clip` 的是 100 到 240（border box）。target 的框不受影響。
+
+**動畫**：一律在一半的地方一步換。
 
 ### 讀回來的寫法
 
@@ -199,6 +231,7 @@ UA stylesheet：`<img>`、`<canvas>`、`<video>`、`<iframe>`、`<embed>`、`<ob
 - `scrollbar-color` 要剛好兩個顏色；`getComputedStyle()` 是算好的 `rgb()`。
 - `scroll-margin` 不收百分比和 `auto`，收負的；`scroll-padding` 收百分比和 `auto`，不收負的。
 - 沒有 `overflow-clip-margin-top` 這些（規範第 4 級才有）。
+- `overflow-clip-margin` 的長度寫成沒有單位的 `0`，或 `calc()` 寫在框的前面，Chrome 不收；WPT 期望收，machopo 收。
 
 ## 三家怎麼做
 

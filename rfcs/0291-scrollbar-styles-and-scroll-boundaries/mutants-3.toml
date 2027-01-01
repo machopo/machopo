@@ -1,0 +1,438 @@
+# Stage 3: how far past a box its clip is.
+test = ["cargo", "test", "-q", "-p", "layout", "--test", "it"]
+timeout = 600
+
+[[mutant]]
+name = "parse: neither of the two"
+file = "crates/css/src/properties.rs"
+from = '''                    Err(error) if reference_box.is_none() => return Err(error),
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "overflow_clip_margin"]
+
+[[mutant]]
+name = "parse: no box after the length"
+file = "crates/css/src/properties.rs"
+from = '''                if reference_box.is_none() {
+                    reference_box = input.try_parse(parse_box).ok();
+                }
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+
+[[mutant]]
+name = "parse: two boxes"
+file = "crates/css/src/properties.rs"
+from = '''                if reference_box.is_none() {
+                    reference_box = input.try_parse(parse_box).ok();
+                }
+'''
+to = '''                reference_box = input.try_parse(parse_box).ok().or(reference_box);
+'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+
+[[mutant]]
+name = "parse: no margin below 0"
+file = "crates/css/src/properties.rs"
+from = '''input.try_parse(|i| Length::parse(i, true)) {
+                    Err(error) if reference_box'''
+to = '''input.try_parse(|i| Length::parse(i, false)) {
+                    Err(error) if reference_box'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+
+[[mutant]]
+name = "parse: the border box is the one"
+file = "crates/css/src/properties.rs"
+from = '''reference_box.unwrap_or(computed_style::BackgroundBox::PaddingBox),'''
+to = '''reference_box.unwrap_or(computed_style::BackgroundBox::BorderBox),'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+
+[[mutant]]
+name = "serialize: padding-box is written"
+file = "crates/css/src/serialize.rs"
+from = '''let named = reference_box != BackgroundBox::PaddingBox;'''
+to = '''let named = true;'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+
+[[mutant]]
+name = "serialize: a margin of 0 is written"
+file = "crates/css/src/serialize.rs"
+from = '''(!v.1.is_zero_px()).then_some('''
+to = '''true.then_some('''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+
+[[mutant]]
+name = "serialize: no space"
+file = "crates/css/src/serialize.rs"
+from = '''            if named {
+                dest.push(' ');
+            }
+            margin(dest);'''
+to = '''            margin(dest);'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+
+[[mutant]]
+name = "serialize: nothing for neither"
+file = "crates/css/src/serialize.rs"
+from = '''None if !named => dest.push_str("0px")'''
+to = '''None if named => dest.push_str("0px")'''
+test = ["cargo", "test", "-q", "-p", "style_resolver", "--test", "it"]
+
+[[mutant]]
+name = "computed: a margin of 0 is written"
+file = "crates/css/src/computed.rs"
+from = '''(margin != 0.0).then_some(|dest: &mut String| px_to_css(margin, dest))'''
+to = '''true.then_some(|dest: &mut String| px_to_css(margin, dest))'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "overflow_clip_margin"]
+
+[[mutant]]
+name = "computed: the box is lost"
+file = "crates/css/src/properties.rs"
+from = '''                reference_box: v.0,
+'''
+to = '''                reference_box: computed_style::BackgroundBox::PaddingBox,
+'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "overflow_clip_margin"]
+
+[[mutant]]
+name = "inherit copies nothing"
+file = "crates/css/src/properties.rs"
+from = '''            set_rare!(to, overflow_clip_margin, from.rare.overflow_clip_margin)'''
+to = '''            let _ = from;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "overflow_clip_margin"]
+
+[[mutant]]
+name = "animates between boxes"
+file = "crates/css/src/interpolate.rs"
+from = '''        if self.reference_box != other.reference_box {
+            return None;
+        }
+        Some(Self {
+            reference_box: self.reference_box,
+            margin'''
+to = '''        Some(Self {
+            reference_box: self.reference_box,
+            margin'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "overflow_clip_margin"]
+
+[[mutant]]
+name = "units: none"
+file = "crates/css/src/properties.rs"
+from = '''Self::OverflowClipMargin(margin) => margin.1.any_unit(pred),'''
+to = '''Self::OverflowClipMargin(_) => false,'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "overflow_clip_margin"]
+
+[[mutant]]
+name = "UA: an image's is its padding box"
+file = "crates/style_resolver/resources/html.css"
+from = '''  overflow: clip;
+  overflow-clip-margin: content-box;
+'''
+to = '''  overflow: clip;
+'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "overflow_clip_margin"]
+
+[[mutant]]
+name = "UA: an iframe's is the page's"
+file = "crates/style_resolver/resources/html.css"
+from = '''  overflow-clip-margin: content-box !important;'''
+to = '''  overflow-clip-margin: content-box;'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "overflow_clip_margin"]
+
+[[mutant]]
+name = "UA: an iframe's overflow is the page's"
+file = "crates/style_resolver/resources/html.css"
+from = '''  overflow: clip !important;
+  overflow-clip-margin'''
+to = '''  overflow: clip;
+  overflow-clip-margin'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "overflow_clip_margin"]
+
+[[mutant]]
+name = "UA: an svg's is its padding box"
+file = "crates/style_resolver/resources/html.css"
+from = '''svg|svg {
+  overflow-clip-margin: content-box;
+}'''
+to = '''svg|svg {
+}'''
+test = ["cargo", "test", "-q", "-p", "style", "--test", "it", "overflow_clip_margin"]
+
+[[mutant]]
+name = "outsets: the border box is the padding box"
+file = "crates/computed_style/src/overflow_clip_margin.rs"
+from = '''BackgroundBox::BorderBox => border,'''
+to = '''BackgroundBox::BorderBox => 0.0,'''
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "overflow_clip_margin"]
+
+[[mutant]]
+name = "outsets: the content box is outside"
+file = "crates/computed_style/src/overflow_clip_margin.rs"
+from = '''BackgroundBox::ContentBox => -padding,'''
+to = '''BackgroundBox::ContentBox => padding,'''
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "overflow_clip_margin"]
+
+[[mutant]]
+name = "outsets: left is right"
+file = "crates/computed_style/src/overflow_clip_margin.rs"
+from = '''left: side(border.left, padding.left),'''
+to = '''left: side(border.right, padding.right),'''
+test = ["cargo", "test", "-q", "-p", "computed_style", "--lib", "overflow_clip_margin"]
+
+[[mutant]]
+name = "outset: a square corner grows"
+file = "crates/gfx/src/lib.rs"
+from = '''            if radius.width <= 0.0 || radius.height <= 0.0 {
+                return SizeF::default();
+            }
+            let coverage'''
+to = '''            let coverage'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib"]
+
+[[mutant]]
+name = "outset: a small corner grows by all"
+file = "crates/gfx/src/lib.rs"
+from = '''if radius >= width || coverage > 1.0 {'''
+to = '''if true {'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib"]
+
+[[mutant]]
+name = "outset: a circle isn't one"
+file = "crates/gfx/src/lib.rs"
+from = '''short.powi(3) * (1.0 - coverage.powi(3))'''
+to = '''short.powi(3)'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib"]
+
+[[mutant]]
+name = "outset: by the larger part"
+file = "crates/gfx/src/lib.rs"
+from = '''(radius.width / r.width).min(radius.height / r.height)'''
+to = '''(radius.width / r.width).max(radius.height / r.height)'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib"]
+
+[[mutant]]
+name = "outset: half the part"
+file = "crates/gfx/src/lib.rs"
+from = '''let coverage = 2.0 * ('''
+to = '''let coverage = ('''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib"]
+
+[[mutant]]
+name = "outset: the corners' widths swapped"
+file = "crates/gfx/src/lib.rs"
+from = '''adjust(tr, right, top),'''
+to = '''adjust(tr, top, right),'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib"]
+
+[[mutant]]
+name = "outset: a width below 0"
+file = "crates/gfx/src/lib.rs"
+from = '''(r.width + left + right).max(0.0)'''
+to = '''r.width + left + right'''
+test = ["cargo", "test", "-q", "-p", "gfx", "--lib"]
+
+[[mutant]]
+name = "both axes: one is enough"
+file = "crates/layout/src/lib.rs"
+from = '''(style.overflow_x != Overflow::Visible && style.overflow_y != Overflow::Visible)
+        || paint_contained(style)'''
+to = '''(style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible)
+        || paint_contained(style)'''
+
+[[mutant]]
+name = "both axes: not with paint containment"
+file = "crates/layout/src/lib.rs"
+from = '''(style.overflow_x != Overflow::Visible && style.overflow_y != Overflow::Visible)
+        || paint_contained(style)'''
+to = '''style.overflow_x != Overflow::Visible && style.overflow_y != Overflow::Visible'''
+
+[[mutant]]
+name = "used margin: a scroll container's"
+file = "crates/layout/src/lib.rs"
+from = '''        && (replaced || !style.is_scroll_container()))
+'''
+to = '''        && (replaced || true))
+'''
+
+[[mutant]]
+name = "used margin: not a hidden image's"
+file = "crates/layout/src/lib.rs"
+from = '''        && (replaced || !style.is_scroll_container()))
+'''
+to = '''        && !style.is_scroll_container())
+'''
+
+[[mutant]]
+name = "used margin: one axis"
+file = "crates/layout/src/lib.rs"
+from = '''        && clips_both_axes(style)
+        && (replaced'''
+to = '''        && clips_content(style)
+        && (replaced'''
+
+[[mutant]]
+name = "clip edge: from the border box"
+file = "crates/layout/src/lib.rs"
+from = '''        border.left - out.left,
+        border.top - out.top,'''
+to = '''        -out.left,
+        -out.top,'''
+
+[[mutant]]
+name = "reach: a margin keeps what is in it"
+file = "crates/layout/src/lib.rs"
+from = '''(clips_both_axes(style) && used_clip_margin(style, false).is_none())'''
+to = '''clips_both_axes(style)'''
+
+[[mutant]]
+name = "reach: layout containment doesn't"
+file = "crates/layout/src/lib.rs"
+from = '''(clips_both_axes(style) && used_clip_margin(style, false).is_none())
+            || applied_containment(style).contains(computed_style::Contain::LAYOUT)'''
+to = '''(clips_both_axes(style) && used_clip_margin(style, false).is_none())'''
+
+[[mutant]]
+name = "reach: not with the box"
+file = "crates/layout/src/lib.rs"
+from = '''            self.add(Self::of(PointF::new(0.0, 0.0), size));
+'''
+to = ''''''
+
+[[mutant]]
+name = "reach: to the margin always"
+file = "crates/layout/src/lib.rs"
+from = '''self.right = self.right.min(edge.right);'''
+to = '''self.right = edge.right;'''
+
+[[mutant]]
+name = "reach: bottom isn't cut"
+file = "crates/layout/src/lib.rs"
+from = '''            self.bottom = self.bottom.min(edge.bottom);
+'''
+to = ''''''
+
+[[mutant]]
+name = "reach: x clip cuts nothing"
+file = "crates/layout/src/lib.rs"
+from = '''            (self.left, self.right) = (0.0, size.width);
+'''
+to = ''''''
+
+[[mutant]]
+name = "reach: y clip cuts x"
+file = "crates/layout/src/lib.rs"
+from = '''            (self.top, self.bottom) = (0.0, size.height);
+'''
+to = '''            (self.left, self.right) = (0.0, size.width);
+'''
+
+[[mutant]]
+name = "ink: the margin does nothing"
+file = "crates/layout/src/ink.rs"
+from = '''contents = clipped(contents, crate::overflow_clip_rect(fragment), style);'''
+to = '''contents = clipped(contents, border_box, style);'''
+
+[[mutant]]
+name = "a hidden image scrolls"
+file = "crates/layout/src/fragment.rs"
+from = '''if !self.style.is_scroll_container() || self.is_replaced() {'''
+to = '''if !self.style.is_scroll_container() {'''
+
+[[mutant]]
+name = "a fieldset has a margin"
+file = "crates/layout/src/fieldset.rs"
+from = '''    let style = without_clip_margin(style);
+'''
+to = ''''''
+
+[[mutant]]
+name = "an svg isn't replaced"
+file = "crates/layout/src/fragment.rs"
+from = '''self.object_rect.is_some() || self.svg.is_some()'''
+to = '''self.object_rect.is_some()'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+
+[[mutant]]
+name = "clip: an image that fills its box"
+file = "crates/paint/src/lib.rs"
+from = '''fragment.style.has_border_radius() || !clip.contains_rect(&object)'''
+to = '''true'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+
+[[mutant]]
+name = "clip: not for a curve"
+file = "crates/paint/src/lib.rs"
+from = '''fragment.style.has_border_radius() || !clip.contains_rect(&object)'''
+to = '''!clip.contains_rect(&object)'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+
+[[mutant]]
+name = "clip: an image is never cut"
+file = "crates/paint/src/lib.rs"
+from = '''fragment.style.has_border_radius() || !clip.contains_rect(&object)'''
+to = '''fragment.style.has_border_radius()'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+
+[[mutant]]
+name = "clip: the rounding isn't let off"
+file = "crates/paint/src/lib.rs"
+from = '''const ROUNDING: f32 = 0.01;'''
+to = '''const ROUNDING: f32 = -0.01;'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+
+[[mutant]]
+name = "clip: one axis has a curve"
+file = "crates/paint/src/lib.rs"
+from = '''        return RRectF::from_rect(one_axis(clip.rect, style));
+    }
+    let Some(margin)'''
+to = '''        return RRectF { rect: one_axis(clip.rect, style), radii: clip.radii };
+    }
+    let Some(margin)'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+
+[[mutant]]
+name = "clip: the margin does nothing"
+file = "crates/paint/src/lib.rs"
+from = '''let clip = clip.outset(out.top, out.right, out.bottom, out.left);'''
+to = '''let _ = out;'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+
+[[mutant]]
+name = "clip: the margin isn't snapped"
+file = "crates/paint/src/lib.rs"
+from = '''        rect: snap(clip.rect, dsf),
+        radii: clip.radii,'''
+to = '''        rect: clip.rect,
+        radii: clip.radii,'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+
+[[mutant]]
+name = "clip: the margin has no curve"
+file = "crates/paint/src/lib.rs"
+from = '''        rect: snap(clip.rect, dsf),
+        radii: clip.radii,'''
+to = '''        rect: snap(clip.rect, dsf),
+        radii: Default::default(),'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+
+[[mutant]]
+name = "clip: top and bottom swapped"
+file = "crates/paint/src/lib.rs"
+from = '''let clip = clip.outset(out.top, out.right, out.bottom, out.left);'''
+to = '''let clip = clip.outset(out.right, out.top, out.left, out.bottom);'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+
+[[mutant]]
+name = "intersection: the border box for both"
+file = "crates/paint/src/intersection.rs"
+from = '''if layout::clips_both_axes(&fragment.style) {'''
+to = '''if false {'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]
+
+[[mutant]]
+name = "intersection: one axis is enough"
+file = "crates/paint/src/intersection.rs"
+from = '''if layout::clips_both_axes(&fragment.style) {'''
+to = '''if layout::clips_content(&fragment.style) {'''
+test = ["cargo", "test", "-q", "-p", "paint", "--test", "it"]

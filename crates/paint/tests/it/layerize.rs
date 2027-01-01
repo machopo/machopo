@@ -1463,7 +1463,7 @@ fn remote_frame_becomes_a_layer_with_inner_clip_and_handed_effects() {
             .clip_chain(clip)
             .iter()
             .any(|c| p.pre.trees.clip[c.0].is_rounded()),
-        "remote iframe must keep its rounded InnerClip"
+        "remote iframe must keep its rounded overflow clip"
     );
 }
 
@@ -1768,7 +1768,7 @@ fn remote_frame_irregular_clips_set_ask_and_clean_rotation_stays_fast() {
             .clip_chain(rounded_rf.state.clip)
             .iter()
             .any(|c| p.pre.trees.clip[c.0].is_rounded()),
-        "border-radius on remote iframe produces a rounded InnerClip without overflow: hidden"
+        "border-radius on remote iframe rounds its overflow clip, the UA stylesheet's"
     );
 
     let ask = remote_ask_of(&p);
@@ -1923,9 +1923,9 @@ fn hit_test_remote_frame_checks_content_box_clips_overlays_and_transforms() {
     );
 
     // `rounded_padded` at (200, 280), outer 120x120 (radius 40), content box
-    // (210..310, 290..390) with inner radius 30 (`InnerClip` on `contents`):
+    // (210..310, 290..390) with inner radius 30 (its overflow clip, on `contents`):
     // (212, 292) is inside both outer radius and rectangular content box yet
-    // outside `InnerClip` -> must return None; center (260, 340) -> (50, 50).
+    // outside that clip -> must return None; center (260, 340) -> (50, 50).
     assert_eq!(
         paint::hit_test_remote_frame(&p.view, &p.pre, gfx::PointF::new(212.0, 292.0), &owners),
         None

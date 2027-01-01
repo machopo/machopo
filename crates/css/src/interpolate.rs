@@ -123,6 +123,7 @@ impl LonghandId {
             | OutlineColor
             | OutlineWidth
             | OutlineOffset
+            | OverflowClipMargin
             | BackgroundColor
             | BackgroundPositionX
             | BackgroundPositionY
@@ -457,6 +458,7 @@ pub const fn style_group(id: LonghandId) -> StyleGroupMask {
         | TouchAction
         | ScrollBehavior
         | OverflowAnchor
+        | OverflowClipMargin
         | ScrollMarginTop
         | ScrollMarginRight
         | ScrollMarginBottom
@@ -1006,6 +1008,20 @@ discrete!(
 
 fn lerp(a: f64, b: f64, progress: f64) -> f64 {
     a + (b - a) * progress
+}
+
+/// From the same box's edges only (css-overflow 4, as in Gecko; Chrome takes
+/// every pair in one step).
+impl Animate for computed_style::OverflowClipMargin {
+    fn animate(&self, other: &Self, progress: f64, cx: Context<'_>) -> Option<Self> {
+        if self.reference_box != other.reference_box {
+            return None;
+        }
+        Some(Self {
+            reference_box: self.reference_box,
+            margin: self.margin.animate(&other.margin, progress, cx)?,
+        })
+    }
 }
 
 impl Animate for f32 {
@@ -2989,6 +3005,7 @@ fn visit(id: LonghandId, from: &ComputedStyle, to: &ComputedStyle, op: Op<'_>) -
         Resize => field!(rare.resize),
         ScrollBehavior => field!(rare.scroll_behavior),
         OverflowAnchor => field!(rare.overflow_anchor),
+        OverflowClipMargin => field!(rare.overflow_clip_margin),
         ScrollMarginTop => {
             field!(@ [rare.scroll_insets.margin.top] [scroll_insets_mut().margin.top])
         }

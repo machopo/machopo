@@ -2263,6 +2263,164 @@ fn overflow_clip_cuts_without_scrolling() {
         && c.radii[0] == SizeF::new(0.0, 0.0)));
 }
 
+/// The clips `html` makes, but those of `LayoutView` and what has none.
+fn clips_of(html: &str) -> Vec<gfx::RRectF> {
+    let loaded = image(40, 20);
+    let html =
+        format!("<style>html, body, p {{ margin: 0 }} img, svg {{ display: block }}</style>{html}");
+    let (pre, _, _) = paint_html_with_images(&html, &Default::default(), 1.0, Some(&loaded), &());
+    pre.trees.clip.iter().filter_map(|c| c.rrect()).collect()
+}
+
+/// Where `overflow-clip-margin` puts the clip, as Chrome 159 does: from the
+/// box it names, in or out, on whole pixels; only on a box that clips both
+/// axes and doesn't scroll.
+#[test]
+fn a_clip_margin_moves_the_clip() {
+    let clip = |style: &str| {
+        let clips = clips_of(&format!(
+            "<div style='position: absolute; left: 100px; top: 100px; width: 100px; height: 100px; \
+             padding: 10px 20px; border: 10px solid; {style}'>\
+             <p style='width: 400px; height: 400px'></p></div>"
+        ));
+        let rect = clips.last().expect("a clip").rect;
+        (rect.x, rect.y, rect.right(), rect.bottom())
+    };
+    let margin = "overflow-clip-margin:";
+    for (style, expected) in [
+        ("overflow: clip", (110.0, 110.0, 250.0, 230.0)),
+        ("overflow: clip; M 20px", (90.0, 90.0, 270.0, 250.0)),
+        ("overflow: clip; M -20px", (130.0, 130.0, 230.0, 210.0)),
+        (
+            "overflow: clip; M content-box",
+            (130.0, 120.0, 230.0, 220.0),
+        ),
+        (
+            "overflow: clip; M content-box 5px",
+            (125.0, 115.0, 235.0, 225.0),
+        ),
+        ("overflow: clip; M border-box", (100.0, 100.0, 260.0, 240.0)),
+        (
+            "overflow: clip; M border-box 5px",
+            (95.0, 95.0, 265.0, 245.0),
+        ),
+        ("overflow: clip; M 3.4px", (107.0, 107.0, 253.0, 233.0)),
+        ("overflow: clip; M 3.6px", (106.0, 106.0, 254.0, 234.0)),
+        ("contain: paint; M 20px", (90.0, 90.0, 270.0, 250.0)),
+        (
+            "overflow-x: clip; contain: paint; M 20px",
+            (90.0, 90.0, 270.0, 250.0),
+        ),
+        ("overflow: hidden; M 20px", (110.0, 110.0, 250.0, 230.0)),
+        (
+            "overflow: hidden; contain: paint; M 20px",
+            (110.0, 110.0, 250.0, 230.0),
+        ),
+    ] {
+        let style = style.replace("M", margin);
+        assert_eq!(clip(&style), expected, "{style}");
+    }
+    let (left, top, right, bottom) = clip(&format!("overflow-x: clip; {margin} 20px"));
+    assert_eq!((left, right), (110.0, 250.0));
+    assert!(top < -1.0e6 && bottom > 1.0e6);
+    // Further in than the box is wide: nothing shows.
+    let (left, _, right, _) = clip(&format!("overflow: clip; {margin} -500px"));
+    assert_eq!(left, right);
+}
+
+/// The corners' curve goes with the clip: from the padding box's, a corner
+/// that takes little of its side growing by less than the margin, a square one
+/// not at all (css-overflow 4).
+#[test]
+fn a_clip_margin_moves_the_corners_curve() {
+    let radii = |style: &str| {
+        let clips = clips_of(&format!(
+            "<div style='width: 100px; height: 100px; border: 10px solid; overflow: clip; {style}'>\
+             </div>"
+        ));
+        clips
+            .last()
+            .expect("a clip")
+            .radii
+            .map(|radius| radius.width)
+    };
+    let margin = "overflow-clip-margin:";
+    // A circle's.
+    assert_eq!(
+        radii(&format!("border-radius: 60px; {margin} 20px")),
+        [70.0; 4]
+    );
+    let few = radii(&format!("border-radius: 60px 0 40px 30px; {margin} 20px"));
+    assert_eq!((few[0], few[1], few[2], few[3]), (70.0, 0.0, 50.0, 40.0));
+    let inside = radii(&format!("border-radius: 60px 30px 15px 0; {margin} -20px"));
+    assert_eq!(inside, [30.0, 0.0, 0.0, 0.0]);
+    let content = radii(&format!(
+        "border-radius: 60px; padding: 15px; box-sizing: border-box; {margin} content-box"
+    ));
+    assert_eq!(content, [25.0; 4]);
+}
+
+/// A replaced element clips its content with any `overflow` but `visible`, at
+/// its content box unless the page moves that, with the corners' curve; one
+/// that clips one axis, at its padding box. Only where that cuts something.
+#[test]
+fn a_replaced_elements_clip() {
+    let clips = |style: &str| {
+        clips_of(&format!(
+            "<img src='a.png' style='width: 100px; height: 100px; padding: 10px; \
+             border: 5px solid; {style}'>"
+        ))
+    };
+    let only = |style: &str| {
+        let clips = clips(style);
+        assert_eq!(clips.len(), 1, "{style}");
+        clips[0]
+    };
+    let r = RectF::new;
+    let content_box = r(15.0, 15.0, 100.0, 100.0);
+    // 200 × 100, from (-35, 15).
+    let cover = "object-fit: cover;";
+    for overflow in ["", "overflow: hidden", "overflow: scroll", "overflow: auto"] {
+        let clip = only(&format!("{cover}{overflow}"));
+        assert_eq!(clip.rect, content_box, "{overflow}");
+        // The image fills its box.
+        assert!(clips(overflow).is_empty(), "{overflow}");
+    }
+    let clip = only(&format!("{cover}overflow-clip-margin: 20px"));
+    assert_eq!(clip.rect, r(-15.0, -15.0, 160.0, 160.0));
+    assert!(clips(&format!("{cover}overflow-clip-margin: 1000px")).is_empty());
+    assert!(clips(&format!("{cover}overflow: visible; border-radius: 40px")).is_empty());
+    let clip = only(&format!(
+        "{cover}overflow: clip visible; border-radius: 40px"
+    ));
+    assert_eq!((clip.rect.x, clip.rect.width), (5.0, 120.0));
+    assert_eq!(clip.radii[0], SizeF::new(0.0, 0.0));
+    let clip = only("border-radius: 40px");
+    assert_eq!((clip.rect, clip.radii[0].width), (content_box, 25.0));
+    // A smaller box than its image, which its clip cuts.
+    let clip = only("overflow-clip-margin: content-box -10px");
+    assert_eq!(clip.rect, r(25.0, 25.0, 80.0, 80.0));
+}
+
+/// An `<svg>` clips at its content box, or where the page has it, with the
+/// corners' curve; one inside another as its `viewBox` has it.
+#[test]
+fn an_svgs_clip() {
+    let clip = |style: &str| {
+        let clips = clips_of(&format!(
+            "<svg width=100 height=100 style='padding: 10px; border: 5px solid; {style}'></svg>"
+        ));
+        (!clips.is_empty()).then(|| clips[clips.len() - 1])
+    };
+    let content_box = RectF::new(15.0, 15.0, 100.0, 100.0);
+    assert_eq!(clip("").expect("a clip").rect, content_box);
+    let round = clip("border-radius: 40px").expect("a clip");
+    assert_eq!((round.rect, round.radii[0].width), (content_box, 25.0));
+    let moved = clip("overflow-clip-margin: border-box 5px").expect("a clip");
+    assert_eq!(moved.rect, RectF::new(-5.0, -5.0, 140.0, 140.0));
+    assert!(clip("overflow: visible; border-radius: 40px").is_none());
+}
+
 /// Paint containment cuts at the padding box on both axes, its
 /// `overflow` visible, without scrolling.
 #[test]

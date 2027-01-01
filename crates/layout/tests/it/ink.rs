@@ -85,6 +85,35 @@ fn a_clipping_boxs_ink_takes_in_its_content_where_it_shows() {
     assert_eq!(laid.fragment("clip-y").ink, r(-35.0, 0.0, 300.0, 60.0));
 }
 
+/// With an `overflow-clip-margin`, as far as it clips, where that is past its
+/// border box; the margin of a box that clips one axis, or scrolls, does
+/// nothing.
+#[test]
+fn a_clip_margin_takes_a_boxs_ink_past_it() {
+    let ink = |style: &str| {
+        let laid = lay_out(&format!(
+            "{PAGE}<div id=a style='width: 100px; height: 50px; border: 5px solid; padding: 10px;
+             {style}'><div style='width: 300px; height: 300px; margin: -60px'></div></div>"
+        ));
+        laid.fragment("a").ink
+    };
+    let border_box = r(0.0, 0.0, 130.0, 80.0);
+    // From the padding box (5, 5, 120, 70); the child is at (-45, -45).
+    let margin = "overflow-clip-margin:";
+    let clip = |value: &str| ink(&format!("overflow: clip; {margin} {value}"));
+    assert_eq!(clip("20px"), r(-15.0, -15.0, 160.0, 110.0));
+    assert_eq!(clip("border-box 20px"), r(-20.0, -20.0, 170.0, 120.0));
+    assert_eq!(clip("content-box 20px"), r(-5.0, -5.0, 140.0, 90.0));
+    assert_eq!(clip("3px"), border_box);
+    assert_eq!(clip("-20px"), border_box);
+    assert_eq!(clip("1000px"), r(-45.0, -45.0, 300.0, 300.0));
+    let paint = ink(&format!("contain: paint; {margin} 20px"));
+    assert_eq!(paint, r(-15.0, -15.0, 160.0, 110.0));
+    assert_eq!(ink(&format!("overflow: hidden; {margin} 20px")), border_box);
+    let one = ink(&format!("overflow-x: clip; {margin} 20px"));
+    assert_eq!(one, r(0.0, -45.0, 130.0, 300.0));
+}
+
 /// A line's ink, in its block's: its text's (`TextFragment::ink`, where
 /// its run is), its decorations' (a line's place from its font,
 /// `text-underline-offset`, its thickness), its shadows', and where a
@@ -198,14 +227,17 @@ fn an_svgs_ink_takes_in_its_content_unless_it_clips() {
 /// over the UA stylesheet's `clip`).
 #[test]
 fn a_replaced_elements_content_is_in_its_ink_unless_it_clips() {
+    let ids = ["visible", "clipped", "margin", "hidden"];
     let mut page = Page::build(&format!(
         "{PAGE}<style>img {{ display: block; width: 50px; height: 50px; \
          object-fit: none }}</style>\
-         <img id=visible style='overflow: visible'><img id=clipped>"
+         <img id=visible style='overflow: visible'><img id=clipped>\
+         <img id=margin style='overflow-clip-margin: 10px'>\
+         <img id=hidden style='overflow: hidden; overflow-clip-margin: 10px'>"
     ));
     page.request_images();
     page.change(|cx, document| {
-        for id in ["visible", "clipped"] {
+        for id in ids {
             cx.set_attribute(find(cx, document, id), "src", "big.png");
         }
     });
@@ -217,6 +249,11 @@ fn a_replaced_elements_content_is_in_its_ink_unless_it_clips() {
     let laid = page.lay_out();
     assert_eq!(laid.fragment("visible").ink, r(-25.0, -25.0, 100.0, 100.0));
     assert_eq!(laid.fragment("clipped").ink, r(0.0, 0.0, 50.0, 50.0));
+    // It clips with `hidden` too, and doesn't scroll.
+    for id in ["margin", "hidden"] {
+        assert_eq!(laid.fragment(id).ink, r(-10.0, -10.0, 70.0, 70.0), "{id}");
+        assert_eq!(laid.fragment(id).scroll_element(), None, "{id}");
+    }
 }
 
 /// A table's collapsed borders are centered on its grid's lines, and its

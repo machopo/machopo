@@ -147,16 +147,23 @@ html      { scroll-padding-top: 64px }           /* 連結跳到的標題停在�
 
 - **有作用的只有** 兩個方向都是 `clip` 的盒子，和有 paint containment（而且不是捲動容器）的盒子。
 - **捲動容器（`hidden`、`auto`、`scroll`）不理它**。規範現在寫捲動容器可以往內縮，但 Chrome 159 量到的和 Firefox 的原始碼都沒有做；照它們。
-- **replaced element**：UA stylesheet 改成寫 `overflow-clip-margin: content-box`，拿掉 `paint` 裡寫死的那一條，頁面就改得動。
-- 圓角照規範往外擴，和 `box-shadow` 的 spread 一樣。
-- 盒子伸到哪裡（捲動範圍）和畫到哪裡，都要照新的裁切線算：`layout` 的 `Reach::of_box` 和 `ink`，`paint` 的裁切和 hit test 的範圍。
+- **只有一個方向是 `clip` 的不理它**，照 Chrome（Firefox 對那個方向有作用）：裁在 padding box，沒有圓角。
+- **replaced element**：UA stylesheet 寫 `overflow-clip-margin: content-box`，拿掉 `paint` 裡寫死的那一條。`<img>`、`<video>`、`<canvas>`、`<svg>` 頁面改得動；`<iframe>`、`<embed>`、`<object>` 是 `!important`，改不動。另外兩件原本和 Chrome 不同的，因為同一條裁切線，一起改：
+  - `visible` 以外的 `overflow` 對它們都等於 `clip`，不是捲動容器。原本 `<img>` 寫 `overflow: hidden` 時裁在 padding box。
+  - `overflow: visible` 時圓角不裁內容，原本會裁。
+- **`<fieldset>` 不理它**，有沒有 legend 都一樣，照 Chrome。
+- **裁在整數的像素上**，和沒有 margin 時一樣。
+- **圓角**從 padding box 的圓角往外擴。小圓角擴得比 margin 少，直角還是直角；圓角佔邊長越多，擴得越接近整個 margin，所以圓擴出去還是圓。這是規範給 `box-shadow` 的 spread 的公式，machopo 原本用的是舊的，沒有最後一項，所以 `box-shadow` 和 `outline` 的大圓角也跟著變。
+- **`IntersectionObserver` 的 root**：兩個方向都裁時是裁切線；只裁一個方向時是 border box，原本用 padding box。
+- **動畫**：從同一個框量的照長度內插，不同的框一步換。照規範（css-overflow 4）和 Firefox；Chrome 159 一律一步換，WPT 的 `overflow-no-interpolation` 也這樣期望，那幾項標成預期失敗。
+- 裁在哪裡由 `layout` 的一個函式算，`paint` 的裁切、hit test、盒子伸到哪裡（捲動範圍）、畫到哪裡（`ink`）和 `IntersectionObserver` 都用它。
 
 ### 測試
 
 - **WPT**：`css/css-overscroll-behavior/`、`css/css-scrollbars/` 的解析、繼承和動畫、`css/css-scroll-snap/parsing/` 的 `scroll-margin` 和 `scroll-padding`、`css/cssom-view/` 的 `scrollIntoView-scrollMargin`、`-scrollPadding`、`-scrolling-container`、`css/css-overflow/` 的 `overflow-clip-margin-*` 和 `scrollbar-gutter` 的解析。要捲軸佔空間才會過的，標成預期失敗並寫明原因。
 - **單元測試**：太大的 `scroll-padding`、翻頁的距離、每種 `overscroll-behavior` 兩個方向的組合、標準屬性蓋過 `::-webkit-scrollbar`。同一組捲動在 main thread 和 compositor 各跑一次，結果要一樣。
 - **捲軸的像素測試**：測試平常不畫捲軸，所以在 `compositor` 直接檢查畫出來的方塊（粗細、顏色、有沒有）。
-- **情境**：`about:demo` 加一塊，含固定頁首的目錄、`contain` 的側邊欄、藏起捲軸的卡片列。
+- **情境**：每一段一個。`about:demo` 加三塊：固定頁首的目錄和 `contain` 的側邊欄、四種捲軸、調得動的 `overflow-clip-margin`。
 - **mutation test** 照慣例。
 
 ### 分階段

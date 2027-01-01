@@ -87,8 +87,8 @@ use computed_style::{
     BorderCollapse, BoxSizing, Clear, ComputedStyle, ContentAlignment, ContentPosition, Display,
     FlexBasis, FlexDirection, FlexWrap, Float, GridAutoFlow, GridLine, GridTemplateAreas,
     GridTrack, ItemAlignment, ItemPosition, LengthPercentage, LengthPercentageOrAuto, LineNames,
-    MaxSize, Overflow, OverflowAlignment, Position, PseudoId, RepeatCount, Sides, Size,
-    TableDisplay, TextOverflow, TrackBreadth, TrackList, TrackSize,
+    MaxSize, Overflow, OverflowAlignment, OverflowClipMargin, Position, PseudoId, RepeatCount,
+    Sides, Size, TableDisplay, TextOverflow, TrackBreadth, TrackList, TrackSize,
 };
 use gfx::{NodeId, NodeIdHashMap, NodeIdHashSet, PointF, SizeF};
 
@@ -1026,6 +1026,8 @@ fn rare_layout_equal(
         resize: _,
         scroll_behavior: _,
         overflow_anchor: _,
+        // Nothing in it moves: how far it reaches comes with its fragment.
+        overflow_clip_margin: _,
         // Where scrolling goes, which asks for them then.
         overscroll_behavior_x: _,
         overscroll_behavior_y: _,
@@ -2270,7 +2272,15 @@ impl BoxTree {
         let b = &mut self.boxes[usize::from(id)];
         let size = SizeF::new(b.layout.size.width, b.layout.size.height);
         let mut fragment = BoxFragment {
-            reach: Reach::of_box(size, fixed_to_viewport, &b.style, &lines, &children),
+            reach: Reach::of_box(
+                size,
+                fixed_to_viewport,
+                &b.style,
+                sides(border),
+                sides(padding),
+                &lines,
+                &children,
+            ),
             ink: gfx::RectF::default(),
             node: b.node,
             pseudo: b.pseudo,
@@ -4585,6 +4595,52 @@ pub fn clips_content(style: &ComputedStyle) -> bool {
     style.clips_overflow() || paint_contained(style)
 }
 
+/// Whether a box in `style` clips what is in it on both axes, not on one
+/// only (`overflow: clip visible`).
+pub fn clips_both_axes(style: &ComputedStyle) -> bool {
+    (style.overflow_x != Overflow::Visible && style.overflow_y != Overflow::Visible)
+        || paint_contained(style)
+}
+
+/// `fragment`'s `overflow-clip-margin`, if it has one that does something
+/// (Blink's `LayoutObject::ShouldApplyOverflowClipMargin`): on a box that
+/// clips both axes without being a scroll container.
+pub fn overflow_clip_margin(fragment: &BoxFragment) -> Option<OverflowClipMargin> {
+    used_clip_margin(&fragment.style, fragment.is_replaced())
+}
+
+fn used_clip_margin(style: &ComputedStyle, replaced: bool) -> Option<OverflowClipMargin> {
+    let margin = style.rare.overflow_clip_margin;
+    (margin != OverflowClipMargin::initial()
+        && clips_both_axes(style)
+        && (replaced || !style.is_scroll_container()))
+    .then_some(margin)
+}
+
+/// Where `fragment` clips what is in it, if it clips both axes, from its
+/// border box's origin (Blink's `LayoutBox::OverflowClipRect`): its padding
+/// box, or where its `overflow-clip-margin` puts it. In CSS px, before paint
+/// snaps to device pixels.
+pub fn overflow_clip_rect(fragment: &BoxFragment) -> gfx::RectF {
+    let margin = overflow_clip_margin(fragment).unwrap_or(OverflowClipMargin::initial());
+    clip_edge(fragment.size, fragment.border, fragment.padding, margin)
+}
+
+fn clip_edge(
+    size: SizeF,
+    border: Sides<f32>,
+    padding: Sides<f32>,
+    margin: OverflowClipMargin,
+) -> gfx::RectF {
+    let out = margin.outsets(border, padding);
+    gfx::RectF::new(
+        border.left - out.left,
+        border.top - out.top,
+        (size.width - border.left - border.right + out.left + out.right).max(0.0),
+        (size.height - border.top - border.bottom + out.top + out.bottom).max(0.0),
+    )
+}
+
 /// Whether paint containment applies to a box in `style`.
 pub fn paint_contained(style: &ComputedStyle) -> bool {
     applied_containment(style).contains(computed_style::Contain::PAINT)
@@ -4983,13 +5039,15 @@ impl Reach {
 
     /// How far a box fragment of these reaches for the boxes around it,
     /// from its border box's origin (see [`BoxFragment::reach`]): its
-    /// border box, and its lines and what its children reach unless it
-    /// clips them. Each child has its own already, so this looks one level
-    /// down, not at the whole subtree.
+    /// border box, and its lines and what its children reach, as far as it
+    /// doesn't clip them. Each child has its own already, so this looks one
+    /// level down, not at the whole subtree.
     pub(crate) fn of_box(
         size: SizeF,
         fixed_to_viewport: bool,
         style: &ComputedStyle,
+        border: Sides<f32>,
+        padding: Sides<f32>,
         lines: &[LineFragment],
         children: &[FragmentLink],
     ) -> Self {
@@ -5000,23 +5058,60 @@ impl Reach {
         if size.width > 0.0 || size.height > 0.0 {
             reach.add(Self::of(PointF::new(0.0, 0.0), size));
         }
-        // What a box clips, or with layout containment holds as ink overflow
-        // (css-contain 2), reaches nowhere outside it.
-        if clips_content(style)
-            || applied_containment(style).contains(computed_style::Contain::LAYOUT)
-        {
+        if Self::keeps_contents(style) {
             return reach;
         }
+        let mut contents = Self::NOWHERE;
         for line in lines {
-            reach.add(Self::of(
+            contents.add(Self::of(
                 PointF::new(line.rect.x, line.rect.y),
                 line.rect.size(),
             ));
         }
         for child in children {
-            reach.add(child.fragment.reach.moved(child.offset));
+            contents.add(child.fragment.reach.moved(child.offset));
         }
+        reach.add(contents.clipped(size, style, border, padding));
         reach
+    }
+
+    /// Whether nothing in a box of `style` reaches outside it: it clips it,
+    /// or with layout containment holds it as ink overflow (css-contain 2).
+    fn keeps_contents(style: &ComputedStyle) -> bool {
+        (clips_both_axes(style) && used_clip_margin(style, false).is_none())
+            || applied_containment(style).contains(computed_style::Contain::LAYOUT)
+    }
+
+    /// This, how far the contents of a box of these reach, cut where the box
+    /// clips them: on one axis to its border box; on both, with what they and
+    /// the box span together, to where its `overflow-clip-margin` puts the
+    /// clip (Blink's `ScrollableOverflowForPropagation`).
+    fn clipped(
+        mut self,
+        size: SizeF,
+        style: &ComputedStyle,
+        border: Sides<f32>,
+        padding: Sides<f32>,
+    ) -> Self {
+        if let Some(margin) = used_clip_margin(style, false) {
+            let edge = clip_edge(size, border, padding, margin);
+            let edge = Self::of(PointF::new(edge.x, edge.y), edge.size());
+            self.add(Self::of(PointF::new(0.0, 0.0), size));
+            self.left = self.left.max(edge.left);
+            self.top = self.top.max(edge.top);
+            self.right = self.right.min(edge.right);
+            self.bottom = self.bottom.min(edge.bottom);
+            // A negative margin may leave nothing.
+            let shows = self.left <= self.right && self.top <= self.bottom;
+            return if shows { self } else { Self::NOWHERE };
+        }
+        if style.overflow_x != Overflow::Visible {
+            (self.left, self.right) = (0.0, size.width);
+        }
+        if style.overflow_y != Overflow::Visible {
+            (self.top, self.bottom) = (0.0, size.height);
+        }
+        self
     }
 
     /// The same from an origin `by` before this one's.
@@ -5217,35 +5312,44 @@ fn extend_overflow(fragment: &BoxFragment, origin: PointF, reach: &mut Reach) {
 }
 
 /// Checks `fragment`'s [`BoxFragment::reach`] against a walk of everything
-/// below it, each box and line from where the walk has come to. The two add
-/// the offsets up in a different order, so they may differ by the rounding
-/// of the largest coordinate on the way, and no more.
+/// below it, each box and line from where the walk has come to: a box that
+/// clips some of its contents starts over, for them to be cut by its own
+/// coordinates, as they were. The two add the offsets up in a different
+/// order, so they may differ by the rounding of the largest coordinate on
+/// the way, and no more.
 #[cfg(debug_assertions)]
 fn assert_reach_as_walked(fragment: &BoxFragment) {
+    fn add(part: Reach, reach: &mut Reach, largest: &mut f32) {
+        for edge in [part.left, part.top, part.right, part.bottom] {
+            *largest = largest.max(edge.abs());
+        }
+        reach.add(part);
+    }
     fn walk(fragment: &BoxFragment, origin: PointF, reach: &mut Reach, largest: &mut f32) {
         if fragment.fixed_to_viewport {
             return;
         }
-        let mut add = |at: PointF, size: SizeF| {
-            let part = Reach::of(at, size);
-            for edge in [part.left, part.top, part.right, part.bottom] {
-                *largest = largest.max(edge.abs());
-            }
-            reach.add(part);
-        };
         if fragment.size.width > 0.0 || fragment.size.height > 0.0 {
-            add(origin, fragment.size);
+            add(Reach::of(origin, fragment.size), reach, largest);
         }
-        if clips_content(&fragment.style)
-            || applied_containment(&fragment.style).contains(computed_style::Contain::LAYOUT)
-        {
+        let style = &fragment.style;
+        if Reach::keeps_contents(style) {
             return;
         }
+        if clips_content(style) {
+            let mut contents = Reach::NOWHERE;
+            walk_contents(fragment, PointF::new(0.0, 0.0), &mut contents, largest);
+            let (border, padding) = (fragment.border, fragment.padding);
+            let shown = contents.clipped(fragment.size, style, border, padding);
+            reach.add(shown.moved(origin));
+        } else {
+            walk_contents(fragment, origin, reach, largest);
+        }
+    }
+    fn walk_contents(fragment: &BoxFragment, origin: PointF, reach: &mut Reach, largest: &mut f32) {
         for line in &fragment.lines {
-            add(
-                PointF::new(origin.x + line.rect.x, origin.y + line.rect.y),
-                line.rect.size(),
-            );
+            let at = PointF::new(origin.x + line.rect.x, origin.y + line.rect.y);
+            add(Reach::of(at, line.rect.size()), reach, largest);
         }
         for child in &fragment.children {
             let offset = PointF::new(origin.x + child.offset.x, origin.y + child.offset.y);
@@ -6548,6 +6652,10 @@ mod style_difference_tests {
             StyleDifference::Paint
         );
         assert_eq!(
+            diff_after(|s| s.rare_mut().overflow_clip_margin.margin = 5.0),
+            StyleDifference::Paint
+        );
+        assert_eq!(
             diff_after(|s| s.rare_mut().perspective_origin.x.offset = LengthPercentage::Px(20.0)),
             StyleDifference::Paint
         );
@@ -6843,7 +6951,9 @@ mod reach_tests {
             offset,
             fragment: child,
         }];
-        let reach = Reach::of_box(size, false, &ComputedStyle::initial(), &[], &children);
+        let none = Sides::all(0.0);
+        let initial = ComputedStyle::initial();
+        let reach = Reach::of_box(size, false, &initial, none, none, &[], &children);
         boxed(size, children, reach)
     }
 

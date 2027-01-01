@@ -888,6 +888,48 @@ fn scrollbar_properties() {
     }
 }
 
+/// `overflow-clip-margin` computes to a length, its `padding-box` left out,
+/// and isn't inherited. A replaced element's is its content box, which a page
+/// can't change where the element shows another document.
+#[test]
+fn overflow_clip_margin() {
+    let html = "<style>.m { overflow: visible; overflow-clip-margin: 1px }</style>
+        <div id=p style='font-size: 10px; overflow-clip-margin: border-box calc(1em + 2px)'>
+        <div id=c></div><div id=i style='overflow-clip-margin: inherit'></div></div>
+        <div id=box style='overflow-clip-margin: padding-box'></div>
+        <img id=img><img id=img-m class=m><video id=video></video><canvas id=canvas></canvas>
+        <iframe id=iframe class=m></iframe><embed id=embed class=m><object id=object class=m></object>
+        <svg id=svg><svg id=svg-in><symbol id=symbol></symbol></svg></svg><svg id=svg-m class=m></svg>";
+    for (id, overflow, margin) in [
+        ("p", "visible", "border-box 12px"),
+        ("c", "visible", "0px"),
+        ("i", "visible", "border-box 12px"),
+        ("box", "visible", "0px"),
+        ("img", "clip", "content-box"),
+        ("img-m", "visible", "1px"),
+        ("video", "clip", "content-box"),
+        ("canvas", "clip", "content-box"),
+        ("iframe", "clip", "content-box"),
+        ("embed", "clip", "content-box"),
+        ("object", "clip", "content-box"),
+        ("svg", "hidden", "content-box"),
+        ("svg-in", "hidden", "content-box"),
+        ("symbol", "hidden", "0px"),
+        ("svg-m", "visible", "1px"),
+    ] {
+        assert_eq!(value(html, id, "overflow-x"), overflow, "{id}");
+        assert_eq!(value(html, id, "overflow-clip-margin"), margin, "{id}");
+    }
+    // A unit that needs the element's line height; and nothing isn't a value.
+    for (style, margin) in [
+        ("line-height: 30px; overflow-clip-margin: 2lh", "60px"),
+        ("overflow-clip-margin: 5px; overflow-clip-margin:", "5px"),
+    ] {
+        let html = format!("<div id=a style='{style}'></div>");
+        assert_eq!(value(&html, "a", "overflow-clip-margin"), margin, "{style}");
+    }
+}
+
 /// `position` and the insets, computed: the keyword, and lengths made
 /// absolute with the percentages and `auto` left alone (the resolved value
 /// of an inset is the used offset, which needs the box).

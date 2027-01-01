@@ -146,6 +146,50 @@ fn scrollbar_properties() {
     }
 }
 
+/// `overflow-clip-margin` as Chrome writes it back: the box first, without
+/// `padding-box`, the initial one, or a margin of 0. A `calc()` may come
+/// first and a zero go without its unit, as anywhere else, which Chrome 159
+/// doesn't take.
+#[test]
+fn overflow_clip_margin() {
+    let property = "overflow-clip-margin";
+    for (value, read) in [
+        ("0px", "0px"),
+        ("0", "0px"),
+        ("10px", "10px"),
+        ("-10px", "-10px"),
+        ("2em", "2em"),
+        ("calc(1em + 2px)", "calc(1em + 2px)"),
+        ("padding-box", "0px"),
+        ("Content-Box", "content-box"),
+        ("border-box", "border-box"),
+        ("content-box 0px", "content-box"),
+        ("content-box 5px", "content-box 5px"),
+        ("5px content-box", "content-box 5px"),
+        ("-5px border-box", "border-box -5px"),
+        ("calc(1px + 1em) border-box", "border-box calc(1em + 1px)"),
+        ("padding-box 7px", "7px"),
+        ("7px padding-box", "7px"),
+    ] {
+        assert_eq!(read_back(property, value).as_deref(), Some(read), "{value}");
+    }
+    for value in [
+        "",
+        "auto",
+        "10%",
+        "calc(10% + 1px)",
+        "3",
+        "1px 2px",
+        "margin-box",
+        "content-box border-box",
+        "content-box 1px content-box",
+        "1px content-box 1px",
+        "fill-box",
+    ] {
+        assert_eq!(read_back(property, value), None, "{value}");
+    }
+}
+
 /// `cursor` as Chrome writes it back: a `-webkit-` alias as written, the
 /// hot spot's numbers whole (toward 0, within an `i32`), math functions
 /// done.

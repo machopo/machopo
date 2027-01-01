@@ -1,0 +1,35 @@
+# `overflow-clip-margin`: what it lets show past a box that clips is clicked
+# there, and no further, and a scroller scrolls as far as it; both follow as
+# the margin changes.
+window size=800x600
+navigate pages/clip-margin.html
+wait-loaded
+# The badge shows 20px past the box's right edge at 150. (The page is 74px below
+# the window's top.)
+click-at 165 134
+wait-text #says "badge 1, page 0, scrolled 0"
+click-at 175 134
+wait-text #says "badge 1, page 1, scrolled 0"
+wheel #scroller 300 0
+wait-text #says "badge 1, page 1, scrolled 20"
+screenshot a-margin
+capture a-margin
+click #more
+wait-text #says "margin 60px"
+expect-differs a-margin
+click-at 175 134
+wait-text #says "badge 2, page 1, scrolled 20"
+wheel #scroller 300 0
+wait-text #says "badge 2, page 1, scrolled 60"
+screenshot more
+# Inside the box: a strip along its edges is the box's own, and nothing is
+# left to scroll to.
+click #less
+wait-text #says "margin -20px"
+click-at 140 134
+wait-text #says "badge 2, page 1, scrolled 0"
+click-at 125 149
+wait-text #says "badge 3, page 1, scrolled 0"
+click-at 175 134
+wait-text #says "badge 3, page 2, scrolled 0"
+screenshot less

@@ -792,6 +792,32 @@ fn the_legend_stays_as_the_rest_scrolls() {
     assert_eq!(walked, geometry.element_box(page.id("f")));
 }
 
+/// A fieldset clips at its padding box whatever its `overflow-clip-margin`,
+/// with a legend or without (Blink's anonymous box for the contents, which
+/// clips them, doesn't have it).
+#[test]
+fn a_fieldset_has_no_clip_margin() {
+    let mut page = page(
+        "<fieldset id=f style='overflow: clip; overflow-clip-margin: 40px'><legend id=l></legend>
+           <div style='width: 2000px; height: 10px'></div></fieldset>",
+    );
+    let margins = |laid: &Laid| {
+        let outer = laid.fragment("f");
+        let inner = scroller(laid, "f").0;
+        [outer, inner].map(layout::overflow_clip_margin)
+    };
+    assert_eq!(margins(&page.lay_out()), [None, None]);
+    let clip = "overflow: clip; overflow-clip-margin: 50px; min-width: 0";
+    assert_eq!(margins(&set(&mut page, "f", "style", clip)), [None, None]);
+    page.change(|cx, document| {
+        let legend = find(cx, document, "l");
+        cx.remove(legend);
+    });
+    assert_eq!(margins(&page.lay_out()), [None, None]);
+    let clip = "overflow: clip; overflow-clip-margin: 60px";
+    assert_eq!(margins(&set(&mut page, "f", "style", clip)), [None, None]);
+}
+
 #[test]
 fn a_change_of_overflow_reaches_the_box_that_scrolls() {
     let mut page = page(

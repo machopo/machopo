@@ -240,6 +240,11 @@ pub(crate) fn value_to_css(value: &Value, dest: &mut String) {
         Value::Resize(v) => keyword(dest, resize_name(*v)),
         Value::ScrollBehavior(v) => keyword(dest, scroll_behavior_name(*v)),
         Value::OverflowAnchor(v) => keyword(dest, overflow_anchor_name(*v)),
+        Value::OverflowClipMargin(v) => overflow_clip_margin_to_css(
+            v.0,
+            (!v.1.is_zero_px()).then_some(|dest: &mut String| v.1.to_css(dest)),
+            dest,
+        ),
         Value::OverscrollBehavior(v) => keyword(dest, overscroll_behavior_name(*v)),
         Value::ScrollbarWidth(v) => keyword(dest, scrollbar_width_name(*v)),
         Value::ScrollbarGutter(v) => keyword(dest, scrollbar_gutter_name(*v)),
@@ -1669,6 +1674,29 @@ pub(crate) fn resize_name(value: computed_style::Resize) -> &'static str {
         Block => "block",
         Inline => "inline",
         Auto => "auto",
+    }
+}
+
+/// `overflow-clip-margin`: `padding-box`, the initial one, left out, and a
+/// margin of 0 (`None`), but for both.
+pub(crate) fn overflow_clip_margin_to_css(
+    reference_box: BackgroundBox,
+    margin: Option<impl FnOnce(&mut String)>,
+    dest: &mut String,
+) {
+    let named = reference_box != BackgroundBox::PaddingBox;
+    if named {
+        dest.push_str(box_name(reference_box));
+    }
+    match margin {
+        Some(margin) => {
+            if named {
+                dest.push(' ');
+            }
+            margin(dest);
+        }
+        None if !named => dest.push_str("0px"),
+        None => {}
     }
 }
 

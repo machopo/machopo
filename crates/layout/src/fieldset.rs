@@ -16,7 +16,8 @@
 use std::sync::Arc;
 
 use computed_style::{
-    ComputedStyle, Contain, Display, LengthPercentageOrAuto, ScrollBehavior, Sides,
+    ComputedStyle, Contain, Display, LengthPercentageOrAuto, OverflowClipMargin, ScrollBehavior,
+    Sides,
 };
 use gfx::{PointF, RectF, SizeF};
 use taffy::{
@@ -37,11 +38,13 @@ use crate::{
 /// The style a fieldset's box goes by: whatever its `display`, a flow root or
 /// an atomic one, or if `lays_out_contents`, with no content box to do it, the
 /// flex or grid container that `display` says. That box scrolls them too, not
-/// this one. The computed values stay.
+/// this one; and neither clips them anywhere but at its padding box, whatever
+/// its `overflow-clip-margin`, as in Blink. The computed values stay.
 pub(crate) fn fieldset_style(
     style: Arc<ComputedStyle>,
     lays_out_contents: bool,
 ) -> Arc<ComputedStyle> {
+    let style = without_clip_margin(style);
     let display = match style.display {
         Display::None | Display::Contents => return style,
         Display::Flex | Display::Grid | Display::InlineFlex | Display::InlineGrid
@@ -62,6 +65,14 @@ pub(crate) fn fieldset_style(
         return style;
     }
     visible_overflow(&style)
+}
+
+fn without_clip_margin(mut style: Arc<ComputedStyle>) -> Arc<ComputedStyle> {
+    let none = OverflowClipMargin::initial();
+    if style.rare.overflow_clip_margin != none {
+        Arc::make_mut(&mut style).rare_mut().overflow_clip_margin = none;
+    }
+    style
 }
 
 /// The style a rendered legend's box goes by: blockified, though not its

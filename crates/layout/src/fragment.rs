@@ -1567,10 +1567,17 @@ impl BoxFragment {
         matches!(content.fragment.role, BoxRole::FieldsetContent(_)).then_some(1)
     }
 
+    /// Whether it is a replaced element's box, or a list marker's image or
+    /// symbol: it shows that, not boxes of its own.
+    pub fn is_replaced(&self) -> bool {
+        self.object_rect.is_some() || self.svg.is_some()
+    }
+
     /// The element whose scroll offset moves what is in this box, if it is a
-    /// scroll container.
+    /// scroll container. A replaced element never is: any `overflow` but
+    /// `visible` is `clip` to it (Blink's `LayoutObject::IsScrollContainer`).
     pub fn scroll_element(&self) -> Option<NodeId> {
-        if !self.style.is_scroll_container() {
+        if !self.style.is_scroll_container() || self.is_replaced() {
             return None;
         }
         match self.role {

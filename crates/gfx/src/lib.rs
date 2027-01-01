@@ -403,60 +403,55 @@ impl RRectF {
     /// padding edge's curve inside a border (css-backgrounds 3, "corner
     /// shaping").
     pub fn inset(&self, top: f32, right: f32, bottom: f32, left: f32) -> RRectF {
+        self.outset(-top, -right, -bottom, -left)
+    }
+
+    /// The rect outside by these widths (inside where they are negative),
+    /// its corners with it (css-backgrounds 3, "corner shaping"). Inside,
+    /// each corner's radii are less the widths beside it, no less than 0.
+    /// Outside, they grow by them, but those smaller than the width by less,
+    /// and a square corner by nothing, so that a small radius doesn't round
+    /// what is far out; the more of the sides the corner takes up, the
+    /// closer to the whole width, so that a circle stays one (Blink's
+    /// `FloatRoundedRect::OutsetWithCornerCorrection`).
+    pub fn outset(&self, top: f32, right: f32, bottom: f32, left: f32) -> RRectF {
         let r = self.rect;
         let rect = RectF::new(
-            r.x + left,
-            r.y + top,
-            (r.width - left - right).max(0.0),
-            (r.height - top - bottom).max(0.0),
+            r.x - left,
+            r.y - top,
+            (r.width + left + right).max(0.0),
+            (r.height + top + bottom).max(0.0),
         );
-        let less = |radius: SizeF, x: f32, y: f32| {
-            SizeF::new((radius.width - x).max(0.0), (radius.height - y).max(0.0))
+        let adjust = |radius: SizeF, x: f32, y: f32| {
+            if radius.width <= 0.0 || radius.height <= 0.0 {
+                return SizeF::default();
+            }
+            let coverage = 2.0 * (radius.width / r.width).min(radius.height / r.height);
+            let grow = |radius: f32, width: f32| {
+                if radius >= width || coverage > 1.0 {
+                    return radius + width;
+                }
+                let short = 1.0 - radius / width;
+                radius + width * (1.0 - short.powi(3) * (1.0 - coverage.powi(3)))
+            };
+            SizeF::new(grow(radius.width, x), grow(radius.height, y))
         };
         let [tl, tr, br, bl] = self.radii;
         Self::new(
             rect,
             [
-                less(tl, left, top),
-                less(tr, right, top),
-                less(br, right, bottom),
-                less(bl, left, bottom),
+                adjust(tl, left, top),
+                adjust(tr, right, top),
+                adjust(br, right, bottom),
+                adjust(bl, left, bottom),
             ],
         )
     }
 
     /// The rect grown by `d` on every side (shrunk if negative), its
-    /// corners with it, as css-backgrounds 3 says for a shadow's spread:
-    /// shrinking takes `d` off each radius, no less than 0; growing adds
-    /// `d` to each radius at least `d`, and less to a smaller one, nothing
-    /// to a square corner (`r + d * (1 + (r / d - 1)^3)`), so a small
-    /// radius doesn't round a big shadow (Blink's
-    /// `FloatRoundedRect::OutsetForMarginOrShadow`).
+    /// corners with it: a shadow's spread ([`Self::outset`]).
     pub fn spread(&self, d: f32) -> RRectF {
-        let r = self.rect;
-        let rect = RectF::new(
-            r.x - d,
-            r.y - d,
-            (r.width + 2.0 * d).max(0.0),
-            (r.height + 2.0 * d).max(0.0),
-        );
-        let grow = |radius: f32| {
-            if d < 0.0 {
-                (radius + d).max(0.0)
-            } else if radius <= 0.0 {
-                0.0
-            } else if radius >= d {
-                radius + d
-            } else {
-                let t = radius / d - 1.0;
-                radius + d * (1.0 + t * t * t)
-            }
-        };
-        Self::new(
-            rect,
-            self.radii
-                .map(|radius| SizeF::new(grow(radius.width), grow(radius.height))),
-        )
+        self.outset(d, d, d, d)
     }
 
     /// Whether `p` is inside: in the rect, and inside each corner's curve.
@@ -2331,13 +2326,54 @@ mod tests {
         let grown = r.spread(4.0);
         assert_eq!(grown.rect, RectF::new(-4.0, -4.0, 108.0, 58.0));
         assert_eq!(grown.radii[0], SizeF::new(14.0, 14.0));
-        // 2 + 4 * (1 + (0.5 - 1)^3) = 5.5.
-        assert_eq!(grown.radii[1], SizeF::new(5.5, 5.5));
+        // 2 + 4 * (1 - (1 - 0.5)^3), and a little for the 4% of the height the
+        // corner and another like it would take.
+        assert!((grown.radii[1].width - 5.5).abs() < 1e-3);
+        assert!((grown.radii[1].height - 5.5).abs() < 1e-3);
         assert_eq!(grown.radii[2], SizeF::new(0.0, 0.0));
         let shrunk = r.spread(-4.0);
         assert_eq!(shrunk.rect, RectF::new(4.0, 4.0, 92.0, 42.0));
         assert_eq!(shrunk.radii[0], SizeF::new(6.0, 6.0));
         assert_eq!(shrunk.radii[1], SizeF::new(0.0, 0.0));
+    }
+
+    /// Far out from a small rounded rect: the corners of a square stay far
+    /// from round, those of a circle make a circle, and a pill's ends a
+    /// pill's.
+    #[test]
+    fn the_more_of_its_side_a_corner_takes_the_more_it_grows() {
+        let corner = |width: f32, height: f32, radius: f32| {
+            let rect = RectF::new(0.0, 0.0, width, height);
+            RRectF::uniform(rect, radius).spread(100.0).radii[0]
+        };
+        assert_eq!(corner(50.0, 50.0, 25.0), SizeF::new(125.0, 125.0));
+        assert_eq!(corner(50.0, 50.0, 0.0), SizeF::new(0.0, 0.0));
+        // 10 + 100 * (1 - 0.9^3 * (1 - 0.4^3)).
+        let square = corner(50.0, 50.0, 10.0);
+        assert!((square.width - 41.766).abs() < 1e-2, "{square:?}");
+        // By the side it takes the least of: 25 + 100 * (1 - 0.75^3 * (1 -
+        // 0.25^3)).
+        let wide = corner(200.0, 100.0, 25.0);
+        assert!((wide.width - 83.472).abs() < 1e-2, "{wide:?}");
+    }
+
+    /// Each corner by the two widths beside it, in or out.
+    #[test]
+    fn a_rounded_rect_is_outset_by_each_sides_width() {
+        let rect = RectF::new(0.0, 0.0, 100.0, 100.0);
+        let out = RRectF::uniform(rect, 20.0).outset(1.0, 2.0, -3.0, -25.0);
+        assert_eq!(out.rect, RectF::new(25.0, -1.0, 77.0, 98.0));
+        assert_eq!(out.radii[1], SizeF::new(22.0, 21.0));
+        assert_eq!(out.radii[2], SizeF::new(22.0, 17.0));
+        // One of its radii gone, the corner is square.
+        assert_eq!(out.radii[0], SizeF::new(0.0, 0.0));
+        assert_eq!(out.radii[3], SizeF::new(0.0, 0.0));
+        // A rect with no size has no corners to round either.
+        let point = RRectF::from_rect(RectF::new(5.0, 5.0, 0.0, 0.0)).spread(5.0);
+        assert_eq!(point, RRectF::from_rect(RectF::new(0.0, 0.0, 10.0, 10.0)));
+        // Further in than it is wide: nothing is left.
+        let gone = RRectF::uniform(rect, 20.0).outset(0.0, -60.0, 0.0, -60.0);
+        assert_eq!(gone.rect, RectF::new(60.0, 0.0, 0.0, 100.0));
     }
 
     #[test]

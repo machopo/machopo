@@ -299,20 +299,22 @@ fn an_svgs_targets_are_its_shapes_and_bounding_box_containers() {
 }
 
 /// Under `border-radius`, an `<svg>`'s content is cut to its content box's
-/// curve, as an image's is.
+/// curve, as an image's is; one that clips nothing has no curve to cut it to.
 #[test]
 fn an_svgs_content_is_cut_to_its_corners() {
-    let (pre, artifact, _) = paint_html(&format!(
-        "{RESET}<svg width=100 height=100 style='border-radius: 10px; overflow: visible'>\
-         <rect width=100 height=100 /></svg>"
-    ));
-    let state = shapes(&artifact)[0].2;
-    let rounded = pre
-        .trees
-        .clip_chain(state.clip)
-        .into_iter()
-        .any(|clip| pre.trees.clip[clip.0].is_rounded());
-    assert!(rounded);
+    let rounded = |overflow: &str| {
+        let (pre, artifact, _) = paint_html(&format!(
+            "{RESET}<svg width=100 height=100 style='border-radius: 10px{overflow}'>\
+             <rect width=100 height=100 /></svg>"
+        ));
+        let state = shapes(&artifact)[0].2;
+        pre.trees
+            .clip_chain(state.clip)
+            .into_iter()
+            .any(|clip| pre.trees.clip[clip.0].is_rounded())
+    };
+    assert!(rounded(""));
+    assert!(!rounded("; overflow: visible"));
 }
 
 /// What is at each point, by `id` (`None` where nothing with one is).

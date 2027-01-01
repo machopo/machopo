@@ -96,10 +96,7 @@ fn of_box(fragment: &BoxFragment, lines: RectF) -> RectF {
         contents = contents.union(&spread(object, line));
     }
     if crate::clips_content(style) {
-        // Cut to its border box: where it clips (its padding box; an
-        // `<svg>`'s or a replaced element's content box) is inside it, and
-        // the border box is in the ink anyway.
-        contents = clipped(contents, border_box, style);
+        contents = clipped(contents, crate::overflow_clip_rect(fragment), style);
     }
     ink = ink.union(&contents);
     grown_by_filter(ink, style)

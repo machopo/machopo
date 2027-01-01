@@ -1914,72 +1914,20 @@ impl PrePaint {
             }
             contents_flatten = false;
         }
-        // An `<svg>` clips its content to its content box, its viewport,
-        // and doesn't scroll (Chrome's `LayoutSVGRoot`).
-        if layout::clips_content(style) && fragment.svg.is_some() {
-            let (b, p) = (&fragment.border, &fragment.padding);
-            let content_box = RectF::new(
-                offset.x + b.left + p.left,
-                offset.y + b.top + p.top,
-                fragment.size.width - b.left - b.right - p.left - p.right,
-                fragment.size.height - b.top - b.bottom - p.top - p.bottom,
-            );
-            contents.clip = self.clip_node(
-                key(NodeRole::SvgViewport),
-                local.clip,
-                local.transform,
-                RRectF::from_rect(one_axis(snap(content_box, self.device_scale_factor), style)),
-            );
-        }
-        let replaced = fragment.object_rect.is_some()
-            || fragment.svg.is_some()
-            || (fragment.pseudo.is_none()
-                && fragment
-                    .node
-                    .is_some_and(|n| context.child_frames.contains_key(&n)));
-        // A replaced element's `overflow: clip` (the UA stylesheet's) cuts
-        // its content to its content box, below: Chrome's UA
-        // `overflow-clip-margin: content-box`, which machopo has no property
-        // for.
-        let replaced_clip =
-            replaced && layout::clips_content(style) && !style.is_scroll_container();
         // The element whose `overflow` went to the viewport (which the
         // compositor scrolls) has `visible` here: layout's used value.
-        if layout::clips_content(style) && fragment.svg.is_none() && !replaced_clip {
-            let b = fragment.border;
-            let padding_box = RectF::new(
-                offset.x + b.left,
-                offset.y + b.top,
-                fragment.size.width - b.left - b.right,
-                fragment.size.height - b.top - b.bottom,
-            );
-            // Snapped like the backgrounds, so a clip edge never cuts a
-            // pixel in half (Blink's `PixelSnappedIntRect` for the clip);
-            // rounded by `border-radius` inside the border.
+        if layout::clips_content(style) && cuts_contents(fragment) {
             let dsf = self.device_scale_factor;
-            let mut clip = border_rrect(fragment, offset, dsf).inset(
-                snap_border_width(b.top, dsf),
-                snap_border_width(b.right, dsf),
-                snap_border_width(b.bottom, dsf),
-                snap_border_width(b.left, dsf),
-            );
-            // `clip` on one axis and `visible` on the other cuts only the
-            // first, without the corners' curve; paint containment cuts
-            // both.
-            if !layout::paint_contained(style)
-                && (style.overflow_x == Overflow::Visible || style.overflow_y == Overflow::Visible)
-            {
-                clip = RRectF::from_rect(one_axis(clip.rect, style));
-            }
             contents.clip = self.clip_node(
                 key(NodeRole::OverflowClip),
                 local.clip,
                 local.transform,
-                clip,
+                overflow_clip(fragment, offset, dsf),
             );
             // A scroll container: its content moves by its offset, which
             // is snapped to device pixels so the content stays crisp.
             if let Some(element) = fragment.scroll_element() {
+                let padding_box = layout::overflow_clip_rect(fragment).offset(offset.x, offset.y);
                 let at = context
                     .scroll
                     .get(&element)
@@ -2039,46 +1987,6 @@ impl PrePaint {
                     ),
                 );
             }
-        }
-        // A replaced element's content (an image, a child frame) is cut to
-        // its content box's curve (Blink's `InnerBorderRadiusClip`), and to
-        // its content box with `overflow: clip` (where `object-fit` puts it
-        // past it; Blink's `ReplacedContentClip`).
-        // Only where it cuts something: a curve, or content past the box.
-        let (b, p) = (&fragment.border, &fragment.padding);
-        let content_box = RectF::new(
-            b.left + p.left,
-            b.top + p.top,
-            fragment.size.width - b.left - p.left - b.right - p.right,
-            fragment.size.height - b.top - p.top - b.bottom - p.bottom,
-        );
-        let overflows = fragment
-            .object_rect
-            .is_some_and(|object| object.union(&content_box) != content_box);
-        if replaced
-            && ((replaced_clip && (overflows || style.has_border_radius()))
-                || (style.has_border_radius() && !layout::clips_content(style)))
-        {
-            let dsf = self.device_scale_factor;
-            let (b, p) = (&fragment.border, &fragment.padding);
-            let content = border_rrect(fragment, offset, dsf)
-                .inset(
-                    snap_border_width(b.top, dsf),
-                    snap_border_width(b.right, dsf),
-                    snap_border_width(b.bottom, dsf),
-                    snap_border_width(b.left, dsf),
-                )
-                .inset(p.top, p.right, p.bottom, p.left);
-            let content = RRectF {
-                rect: snap(content.rect, dsf),
-                radii: content.radii,
-            };
-            contents.clip = self.clip_node(
-                key(NodeRole::InnerClip),
-                contents.clip,
-                contents.transform,
-                content,
-            );
         }
         if perspective.is_none() && layout::clips_content(style) {
             contents_flatten = true;
@@ -6729,16 +6637,65 @@ pub(crate) fn chunks_to_display_list(
     list
 }
 
+/// Whether what `fragment` clips can have something to cut: a replaced
+/// element's content is as big as it is, and is most often an image that
+/// fills its box, which needs no clip (Blink's
+/// `NeedsOverflowClipForReplacedContents`). What an `<svg>` draws may be
+/// anywhere.
+fn cuts_contents(fragment: &BoxFragment) -> bool {
+    let Some(object) = fragment.object_rect else {
+        return true;
+    };
+    // The two are added up in different orders.
+    const ROUNDING: f32 = 0.01;
+    let clip = RRectF::from_rect(layout::overflow_clip_rect(fragment)).spread(ROUNDING);
+    fragment.style.has_border_radius() || !clip.contains_rect(&object)
+}
+
+/// What `fragment`, its border box at `offset`, clips what is in it to: its
+/// padding box, with the border's curve inside it, or where its
+/// `overflow-clip-margin` puts that, the curve with it as a shadow's with its
+/// spread (Blink's `LayoutBox::OverflowClipRect` and
+/// `AdjustRoundedClipForOverflowClipMargin`). Snapped like the backgrounds,
+/// so a clip edge never cuts a pixel in half.
+fn overflow_clip(fragment: &BoxFragment, offset: PointF, dsf: f32) -> RRectF {
+    let style = &fragment.style;
+    let b = fragment.border;
+    let border = Sides {
+        top: snap_border_width(b.top, dsf),
+        right: snap_border_width(b.right, dsf),
+        bottom: snap_border_width(b.bottom, dsf),
+        left: snap_border_width(b.left, dsf),
+    };
+    let clip = border_rrect(fragment, offset, dsf).inset(
+        border.top,
+        border.right,
+        border.bottom,
+        border.left,
+    );
+    if !layout::clips_both_axes(style) {
+        // Only one is cut, without the corners' curve.
+        return RRectF::from_rect(one_axis(clip.rect, style));
+    }
+    let Some(margin) = layout::overflow_clip_margin(fragment) else {
+        return clip;
+    };
+    let out = margin.outsets(border, fragment.padding);
+    let clip = clip.outset(out.top, out.right, out.bottom, out.left);
+    RRectF {
+        rect: snap(clip.rect, dsf),
+        radii: clip.radii,
+    }
+}
+
 /// `clip` stretched along an axis whose `overflow` is `visible` (the other
 /// one is `clip`): it cuts only the other (Blink's `OverflowClipRect`
 /// along one axis).
 fn one_axis(clip: RectF, style: &ComputedStyle) -> RectF {
     const FAR: f32 = 1.0e7;
-    // Paint containment cuts both, whatever `overflow` is.
-    let both = layout::paint_contained(style);
     let (cut_x, cut_y) = (
-        both || style.overflow_x != Overflow::Visible,
-        both || style.overflow_y != Overflow::Visible,
+        style.overflow_x != Overflow::Visible,
+        style.overflow_y != Overflow::Visible,
     );
     RectF::new(
         if cut_x { clip.x } else { -FAR },

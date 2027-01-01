@@ -698,10 +698,7 @@ pub(crate) enum NodeRole {
     OverflowClip,
     ScrollTranslation,
     Scroll,
-    /// A replaced element's content's curve.
-    InnerClip,
-    /// An `<svg>`'s content box clip, and its content's position.
-    SvgViewport,
+    /// Where an `<svg>`'s content is.
     SvgContent,
     /// An iframe's content box clip, its child frame's origin, viewport
     /// scroll translation and viewport.

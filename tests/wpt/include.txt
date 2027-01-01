@@ -5056,8 +5056,8 @@ css/css-images/parsing/object-position-computed.html
 css/css-images/parsing/object-position-invalid.html
 css/css-images/parsing/object-position-valid.html
 
-# `overflow: clip`, which clips without being a scroll container
-# (css/css-overflow); not `overflow-clip-margin`, which machopo hasn't.
+# `overflow: clip`, which clips without being a scroll container, and how far
+# past the box with `overflow-clip-margin` (css/css-overflow).
 css/css-overflow/dynamic-visible-to-clip-001.html
 css/css-overflow/dynamic-visible-to-clip-002.html
 css/css-overflow/overflow-clip-001-crash.html
@@ -5066,6 +5066,43 @@ css/css-overflow/overflow-clip-cant-scroll.html
 css/css-overflow/overflow-clip-clamps-and-ignores-scroll-offsets-vertical-rl.html
 css/css-overflow/overflow-clip-content-visual-overflow.html
 css/css-overflow/overflow-clip-hit-testing.html
+css/css-overflow/overflow-clip-margin-001.html
+css/css-overflow/overflow-clip-margin-002.html
+css/css-overflow/overflow-clip-margin-003.html
+css/css-overflow/overflow-clip-margin-004.html
+css/css-overflow/overflow-clip-margin-005.html
+css/css-overflow/overflow-clip-margin-006.html
+css/css-overflow/overflow-clip-margin-007.html
+css/css-overflow/overflow-clip-margin-008.html
+css/css-overflow/overflow-clip-margin-009.html
+css/css-overflow/overflow-clip-margin-010.html
+css/css-overflow/overflow-clip-margin-011.html
+css/css-overflow/overflow-clip-margin-012.html
+css/css-overflow/overflow-clip-margin-013.html
+css/css-overflow/overflow-clip-margin-014.html
+css/css-overflow/overflow-clip-margin-015.html
+css/css-overflow/overflow-clip-margin-016.html
+css/css-overflow/overflow-clip-margin-017.html
+css/css-overflow/overflow-clip-margin-018.html
+css/css-overflow/overflow-clip-margin-019.html
+css/css-overflow/overflow-clip-margin-020.html
+css/css-overflow/overflow-clip-margin-021.html
+css/css-overflow/overflow-clip-margin-022.html
+css/css-overflow/overflow-clip-margin-border-radius-002.html
+css/css-overflow/overflow-clip-margin-border-radius.html
+css/css-overflow/overflow-clip-margin-content-box-dynamic.html
+css/css-overflow/overflow-clip-margin-hit-testing.html
+css/css-overflow/overflow-clip-margin-intersection-observer.html
+css/css-overflow/overflow-clip-margin-invalidation.html
+css/css-overflow/overflow-clip-margin-mul-column-border-box.html
+css/css-overflow/overflow-clip-margin-mul-column-content-box.html
+css/css-overflow/overflow-clip-margin-mul-column-padding-box.html
+css/css-overflow/overflow-clip-margin-svg.html
+css/css-overflow/overflow-clip-margin-visual-box-and-value-with-border-radius.html
+css/css-overflow/overflow-clip-margin-visual-box-and-value.html
+css/css-overflow/overflow-clip-margin-visual-box.html
+css/css-overflow/parsing/overflow-clip-margin-computed.html
+css/css-overflow/parsing/overflow-clip-margin.html
 css/css-overflow/overflow-clip-no-off-axis-scrollbar.html
 css/css-overflow/overflow-clip-preserves-dom-content.html
 css/css-overflow/overflow-clip-rounded-table.html
