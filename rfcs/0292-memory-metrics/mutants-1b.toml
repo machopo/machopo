@@ -337,7 +337,7 @@ test = ["cargo", "test", "-q", "--offline", "-p", "viz", "-p", "viz_platform", "
 [[mutant]]
 name = "Metal says what is held"
 file = "crates/viz/src/gpu_context.rs"
-from = '''let amount = if cfg!(target_os = "macos") {'''
+from = '''let amount = if cfg!(any(target_os = "macos", windows)) {'''
 to = '''let amount = if cfg!(target_os = "ios") {'''
 test = ["cargo", "test", "-q", "--offline", "-p", "viz", "-p", "viz_platform", "--lib", "--", "gpu_context", "shared_texture"]
 

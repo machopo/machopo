@@ -732,10 +732,10 @@ struct DriverMemory(wgpu::Adapter);
 impl MemoryDumpProvider for DriverMemory {
     fn on_memory_dump(&self, answer: Answer) {
         let bytes = gpu_memory_in_use(&self.0);
-        // Metal says what it was asked for, and the system what there is of it
-        // (the executable's `allocator`); the others' say what they have, with
-        // what they keep to give out again.
-        let amount = if cfg!(target_os = "macos") {
+        // Of Metal's and Direct3D's, the system says what the process has (the
+        // executable's `allocator`): a driver may have what isn't in it, on a
+        // GPU with memory of its own. Vulkan's is the one to ask.
+        let amount = if cfg!(any(target_os = "macos", windows)) {
             Amount {
                 in_use: bytes,
                 held: None,
@@ -1946,7 +1946,7 @@ mod tests {
         });
         let (dump, driver) = said.expect("a device");
         let Amount { in_use, held } = dump.of(Source::Gpu);
-        let (said, other) = if cfg!(target_os = "macos") {
+        let (said, other) = if cfg!(any(target_os = "macos", windows)) {
             (in_use, held)
         } else {
             (held, in_use)

@@ -46,7 +46,6 @@ struct Held {
 }
 
 /// `bytes` more of what `sum` is of.
-#[cfg(any(test, not(windows)))]
 fn add(sum: &mut Option<u64>, bytes: u64) {
     *sum = Some(sum.unwrap_or(0).saturating_add(bytes));
 }
@@ -109,7 +108,7 @@ impl Provider {
         let held = Held {
             rust: committed(),
             malloc: malloc.held,
-            ..Held::default()
+            ..windows::of_mappings()
         };
         (held, malloc.in_use)
     }
@@ -276,6 +275,68 @@ mod macos {
         // all of them together.
         unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &raw mut statistics) };
         u64::try_from(statistics.size_in_use).unwrap_or(u64::MAX)
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE,
+        PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualQuery,
+    };
+
+    use super::{Held, add};
+
+    /// Looks at each of the process's mappings, which have no names: what they
+    /// are for shows in how they were made (Firefox's
+    /// `WindowsAddressSpaceReporter` goes by the same). All that is committed
+    /// counts, written or not, as it does in the process's total.
+    pub(super) fn of_mappings() -> Held {
+        let mut held = Held {
+            gpu: Some(0),
+            program: Some(0),
+            ..Held::default()
+        };
+        // Where the last that had a guard page starts.
+        let mut stack = std::ptr::null_mut();
+        let mut address = 0;
+        loop {
+            let mut region = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: it reads nothing at `address`, and writes `region`,
+            // alive for the call, which is as long as it is told.
+            let written = unsafe {
+                VirtualQuery(
+                    std::ptr::without_provenance(address),
+                    &raw mut region,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            // Past the last.
+            if written == 0 {
+                return held;
+            }
+            let has = |protection: u32| region.Protect & protection != 0;
+            let bytes = u64::try_from(region.RegionSize).unwrap_or(u64::MAX);
+            match region.Type {
+                _ if region.State != MEM_COMMIT => {}
+                // The data of the program and its libraries, which has a place
+                // as the process's own from when it is mapped.
+                MEM_IMAGE if has(PAGE_READWRITE | PAGE_WRITECOPY) => add(&mut held.program, bytes),
+                // Only what a GPU reads as the CPU writes it is made so, by its
+                // driver.
+                MEM_PRIVATE if has(PAGE_WRITECOMBINE) => add(&mut held.gpu, bytes),
+                // A thread's stack: it grows down into its guard page.
+                MEM_PRIVATE if has(PAGE_GUARD) || region.AllocationBase == stack => {
+                    stack = region.AllocationBase;
+                    add(&mut held.program, bytes);
+                }
+                _ => {}
+            }
+            let Some(next) = address.checked_add(region.RegionSize.max(1)) else {
+                return held;
+            };
+            address = next;
+        }
     }
 }
 
@@ -457,6 +518,16 @@ mod tests {
         mapped.cast()
     }
 
+    /// How much there is of the program's, by a thread that has used 8 MiB of
+    /// its stack.
+    #[inline(never)]
+    fn with_stack_used() -> u64 {
+        let mut used = [0_u8; 8 << 20];
+        used.fill(1);
+        std::hint::black_box(&mut used);
+        held(Source::Program)
+    }
+
     /// Writes a byte to each page of the first `len` bytes of `mapped`, which
     /// has more.
     #[cfg(unix)]
@@ -506,13 +577,6 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { libc::munmap(file.cast(), len) }, 0);
 
-        #[inline(never)]
-        fn with_stack_used() -> u64 {
-            let mut used = [0_u8; 8 << 20];
-            used.fill(1);
-            std::hint::black_box(&mut used);
-            held(Source::Program)
-        }
         // glibc's have had a name for some versions only.
         if cfg!(target_os = "macos") {
             let thread = std::thread::Builder::new().stack_size(32 << 20);
@@ -521,6 +585,84 @@ mod tests {
             assert!(after >= before + 7 * MIB, "{before} to {after}");
             assert!(after <= before + 33 * MIB, "{before} to {after}");
         }
+    }
+
+    /// `len` bytes at a new address, `state` of them.
+    #[cfg(windows)]
+    fn made(len: usize, state: u32, protection: u32) -> *mut std::ffi::c_void {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, VirtualAlloc};
+        // SAFETY: new memory, in place of none.
+        let made = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | state, protection) };
+        assert!(!made.is_null());
+        made
+    }
+
+    #[cfg(windows)]
+    fn free(made: *mut std::ffi::c_void) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: the whole of what `made` gave, once.
+        assert_ne!(unsafe { VirtualFree(made, 0, MEM_RELEASE) }, 0);
+    }
+
+    /// All of an executable's data that can be written, and it still once some
+    /// is; no other memory; and of a thread's stack, what was used.
+    #[cfg(windows)]
+    #[test]
+    fn the_executables_data_and_the_stacks_are_the_programs() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, PAGE_GUARD, PAGE_READWRITE, VirtualAlloc,
+        };
+        const LEN: usize = 32 << 20;
+        static DATA: [AtomicU8; LEN] = [const { AtomicU8::new(0) }; LEN];
+        // (Nobody reads it: without this there is none.)
+        let data = std::hint::black_box(&DATA);
+        let before = held(Source::Program);
+        // Their code is no one's own.
+        assert!((32 * MIB..36 * MIB).contains(&before), "{before}");
+        for page in data[..LEN / 2].iter().step_by(4096) {
+            page.store(1, Ordering::Relaxed);
+        }
+        let after = held(Source::Program);
+        // (Other tests' threads come and go.)
+        let about = before - 4 * MIB..before + 4 * MIB;
+        assert!(about.contains(&after), "{before} to {after}");
+
+        let other = made(LEN, MEM_COMMIT, PAGE_READWRITE);
+        // Like a stack, but for nothing past its guard page.
+        let unused = made(LEN, 0, PAGE_READWRITE);
+        // SAFETY: a page of it, which stays as long as it.
+        let guard = unsafe { VirtualAlloc(unused, 4096, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD) };
+        assert!(!guard.is_null());
+        let after = held(Source::Program);
+        free(other);
+        free(unused);
+        assert!(about.contains(&after), "{before} to {after}");
+
+        let thread = std::thread::Builder::new().stack_size(32 << 20);
+        let after = thread.spawn(with_stack_used).expect("a thread");
+        let after = after.join().expect("it only looks");
+        assert!(after >= before + 7 * MIB, "{before} to {after}");
+        assert!(after <= before + 12 * MIB, "{before} to {after}");
+    }
+
+    /// What a driver has in the process for its GPU to read, which a test can
+    /// have without one.
+    #[cfg(windows)]
+    #[test]
+    fn what_is_written_for_the_gpu_to_read_is_the_gpus() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, PAGE_WRITECOMBINE};
+        let before = held(Source::Gpu);
+        let len = 24 << 20;
+        let protection = PAGE_READWRITE | PAGE_WRITECOMBINE;
+        let committed = made(len, MEM_COMMIT, protection);
+        // Only addresses, which take up nothing.
+        let reserved = made(len, 0, protection);
+        let after = held(Source::Gpu);
+        assert_eq!(after - before, 24 * MIB);
+        free(committed);
+        free(reserved);
+        assert_eq!(held(Source::Gpu), before);
     }
 
     /// Memory another process could have too, `len` bytes of it, as `ipc` makes

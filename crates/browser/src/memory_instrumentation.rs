@@ -70,11 +70,14 @@ impl ProcessMemory {
 /// Whether what `source` has is in a process's total
 /// ([`ipc::platform::ProcessMemory::now`]). Only macOS counts the shared memory
 /// a process has touched as its own. What a GPU's driver has is the computer's
-/// memory on a Mac; elsewhere it may be the GPU's own, and the driver's share
-/// of the computer's isn't the process's private memory either.
+/// memory on a Mac, and on Windows what is said to be held of it is what the
+/// driver has among the process's private memory. On Linux it may be the GPU's
+/// own, and the driver's share of the computer's isn't the process's private
+/// memory either.
 pub fn is_in_total(source: Source) -> bool {
     match source {
-        Source::SharedMemory | Source::Gpu => cfg!(target_os = "macos"),
+        Source::SharedMemory => cfg!(target_os = "macos"),
+        Source::Gpu => cfg!(any(target_os = "macos", windows)),
         Source::V8
         | Source::ArrayBuffers
         | Source::Rust
@@ -520,8 +523,12 @@ mod tests {
         let shared = if cfg!(target_os = "macos") { 50 } else { 0 };
         assert_eq!(process.unaccounted(), Some(70 - shared));
         let dump = process.dump.as_mut().unwrap();
+        dump.add(Source::Gpu, Amount::new(0, 7));
+        let gpu = if cfg!(target_os = "linux") { 0 } else { 7 };
+        assert_eq!(process.unaccounted(), Some(70 - shared - gpu));
+        let dump = process.dump.as_mut().unwrap();
         dump.add(Source::Rust, Amount::new(0, 90));
-        assert_eq!(process.unaccounted(), Some(-20 - shared));
+        assert_eq!(process.unaccounted(), Some(-20 - shared - gpu));
         // What is asked for and not there takes none of it.
         let dump = process.dump.as_mut().unwrap();
         let asked_for = Amount {
@@ -529,7 +536,7 @@ mod tests {
             held: None,
         };
         dump.add(Source::DomHeap, asked_for);
-        assert_eq!(process.unaccounted(), Some(-20 - shared));
+        assert_eq!(process.unaccounted(), Some(-20 - shared - gpu));
         process.total = None;
         assert_eq!(process.unaccounted(), None);
     }

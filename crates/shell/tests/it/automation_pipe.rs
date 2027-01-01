@@ -1834,6 +1834,8 @@ fn what_each_process_uses_memory_for_is_read() {
         let total = process["total"].as_u64().unwrap();
         assert!(process["peak"].as_u64().unwrap() >= total / 2, "{process}");
         assert!(held(process, "Rust") > 1 << 20, "{process}");
+        // From inside of its sandbox too.
+        assert!(held(process, "Program") > 0, "{process}");
         assert!(process["unaccounted"].is_i64(), "{process}");
         // The ledger's parts are all that Rust has in use.
         let parts = process["parts"].as_array().unwrap();

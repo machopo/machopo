@@ -12,7 +12,7 @@
 | 1b. 總量和大類、收集的路、`about:memory`、`bench.py memory` | ✅ macOS | 2027-01-01 |
 | 1c. 第 1 段在另外兩個平台上跑，照「1c」的步驟 | 🚧 | |
 | 　1c-1 Linux | ⬜ | |
-| 　1c-2 Windows | ⬜ | |
+| 　1c-2 Windows | ✅ | 2027-01-01 |
 | 2. 總帳的標，所有 process | ⬜ | |
 | 3. 細查最大的幾個部分 | ⬜ | |
 
@@ -36,7 +36,7 @@
 | 從 Browser 到 renderer 和 GPU process 整條路；renderer 在 `for (;;) {}` 裡照樣回答；各部分加起來等於 Rust 在用的 | `cargo test -p shell --test it what_each_process` |
 | 網頁不能導覽到 `about:memory`，也放不進 iframe | `cargo test -p browser --test it built_in goes_nowhere about_memory` |
 | `bench.py memory` 怎麼加、怎麼取中位數、怎麼標沒回答的 | `python3 scripts/bench/memory/memory_test.py` |
-| 錄好的 YouTube 頁上，每個 process 的「沒算到的」不到總量的一成 | `about:memory` 或 `bench.py memory`；macOS 見下面，Linux 和 Windows 在 1c |
+| 錄好的 YouTube 頁上，每個 process 的「沒算到的」不到總量的一成，超過的說得出剩下的是什麼 | `about:memory` 或 `bench.py memory`；macOS 見下面，Linux 和 Windows 在 1c |
 
 ## 做過的檢查
 
@@ -137,7 +137,7 @@
    - `viz_platform` 的 `what_is_made_is_in_use`：驅動說的有沒有跟著增加。
    - `shell` 的 `what_each_process_uses_memory_for_is_read`：從 sandbox 裡的 process 也問得到。
 3. **對不對得起來**：`python3 scripts/bench.py memory youtube`。錄檔不在 repo 裡，從 macOS 那台複製 `../third_party/recorded_pages/youtube.zip`，或用 `bench.py raster --record` 自己錄。
-   - 每個 process 的「沒算到的」要不到總量的一成。報告把 renderer 加在一起，一個一個的在 `about:memory` 或 `target/bench/memory/memory.json`。像 1b 那樣列空白頁和 YouTube 的表。
+   - 每個 process 的「沒算到的」要不到總量的一成，超過的要說得出剩下的是什麼（「已決定的事項」第 9 項）。報告把 renderer 加在一起，一個一個的在 `about:memory` 或 `target/bench/memory/memory.json`。像 1b 那樣列空白頁和 YouTube 的表。
    - 超過時找出少了什麼，再決定補哪一類：Linux 看 `/proc/<pid>/smaps` 裡最大、沒有名字的；Windows 用 VMMap。Windows 本來就分不出程式自己的資料和 stack，先看空白頁差多少。
 4. **「握著」的來源**（「待決定」第 2 條）：
    - Linux：`grep -c anon:mimalloc /proc/<renderer 的 pid>/smaps` 不是 0，表示 kernel 記名字。是 0 時用的是 mimalloc 的 `committed`，它不會減少，寫下 kernel 的版本和發行版。
@@ -153,5 +153,57 @@
 - `cargo test --workspace` 12,674 個過，1 個失敗：`ui` 的 `a_language_adds_a_font_of_its_own_if_any`，在 macOS 上本來就不過，這份沒有動 `ui`。clippy、`cargo fmt --check` 和 `sanity.py` 的八項都過。
 - 第 5 步：YouTube 問了 71 次，中位數 33 ms，最慢 37 ms；`busy.html` 問了 70 次，中位數 52 ms，最慢 75 ms；沒有一次少了回答。一秒問一次比 1b 接連著問的慢，因為 process 都閒下來了。
 - 第 3 步：每一秒、每個 process 的「沒算到的」最多 6%（google.com 的 renderer，22 MB 裡 −1.3 MB）。
+
+**Windows**（2027-01-01，Windows 11 26300，Radeon RX 7900 XTX；YouTube 用這台 2026-12-31 自己錄的那一份，不是 macOS 的）。六步都做完了。
+
+- **第 1 步**：clippy 沒有警告，平台的程式不用改就編得過。
+- **第 2 步**：`cargo test --workspace` 12,710 個過、1 個失敗、13 個略過；打開總帳的 `allocator` 都過。失敗的是預先提醒的那一個，見下面「找到的 bug」，修好之後過了。
+- **第 3 步，一開始沒過**（`perf`，MB；「沒算到的」裡的成分是同一瞬間用 `VirtualQueryEx` 從外面走一遍得到的）：
+
+| | 總量 | 沒算到的 | 顯示卡的 | 程式的資料和 stack | 其他的 C heap | 剩下的 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 空白頁，browser | 30 | 8 到 9（28%） | 0 | 5.1 | 0.1 | 2（8%） |
+| 空白頁，GPU | 180 | 129（72%） | 76 | 10.1 | 20.1 | 23（14%） |
+| 空白頁，renderer | 38 | 10（28%） | 0 | 4.9 | 0 | 5（12%） |
+| YouTube，browser | 85 | 7（8%） | 0 | 5.3 | 0.1 | 2（2%） |
+| YouTube，GPU | 288 | 214（74%） | 161 | 10.1 | 20.1 | 23（8%） |
+| YouTube，renderer | 374 | 14（4%） | 0 | 5.5 | 0.1 | 8（2%） |
+| YouTube 裡 google.com 的 renderer | 38 | 10（27%） | 0 | 4.9 | 0 | 5（13%） |
+
+  - **顯示卡的記憶體在總量裡**，和原本的設計相反：private bytes 裡有 write-combined 的區段，在 `about:demo` 上是 151.5 MB，系統的計數器說驅動替這個 process 拿了 150.5 MB（顯示卡上 113.3，電腦的 37.2）。別的顯示卡沒有量。
+  - **程式的資料和 stack 分得出來**，和原本的設計相反：`VirtualQuery` 說得出哪一段是執行檔的、可不可以寫；stack 有 guard page。執行檔要改寫的資料在每個 process 約 4 MB，還沒碰過的也算。
+  - C 的 `malloc` 只問了 process 的那一個 heap；GPU process 還有十個，幾乎都是 AMD 的驅動開的：最大的兩個（8.8 和 3.7 MB）是它的 Direct3D 12 那一半 `amdxc64.dll` 的，2.2 MB 是 Direct3D 11 那一半 `amdxx64.dll` 的（看哪個 DLL 的變數存著那個 heap，或 heap 裡的指標指到哪個 DLL）。換成軟體繪圖時只剩四個，一共不到 0.1 MB。
+  - GPU process 剩下的 23 MB，有 22 MB 是 AMD 的驅動自己保留 1 GB 位址、從裡面拿的：換成軟體繪圖（`MACHOPO_GPU_ADAPTER=cpu`）就沒有。
+- **第 3 步，走一遍自己的區段之後**（第 8 項決定；同一份 YouTube，20 秒）：
+
+| | 總量 | 沒算到的 | 之前 |
+| --- | --- | --- | --- |
+| 空白頁，browser | 29.1 | 1.3（5%） | 28% |
+| 空白頁，GPU | 168.5 | 42.8（25%） | 72% |
+| 空白頁，renderer | 37.6 | 4.8（13%） | 28% |
+| YouTube，browser | 81.6 | 1.5（2%） | 8% |
+| YouTube，GPU | 281.7 | 43.0（15%） | 74% |
+| YouTube，renderer | 378.8 | 11.2（3%） | 4% |
+| YouTube 裡 google.com 的 renderer | 38.0 | 4.8（13%） | 27% |
+
+  - 還超過一成的有兩個，都說得出大部分是什麼，所以算過（第 9 項決定）。GPU process 的 43 MB 幾乎都是顯示卡的驅動的：20 MB 是它的 C heap，22 MB 是它直接向系統要的。小的 renderer 剩 4.8 MB：V8 的唯讀 heap 和表格約 2 MB，kernel 替它記的約 1 MB，其餘沒有查；頁面大了就不到一成。
+  - 顯示卡握著的 157.3 MB，驅動說在用的 151.8。
+- **第 4 步**：每個 process 每一次都有總量。mimalloc 的 `committed` 可以用：離開 YouTube 的下一秒從 196.9 降到 180.8 MB，總量一起從 365.6 降到 349.4，差額一直是 15.1；它和系統看到的 mimalloc 的區段也差不到 1 MB。歸還剛好落在讀兩個數字之間時，那一次會差一大塊，也會是負的，下一次就對了。
+- **第 5 步**（「Busy threads」都沒有出現）：
+
+| | 次數 | 中位數 | 95% | 最慢 |
+| --- | --- | --- | --- | --- |
+| YouTube | 73 | 3 ms | 5 ms | 7 ms |
+| `busy.html` | 71 | 33 ms | 79 ms | 95 ms |
+
+- **第 6 步**（使用者操作視窗，從 `about:memory` 開 YouTube 再回來，看到的都正常）：118 秒每秒都有記到，最慢 10 ms，關掉視窗後有 `watch.md`。關掉前沒算到的：browser 6%（115 MB），GPU process 11%（412 MB 裡 44.3），`about:memory` 的 renderer 7%，YouTube 的 5%，google.com 的 19%（39 MB 裡 7.3，比 headless 時多 2.5 MB，沒有查）。顯示卡在用的（278.5 MB）比握著的（264.9）多 14 MB：驅動說的有一部分不在 process 裡，headless 時沒有，也沒有查。
+- **mutation test**：`python3 scripts/test.py mutate rfcs/0292-memory-metrics/mutants-1c-windows.toml`，14 個都抓到。1 個第一次編不過，是寫法錯了，改好之後也抓到。
+- **改完之後**：clippy、`cargo fmt --check` 和 `sanity.py` 的八項都過；`cargo test --workspace` 12,713 個過、13 個略過，沒有失敗。
+- **沒有驗證的**：別的顯示卡；`test.py allocator miri` 在 Windows 上跑不了（Miri 的 Windows 沒有 `getenv`），這次沒有改到它看得到的程式。
+- **找到的 bug**，修好了：
+  - 結束了的 process 還說得出 77 KB：有人拿著它的 handle 時，Windows 的 `OpenProcess` 還打得開它。約定是「不在了就是 `None`」，所以改成也看它結束了沒有。
+  - 打開總帳跑 `cargo test -p allocator` 時，`a_block_is_its_parts_until_it_is_freed` 有時失敗（150 次裡 11 次），哪個平台都可能：從外面打開時，要總帳的測試不另外開 process，全部在同一個裡同時跑，讀到別的測試的配置。那條捷徑是給 Miri 的（它一次跑一個），改成只有 Miri 走；之後 400 次都過。只改了測試，Miri 那一邊走的路沒有變，但沒有重跑。
+  - `bench.py memory` 說「問一次要多久」只會是 0 或 16 ms：Python 的 `time.monotonic()` 在 Windows 上一格就是 16 ms。改用 `perf_counter`。
+  - 只說得出「在用」的那一類（Windows 的共用記憶體）在報告裡沒有自己的一列，它的「in use」看起來像是上一列的。
 
 做完時更新這幾處：上面的步驟表，`docs/limitations.md` 裡 `about:memory` 和 `bench.py memory` 看不到的那幾條，`details.md` 的「各平台的資料從哪裡來」，和改了的 crate 的 README 和 `soundness.md`。

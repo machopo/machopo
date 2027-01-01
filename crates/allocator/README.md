@@ -50,13 +50,14 @@ match memory::usage() {
 | Rust 握著的 | 名字（標籤）是 241 的區段裡寫過的頁 | `smaps` 裡叫 `[anon:mimalloc]` 的；kernel 不記名字時用 mimalloc 的 `committed` | mimalloc 的 `committed` |
 | C 的 `malloc` 握著的 | 名字是它那幾個的區段 | `mallinfo2`（glibc） | `HeapSummary` |
 | C 的 `malloc` 在用的 | `malloc_zone_statistics` | 同上 | 同上 |
-| 顯示卡 | 系統記的 graphics、media 和 purgeable（`IOSurface` 是 purgeable） | 驅動說（`viz_platform`） | 驅動說 |
+| 顯示卡 | 系統記的 graphics、media 和 purgeable（`IOSurface` 是 purgeable） | 驅動說（`viz_platform`） | 自己的區段裡 write-combined 的 |
 | 碰過的共用記憶體 | 沒有名字、和別人共用的區段 | `/memfd:` 的 | 沒有 |
-| 程式自己的資料和 stack | 檔案裡寫過的頁，和 stack | 同左；glibc 的 thread stack 要夠新才有名字 | 沒有 |
+| 程式自己的資料和 stack | 檔案裡寫過的頁，和 stack | 同左；glibc 的 thread stack 要夠新才有名字 | 執行檔裡可以寫的頁，和有 guard page 的區段（stack） |
 
 - **mimalloc 自己的 `committed` 在 macOS 和 Linux 上不會減少**：還給系統的它照樣算著，所以問系統。
 - **標籤 241 是我們選的**：mimalloc 預設的 100 和顯示卡的驅動一樣，分不開。在第一次配置之前設好。
-- macOS 上走一遍所有區段，renderer 有上萬個，要幾毫秒，所以在收集的 thread 上做。
+- macOS 和 Windows 上走一遍所有區段，macOS 的 renderer 有上萬個，要幾毫秒，所以在收集的 thread 上做。
+- **Windows 的區段沒有名字**，照它怎麼來的分。總量（private bytes）把要了的都算進去，寫過沒有都一樣，所以這裡也是。
 
 ## 測試
 
@@ -64,5 +65,7 @@ match memory::usage() {
 cargo test -p allocator
 python3 scripts/test.py allocator miri   # 改了 `unsafe` 時：同一批測試在 Miri 底下，兩種 aliasing 的模型各一次
 ```
+
+Miri 的那一項要在 macOS 或 Linux 上跑：Miri 的 Windows 沒有 `getenv`，第一次配置就停。`usage.rs` 只問系統，Miri 都不看。
 
 要總帳的測試在自己的 process 裡跑（`with_ledger`）：開不開由第一次配置決定，而且別的測試的配置不能混進來。「握著多少」的測試共用一次登記：登記兩次，每個數字都會是兩倍。
