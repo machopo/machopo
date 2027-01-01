@@ -171,7 +171,7 @@ class ResultTests(unittest.TestCase):
         got = {"body": json.dumps({"values": values}).encode(), "cpu": [2.5, 4.0]}
         # 1.5 s over 300 frames.
         self.assertEqual(ipc.result(got, 300), {"values": values, "cpu": 5.0})
-        # Not read (on macOS, or no mark came), or not a marked case: no CPU time.
+        # Not read (no mark came), or not a marked case: no CPU time.
         for cpu, frames in (([None, None], 300), ([2.5, None], 300), ([2.5, 4.0], None)):
             self.assertEqual(ipc.result({**got, "cpu": cpu}, frames), {"values": values}, (cpu, frames))
         self.assertEqual(ipc.result({"body": got["body"]}, 300), {"values": values})
@@ -219,7 +219,6 @@ class CpuTests(unittest.TestCase):
         # One whose stat is cut short isn't counted, nor are those under it.
         self.assertEqual(common.linux_tree_cpu({**stats, 11: "11 (Renderer) S 10"}, 10, 100), 1.5)
 
-    @unittest.skipIf(sys.platform == "darwin", "not read on macOS")
     def test_this_process_and_its_child(self):
         import os
         import subprocess
@@ -232,6 +231,8 @@ class CpuTests(unittest.TestCase):
             child.communicate(b"\n")
         self.assertGreaterEqual(its, 0.2)
         self.assertGreaterEqual(after - before, 0.2)
+        # Ended when the child had used 0.3 s: of s, not of a clock's ticks.
+        self.assertLess(its, 3)
 
 
 class ReportTests(unittest.TestCase):
@@ -271,7 +272,7 @@ class ReportTests(unittest.TestCase):
         by_case = {
             "canvas-one-to-one": {"machopo": [{"values": [16.7], "cpu": 8.0}, {"values": [16.7], "cpu": 8.0}],
                                   "Chrome": [{"values": [16.7], "cpu": 4.0}]},
-            # A run without it (on macOS): no row.
+            # A run without it: no row.
             "canvases-shown-small": {"machopo": [{"values": [40.0], "cpu": 60.0}],
                                      "Chrome": [{"values": [30.0]}]},
         }

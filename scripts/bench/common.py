@@ -1379,11 +1379,13 @@ def ended(browser: str, process: subprocess.Popen, timeout: float) -> str:
 
 def process_tree_cpu(root: int) -> float | None:
     """The CPU time, s (user and system), of process `root` and every
-    process under it, as Linux's `/proc` or Windows tells it; `None` on macOS
-    (not read yet). A process that has ended isn't counted: between two of
-    these, only the processes alive at both are compared fully."""
+    process under it, as Linux's `/proc`, macOS's libproc or Windows tells
+    it; `None` elsewhere. A process that has ended isn't counted: between two
+    of these, only the processes alive at both are compared fully."""
     if sys.platform == "win32":
         return tree_cpu(*windows_processes(), root)
+    if sys.platform == "darwin":
+        return tree_cpu(*macos_processes(), root)
     if not sys.platform.startswith("linux"):
         return None
     stats = {}
@@ -1410,6 +1412,44 @@ def linux_tree_cpu(stats: dict[int, str], root: int, ticks: int) -> float:
         parents[pid] = int(fields[1])
         used[pid] = int(fields[11]) + int(fields[12])
     return tree_cpu(parents, used, root) / ticks
+
+
+def macos_processes() -> tuple[dict[int, int], dict[int, float]]:
+    """Each process's parent, and the CPU time, s, of those that may be asked:
+    this user's are."""
+    class ShortInfo(ctypes.Structure):
+        """`proc_bsdshortinfo`, whose first field is the pid."""
+        _fields_ = [("pid", ctypes.c_uint32), ("parent", ctypes.c_uint32), ("rest", ctypes.c_uint8 * 56)]
+
+    class RusageInfoV0(ctypes.Structure):
+        """`rusage_info_v0`: the times are in ticks of `mach_absolute_time`."""
+        _fields_ = [("uuid", ctypes.c_uint8 * 16), ("user", ctypes.c_uint64), ("system", ctypes.c_uint64),
+                    ("rest", ctypes.c_uint64 * 8)]
+
+    class Timebase(ctypes.Structure):
+        """`mach_timebase_info_data_t`."""
+        _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+    short_info, rusage_info_v0 = 13, 0
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    libproc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    timebase = Timebase()
+    ctypes.CDLL("/usr/lib/libSystem.dylib").mach_timebase_info(ctypes.byref(timebase))
+    tick = timebase.numer / timebase.denom / 1e9
+    # Room for those that start meanwhile.
+    pids = (ctypes.c_int * (libproc.proc_listallpids(None, 0) + 100))()
+    count = libproc.proc_listallpids(pids, ctypes.sizeof(pids))
+    parents, used = {}, {}
+    for pid in pids[:count]:
+        info, times = ShortInfo(), RusageInfoV0()
+        size = ctypes.sizeof(info)
+        if libproc.proc_pidinfo(pid, short_info, 0, ctypes.byref(info), size) != size:
+            # Ended since it was listed.
+            continue
+        parents[pid] = info.parent
+        if libproc.proc_pid_rusage(pid, rusage_info_v0, ctypes.byref(times)) == 0:
+            used[pid] = (times.user + times.system) * tick
+    return parents, used
 
 
 def windows_processes() -> tuple[dict[int, int], dict[int, float]]:
