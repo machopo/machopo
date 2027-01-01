@@ -1382,7 +1382,7 @@ def run_wptrunner(
         cmd += ["--include-file", str(include_file)]
     if build.gpu_raster:
         # After the product's own `--gpu-raster=off`, which it takes the place of.
-        cmd.append("--machopo-arg=--gpu-raster=any")
+        cmd += ["--machopo-arg=--gpu-raster=any", "--machopo-arg=--gpu-canvas"]
     # The tests first: `--test-types` takes a list.
     cmd += ["--test-types", *test_types]
     if os.environ.get("MACHOPO_UPDATE_EXPECTATIONS"):
@@ -2521,7 +2521,8 @@ def main() -> int:
     reftest.add_argument(
         "--gpu-raster",
         action="store_true",
-        help="the GPU process draws the pages (machopo's --gpu-raster=any), not the renderers; fails if it didn't",
+        help="the GPU process draws the pages and their canvases (machopo's --gpu-raster=any --gpu-canvas), "
+        "not the renderers; fails if it didn't draw the pages",
     )
     build_arguments(reftest)
 

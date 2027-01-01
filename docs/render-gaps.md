@@ -26,7 +26,7 @@
 | 結尾硬切的漸層，超過終點的顏色 | **bug**：最後兩個色標都在 offset 1、顏色不同時，超過終點的地方用兩個裡的第一個。還沒回報 | `linear-gradient(blue 0% 50px, green 50px)` 這類結尾硬切、漸層線比盒子短的 | `gradient`：這種漸層拉長一倍、色標的 offset 減半（只做不重複的 linear 和 radial） | `upstream_pads_a_gradient_past_a_hard_stop_with_the_color_before_it` | 上游修好 |
 | 場景的 blend mode 只看得到場景裡的東西 | 設計如此：render 到已經有內容的像素上時，blend mode 不和那些像素混 | canvas：每次 flush 畫在已有的 bitmap 上 | `Canvas` 的 `seed`、`render`：先把 bitmap 當成場景的第一樣東西畫進去；`putImageData` 之前先 render 一次 | 沒有 | 不會拿掉 |
 | context 外面的 glyph 和裡面的一樣貴 | Vello 先把 glyph 的外框線攤平，才知道它在外面 | 一段文字碰到的每個 tile 都收到整段 | `draw_glyphs`：離 tile 太遠、碰不到它的 glyph 不交給 Vello | 沒有 | 上游先用範圍濾掉 |
-| 會清掉原本東西的六種 blend mode（`clear`、`copy`、`source-in`、`source-out`、`destination-in`、`destination-atop`）直接用在一個形狀上，只有給 GPU 的那一半 | `vello_gpu` 的 `Scene` 會 panic；用在圖層上可以 | 網頁的 tile 只用在圖層上，直接用的只有 canvas，而它由 CPU 畫 | `draws_destructively`：碰到的那個 tile 由 CPU 畫 | `upstream_a_gpus_scene_panics_at_a_draw_that_takes_away` | 上游支援 |
+| 會清掉原本東西的六種 blend mode（`clear`、`copy`、`source-in`、`source-out`、`destination-in`、`destination-atop`）直接用在一個形狀上，只有給 GPU 的那一半 | `vello_gpu` 的 `Scene` 會 panic；用在圖層上可以 | 網頁的 tile 只用在圖層上，直接用的只有 canvas，它由 CPU 畫，或由 GPU process 畫時拆成圖層和別的模式（`gpu_canvas.rs`） | `draws_destructively`：碰到的那個 tile 由 CPU 畫 | `upstream_a_gpus_scene_panics_at_a_draw_that_takes_away` | 上游支援 |
 | glyph 畫在哪就是哪 | 設計如此（Skia 的 glyph 快取把位置對齊） | 測試頁和參考頁同一段文字的位置差了浮點數的誤差時，邊緣的像素差 1 | `draw_glyphs`：matrix 只有縮放和位移時，每個 glyph 的原點沿著行對齊到四分之一個 device pixel、垂直方向對齊到整數 | 沒有 | 不會拿掉 |
 
 ## 沒有補的

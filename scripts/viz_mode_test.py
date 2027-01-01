@@ -119,6 +119,7 @@ class WhoDrawsThePages(unittest.TestCase):
         status, cmd, env, _ = self.run_reftests("--gpu-raster", log=[DRAWS])
         self.assertEqual(status, 0)
         self.assertIn("--machopo-arg=--gpu-raster=any", cmd)
+        self.assertIn("--machopo-arg=--gpu-canvas", cmd)
         # The other run's results stay.
         self.assertTrue(cmd[cmd.index("--out") + 1].endswith("reftest-gpu-raster-results"))
         # For its browsers to say whether it does.

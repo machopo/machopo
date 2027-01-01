@@ -149,9 +149,9 @@ GPU process 的檢查和 RFC 0282 的一樣：先複製再檢查、每個編號�
 - **和 CPU 的結果比**：`raster` 現有的比較測試，加上每一種混色模式、清除、連續畫好幾格。在 lavapipe 上跑，CI 做得到。
 - **壞的資料**：每一種檢查一個測試，加進 renderer 到 GPU process 的 fuzz。
 - **出錯的路**：GPU process 換掉、記憶體不夠、搬來搬去的時候剛好在讀像素。
-- **效果蓋到畫布**：`opacity`、`filter`、`mask`、混色的元素裡放一個用 GPU 的畫布，和用 CPU 的比，照 RFC 0284 的 `effects/` 那幾份寫。
-- **reftest 用 GPU 再跑一次**：每天的 CI 已經有 `--gpu-raster`，畫布跟著進去。WPT 照舊用 CPU 畫：它的 canvas 測試比對確切的像素值。
-- **量測**：`details.md` 的六種畫布放進 `bench.py`；MotionMark 的 Canvas Arcs、Canvas Lines、Paths、Images。
+- **效果蓋到畫布**：`opacity`、`filter`、`mask`、混色、裁切、`backdrop-filter` 的元素裡放一個用 GPU 的畫布，和用 CPU 的比。寫成 `shell` 的測試，不是 reftest：一份 reftest 的兩頁由同一種畫法畫，兩頁錯得一樣時看不出來。
+- **reftest 用 GPU 再跑一次**：每天的 CI 已經有 `--gpu-raster`，畫布跟著進去（預設打開之前，`test.py` 多給 `--gpu-canvas`）。WPT 照舊用 CPU 畫：它的 canvas 測試比對確切的像素值。
+- **量測**：`bench.py canvas`，`details.md` 的六種畫布加上 `multiply` 和 `darken`；MotionMark 的 Canvas Arcs、Canvas Lines、Paths、Images。
 - **只能手動看的**：真的顯示卡上順不順、耗電。
 
 ### 分階段

@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>A 2D canvas as large as the window, drawn anew each frame (canvas.py)</title>
+<style>
+  body { margin: 0; background: #fff }
+  canvas { display: block; width: 100vw; height: 100vh }
+</style>
+<canvas></canvas>
+<script>
+  // `#KIND`: what is drawn. Lengths are in the screen's pixels at a device scale factor of 1.
+  const canvas = document.querySelector("canvas");
+  const scale = devicePixelRatio;
+  const width = (canvas.width = Math.round(innerWidth * scale));
+  const height = (canvas.height = Math.round(innerHeight * scale));
+  const x = canvas.getContext("2d");
+
+  // The same numbers each frame, so that what moves is the same too.
+  let seed = 1;
+  const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+  const dot = new OffscreenCanvas(64, 64);
+  {
+    const on = dot.getContext("2d");
+    on.fillStyle = "#38c";
+    on.beginPath();
+    on.arc(32, 32, 30, 0, 7);
+    on.fill();
+    on.fillStyle = "#fff";
+    on.fillRect(20, 20, 10, 10);
+  }
+
+  function circles(n, count, radius, color) {
+    seed = 5;
+    for (let i = 0; i < count; i++) {
+      x.fillStyle = color();
+      x.beginPath();
+      x.arc((random() * width + n * 2) % width, random() * height, radius * scale, 0, 7);
+      x.fill();
+    }
+  }
+
+  // Circles that overlap, by `mode`, over all of the canvas in one color.
+  function blended(n, mode, under, color) {
+    x.globalCompositeOperation = "source-over";
+    x.fillStyle = under;
+    x.fillRect(0, 0, width, height);
+    x.globalCompositeOperation = mode;
+    circles(n, 500, 20, color);
+  }
+
+  const kinds = {
+    blank(n) {
+      x.clearRect(0, 0, width, height);
+      x.fillStyle = "#c33";
+      x.fillRect((n * 7) % width, 100, 40, 40);
+    },
+    chart(n) {
+      x.clearRect(0, 0, width, height);
+      for (let line = 0; line < 8; line++) {
+        x.strokeStyle = `hsl(${line * 45} 70% 45%)`;
+        x.lineWidth = 2 * scale;
+        x.beginPath();
+        for (let i = 0; i < 400; i++) {
+          const y = height / 2 + ((Math.sin(i / 20 + line + n / 30) * height) / 3) * Math.cos(i / 90 + line);
+          x.lineTo((i / 399) * width, y);
+        }
+        x.stroke();
+      }
+      x.fillStyle = "#333";
+      x.font = `${12 * scale}px sans-serif`;
+      for (let i = 0; i < 40; i++) x.fillText("label " + i, (i / 40) * width, height - 10 * scale);
+    },
+    shapes(n) {
+      x.clearRect(0, 0, width, height);
+      circles(n, 1500, 8, () => `rgb(${random() * 255} ${random() * 255} 90)`);
+    },
+    sprites(n) {
+      x.clearRect(0, 0, width, height);
+      seed = 7;
+      for (let i = 0; i < 800; i++) x.drawImage(image, (random() * width + n * 3) % width, random() * height);
+    },
+    fills(n) {
+      seed = 9;
+      for (let i = 0; i < 30; i++) {
+        const gradient = x.createLinearGradient(0, 0, width, height);
+        gradient.addColorStop(0, `rgb(${i * 8} 80 ${(n + i * 9) % 255})`);
+        gradient.addColorStop(1, "#fff8");
+        x.fillStyle = gradient;
+        x.fillRect((random() * width) / 2, (random() * height) / 2, width / 2, height / 2);
+      }
+    },
+    lighter: (n) => blended(n, "lighter", "#000", () => `rgb(${random() * 90} ${random() * 90} 60)`),
+    multiply: (n) => blended(n, "multiply", "#fff", () => `rgb(${random() * 255} ${random() * 255} 200)`),
+    darken: (n) => blended(n, "darken", "#fff", () => `rgb(${random() * 255} ${random() * 255} 200)`),
+  };
+
+  const draw = kinds[location.hash.slice(1)];
+  let image;
+  // How many frames were drawn.
+  let frames = 0;
+  createImageBitmap(dot).then((bitmap) => {
+    image = bitmap;
+    requestAnimationFrame(function frame() {
+      draw(frames++);
+      requestAnimationFrame(frame);
+    });
+  });
+</script>

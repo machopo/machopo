@@ -293,6 +293,51 @@ const READS: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
     }\
     </script>";
 
+/// Canvases in all that a page does to what is in an element, or under one: made paler, both
+/// that are in a group at once; blurred and recolored; masked; mixed with what is behind, by
+/// itself or in an element that is; cut by a path, by rounded corners and by a box that is
+/// scrolled; seen from aside; and under a box that blurs what is behind it, and one that
+/// inverts a part.
+const EFFECTS: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
+    body { margin: 8px; font: 15px/1.4 Lato;\
+           background: repeating-linear-gradient(45deg, #eef 0 20px, #fd9 20px 40px); }\
+    section { position: relative; display: inline-block; width: 180px; height: 150px;\
+              margin: 4px; vertical-align: top; }\
+    canvas { width: 160px; height: 140px; }\
+    canvas + canvas { position: absolute; left: 30px; top: 25px; }\
+    p { position: absolute; left: 20px; top: 60px; margin: 0; background: #fffa; }\
+    #pale { opacity: 0.6; }\
+    #filtered { filter: blur(2px) hue-rotate(90deg); }\
+    #masked { mask: radial-gradient(circle, #000 40px, #0000 75px); }\
+    #mixed { mix-blend-mode: multiply; }\
+    #mixing canvas { mix-blend-mode: difference; }\
+    #cut { clip-path: polygon(20px 10px, 130px 10px, 130px 60px, 90px 60px, 90px 120px,\
+                              20px 120px); }\
+    #corners { overflow: hidden; border-radius: 40px; }\
+    #scrolled { overflow: scroll; height: 110px; scrollbar-width: none; }\
+    #aside { perspective: 300px; } #aside canvas { transform: rotateY(40deg); }\
+    #under div { position: absolute; inset: 20px 60px 60px 20px; backdrop-filter: blur(3px); }\
+    #under div + div { inset: 90px 20px 20px 50px; backdrop-filter: invert(1); }\
+    </style><script>\
+    for (const id of 'pale filtered masked mixed mixing cut corners scrolled aside under'\
+            .split(' ')) {\
+        const canvas = '<canvas width=160 height=140></canvas>';\
+        const over = id == 'under' ? '<div></div><div></div>' : '<p>judge my vow</p>';\
+        document.write(`<section id=${id}>${canvas}${id == 'pale' ? canvas : ''}${over}</section>`);\
+    }\
+    document.getElementById('scrolled').scrollTop = 20;\
+    const all = [...document.querySelectorAll('canvas')].map(it => it.getContext('2d'));\
+    function draw(n) {\
+        all.forEach((context, i) => {\
+            context.clearRect(30 * n, 0, 50, 140);\
+            context.fillStyle = `hsl(${40 * i + 90 * n} 80% 50%)`;\
+            context.fillRect(10 + 25 * n, 15, 70, 90);\
+            context.beginPath(); context.arc(100, 50 + 20 * n, 35, 0, 7);\
+            context.fillStyle = '#07c8'; context.fill();\
+        });\
+    }\
+    </script>";
+
 /// A machopo started with `switches`, and the pictures that the page at `url` comes to, once
 /// its tiles are drawn by whom they are to be, as it draws three times.
 fn drawn_with(name: &str, switches: &[&str], url: &str) -> (Machopo, [Vec<u8>; 3]) {
@@ -334,6 +379,14 @@ fn draws_canvases_as_the_cpu_does(name: &str, page: &str) -> Machopo {
 #[test]
 fn the_gpu_process_draws_canvases_as_the_cpu_does() {
     let gpu = draws_canvases_as_the_cpu_does("canvas", CANVASES);
+    assert!(gpu.browser.end().success());
+}
+
+/// A canvas that the GPU process draws is on a layer of its own, and what its page does to
+/// the element it is in is done to it as to what the page paints.
+#[test]
+fn effects_are_on_the_canvases_that_the_gpu_process_draws() {
+    let gpu = draws_canvases_as_the_cpu_does("canvas-effects", EFFECTS);
     assert!(gpu.browser.end().success());
 }
 
