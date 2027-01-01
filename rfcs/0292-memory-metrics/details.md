@@ -81,12 +81,66 @@
 
 走訪是在所有 thread 結束之後做的。mimalloc 的標頭檔（`mi_heap_visit_blocks`）寫明走訪時別條 thread 不能在那個 heap 配置或釋放，所以真的瀏覽器上不能直接用。
 
+### 瀏覽器裡的原型
+
+2027-01-01，同一台機器，`77912a75d` 加上沒有 commit 的原型（`perf` profile；對帳和各部分的數字有些來自沒有 LTO 的組態）。錄好的頁，不開視窗，scale 2。只有 macOS。標了 39 處、24 個檔案，都是工作的入口。
+
+**記得下「這一塊是誰的」的三種方式**（選的是塊尾），總帳本身一樣（每條 thread 各記各的，要看時加起來）：
+
+| | 記在哪裡 | 放掉時怎麼問 |
+| --- | --- | --- |
+| heap | 每個部分一個 mimalloc 的 heap | 問 mimalloc 那一塊屬於哪個 heap |
+| 表 | 另一張表，每 16 bytes 的位址一個 byte | 用位址查表 |
+| 塊尾 | 每一塊多要一個 byte，寫在最後 | 讀最後一個 byte（釋放時 Rust 會給大小） |
+
+**對帳**：YouTube 頁載入後停著時，表和塊尾在 renderer、GPU process 和 browser process 都和逐塊走訪的結果**差 0 byte**，20 個部分每個都是（renderer 約 210 萬次配置）。塊尾和表同時開著互相檢查，沒有一塊不一致。Wikipedia 的 renderer 走訪時頁面還在動，差 77 KB。heap 的方式對不齊：走訪比總帳多，renderer 多 6%、GPU process 23%、browser process 40%。推測是別條 thread 放掉、mimalloc 還沒收回的也被走到，沒有再查。
+
+**時間**：renderer 的 CPU 時間，和沒有原型的版本比，輪流跑，每次 5 到 10 輪取中位數。一格裡有幾個數字的是分開量的幾次。
+
+| | 表 | 塊尾 | heap |
+| --- | --- | --- | --- |
+| YouTube，載入 6 秒 | +1.6%、+1.6%、+0.5% | +1.0%、−4.5% | +1.4% |
+| Wikipedia，載入 6 秒 | +3.1%、+3.5%、+2.1% | +1.2% | +0.7% |
+| 一直重建 1,500 列再排版（配置最密集） | +7.0%、+4.8%、+7.3% | +6.8% | +5.3% |
+
+同一個版本每輪的差距有 3% 到 12%，所以網頁上 1% 上下的差別分不出來（−4.5% 也是這樣來的），三種方式之間也分不出快慢。最後的版本編進去但關著時，和沒有原型的差 0.4% 以內。
+
+**記憶體**：renderer 的總量。
+
+| | 沒有原型 | 表 | 塊尾 | heap |
+| --- | --- | --- | --- | --- |
+| YouTube | 356–362 | 368–374 | 368–376 | 395 |
+| Wikipedia | 85 | 88–89 | 88 | 95 |
+
+- 表自己在 YouTube 的 renderer 佔 6.5 MB。
+- **表在 Windows 上不適合**：它一次保留 256 MB 的位址，靠 macOS 和 Linux 用到才給頁；Windows 上 commit 了就算進 private bytes，也就是我們要量的總量。
+- browser process 在 YouTube 上，記帳開著時多 16 到 27 MB，而且不會下來。那不是記帳佔的：在用的一直是 7 MB 左右，差別是 mimalloc 有沒有歸還空的頁。設成立刻歸還時（`MIMALLOC_PURGE_DELAY=0`）只多 3 MB。
+
+**在用和握著**（MB；「在用」是程式要的大小）：
+
+| | YouTube 在用 | YouTube 握著 | Wikipedia 在用 | Wikipedia 握著 |
+| --- | --- | --- | --- | --- |
+| renderer | 74 | 138 | 33 | 45 |
+| browser process | 6.5 | 49 | 6.9 | 17 |
+| GPU process | 2.6 | 5.7 | 2.2 | 4.5 |
+
+記帳關著時握著的是 126、46、5.8 和 43、17、4.6，所以不是記帳造成的。
+
+**YouTube 的 renderer 裡在用的 74 MB**：樣式表 31%、樣式 21%、其他 14%、排版 11%、畫圖的清單 8%、字 4%、script 4%、合成 4%、DOM 2%、字型 1%。
+
+- HTTP cache 的內容在原型裡算在「網路」或「解壓縮」，因為是它們要的，cache 只是留著。這是「看誰要的」的必然結果，第 2 段要決定交接時改不改記。
+
+**macOS 的 `committed`**：不能用。獨立的小程式配置 100 MB 再放掉，重複三輪，總量從 100 回到 2.4 MB，`committed` 停在 118 MB。改問系統：走訪自己的記憶體區段，加起 mimalloc 標籤的那些（`mach_vm_region_recurse`），在小程式裡跟著總量上下，在瀏覽器的三個 process 裡和 `footprint` 說的一致（55、6.3、138 MB），sandbox 也沒有擋。問一次約 25 ms。
+
+- mimalloc 預設的標籤（100）和顯示卡驅動的（`VM_MEMORY_IOACCELERATOR`）是同一個號碼，GPU process 的兩種會混在一起；要先換成自己的（`mi_option_os_tag`）。
+- 讀 mimalloc 的程式，Linux 的正式組態也一樣不減少，Windows 會減少。兩個都還沒在裝置上試。Linux 可以看 `/proc/<pid>/smaps` 裡名字是 `mimalloc` 的區段，要核心支援替匿名記憶體取名。
+
 ## 已經看到的
 
 沒有這份 RFC 也查出來的，記著給之後省記憶體的工作，不在這份做：
 
 - 同時送給 GPU 的批次太多。
-- browser process 閒下來時不歸還。
+- mimalloc 空著的頁沒有歸還：YouTube 的 renderer 握著 138 MB，在用 74 MB；browser process 握著 49 MB，在用 6.5 MB（上面的「瀏覽器裡的原型」）。
 - brotli 的解壓縮一次用到兩塊 16 MB 的緩衝區（`net` 的 `content_encoding`）。
 - texture 的池子沒有閒置逾時（`docs/limitations.md` 的「Viz、GPU 和記憶體」）。
 - V8 的 heap 在 YouTube 上要的是用的兩倍多。
@@ -96,7 +150,7 @@
 | | 記到各部分 | 只做總量和大類 | 記每次配置的呼叫堆疊 |
 | --- | --- | --- | --- |
 | 看得到什麼 | 三層 | 前兩層 | 每個呼叫堆疊，分不出在用的是哪種東西 |
-| 平常的成本 | 看總帳怎麼記（`README.md` 的「待決定」） | 幾乎沒有 | 每次配置都記，要特製版本 |
+| 平常的成本 | 記帳開著時每次配置多一點（「瀏覽器裡的原型」） | 幾乎沒有 | 每次配置都記，要特製版本 |
 | 要寫的程式 | 一個 allocator、入口各一行、細查的走訪 | 最少 | 一份，但每個平台取堆疊的方式不同 |
 | 會漏嗎 | Rust 的不會，沒標到的列成「其他」 | 細節全部沒有 | 不會 |
 | 三個平台 | 前兩層各寫一份，第三層共用 | 各寫一份 | 各寫一份 |
@@ -111,13 +165,13 @@
 | 重複算 | 不會 | 共用的要另外處理 | 共用的要另外處理 |
 | 外部函式庫的內部 | 算得到 | 看不到 | 看不到 |
 | 看得到是哪個結構 | 否 | 是 | 只有寫了的 |
-| 第一次要改的 | 估計二三十處 | 約 1,500 個型別 | 一二十個結構 |
+| 第一次要改的 | 入口約四十處起（原型標了 39 處，renderer 還有 14% 沒標到） | 約 1,500 個型別 | 一二十個結構 |
 | 漏了會怎樣 | 算到叫它的部分或「其他」 | 編不過 | 落在「沒算到的」 |
 | 平常的成本 | 有 | 沒有 | 沒有 |
 
 標型別的數字是 2027-01-01 在 `0328806c0` 上用名字粗略比對的，會多算一些：26 個 crate 裡有 3,712 個型別，從網頁的資料往下走得到約 2,100 個，其中約 1,500 個自己或底下的欄位擁有記憶體。其中 17 個 crate 的欄位裡，約 1,100 個是 `Arc` 或 `Rc`，約 240 個是 trait object 或 closure。
 
-選的是標工作，加上手寫最大的幾個；後者走到的每一塊都問 allocator 是誰的，所以不會超過總帳。
+選的是標工作，加上手寫最大的幾個；後者走到的每一塊，問得到是誰的就先問；加起來超過總帳就是算錯，debug build 會失敗。
 
 ## Chromium 和 Firefox 怎麼做
 
@@ -150,7 +204,7 @@
 - 總量的最高值，`scripts/bench/common.py` 的 `peak_memory` 已經在三個平台上讀。現在的量和其他幾列還沒有在 Linux 和 Windows 上試過。
 - wgpu 的 `generate_allocator_report` 在 Vulkan 和 DirectX 12 有，在 Metal 沒有；它的計數（`counters` feature）在 Metal 也沒有實作。所以 macOS 要向 `MTLDevice` 問。
 - macOS 的 malloc 裡也有 Metal 自己配的，例如每批工作的資源清單，GPU process 的那一類因此不只是我們的 C++。
-- mimalloc 在 macOS 用 `MADV_FREE_REUSABLE` 歸還，不需要重新 commit，`committed` 可能不會跟著減少；原型要確認。
+- mimalloc 在 macOS 和 Linux 歸還之後 `committed` 不減少，要另外問系統（「瀏覽器裡的原型」）。
 
 ## 參考資料
 
