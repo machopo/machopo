@@ -21,7 +21,7 @@
 | C8：[RFC 0283](../0283-css-import/README.md)，做完 2026-12-30 | `@import` | 載入（擋住 render、循環、重複的只抓一次）、`layer()`、`supports()`、media 條件、`scope()`、`CSSImportRule`；CSP 和 CORS 照 `<link>` 的 | S–M | — | `css`、`style`、`dom`、`dom_api`、`renderer` |
 | C3：[RFC 0284](../0284-css-masking-and-blending/README.md)，做完 2026-12-31 | `mask` 和混色 | `mask` 的全部 longhand（圖片、漸層、`mask-composite`、`mask-mode`）、`mask-border` 不做；`mix-blend-mode`、`background-blend-mode`、和 `isolation` 接起來 | M | — | `css`、`paint`、`compositor`、`viz`、`raster`、`protocol` |
 | H1：[RFC 0288](../0288-elements-in-name-only/README.md)，做完 2026-12-31 | 只有名字的 HTML 元素 | `<details>` 和 `<summary>`（`HTMLDetailsElement`、`name` 的互斥、`toggle`、`::details-content`）、`<fieldset>` 和 `<legend>` 的排版、`<progress>` 和 `<meter>` 的外觀、圖片的 `alt` 和破圖的圖示、`hidden=until-found` | M | — | `dom`、`dom_api`、`style`、`layout`、`paint` |
-| C4：[RFC 0291](../0291-scrollbar-styles-and-scroll-boundaries/README.md)，已排程 2027-01-01 | 捲軸和捲動的邊界 | `scrollbar-width`、`scrollbar-color`、`scrollbar-gutter`、`::-webkit-scrollbar`、`overscroll-behavior`、`scroll-margin`、`scroll-padding`、`overflow-clip-margin` | S–M | — | `css`、`layout`、`paint`、`compositor` |
+| C4：[RFC 0291](../0291-scrollbar-styles-and-scroll-boundaries/README.md)，做完 2027-01-01 | 捲軸和捲動的邊界 | `scrollbar-width`、`scrollbar-color`、`scrollbar-gutter`、`::-webkit-scrollbar`、`overscroll-behavior`、`scroll-margin`、`scroll-padding`、`overflow-clip-margin` | S–M | — | `css`、`layout`、`paint`、`compositor` |
 | C9 | 文字和控制項的小件 | `text-wrap-style`、`text-align-last`、`text-align: match-parent`、`line-break`、`quotes` 和 `open-quote`、`field-sizing`、`accent-color`、字型的 `size-adjust` 和度量的 override | M | — | `css`、`computed_style`、`style_resolver`、`layout`、`text`、`paint` |
 
 ### M2：表單、捲動、SVG 和載入補完

@@ -263,7 +263,7 @@ B 做出來的捲軸和 Chrome 看得出來的差別：不動時會淡出、內�
 - `scrollbar-color` 的兩個顏色交給系統的 `NSScroller`，`scrollbar-width` 換成系統的小號捲軸。`scrollbar-color` 有開關，預設值看平台，沒有查到各平台是什麼。
 - `overflow-clip-margin` 的開關（`CSSOverflowClipMarginEnabled`）是 `testable`：只在測試裡打開。
 
-## machopo 裡要改的地方
+## 在 machopo 的哪裡
 
 | 做什麼 | 在哪裡 |
 | --- | --- |
@@ -274,6 +274,4 @@ B 做出來的捲軸和 Chrome 看得出來的差別：不動時會淡出、內�
 | 捲動容器帶的東西 | `paint` 的 `ScrollNode`、`renderer` 的 `compositing`、`compositor` 的 `ScrollNode` 和 layer 的捲軸樣式 |
 | 捲到哪裡、傳不傳出去 | `renderer` 的 `scroll.rs`、`compositor` 的 `layer_tree_host_impl.rs` 和 `scroll_utils.rs` |
 | 畫捲軸 | `compositor` 的 `overlay_scrollbar.rs` 和 `layer_tree_host_impl.rs` |
-| `overflow-clip-margin` | `paint` 的 `lib.rs` 的兩個裁切、`layout` 的 `Reach::of_box` 和 `ink.rs` |
-
-[RFC 0290](../0290-canvas-on-the-gpu/README.md) 也會改 `layer_tree_host_impl.rs` 和 `frame_view.rs`，改的是別的函式，可以同時做。
+| `overflow-clip-margin` | 裁在哪裡：`layout` 的 `overflow_clip_rect`，`Reach::of_box`、`ink.rs`、`paint` 的 `overflow_clip` 和 `intersection.rs` 都用它；圓角往外擴：`gfx` 的 `RRectF::outset` |
