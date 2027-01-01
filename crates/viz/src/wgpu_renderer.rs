@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base::numerics::{f32_from_f64, saturated_cast};
 use crossbeam_channel::Receiver;
@@ -2784,6 +2784,10 @@ impl DirectRenderer for WgpuRenderer {
 
     fn still_reads(&self) -> bool {
         self.context.still_reads()
+    }
+
+    fn let_go_of_unused(&self) -> Option<Duration> {
+        self.context.pool.let_go_of_unused(Instant::now())
     }
 
     fn took_new_device(&mut self) -> bool {
@@ -5722,6 +5726,92 @@ pub(crate) mod drawing_tests {
         // the longest, is the next to go.
         assert!(pool.take(third, UPLOADED).is_some());
         assert_eq!(pool.sizes(), [third, Size::new(1, 1)]);
+    }
+
+    /// Canvases' textures are kept as there are pictures of them: three for each, as many
+    /// bytes as they are themselves where those are more than 256 MiB, and none without them.
+    #[test]
+    fn the_texture_pool_keeps_so_many_for_each_picture_of_a_canvas() {
+        use crate::gpu_context::TexturePool;
+        let _gpu = gpu();
+        let renderer = WgpuRenderer::offscreen(Size::new(1, 1), GpuSharedImages::new()).unwrap();
+        // Of memory it has as it is drawn on, if at all: nothing is.
+        for (size, pictures, kept) in [
+            (Size::new(20, 10), 1, 3),
+            (Size::new(20, 10), 2, 6),
+            (Size::new(4096, 4096), 1, 3),
+            (Size::new(4096, 4096), 2, 4),
+            (Size::new(4096, 4096), 5, 5),
+        ] {
+            let pool = TexturePool::default();
+            let one = renderer.context.canvas(size);
+            let puts = || {
+                pool.add_canvas(&one);
+                pool.put_canvas(one.clone());
+            };
+            puts();
+            assert_eq!(pool.canvas_sizes(), []);
+            for _ in 0..pictures {
+                pool.add_canvas(&one);
+            }
+            for _ in 0..kept + 1 {
+                puts();
+            }
+            assert_eq!(
+                pool.canvas_sizes(),
+                vec![size; kept],
+                "{pictures} of {size:?}"
+            );
+            for _ in 0..pictures {
+                pool.put_canvas(one.clone());
+            }
+            assert_eq!(pool.canvas_sizes(), []);
+        }
+    }
+
+    /// Those that no canvas needs for five seconds go, the others stay: how long till the
+    /// next is told. One that is used in between is free anew.
+    #[test]
+    fn a_canvass_texture_that_isnt_used_goes() {
+        use crate::gpu_context::TexturePool;
+        let _gpu = gpu();
+        let renderer = WgpuRenderer::offscreen(Size::new(1, 1), GpuSharedImages::new()).unwrap();
+        let pool = TexturePool::default();
+        let [large, small] = [Size::new(20, 10), Size::new(10, 10)];
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        assert_eq!(pool.let_go_of_unused(start), None);
+        // Of a canvas that stays.
+        pool.add_canvas(&renderer.context.canvas(Size::new(99, 99)));
+        for (size, seconds) in [(large, 0), (small, 1), (small, 3)] {
+            let texture = renderer.context.canvas(size);
+            pool.add_canvas(&texture);
+            pool.put_canvas_at(texture, after(seconds));
+        }
+        let left = |seconds| {
+            pool.let_go_of_unused(after(seconds))
+                .map(|left| left.as_secs())
+        };
+        assert_eq!(left(3), Some(2));
+        assert_eq!(pool.canvas_sizes(), [large, small, small]);
+        assert_eq!(left(5), Some(1));
+        assert_eq!(pool.canvas_sizes(), [small, small]);
+        assert_eq!(left(7), Some(1));
+        assert_eq!(pool.canvas_sizes(), [small]);
+        assert_eq!(left(20), None);
+        assert_eq!(pool.canvas_sizes(), []);
+        // Of one that is let go of later than it is asked.
+        let texture = renderer.context.canvas(small);
+        pool.add_canvas(&texture);
+        pool.put_canvas_at(texture, after(30));
+        assert_eq!(left(20), Some(5));
+        // The renderer's are its device's.
+        assert_eq!(renderer.let_go_of_unused(), None);
+        let (pool, kept) = (&renderer.context.pool, renderer.context.canvas(large));
+        pool.add_canvas(&kept);
+        pool.add_canvas(&kept);
+        pool.put_canvas(kept);
+        assert!(renderer.let_go_of_unused().is_some());
     }
 
     /// A shared image is made only of pixels that fit its size, no bigger

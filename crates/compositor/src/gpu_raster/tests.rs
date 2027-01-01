@@ -1258,6 +1258,9 @@ impl LayerTreeFrameSink for Sink {
 struct Process {
     to_compositor: CompositorSender,
     gpu: Gpu,
+    canvases: Arc<GpuCanvases>,
+    /// What is sent for those.
+    of_canvases: Gpu,
     pages: Vec<Page>,
     /// After the pages, whose last tasks are posted as they go.
     compositor: CompositorHandle,
@@ -1300,10 +1303,16 @@ impl Process {
     fn new() -> Self {
         let gpu = Gpu::new();
         let (to_compositor, compositor) = crate::channel();
-        let compositor = compositor.draw_tiles_by(gpu.link());
+        let of_canvases = Gpu::of(RasterRecorder::Canvases);
+        let canvases = GpuCanvases::new(of_canvases.link(), |_, _| None, |_| None, || ());
+        let compositor = compositor
+            .draw_tiles_by(gpu.link())
+            .draw_canvases_by(canvases.clone());
         Self {
             to_compositor,
             gpu,
+            canvases,
+            of_canvases,
             pages: Vec::new(),
             compositor: CompositorHandle::spawn(compositor, 1, 0).unwrap(),
         }
@@ -2002,4 +2011,48 @@ fn the_pages_of_a_process_share_its_glyph_cache_while_one_is_shown() {
     process.pages.clear();
     process.settle();
     assert!(process.gpu.lets_go());
+}
+
+/// What the canvases of a process are drawn with goes too as none of its pages is shown any
+/// more, and their pictures stay. One that is drawn on all the same begins anew, and keeps
+/// that.
+#[test]
+fn what_canvases_are_drawn_with_goes_as_the_last_page_is_hidden() {
+    let mut process = Process::new();
+    process.says(GpuRasterClientMsg::On {
+        image_bytes: 0,
+        canvas_bytes: 1 << 30,
+    });
+    process.open();
+    process.open();
+    let canvas = process.canvases.canvas(Size::new(128, 128)).unwrap();
+    let draws = || {
+        let (image, picture) = canvas.next_picture();
+        let canvas = crate::CanvasToDraw {
+            picture,
+            over: None,
+            ops: vec![PaintOp::DrawRect {
+                rect: RectF::new(3.0, 3.0, 90.0, 5.0),
+                flags: PaintFlags::fill(Color::BLACK),
+            }],
+            opaque: true,
+        };
+        let cache = RasterCache::default();
+        process.canvases.draw(vec![canvas], &cache);
+        image
+    };
+    let _shown = draws();
+    assert!(process.of_canvases.batches()[0].first);
+    process.pages[0].host.set_visible(false);
+    process.settle();
+    assert!(process.of_canvases.take().is_empty(), "the other is shown");
+    process.pages[1].host.set_visible(false);
+    process.settle();
+    assert!(process.of_canvases.lets_go());
+
+    let _drawn = draws();
+    assert!(process.of_canvases.batches()[0].first);
+    process.pages[0].host.set_needs_begin_main_frame(true);
+    process.settle();
+    assert!(process.of_canvases.take().is_empty());
 }

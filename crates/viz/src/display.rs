@@ -270,6 +270,11 @@ pub trait DirectRenderer {
     fn still_reads(&self) -> bool {
         false
     }
+    /// Lets go of what it kept to be used again, and hasn't used for long: how soon to have
+    /// it do so again, if it keeps any more.
+    fn let_go_of_unused(&self) -> Option<Duration> {
+        None
+    }
     /// Loses the GPU device as a driver reset would (`about:gpulost`);
     /// the next draw makes a new one.
     fn lose_context(&mut self) {}

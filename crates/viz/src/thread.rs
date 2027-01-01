@@ -588,7 +588,7 @@ const READ_INTERVAL: Duration = Duration::from_millis(20);
 
 /// The next command for `CrGpuMain`, once there is one, or none when there
 /// are no more: waiting for it isn't a part of `task`. Meanwhile what the
-/// GPU gets done with is given back.
+/// GPU gets done with is given back, and what nothing uses any more is let go of.
 fn next_command(
     renderer: &impl DirectRenderer,
     rx: &Receiver<VizToGpu>,
@@ -597,11 +597,9 @@ fn next_command(
     let never = crossbeam_channel::never();
     let compiling = renderer.compiling().unwrap_or(&never);
     loop {
-        let look = if renderer.still_reads() {
-            crossbeam_channel::after(READ_INTERVAL)
-        } else {
-            crossbeam_channel::never()
-        };
+        let reads = renderer.still_reads().then_some(READ_INTERVAL);
+        let look = reads.into_iter().chain(renderer.let_go_of_unused()).min();
+        let look = look.map_or_else(crossbeam_channel::never, crossbeam_channel::after);
         let next = task.idle(|| {
             crossbeam_channel::select! {
                 recv(rx) -> command => Some(command.ok()),
@@ -3664,6 +3662,10 @@ mod tests {
                 self.looked.send(left > 0).unwrap();
                 left > 0
             }
+            // What is due later doesn't put it off.
+            fn let_go_of_unused(&self) -> Option<Duration> {
+                Some(BUSY * 10)
+            }
         }
         let (looked, looks) = unbounded();
         let (tx, rx) = unbounded();
@@ -3694,6 +3696,44 @@ mod tests {
             std::thread::sleep(3 * READ_INTERVAL);
             assert!(looks.is_empty(), "{times}");
         }
+        tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
+        thread.join().unwrap();
+    }
+
+    /// What is kept to be used again is let go of with nothing else to do, when it is due,
+    /// till there is none.
+    #[test]
+    fn what_is_kept_is_let_go_of_as_it_is_due() {
+        /// Asked so many times yet, it keeps some.
+        struct Keeps(std::cell::Cell<u32>, Sender<u32>);
+        impl DirectRenderer for Keeps {
+            fn resize(&mut self, _: Size, _: f32) {}
+            fn draw_frame(&mut self, _: &AggregatedFrame<'_>) {}
+            fn let_go_of_unused(&self) -> Option<Duration> {
+                let left = self.0.get();
+                self.0.set(left.saturating_sub(1));
+                self.1.send(left).unwrap();
+                (left > 0).then_some(Duration::from_millis(1))
+            }
+        }
+        let (asked, asks) = unbounded();
+        let (tx, rx) = unbounded();
+        let init = VizInit {
+            root_frame_sink: FrameSinkId {
+                client_id: 0,
+                sink_id: 1,
+            },
+            shared_image_limits: Default::default(),
+        };
+        let keeps = move || Ok(Keeps(std::cell::Cell::new(3), asked));
+        let thread =
+            spawn_viz_compositor_thread(rx, init, Hearing::default().host(), keeps).unwrap();
+        for left in [3, 2, 1, 0] {
+            assert_eq!(asks.recv_timeout(BUSY), Ok(left));
+        }
+        // Time enough to be asked again, were it to.
+        std::thread::sleep(3 * READ_INTERVAL);
+        assert!(asks.is_empty());
         tx.send(VizMsg::Display(DisplayMsg::Shutdown)).unwrap();
         thread.join().unwrap();
     }

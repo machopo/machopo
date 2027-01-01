@@ -32,7 +32,7 @@
 | 3d　收尾：`bench.py canvas`、整個階段的檢查 | ✅ | 2027-01-01 |
 | 4 記憶體和三個平台 | | |
 | 4a　一個網頁的上限照電腦的記憶體；所有的合計用完時不會一直重畫 | ✅ | 2027-01-01 |
-| 4b　看不到的分頁放掉備用的 texture；備用的留多少 | | |
+| 4b　看不到的分頁放掉備用的 texture；備用的留多少 | ✅ | 2027-01-02 |
 | 4c　畫布周圍的內容自己一層時，範圍對齊到 64 像素 | | |
 | 4d　用電池時的耗電，macOS 和 Windows | | |
 | 4e　預設打開，拿掉 `--gpu-canvas` | | |
@@ -208,7 +208,7 @@
 
 - 數字在 `details.md` 的「第 2 段做完量到的」：四種來源在兩種大小上都到 60 fps，CPU 時間是由 CPU 畫時的 1/5 到 1/100。`bench.py canvas` 多了 `canvas`、`webgl`、`video` 和 `texture` 四種。
 - 量了之後改了 2d 的一件事：網頁把畫布交給 WebGL 時不再等它送出去，一次從平均 1.8 ms（4K 是 2.4 ms）降到 0.03 ms。等的那幾個測試 24 個一起跑，共 2,000 次，沒有失敗。mutation test 換掉 1 個、多了 5 個，這兩個檔案的 10 個都抓到，其中 2 個是等到逾時才發現；第一輪漏掉 1 個，是測試靠時間差看有沒有在等，改成直接看還有幾張沒交。
-- 找到但沒有改：4K 的畫布畫 WebGL 畫的，GPU process 每兩格向驅動要一次 texture。留到第 4 段和記憶體的上限一起決定。
+- 找到但沒有改：4K 的畫布畫 WebGL 畫的，GPU process 每兩格向驅動要一次 texture。4b 改了。
 - `cargo test --workspace` 12,759 個都過（14 個平常就略過）；顯示卡解碼的影片畫到畫布的那個測試手動跑，也過。格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。
 - `test.py boundary` 84 個情境和 20 個新的 seed 都和預期一樣。模糊測試是改 2d 那件事之前跑的（2d 的紀錄），之後訊息和 GPU process 都沒有再改。
 - 沒有打開開關時：reftest 的 `canvas`、`effects`、`images` 都過；WPT 的 `html/canvas/element`、`html/canvas/offscreen` 和 `the-canvas-element` 沒有和預期不同的。
@@ -262,3 +262,10 @@
 - 順便查了合計用完時會怎樣，發現網頁會一直重畫、一直不見，改成每次把那個 process 的畫布上限減半（`viz` 的 `GpuRasterClients::no_memory`）。tile 放不下時也減，因為占著的可能就是畫布。GPU 真的做不出畫布的 texture 時，那個 process 本來就整個換回 CPU，不會重複。
 - 要在有獨立顯示卡的電腦上看的：畫布把顯示卡的記憶體用完時會怎樣（Windows 那台）。
 - mutation test 14 個都抓到（`mutants-limit.toml`）。第一輪漏掉 3 個（減半之後可能比原本多、每張放不下的都減、WebGL 也跟著變大），補了測試；第二個補了還是漏掉，因為測試裡前後兩次剛好減成一樣多，換了數字才抓到。
+
+**4b，看不到的分頁和備用的 texture**（2027-01-02）：
+
+- 一張還在的圖最多留三張備用的 texture，5 秒沒用就放掉（`viz` 的 `FreeCanvases`；決定 10）。不再畫的畫布和看不到的分頁都因此只剩最後一張，不用另外通知：8 個 4K 的從 639 變成 371 MiB（`details.md` 的「看不到的分頁留著多少」）。
+- 最後一個看得到的分頁藏起來時，renderer 叫 GPU process 放掉畫布的字、圖片和暫存的圖層（`GpuCanvases::hidden`）。
+- 4K 的畫布畫 WebGL 畫的，每格的 CPU 時間也少了三分之一以上（`details.md` 的「第 2 段做完量到的」）。
+- mutation test 17 個抓到 16 個（`mutants-hidden.toml`）。第一輪漏掉 2 個：renderer 沒有真的去放，補了測試；另一個是兩條 thread 剛好撞在一起才看得出來，記在 `docs/test-gaps.md`。

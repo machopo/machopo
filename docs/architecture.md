@@ -178,6 +178,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 
 - renderer 這一側是 `compositor` 的 `GpuCanvases`，每個 process 一個，所有 local root 和 worker 的 `CanvasRaster` thread 共用；形狀由那條 thread 算，和 CPU 畫的照同一個順序。記憶體算在它那裡：一個 canvas 照同時最多四張圖算（`protocol::viz::CANVAS_PICTURES`），一個 process 合計最多電腦記憶體的四分之一（`browser::shared_image_limits`），放不下的由 CPU 畫。所有 process 合計的用完時，Viz 叫放不下的那個 process 把 tile 和 canvas 都放掉，它的 canvas 之後最多只能用當時的一半（`GpuRasterClients::no_memory`）：網頁會馬上重畫，不減的話又放不下，一直重複。畫出來的圖屬於整個 process，不屬於哪個 frame sink（`SharedImageOf::Canvases`）：視窗關掉之後，別的視窗還能拿它的 canvas 來畫；context 不見時全部一起放掉。
 - **每次 flush 是一張新的圖**，畫在上一張上面（`BatchTile::over`）；一開始就整張蓋掉的，不看上一張。一批放不下時切成幾段，一段畫在另一段上面。
+- **放掉的圖的 texture 留給下一張用**（`viz` 的 `TexturePool` 的 `FreeCanvases`）：每張還在的圖最多留三張備用，5 秒沒用到的放掉。所以不再畫的 canvas 和看不到的分頁的 canvas，各只剩最後一張。分頁看不到時，renderer 也叫 GPU process 放掉 canvas 用的字、圖片和暫存的圖層（`GpuCanvases::hidden`），再畫就重新開始。
 - 和 WebGL 的 canvas 一樣自己是一層，換一張圖不用重新 paint。
 - **`transferControlToOffscreen()` 拿來的，畫好的直接給 Viz**，不經過頁面的 main thread，和上面 WebGL 的走同一條路。算形狀的那條 thread 送出一張之後接著送 `GpuRasterMsg::Present`（`GpuCanvas::present`），說那個 canvas（`PresentedCanvasId`）從現在起是這張；上一張等這時候才放掉。頁面拿著它的把手（`PresentedCanvas`），`drawImage`、`toDataURL` 用的是最新的那張；worker 結束了，最後一張就留在畫面上。頁面的 frame 裡已經沒有它、Viz 也收到那個 frame 之後才放掉把手，所以搬回 CPU 畫時不會閃一下空的。
 - **`bitmaprenderer` 顯示的是 `ImageBitmap` 的那張圖**，在 GPU process 裡的不讀回來：頁面的 canvas 自己一層（`compositor::texture_of`），`transferControlToOffscreen()` 拿來的直接給 Viz（`GpuCanvases::present`），都不用複製。多小都是，因為畫進 tile 就要讀。由 CPU 畫的照舊畫進 tile。

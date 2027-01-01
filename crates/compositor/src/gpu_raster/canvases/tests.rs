@@ -937,6 +937,33 @@ fn what_canvases_are_recorded_with_goes_with_the_last() {
     );
 }
 
+/// So it does as their pages are hidden, if they are being drawn by then once they are; not
+/// what begins after that, if there was none.
+#[test]
+fn what_canvases_are_recorded_with_goes_as_they_are_hidden() {
+    let page = Page::new();
+    let mut canvas = page.canvas(LEAST);
+    page.canvases.hidden();
+    page.draw(vec![canvas.drawn(square(1))]);
+    assert!(page.batches()[0].first);
+    page.canvases.hidden();
+    assert!(page.sent.lets_go());
+    assert!(!canvas.gpu.is_lost());
+
+    page.draw(vec![canvas.drawn(square(1))]);
+    assert!(page.batches()[0].first);
+    let drawing = page.canvases.there();
+    page.canvases.hidden();
+    drop(drawing);
+    assert!(page.sent.take().is_empty());
+    page.draw(vec![canvas.drawn(square(1))]);
+    let sent = page.sent.take();
+    assert!(
+        matches!(sent[..], [GpuRasterMsg::Draw(_), GpuRasterMsg::LetGo]),
+        "{sent:?}"
+    );
+}
+
 /// An image that canvases draw is sent once, for all of them, and isn't kept here.
 #[test]
 fn an_image_is_sent_once_for_all_canvases() {

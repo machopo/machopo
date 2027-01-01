@@ -1,0 +1,123 @@
+# What canvases keep to be drawn with again: how many textures, and how long; and what their
+# pages let go of as they are hidden.
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "texture", "thread::tests", "canvas"]
+timeout = 200
+
+[[mutant]]
+name = "two textures are kept for a picture"
+file = "crates/viz/src/gpu_context.rs"
+from = '''const CANVAS_SPARES: usize = protocol::viz::CANVAS_PICTURES - 1;'''
+to = '''const CANVAS_SPARES: usize = 2;'''
+
+[[mutant]]
+name = "however large they are, three are kept"
+file = "crates/viz/src/gpu_context.rs"
+from = '''spares.min(CANVAS_SPARE_BYTES).max(self.pictures)'''
+to = '''spares'''
+
+[[mutant]]
+name = "no more than so many bytes are kept"
+file = "crates/viz/src/gpu_context.rs"
+from = '''spares.min(CANVAS_SPARE_BYTES).max(self.pictures)'''
+to = '''spares.min(CANVAS_SPARE_BYTES)'''
+
+[[mutant]]
+name = "as many are kept as before the picture was let go of"
+file = "crates/viz/src/gpu_context.rs"
+from = '''        canvases.pictures = canvases.pictures.saturating_sub(texture.bytes());
+        let most = canvases.most();
+'''
+to = '''        let most = canvases.most();
+        canvases.pictures = canvases.pictures.saturating_sub(texture.bytes());
+'''
+
+[[mutant]]
+name = "they are kept four seconds"
+file = "crates/viz/src/gpu_context.rs"
+from = '''Duration::from_secs(5);'''
+to = '''Duration::from_secs(4);'''
+
+[[mutant]]
+name = "one is let go of a while after it is due"
+file = "crates/viz/src/gpu_context.rs"
+from = '''left.filter(|left| !left.is_zero())'''
+to = '''left'''
+
+[[mutant]]
+name = "only one is let go of at once"
+file = "crates/viz/src/gpu_context.rs"
+from = '''            canvases.free.let_go_of_oldest();
+        }'''
+to = '''            canvases.free.let_go_of_oldest();
+            return None;
+        }'''
+
+[[mutant]]
+name = "its bytes stay counted"
+file = "crates/viz/src/gpu_context.rs"
+from = '''        self.bytes = self.bytes.saturating_sub(oldest.bytes());
+        true'''
+to = '''        let _ = oldest.bytes();
+        true'''
+
+[[mutant]]
+name = "none is let go of by the renderer"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''self.context.pool.let_go_of_unused(Instant::now())'''
+to = '''None'''
+
+[[mutant]]
+name = "what is due isn't waited for"
+file = "crates/viz/src/thread.rs"
+from = '''reads.into_iter().chain(renderer.let_go_of_unused()).min()'''
+to = '''reads'''
+
+[[mutant]]
+name = "what is due last is waited for"
+file = "crates/viz/src/thread.rs"
+from = '''chain(renderer.let_go_of_unused()).min()'''
+to = '''chain(renderer.let_go_of_unused()).max()'''
+
+[[mutant]]
+name = "hidden, they keep what they are recorded with"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "gpu_raster"]
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''if is_unused || is_to_go {'''
+to = '''if is_unused {'''
+
+[[mutant]]
+name = "each time after they were hidden it goes"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "gpu_raster"]
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''let is_to_go = std::mem::take(&mut self.state().is_to_go);'''
+to = '''let is_to_go = self.state().is_to_go;'''
+
+[[mutant]]
+name = "it isn't looked at whether it is to go"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "gpu_raster"]
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''(state.lost, state.used_images == 0, state.is_to_go)'''
+to = '''(state.lost, state.used_images == 0, false)'''
+
+[[mutant]]
+name = "it goes as any page is hidden"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "gpu_raster"]
+file = "crates/compositor/src/proxy_main.rs"
+from = '''if !visible && !proxies.values().any(ProxyImpl::is_visible) {'''
+to = '''if !visible {'''
+
+[[mutant]]
+name = "it goes as one is shown"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "gpu_raster"]
+file = "crates/compositor/src/proxy_main.rs"
+from = '''if !visible && !proxies.values().any(ProxyImpl::is_visible) {'''
+to = '''if visible {'''
+
+[[mutant]]
+name = "canvases don't hear that they are hidden"
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "gpu_raster"]
+file = "crates/compositor/src/gpu_raster.rs"
+from = '''            canvases.hidden();
+'''
+to = '''            let _ = canvases;
+'''
