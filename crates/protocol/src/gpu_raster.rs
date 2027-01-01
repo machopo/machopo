@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::frame_sink_channel::TILE_REGION_LEN;
 use crate::viz::{DecodedPictureId, FrameSinkId, MAX_TEXTURE_SIZE, Mailbox};
-use crate::webgl::VideoConversion;
+use crate::webgl::{VideoConversion, WebGlPictureId};
 use crate::{BoundedBigBuffer, BoundedVec, MaxWireLen, RegionBuffer};
 
 /// The largest tile there is, whatever the screen's size. Each costs the GPU
@@ -137,15 +137,30 @@ pub enum GpuRasterMsg {
     /// answered, whatever becomes of the picture, and there is no other till it is.
     /// @boundary size=fixed; reply=CanvasRows; retain=none; auth=renderer->gpu
     Read(CanvasRead),
+    /// What a WebGL context drew is a canvas's picture from now on.
+    /// @boundary size=fixed; retain=viz-surface; auth=renderer->gpu
+    WebGl(PictureOfWebGl),
     /// A canvas's picture is let go of (as `CompositorFrameSinkMsg::DestroySharedImage`):
     /// nothing is drawn with it from now on, and no frame sent after shows it.
     DestroyPicture(Mailbox),
-    /// As that, of all there are: what was drawn before is lost to the canvases.
-    DestroyPictures,
+    /// As that, of all that have a number less than this one's: what was drawn before is lost
+    /// to the canvases. Another thread may have sent the first of the next by now.
+    DestroyPictures(Mailbox),
     /// The renderer keeps nothing of the glyph cache or of the images any more
     /// (none of its pages is on a screen, or what they were on is lost), and
     /// what the GPU process has of them may go.
     LetGo,
+}
+
+/// What a WebGL context of the process's drew
+/// ([`WebGlMsg::Copy`](crate::webgl::WebGlMsg::Copy)) is a canvas's picture from now on, for
+/// others to be drawn with. What comes after waits for it to be drawn. If it never is, there is
+/// nothing to draw with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub struct PictureOfWebGl {
+    pub mailbox: Mailbox,
+    pub picture: WebGlPictureId,
+    pub size: gfx::Size,
 }
 
 /// Rows of a canvas's picture: from `from` on, counted from the uppermost, as many as go
@@ -330,10 +345,18 @@ impl ToGpuRaster {
             GpuRasterMsg::Begin | GpuRasterMsg::LetGoOfImages(_) | GpuRasterMsg::LetGo => Ok(()),
             GpuRasterMsg::Images(images) => images.check(),
             GpuRasterMsg::Draw(batch) => batch.check(self.recorder),
+            GpuRasterMsg::WebGl(PictureOfWebGl { size, .. }) => {
+                let sides = [size.width, size.height];
+                let is_one = sides
+                    .iter()
+                    .all(|side| (1..=MAX_TEXTURE_SIZE).contains(side));
+                let is_right = self.recorder == RasterRecorder::Canvases && is_one;
+                is_right.then_some(()).ok_or(InvalidGpuRasterMsg)
+            }
             // Tiles aren't read, and are let go of by their sinks.
             GpuRasterMsg::Read(_)
             | GpuRasterMsg::DestroyPicture(_)
-            | GpuRasterMsg::DestroyPictures => match self.recorder {
+            | GpuRasterMsg::DestroyPictures(_) => match self.recorder {
                 RasterRecorder::Canvases => Ok(()),
                 RasterRecorder::Tiles => Err(InvalidGpuRasterMsg),
             },
@@ -596,9 +619,31 @@ mod tests {
         assert_eq!(read().check_as(RasterRecorder::Canvases), Ok(()));
         assert_eq!(read().check(), Err(InvalidGpuRasterMsg));
         let destroy = || GpuRasterMsg::DestroyPicture(Mailbox(3));
-        for msg in [destroy, || GpuRasterMsg::DestroyPictures] {
+        for msg in [destroy, || GpuRasterMsg::DestroyPictures(Mailbox(3))] {
             assert_eq!(msg().check_as(RasterRecorder::Canvases), Ok(()));
             assert_eq!(msg().check(), Err(InvalidGpuRasterMsg));
+        }
+    }
+
+    /// What WebGL drew is a canvas's picture, as large as one may be, and never a tile.
+    #[test]
+    fn what_webgl_drew_is_a_canvas() {
+        let of = |width, height| {
+            let context = crate::webgl::WebGlContextId(1);
+            GpuRasterMsg::WebGl(PictureOfWebGl {
+                mailbox: Mailbox(3),
+                picture: WebGlPictureId { context, number: 2 },
+                size: Size::new(width, height),
+            })
+        };
+        let most = MAX_TEXTURE_SIZE;
+        for (width, height) in [(1, 1), (most, most)] {
+            assert_eq!(of(width, height).check_as(RasterRecorder::Canvases), Ok(()));
+            assert_eq!(of(width, height).check(), Err(InvalidGpuRasterMsg));
+        }
+        for (width, height) in [(0, 1), (1, 0), (most + 1, 1), (1, most + 1)] {
+            let checked = of(width, height).check_as(RasterRecorder::Canvases);
+            assert_eq!(checked, Err(InvalidGpuRasterMsg), "{width} by {height}");
         }
     }
 

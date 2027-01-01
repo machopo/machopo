@@ -32,6 +32,7 @@ use crate::display::{
     TilesNotDrawn, VideoToLend,
 };
 use crate::gpu_context::{DRAWN_ON, GpuContext, GpuError, ImageRows, RENDER_PASS_FORMAT};
+use crate::webgl_converter::as_canvas;
 use crate::wgpu_renderer::{
     UploadedResource, shared_image_of_canvas, shared_image_of_tile, uploaded,
 };
@@ -219,6 +220,32 @@ impl GpuRaster {
             _ => {}
         }
         true
+    }
+
+    /// As [`DirectRenderer::draw_webgl`](crate::DirectRenderer::draw_webgl). Once the GPU
+    /// couldn't, its process draws its tiles itself, and its canvases.
+    pub(crate) fn draw_webgl(
+        &mut self,
+        gpu: &GpuContext,
+        process: ChildProcessId,
+        picture: &SharedImageHandle,
+        size: gfx::Size,
+    ) -> Result<Option<SharedImageHandle>, TilesNotDrawn> {
+        if self.refused.contains(&process) {
+            return Ok(None);
+        }
+        let Some(picture) = uploaded(gpu, picture).filter(|picture| picture.size == size) else {
+            return Ok(None);
+        };
+        let (made, error) = gpu.scoped("a picture of WebGL's", || as_canvas(gpu, picture));
+        if gpu.is_lost() {
+            return Ok(None);
+        }
+        if error.is_some() {
+            self.no_more_tiles(process, NoMoreTiles::Refused);
+            return Err(TilesNotDrawn::Failed);
+        }
+        Ok(Some(shared_image_of_canvas(gpu, made)))
     }
 
     /// Draws `tiles`, each on a texture of its own.

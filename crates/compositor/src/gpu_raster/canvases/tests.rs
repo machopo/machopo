@@ -15,6 +15,7 @@ use super::*;
 use crate::SharedImages;
 use crate::gpu_raster::limits;
 use crate::gpu_raster::tests::{Batch, Gpu, words};
+use protocol::webgl::{WebGlContextId, WebGlPictureId};
 
 const IMAGE_BYTES: u64 = 1 << 20;
 
@@ -748,7 +749,7 @@ fn nothing_is_recorded_with_what_was_lost() {
     let sent = page.sent.take();
     let [
         GpuRasterMsg::LetGo,
-        GpuRasterMsg::DestroyPictures,
+        GpuRasterMsg::DestroyPictures(_),
         GpuRasterMsg::Begin,
         GpuRasterMsg::Draw(_),
     ] = &sent[..]
@@ -820,7 +821,7 @@ fn what_is_lost_goes_from_there() {
     page.canvases.lost_context();
     assert!(matches!(
         page.sent.take()[..],
-        [GpuRasterMsg::DestroyPictures]
+        [GpuRasterMsg::DestroyPictures(_)]
     ));
     drop(snapshot);
     page.canvases.lost_context();
@@ -853,7 +854,7 @@ fn nothing_is_drawn_by_a_gpu_process_that_draws_none() {
     assert!(canvas.is_settled());
     assert!(matches!(
         page.sent.take()[..],
-        [GpuRasterMsg::DestroyPictures]
+        [GpuRasterMsg::DestroyPictures(_)]
     ));
 }
 
@@ -1361,6 +1362,136 @@ fn a_snapshot_has_room_of_its_own() {
     let all = CANVAS_IMAGES_PER_PROCESS - CANVAS_PICTURES;
     let kept: Vec<_> = (0..=all).map_while(take).collect();
     assert_eq!(kept.len(), all);
+}
+
+const fn of_webgl(number: u64) -> WebGlPictureId {
+    let context = WebGlContextId(4);
+    WebGlPictureId { context, number }
+}
+
+/// What `msg` is to be a picture of canvases, and of what.
+fn made(msg: &GpuRasterMsg) -> PictureOfWebGl {
+    match msg {
+        GpuRasterMsg::WebGl(made) => *made,
+        _ => panic!("{msg:?}"),
+    }
+}
+
+/// What WebGL drew is a picture of canvases as soon as it is asked for, which is drawn with and
+/// read as any other, and is there as long as the image of it is.
+#[test]
+fn what_webgl_drew_is_drawn_with_as_a_canvas_is() {
+    let page = Page::that_reads(ON, |read, size| {
+        let Mailbox(picture) = read.picture;
+        Some(vec![picture as u8; size.checked_byte_size().unwrap()])
+    });
+    // As small as no canvas is that is drawn there.
+    let size = Size::new(3, 2);
+    let image = page.canvases.of_webgl(size, || Some(of_webgl(7))).unwrap();
+    let sent = page.sent.take();
+    let [sent] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    let PictureOfWebGl { mailbox, .. } = made(sent);
+    let wanted = PictureOfWebGl {
+        mailbox,
+        picture: of_webgl(7),
+        size,
+    };
+    assert_eq!(made(sent), wanted);
+    assert_eq!(image.decoded, Some(size));
+    assert!(image.is_on_gpu() && !image.is_lost());
+
+    let mut canvas = page.canvas(LEAST);
+    page.draw(vec![canvas.drawn(vec![shown(&image)])]);
+    let batches = page.batches();
+    assert_eq!((batches.len(), lent(&batches[0])), (1, vec![mailbox]));
+    assert!(image.wait_ready());
+    assert_eq!(image.as_bytes(), [mailbox.0 as u8; 3 * 2 * 4]);
+    assert!(page.sent.destroyed().is_empty());
+    drop(image);
+    assert_eq!(page.sent.destroyed(), [mailbox]);
+}
+
+/// WebGL isn't asked for what there is no room for, or what no texture is as large as: nor is
+/// there any if it has none to give, and its room is free again.
+#[test]
+fn webgl_is_asked_for_what_there_is_room_for() {
+    let bytes = LEAST.checked_byte_size().unwrap() as u64;
+    let page = Page::told(GpuRasterClientMsg::On {
+        image_bytes: 0,
+        canvas_bytes: bytes * 2,
+    });
+    let not_asked = || panic!("there is no room");
+    let (none, large) = (Size::new(0, 1), Size::new(1, MAX_TEXTURE_SIZE + 1));
+    for size in [none, large, Size::new(1, 0), Size::new(257, 128)] {
+        assert!(
+            page.canvases.of_webgl(size, not_asked).is_none(),
+            "{size:?}"
+        );
+    }
+    let largest = Size::new(MAX_TEXTURE_SIZE, 1);
+    let asks = |size, number| page.canvases.of_webgl(size, || Some(of_webgl(number)));
+    assert!(asks(largest, 1).is_some());
+    for _ in 0..3 {
+        assert!(page.canvases.of_webgl(LEAST, || None).is_none());
+    }
+    let one = asks(LEAST, 2).unwrap();
+    let other = asks(LEAST, 3).unwrap();
+    assert!(page.canvases.of_webgl(LEAST, not_asked).is_none());
+    drop(one);
+    assert!(asks(LEAST, 4).is_some());
+    drop(other);
+    page.sent.take();
+
+    page.sent.sent_before_refused(0);
+    assert!(asks(LEAST, 5).is_none(), "the GPU process has gone");
+    page.canvases.told(GpuRasterClientMsg::Off);
+    assert!(page.canvases.of_webgl(LEAST, not_asked).is_none());
+}
+
+/// Once canvases are lost, so is what WebGL drew for them before, and what it draws after
+/// stays, though those that were lost go from the GPU process later than that is made.
+#[test]
+fn what_webgl_drew_after_others_were_lost_is_there() {
+    let page = Page::that_reads(ON, |read, _| panic!("{read:?}"));
+    let asks = |number| {
+        let image = page.canvases.of_webgl(LEAST, || Some(of_webgl(number)));
+        image.unwrap()
+    };
+    let before = asks(1);
+    let Mailbox(lost) = made(&page.sent.take()[0]).mailbox;
+    page.canvases.lost_context();
+    assert!(before.is_lost() && !before.wait_ready());
+    // Another thread has what they are recorded with.
+    let others = page.canvases.there();
+    let after = asks(2);
+    page.canvases.lost_context();
+    assert!(after.is_lost());
+    let after = asks(3);
+    drop(others);
+    let mut canvas = page.canvas(LEAST);
+    let draws = vec![shown(&before), shown(&after)];
+    page.draw(vec![canvas.drawn(draws)]);
+    let sent = page.sent.take();
+    let mut there = Vec::new();
+    for msg in &sent {
+        match msg {
+            GpuRasterMsg::WebGl(made) => there.push(made.mailbox),
+            GpuRasterMsg::DestroyPictures(Mailbox(before)) => {
+                assert!(lost < *before);
+                there.retain(|Mailbox(number)| number >= before);
+            }
+            GpuRasterMsg::Draw(batch) => {
+                let lent: Vec<_> = batch.lent.iter().map(|lent| lent.picture).collect();
+                assert_eq!(lent, there);
+                there.extend(batch.tiles.iter().map(|tile| tile.mailbox));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(there.len(), 2, "{sent:?}");
+    assert!(!after.is_lost());
 }
 
 /// Whoever is to hear that canvases are lost does as some are: not if there are none, or

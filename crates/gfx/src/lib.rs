@@ -1580,6 +1580,8 @@ pub trait TextureBacking: Any + Send + Sync {
     /// All of them, as [`ImageData::decoded`] has them: `None` if they are lost, or
     /// there is no memory for them. Waits for the GPU.
     fn read(&self) -> Option<Vec<u8>>;
+    /// Whether they are lost by now.
+    fn is_lost(&self) -> bool;
 }
 
 struct PixelsOnGpu {
@@ -1718,6 +1720,12 @@ impl ImageData {
     /// there is a clone of this.
     pub fn is_on_gpu(&self) -> bool {
         matches!(self.source, ImageSource::OnGpu(_))
+    }
+
+    /// Whether the GPU process had the pixels and has them no more (Blink's
+    /// `StaticBitmapImage::IsValid`), for who makes another of what it is an image of.
+    pub fn is_lost(&self) -> bool {
+        matches!(&self.source, ImageSource::OnGpu(pixels) if pixels.backing.is_lost())
     }
 
     /// Returns a cheap clone sharing the same encoded bytes and `id` but
@@ -2102,11 +2110,17 @@ mod tests {
                 *self.0.lock().unwrap() += 1;
                 self.1.clone()
             }
+            fn is_lost(&self) -> bool {
+                self.1.is_none()
+            }
         }
         struct Other;
         impl TextureBacking for Other {
             fn read(&self) -> Option<Vec<u8>> {
                 None
+            }
+            fn is_lost(&self) -> bool {
+                true
             }
         }
         let size = Size::new(1, 1);
@@ -2117,6 +2131,7 @@ mod tests {
             assert!(image.file().is_none() && image.generator().is_none());
             assert!(image.backing::<OnGpu>().unwrap().1 == pixels);
             assert!(image.backing::<Other>().is_none());
+            assert_eq!(image.is_lost(), pixels.is_none());
             assert_eq!(*times.lock().unwrap(), 0);
             for _ in 0..2 {
                 assert_eq!(image.clone().wait_ready(), pixels.is_some());
@@ -2129,7 +2144,8 @@ mod tests {
             drop(image);
             assert!(weak.is_gone());
         }
-        assert!(ImageData::new(&b"png"[..]).backing::<OnGpu>().is_none());
+        let file = ImageData::new(&b"png"[..]);
+        assert!(file.backing::<OnGpu>().is_none() && !file.is_lost());
     }
 
     #[test]
@@ -2139,6 +2155,9 @@ mod tests {
         impl TextureBacking for OnGpu {
             fn read(&self) -> Option<Vec<u8>> {
                 Some(vec![0; 4])
+            }
+            fn is_lost(&self) -> bool {
+                false
             }
         }
         ImageData::on_gpu(Size::new(1, 1), OnGpu).as_bytes();

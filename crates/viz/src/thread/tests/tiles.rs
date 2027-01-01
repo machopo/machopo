@@ -1,6 +1,8 @@
 //! What the two threads do with renderer processes' tiles for the GPU to draw,
 //! whatever draws them.
 
+mod webgl;
+
 use std::collections::VecDeque;
 use std::convert::Infallible;
 
@@ -59,6 +61,8 @@ enum Did {
     LetGoOfImages(RecorderId, Vec<u64>),
     Images(RecorderId, Vec<ImagePart>, Vec<u8>),
     LetGo(RecorderId),
+    /// What WebGL drew, by how wide that is, for a picture as wide as the second.
+    WebGl(ChildProcessId, u32, u32),
     NoMore(ChildProcessId, NoMoreTiles),
     /// It was asked whether its shaders are compiled.
     Compiled,
@@ -70,6 +74,8 @@ enum Did {
 
 /// Images this wide it can't make.
 const NOT_MADE: u32 = 13;
+/// As it fails to make a picture this wide of what WebGL drew.
+const FAILS: u32 = 14;
 
 fn bytes_of(region: &SharedBuffer) -> Vec<u8> {
     let mut bytes = vec![0; region.len()];
@@ -164,6 +170,20 @@ impl DirectRenderer for Tiling {
         self.did.send(did).unwrap();
         is_made
     }
+    fn draw_webgl(
+        &mut self,
+        process: ChildProcessId,
+        picture: &SharedImageHandle,
+        Size { width, .. }: Size,
+    ) -> Result<Option<SharedImageHandle>, TilesNotDrawn> {
+        let webgl::Drawn(of) = picture.downcast_ref().unwrap();
+        self.did.send(Did::WebGl(process, *of, width)).unwrap();
+        match width {
+            FAILS => Err(TilesNotDrawn::Failed),
+            NOT_MADE => Ok(None),
+            _ => Ok(Some(Arc::new(Tile(width, self.did.clone())))),
+        }
+    }
     fn read_canvas(&mut self, picture: &SharedImageHandle, reading: CanvasReading) {
         let Tile(width, _) = picture.downcast_ref().unwrap();
         self.reads.send((*width, reading)).unwrap();
@@ -203,9 +223,12 @@ struct Viz {
     /// Each device's shaders are compiled as the first of these goes.
     shaders: VecDeque<Sender<Infallible>>,
     did: Receiver<Did>,
+    webgl: Arc<WebGlImages>,
     reads: Receiver<(u32, CanvasReading)>,
     tell: Sender<Told>,
     told: Receiver<Told>,
+    /// Whose first frame is shown.
+    shown: Receiver<FrameSinkId>,
     thread: JoinHandle<()>,
 }
 
@@ -220,6 +243,7 @@ impl Viz {
         let (did_tx, did) = bounded(MOST);
         let (reads_tx, reads) = bounded(MOST);
         let (tell, told) = bounded(MOST);
+        let (show, shown) = bounded(MOST);
         let (senders, receivers) = (0..2).map(|_| bounded(0)).unzip();
         let renderer = Tiling {
             shaders: receivers,
@@ -232,25 +256,38 @@ impl Viz {
             new: false,
         };
         let bad = tell.clone();
-        let host: FrameSinkManagerClient = Arc::new(move |msg| {
-            if let VizHostMsg::BadMessage(process, why) = msg {
+        let host: FrameSinkManagerClient = Arc::new(move |msg| match msg {
+            VizHostMsg::BadMessage(process, why) => {
                 bad.send(Told::BadMessage(process, why)).unwrap();
             }
+            VizHostMsg::FirstSurfaceActivation(sink) => show.send(sink).unwrap(),
+            _ => {}
         });
         let root = sink(0, 1);
         let init = VizInit {
             root_frame_sink: root,
             shared_image_limits: limits,
         };
-        let thread = spawn_viz_compositor_thread(rx, init, host, move || Ok(renderer)).unwrap();
+        let webgl = Arc::<WebGlImages>::default();
+        let thread = spawn_viz_compositor_thread_watched(
+            rx,
+            init,
+            host,
+            Box::new(SoftwareVSyncSource::default_60hz()),
+            VizThreadsWatched::default(),
+            Arc::clone(&webgl),
+            move || Ok(renderer),
+        );
         let viz = Self {
             tx,
             shaders: senders,
             did,
+            webgl,
             reads,
             tell,
             told,
-            thread,
+            shown,
+            thread: thread.unwrap(),
         };
         viz.send(VizMsg::RegisterFrameSinkId(
             root,
@@ -1137,7 +1174,7 @@ fn canvases_pictures_are_there_as_long_as_their_process() {
         viz.told_rows(process, rows(1, 0), None);
     };
     are_there(ONE);
-    viz.says_as(canvases_of(ONE), GpuRasterMsg::DestroyPictures);
+    viz.says_as(canvases_of(ONE), GpuRasterMsg::DestroyPictures(Mailbox(2)));
     viz.did(Did::Drop(10));
     are_there(OTHER);
     // There is its room again, both times.

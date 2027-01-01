@@ -14,6 +14,7 @@ mod video;
 mod volume;
 mod webgl2;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use protocol::BoundedVec;
@@ -57,6 +58,20 @@ struct Process {
     submitted: u32,
     /// The images that are videos' pictures which it has.
     on_gpu: Vec<u64>,
+    /// Whether it has lost those that it gave of the canvas, if it has room for any.
+    snapshots: Option<Arc<AtomicBool>>,
+}
+
+struct Snapshot(Arc<AtomicBool>);
+
+impl gfx::TextureBacking for Snapshot {
+    fn read(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn is_lost(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 /// Those that a command has as bytes.
@@ -300,6 +315,13 @@ impl Gpu for Fake {
         let mut process = self.process();
         process.asked.push("present".into());
         process.loss.is_none().then_some(())
+    }
+
+    fn snapshot(&self, size: Size) -> Option<ImageData> {
+        let mut process = self.process();
+        process.asked.push(format!("snapshot {size:?}"));
+        let is_lost = Arc::clone(process.snapshots.as_ref()?);
+        Some(ImageData::on_gpu(size, Snapshot(is_lost)))
     }
 
     fn submit(&self) {
@@ -873,6 +895,65 @@ fn the_gpu_begins_at_the_end_of_a_task_that_shows_nothing() {
     assert_eq!(submits(&mut |context| draw(context)), 0);
 }
 
+/// A page may draw other canvases with its own as often as it likes: they have the same
+/// image till it has something else done. The GPU is to begin with what it is of.
+#[test]
+fn a_canvas_is_one_image_till_something_is_asked_of_it() {
+    let (mut context, gpu) = context();
+    let draw = |context: &mut Context| context.run(&Command::Flush);
+    let snapshot = |context: &mut Context| context.snapshot().map(|image| image.id);
+    let asked = || std::mem::take(&mut gpu.process().asked);
+    draw(&mut context);
+    assert_eq!(snapshot(&mut context), None);
+    // It may have room later.
+    assert!(!context.is_lost());
+    assert_eq!(asked().len(), 1);
+    let is_lost = Arc::new(AtomicBool::new(false));
+    gpu.process().snapshots = Some(Arc::clone(&is_lost));
+    gpu.told();
+    draw(&mut context);
+    let first = snapshot(&mut context);
+    assert!(first.is_some());
+    assert!(!gpu.told().is_empty(), "it was drawn before");
+    assert_eq!(snapshot(&mut context), first);
+    assert_eq!(asked(), [format!("snapshot {CANVAS:?}")]);
+    context.end_task();
+    assert_eq!(gpu.process().submitted, 0);
+    assert_eq!(snapshot(&mut context), first);
+
+    let mut last = first;
+    let changes: [fn(&mut Context); 5] = [
+        |context| context.run(&Command::Flush),
+        |context| assert!(context.show().is_some()),
+        |context| assert!(context.present(true).is_some()),
+        |context| context.empty_canvas(),
+        |context| assert!(context.resize(Size::new(7, 5))),
+    ];
+    for change in changes {
+        change(&mut context);
+        let next = snapshot(&mut context);
+        assert!(next.is_some() && next != last);
+        assert_eq!(snapshot(&mut context), next);
+        last = next;
+    }
+    assert_eq!(
+        asked().last().unwrap(),
+        &format!("snapshot {:?}", context.size())
+    );
+    // What another thread draws on stays as it was presented.
+    assert!(context.present(false).is_some());
+    assert_eq!(snapshot(&mut context), last);
+
+    is_lost.store(true, Ordering::Relaxed);
+    let next = snapshot(&mut context);
+    assert!(next.is_some() && next != last);
+    is_lost.store(false, Ordering::Relaxed);
+    let image = context.snapshot().unwrap().downgrade();
+    assert!(!image.is_gone());
+    context.lose_by_page();
+    assert!(image.is_gone() && snapshot(&mut context).is_none());
+}
+
 /// An answer to another question is of no more use than none.
 #[test]
 fn an_answer_to_something_else_is_the_contexts_end() {
@@ -883,6 +964,9 @@ fn an_answer_to_something_else_is_the_contexts_end() {
             None
         }
         fn present(&self) -> Option<()> {
+            None
+        }
+        fn snapshot(&self, _: Size) -> Option<ImageData> {
             None
         }
         fn submit(&self) {}

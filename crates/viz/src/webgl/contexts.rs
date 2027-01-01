@@ -243,7 +243,9 @@ impl Sequence {
     /// `msg` is to be done after those before it, if there is room for it.
     fn add(self: &Arc<Self>, msg: WebGlMsg) -> Result<(), PastRoom> {
         let with = match msg {
-            WebGlMsg::Show(number) => self.promise(number)?.map(With::Promise),
+            WebGlMsg::Show(number) | WebGlMsg::Copy(number) => {
+                self.promise(number)?.map(With::Promise)
+            }
             WebGlMsg::Video { picture, .. } => self.picture(picture).map(With::Picture),
             _ => None,
         };
@@ -427,6 +429,18 @@ impl Sequence {
                 }
                 self.took(bytes);
             }
+            WebGlMsg::Copy(_) => {
+                // A page may have as many as it likes of the same frame: it is counted till
+                // Viz is done with it as well.
+                let to_be_drawn = Arc::new(ToBeDrawn(Arc::downgrade(self), bytes));
+                let image = at(contexts, place)?.context()?.copy(display)?;
+                if let Some(gpu) = webgl.images.gpu().filter(|_| image.is_some()) {
+                    presented.add(&gpu, Arc::clone(&to_be_drawn));
+                }
+                if let With::Promise(promise) = with {
+                    promise.keep_counted(image, to_be_drawn);
+                }
+            }
             WebGlMsg::Present => {
                 let context = at(contexts, place)?.context()?;
                 let size = context.size();
@@ -538,7 +552,7 @@ fn bytes_of(msg: &WebGlMsg) -> usize {
     match msg {
         WebGlMsg::Commands(batch) => on_the_way(batch.len()),
         WebGlMsg::Video { .. } => on_the_way(0),
-        WebGlMsg::Show(_) | WebGlMsg::Present => SHOWN_ON_THE_WAY,
+        WebGlMsg::Show(_) | WebGlMsg::Copy(_) | WebGlMsg::Present => SHOWN_ON_THE_WAY,
         WebGlMsg::Submit => TASK_ON_THE_WAY,
         _ => 0,
     }
@@ -1109,6 +1123,87 @@ mod tests {
         }
         process.send(ONE, WebGlMsg::Show(5)).unwrap();
         assert_eq!(process.send(ONE, WebGlMsg::Show(5)), Err(PastRoom));
+    }
+
+    /// A page may have the same copied again and again, as nothing of it is shown: each is on
+    /// the way till the GPU has drawn it, and nobody has the picture any more, in whichever
+    /// order.
+    #[test]
+    fn a_copy_is_on_the_way_till_nobody_has_it() {
+        let (webgl, _device) = webgl();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        process.create(ONE);
+        for number in 1..=4 {
+            process.send(ONE, WebGlMsg::Copy(number)).unwrap();
+        }
+        assert_eq!(process.send(ONE, WebGlMsg::Copy(5)), Err(PastRoom));
+        let copies = [1, 2, 3, 4].map(|number| promised(&webgl, ONE, number));
+        while !copies.iter().all(PromisedImageLease::is_settled) {
+            webgl.to_viz.any_news.recv_timeout(TIMEOUT).unwrap();
+        }
+        webgl.images.gpu().unwrap().finish();
+        assert!(copies.iter().all(|image| image.image().is_some()));
+        assert!(process.said.recv_timeout(A_WHILE).is_err());
+        let bytes = u32::try_from(QUARTER).unwrap();
+        for copy in copies {
+            drop(copy);
+            assert_eq!(process.next(), (ONE, WebGlClientMsg::Taken { bytes }));
+        }
+        // It is promised once, as one that is shown.
+        process.send(ONE, WebGlMsg::Show(6)).unwrap();
+        assert_eq!(process.send(ONE, WebGlMsg::Copy(6)), Err(PastRoom));
+        drop(promised(&webgl, ONE, 6));
+        process.is_drawn(ONE);
+
+        let gpu = webgl.images.gpu().unwrap();
+        gpu.finish();
+        let held = HeldQueue::new(&gpu.queue).unwrap();
+        process.send(ONE, WebGlMsg::Copy(7)).unwrap();
+        // Nobody can let go of it while the queue is held: that has the GPU do something.
+        let (tell, on_the_gpu) = bounded(1);
+        with(&webgl, move |angle| {
+            tell.send(Arc::strong_count(&angle.presented.counted) - 1)
+                .unwrap();
+        });
+        assert_eq!(on_the_gpu.recv_timeout(TIMEOUT), Ok(1));
+        drop(held);
+        drop(promised(&webgl, ONE, 7));
+        process.is_drawn(ONE);
+    }
+
+    /// The page goes on with what it drew, as nothing of it is shown.
+    #[test]
+    fn what_is_copied_is_on_the_canvas_yet() {
+        let (webgl, _device) = webgl();
+        let mut process = Process::new(Some(Arc::clone(&webgl)));
+        process.create(ONE);
+        let pixel = WebGlMsg::Ask(Question::CanvasPixels(PixelsOf {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            format: gl::GL_RGBA,
+            kind: gl::GL_UNSIGNED_BYTE,
+            bytes: 4,
+        }));
+        let mut red_after = |after| {
+            process.send(ONE, after).unwrap();
+            process.send(ONE, pixel.clone()).unwrap();
+            loop {
+                match process.next() {
+                    (ONE, WebGlClientMsg::Taken { .. }) => {}
+                    (ONE, WebGlClientMsg::Answer(Answer::Pixels(pixels))) => {
+                        break pixels.bytes[0];
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        assert_eq!(red_after(cleared(1.0, 0.0)), 255);
+        assert_eq!(red_after(WebGlMsg::Copy(1)), 255);
+        drop(promised(&webgl, ONE, 1));
+        assert_eq!(red_after(WebGlMsg::Show(2)), 0);
+        drop(promised(&webgl, ONE, 2));
     }
 
     fn cleared(red: f32, blue: f32) -> WebGlMsg {

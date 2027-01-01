@@ -274,6 +274,52 @@ fn an_image_of_what_was_drawn_offscreen() {
     page.does("image(o)", "1282", &[]);
 }
 
+/// Other canvases are drawn with what the GPU process has of it, where that has room: and an
+/// `ImageBitmap` is that too, if it is the same colors then. A file is made of what is read.
+#[test]
+fn what_was_drawn_stays_on_the_gpu_for_who_draws_with_it() {
+    let mut page = Page::new(true);
+    page.gpu.0.lock().unwrap().has_room = true;
+    page.eval(
+        "var its = canvas().getContext('2d');
+         var gives = (options, space) => {
+             const o = new OffscreenCanvas(3, 2), gl = o.getContext('webgl', options);
+             gl.drawingBufferColorSpace = space;
+             gl.flush();
+             return o;
+         }; 0",
+    );
+    let kept = "keeps Size { width: 3, height: 2 }";
+    let cleared = "Resize { width: 3, height: 2 }";
+    for (options, space, is_same) in [
+        ("{}", "srgb", true),
+        ("{ alpha: false, premultipliedAlpha: false }", "srgb", true),
+        ("{ premultipliedAlpha: false }", "srgb", false),
+        ("{}", "display-p3", false),
+    ] {
+        let bitmap = if is_same { kept } else { READ };
+        for (source, told) in [
+            ("its.drawImage(o, 0, 0)", &[kept][..]),
+            ("its.createPattern(o, 'repeat')", &[kept]),
+            ("createImageBitmap(o)", &[bitmap]),
+            ("o.transferToImageBitmap()", &[bitmap, cleared]),
+            ("o.convertToBlob()", &[READ]),
+        ] {
+            page.eval(&format!("var o = gives({options}, '{space}'); 0"));
+            page.told();
+            page.does(&format!("{source}; 0"), "0", told);
+        }
+    }
+    // They are one image.
+    page.eval("var o = gives({}, 'srgb'); 0");
+    page.told();
+    page.does(
+        "its.drawImage(o, 0, 0); its.drawImage(o, 1, 1); 0",
+        "0",
+        &[kept],
+    );
+}
+
 /// The canvas hears of it, as an element does: in its page, and in a worker, where nothing
 /// is a document's.
 #[test]

@@ -213,6 +213,13 @@ pub enum WebGlMsg {
     /// [`SHOWN_ON_THE_WAY`] says.
     /// @boundary size=fixed; reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
     Show(u64),
+    /// As [`Show`](Self::Show), but what it drew stays, to go on with: for other canvases to
+    /// be drawn with the picture
+    /// ([`GpuRasterMsg::WebGl`](crate::gpu_raster::GpuRasterMsg::WebGl)). As much is on the
+    /// way with it, till the GPU has drawn it and Viz is done with it: no frame need wait for
+    /// it, and so nothing else holds back who draws.
+    /// @boundary size=fixed; reply=WebGlClientMsg::Taken; retain=webgl-context; auth=none
+    Copy(u64),
     /// What it drew till now is on its canvas from now on, wherever a page's frame has that
     /// ([`Material::WebGl`](crate::viz::Material::WebGl)), till the next is: no frame of the
     /// page's says so. For a canvas that another thread draws on than the page's. It goes

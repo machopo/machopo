@@ -1313,6 +1313,54 @@ pub(crate) fn canvas_image<'gc>(
     Some((gfx::ImageData::decoded(size, pixels), alpha))
 }
 
+/// The same for who draws with it: as the GPU process has it, if it has room for that.
+pub(crate) fn canvas_to_draw<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    canvas: CanvasHost<'gc>,
+) -> Option<(gfx::ImageData, AlphaType)> {
+    canvas_on_gpu(cx, canvas, |_, _| true).or_else(|| canvas_image(cx, canvas))
+}
+
+/// The same for who keeps it, if the GPU process has it and nothing of it is lost by that.
+pub(crate) fn canvas_to_keep<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    canvas: CanvasHost<'gc>,
+) -> Option<(gfx::ImageData, AlphaType)> {
+    canvas_on_gpu(cx, canvas, |alpha, color_space| {
+        alpha != AlphaType::Unpremultiplied && color_space == PredefinedColorSpace::Srgb
+    })
+}
+
+/// What `canvas`'s WebGL context has on it as an image that the GPU process has, where the
+/// colors are of sRGB and multiplied by their alpha, if `may_be` says so of what they are on
+/// the canvas. None if there is no room for it there, or there is nothing.
+fn canvas_on_gpu<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    canvas: CanvasHost<'gc>,
+    may_be: impl FnOnce(AlphaType, PredefinedColorSpace) -> bool,
+) -> Option<(gfx::ImageData, AlphaType)> {
+    let context = cx.webgl_context(canvas)?;
+    cx.with_webgl(context, |context| {
+        let alpha = alpha_type(context)?;
+        if !may_be(alpha, context.drawing_buffer_color_space()) {
+            return None;
+        }
+        Some((context.snapshot()?, AlphaType::Premultiplied))
+    })
+}
+
+/// What the alpha of what `context` draws on its canvas is. None once it is lost.
+fn alpha_type(context: &webgl::Context) -> Option<AlphaType> {
+    Some(match context.attributes()? {
+        Attributes { alpha: false, .. } => AlphaType::Opaque,
+        Attributes {
+            premultiplied_alpha: true,
+            ..
+        } => AlphaType::Premultiplied,
+        _ => AlphaType::Unpremultiplied,
+    })
+}
+
 /// What `presented` has on its canvas, as [`canvas_image`]. None if there is nothing, or no
 /// memory for it.
 pub(crate) fn presented_image(presented: &dyn Presented) -> Option<(gfx::ImageData, AlphaType)> {
@@ -1347,7 +1395,8 @@ pub(crate) fn take_canvas_image<'gc>(
     cx: &ApiCx<'_, 'gc>,
     canvas: Gc<'gc, EventTargetImpl>,
 ) -> Option<(gfx::ImageData, AlphaType)> {
-    let image = canvas_image(cx, canvas.into())?;
+    let image = canvas_to_keep(cx, canvas.into());
+    let image = image.or_else(|| canvas_image(cx, canvas.into()))?;
     let context = cx.webgl_context(canvas)?;
     cx.with_webgl(context, webgl::Context::empty_canvas);
     cx.webgl_drew(context);
@@ -1363,18 +1412,10 @@ pub(crate) fn canvas_pixels<'gc>(
 ) -> Option<CanvasPixels> {
     let context = cx.webgl_context(canvas)?;
     cx.with_webgl(context, |context| {
-        let alpha = match context.attributes()? {
-            Attributes { alpha: false, .. } => AlphaType::Opaque,
-            Attributes {
-                premultiplied_alpha: true,
-                ..
-            } => AlphaType::Premultiplied,
-            _ => AlphaType::Unpremultiplied,
-        };
         Some(CanvasPixels {
             size: context.size(),
+            alpha: alpha_type(context)?,
             pixels: context.read_canvas()?,
-            alpha,
             color_space: context.drawing_buffer_color_space(),
         })
     })

@@ -403,19 +403,32 @@ impl DrawingBuffer {
     /// What the page drew till now, for Viz to show, and it goes on with another picture.
     /// None if Viz has lost the device that it is on.
     pub(super) fn show(&mut self, gl: &mut Current<'_>) -> Result<Option<SharedImageHandle>, Over> {
+        self.hand_over(gl, self.attributes.is_preserved)
+    }
+
+    /// The same, and what the page drew stays all the same.
+    pub(super) fn copy(&mut self, gl: &mut Current<'_>) -> Result<Option<SharedImageHandle>, Over> {
+        self.hand_over(gl, true)
+    }
+
+    fn hand_over(
+        &mut self,
+        gl: &mut Current<'_>,
+        stays: bool,
+    ) -> Result<Option<SharedImageHandle>, Over> {
         let next = self.pictures.next(gl, self.size).map_err(lost)?;
         self.interrupt(gl);
         gl.bind_framebuffer(gl::GL_FRAMEBUFFER, self.framebuffer);
         if let Some(samples) = self.samples {
             self.resolve(gl, samples);
-        } else if self.attributes.is_preserved {
+        } else if stays {
             let (width, height) = (side(self.size.width), side(self.size.height));
             gl.copy_texture(self.picture.texture(), next.texture(), width, height);
         }
         let drawn = replace(&mut self.picture, next);
         let shown = self.pictures.show(gl, drawn, self.color_space);
         self.draw_to_picture(gl)?;
-        if !self.attributes.is_preserved {
+        if !stays {
             self.clear(gl);
         }
         self.bind_pages(gl);
@@ -940,6 +953,79 @@ pub(super) mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Others are drawn with what is on a canvas while the page draws on: that stays, whether
+    /// what is shown would or not, and with its edges smooth.
+    #[test]
+    fn what_is_copied_stays() {
+        let _gpu = drawing_tests::gpu();
+        let mut viz = Viz::new();
+        let background = Color::rgb(0, 0, 200);
+        let images = Arc::clone(&viz.images);
+        for bits in 0..16 {
+            let buffer = DrawingBufferAttributes {
+                alpha: bits & 1 != 0,
+                depth: false,
+                stencil: false,
+                antialias: bits & 2 != 0,
+                premultiplied_alpha: bits & 4 != 0,
+                is_preserved: bits & 8 != 0,
+            };
+            let images = Arc::clone(&images);
+            let (copies, shown, errors) = with_angle(move |display| {
+                let version = WebGlVersion::Two;
+                let (mut context, _) = new(display, &images, version, SIZE, buffer);
+                let context = &mut context;
+                let red = [0.5, 0.0, 0.0, 0.5];
+                let none = context.copy(display).unwrap().unwrap();
+                run(display, context, &[clear_color(red), CLEAR]);
+                let [first, second] = [(); 2].map(|()| context.copy(display).unwrap().unwrap());
+                // A part is drawn on top of it.
+                let green = [0.0, 1.0, 0.0, 1.0];
+                let part = Plain::Scissor {
+                    x: 0,
+                    y: 0,
+                    width: 9,
+                    height: 9,
+                };
+                let capability = gl::GL_SCISSOR_TEST;
+                let draws = [
+                    Command::Plain(Plain::Enable { capability }),
+                    Command::Plain(part),
+                    clear_color(green),
+                    CLEAR,
+                ];
+                run(display, context, &draws);
+                let third = context.copy(display).unwrap().unwrap();
+                let shown = [(); 2].map(|()| context.show(display).unwrap().unwrap());
+                ([none, first, second, third], shown, error(display, context))
+            });
+            assert_eq!(errors, gl::GL_NO_ERROR, "{buffer:?}");
+            let [none, first, second, third] =
+                copies.map(|image| viz.pixels_over(&image, background));
+            let [shown, next] = shown.map(|image| viz.pixels_over(&image, background));
+            let of = |color: [u8; 4]| vec![color; first.len()];
+            let is = |is: &[[u8; 4]], wanted: [u8; 4]| {
+                assert!(is.iter().all(|one| is_near(*one, wanted)), "{buffer:?}");
+            };
+            if buffer.alpha {
+                is(&none, [0, 0, 200, 255]);
+            } else {
+                is(&none, [0, 0, 0, 255]);
+            }
+            let red = match (buffer.alpha, buffer.premultiplied_alpha) {
+                (true, true) => [128, 0, 100, 255],
+                (true, false) => [64, 0, 100, 255],
+                (false, _) => [128, 0, 0, 255],
+            };
+            is(&first, red);
+            assert!(second == first && shown == third, "{buffer:?}");
+            let greens = third.iter().filter(|color| **color == [0, 255, 0, 255]);
+            assert_eq!(greens.count(), 81, "{buffer:?}");
+            assert!(next == if buffer.is_preserved { third } else { none });
+            assert_ne!(first, of([0, 255, 0, 255]));
         }
     }
 

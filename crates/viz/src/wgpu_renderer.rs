@@ -84,6 +84,33 @@ fn quad_coverage(
 }
 "#;
 
+/// What the shaders share that draw with what WebGL drew.
+pub(crate) const DISPLAY_P3_WGSL: &str = r#"
+// A color of `display-p3`, as sRGB has it: a more vivid one has more than 1 of something, or
+// would have less than nothing.
+fn srgb_from_display_p3(color: vec3<f32>) -> vec3<f32> {
+    // Both have sRGB's curve.
+    let light = select(
+        pow((color + 0.055) / 1.055, vec3<f32>(2.4)),
+        color / 12.92,
+        color <= vec3<f32>(0.04045),
+    );
+    let of_srgb = max(
+        vec3<f32>(
+            dot(light, vec3<f32>(1.2249402, -0.22494018, 0.0)),
+            dot(light, vec3<f32>(-0.042056955, 1.0420569, 0.0)),
+            dot(light, vec3<f32>(-0.019637555, -0.07863605, 1.0982736)),
+        ),
+        vec3<f32>(0.0),
+    );
+    return select(
+        1.055 * pow(of_srgb, vec3<f32>(1.0 / 2.4)) - 0.055,
+        of_srgb * 12.92,
+        of_srgb <= vec3<f32>(0.0031308),
+    );
+}
+"#;
+
 /// The quads' shader, of all but videos' (`video::VIDEO_WGSL`):
 /// [`QUAD_WGSL`] is added to it.
 pub(crate) const SHADER: &str = r#"
@@ -244,30 +271,6 @@ fn fs_unpremultiplied(in: VsOut) -> @location(0) vec4<f32> {
     let coverage = quad_coverage(in.position.xy, in.clip, in.clip_rx, in.clip_ry, in.edges);
     let sampled = textureSample(quad_texture, quad_sampler, in.uv);
     return vec4<f32>(sampled.rgb * sampled.a, sampled.a) * in.color * coverage;
-}
-
-// A color of `display-p3`, as sRGB has it: a more vivid one has more than 1 of something, or
-// would have less than nothing.
-fn srgb_from_display_p3(color: vec3<f32>) -> vec3<f32> {
-    // Both have sRGB's curve.
-    let light = select(
-        pow((color + 0.055) / 1.055, vec3<f32>(2.4)),
-        color / 12.92,
-        color <= vec3<f32>(0.04045),
-    );
-    let of_srgb = max(
-        vec3<f32>(
-            dot(light, vec3<f32>(1.2249402, -0.22494018, 0.0)),
-            dot(light, vec3<f32>(-0.042056955, 1.0420569, 0.0)),
-            dot(light, vec3<f32>(-0.019637555, -0.07863605, 1.0982736)),
-        ),
-        vec3<f32>(0.0),
-    );
-    return select(
-        1.055 * pow(of_srgb, vec3<f32>(1.0 / 2.4)) - 0.055,
-        of_srgb * 12.92,
-        of_srgb <= vec3<f32>(0.0031308),
-    );
 }
 
 @fragment
@@ -2740,6 +2743,16 @@ impl DirectRenderer for WgpuRenderer {
         self.gpu_raster.draw(&self.context, tiles)
     }
 
+    fn draw_webgl(
+        &mut self,
+        process: ChildProcessId,
+        picture: &SharedImageHandle,
+        size: Size,
+    ) -> Result<Option<SharedImageHandle>, TilesNotDrawn> {
+        self.gpu_raster
+            .draw_webgl(&self.context, process, picture, size)
+    }
+
     fn before_tiles(&mut self, of: RecorderId, what: BeforeTiles) -> bool {
         self.gpu_raster.before_tiles(&self.context, of, what)
     }
@@ -4428,6 +4441,7 @@ pub(crate) mod drawing_tests {
 
     use super::*;
     use crate::Display;
+    use crate::gpu_context::Tolerating;
 
     mod blending;
     pub(crate) mod video;
@@ -5743,25 +5757,6 @@ pub(crate) mod drawing_tests {
                 .create_shared_image(widest, &vec![0; MAX_TEXTURE_SIZE as usize * 4])
                 .is_ok()
         );
-    }
-
-    /// Lets Viz's tests of catching a validation error make one without a
-    /// panic in a debug build, while it is held.
-    struct Tolerating;
-
-    impl Tolerating {
-        fn new() -> Self {
-            crate::gpu_context::TOLERATE_VALIDATION
-                .store(true, std::sync::atomic::Ordering::Release);
-            Self
-        }
-    }
-
-    impl Drop for Tolerating {
-        fn drop(&mut self) {
-            crate::gpu_context::TOLERATE_VALIDATION
-                .store(false, std::sync::atomic::Ordering::Release);
-        }
     }
 
     /// A frame aggregated from several clients' may have more vertices

@@ -960,6 +960,10 @@ mod tests {
             fn read(&self) -> Option<Vec<u8>> {
                 None
             }
+
+            fn is_lost(&self) -> bool {
+                false
+            }
         }
         let drawn = |image: &ImageData| PaintOp::DrawImage {
             image: image.clone(),

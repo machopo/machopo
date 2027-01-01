@@ -66,6 +66,7 @@ impl Context {
             is_wanted: false,
             is_due: false,
         });
+        self.snapshot = None;
         // The page hears of it once.
         self.errors = vec![gl::CONTEXT_LOST_WEBGL];
     }

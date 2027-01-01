@@ -438,6 +438,9 @@ fn drawn_with(name: &str, switches: &[&str], url: &str) -> (Machopo, [Vec<u8>; 3
     (machopo, pictures)
 }
 
+/// There is WebGL where there is no GPU, too.
+const ANY_WEBGL: &str = "--webgl=any";
+
 /// What the GPU process draws of `page`, which draws three times, as its own process does.
 /// What `others` are, it has at their addresses.
 fn draws_canvases_as_the_cpu_does(name: &str, page: &str, others: &[(&str, &str)]) -> Machopo {
@@ -450,12 +453,13 @@ fn draws_canvases_as_the_cpu_does(name: &str, page: &str, others: &[(&str, &str)
     let server = server(&pages);
     let url = server.url("/");
     let cpu = format!("{name}-off");
-    let (cpu, by_cpu) = drawn_with(&cpu, &["--gpu-raster=off", "--gpu-canvas"], &url);
+    let drawn_by = |name: &str, by: &str| drawn_with(name, &[by, "--gpu-canvas", ANY_WEBGL], &url);
+    let (cpu, by_cpu) = drawn_by(&cpu, "--gpu-raster=off");
     assert!(by_cpu.windows(2).all(|two| two[0] != two[1]));
     assert_eq!(cpu.logged("canvases_on_gpu="), 0);
     assert!(cpu.browser.end().success());
     let gpu = format!("{name}-any");
-    let (gpu, by_gpu) = drawn_with(&gpu, &["--gpu-raster=any", "--gpu-canvas"], &url);
+    let (gpu, by_gpu) = drawn_by(&gpu, "--gpu-raster=any");
     for (n, (by_gpu, by_cpu)) in by_gpu.iter().zip(&by_cpu).enumerate() {
         let off = farthest(by_gpu, by_cpu);
         assert!(off <= 8, "{n}: {off}");
@@ -581,6 +585,70 @@ fn canvases_are_drawn_with_the_gpus_videos_where_they_are() {
     }
     assert_eq!(gpu.logged("a video isn't decoded by the GPU process"), 0);
     assert_eq!(gpu.logged("videos_read="), 0);
+    assert!(gpu.browser.end().success());
+}
+
+/// A canvas that is drawn with what WebGL has on others: with alpha that its colors are
+/// multiplied by, none, and one that they aren't multiplied by; of more colors than sRGB has;
+/// as it is at one time after another of the same task; some of it, much smaller, repeated, and
+/// as bitmaps, one of which takes it from its canvas.
+const WEBGL: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
+    body { margin: 8px; background: #eef; }\
+    canvas { margin: 3px; vertical-align: top; }\
+    </style><p>Sphinx of black quartz<p>\
+    <canvas id=usual width=150 height=130></canvas>\
+    <canvas id=opaque width=150 height=130></canvas>\
+    <canvas id=straight width=150 height=130></canvas>\
+    <canvas id=vivid width=150 height=130></canvas>\
+    <canvas id=copies width=760 height=325></canvas>\
+    <script>\
+    const webgl = (canvas, how) => canvas.getContext('webgl2', how);\
+    const of = (id, how) => webgl(document.getElementById(id), how);\
+    const usual = of('usual', { preserveDrawingBuffer: true });\
+    const all = [usual, of('opaque', { alpha: false }),\
+        of('straight', { premultipliedAlpha: false }), of('vivid', { alpha: false })];\
+    all[3].drawingBufferColorSpace = 'display-p3';\
+    const nowhere = webgl(new OffscreenCanvas(140, 120));\
+    const copies = document.getElementById('copies').getContext('2d');\
+    const kept = [];\
+    function box(gl, [x, y, width, height], [red, green, blue, alpha]) {\
+        const by = gl.getContextAttributes().premultipliedAlpha ? alpha : 1;\
+        gl.enable(gl.SCISSOR_TEST);\
+        gl.scissor(x, y, width, height);\
+        gl.clearColor(red * by, green * by, blue * by, alpha);\
+        gl.clear(gl.COLOR_BUFFER_BIT);\
+    }\
+    function shapes(gl, n) {\
+        box(gl, [10 + 20 * n, 10, 90, 70], [0.2 + 0.3 * n, 0.5, 0.8, 0.5]);\
+        box(gl, [40, 50 + 10 * n, 60, 50], [0.8, 0.2, 0.4, 1]);\
+        box(gl, [5, 110, 30, 15 - 5 * n], [0.1, 0.9, 0.3, 0.75]);\
+    }\
+    async function draw(n) {\
+        for (const gl of [...all, nowhere]) shapes(gl, n);\
+        all.forEach((gl, i) => copies.drawImage(gl.canvas, 155 * i, 5 * n));\
+        box(usual, [100, 20 * n, 40, 40], [1, 0.8, 0.2, 0.6]);\
+        copies.globalAlpha = 0.7;\
+        copies.drawImage(usual.canvas, 20, 30, 100, 90, 5 + 60 * n, 150, 55, 50);\
+        copies.globalAlpha = 1;\
+        all.forEach((gl, i) => copies.drawImage(gl.canvas, 200 + 45 * i, 150 + 40 * n, 40, 35));\
+        copies.fillStyle = copies.createPattern(usual.canvas, 'repeat');\
+        copies.fillRect(400, 150 + 60 * n, 350, 55);\
+        box(usual, [0, 0, 20, 20], [n / 2, 0, 1, 1]);\
+        kept.push(await createImageBitmap(usual.canvas));\
+        shapes(nowhere, n);\
+        kept.push(nowhere.canvas.transferToImageBitmap());\
+        kept.forEach((bitmap, i) =>\
+            copies.drawImage(bitmap, 5 + 65 * (i % 3), 205 + 60 * (i / 3 | 0), 60, 52));\
+    }\
+    </script>";
+
+/// Canvases that the GPU process draws are drawn with what WebGL drew there, where that is:
+/// none of it is read back.
+#[test]
+fn canvases_are_drawn_with_what_webgl_drew_where_it_is() {
+    let gpu = draws_canvases_as_the_cpu_does("canvas-webgl", WEBGL, &[]);
+    assert_eq!(gpu.logged("canvases_read="), 0);
+    assert_eq!(gpu.logged("webgl_read="), 0);
     assert!(gpu.browser.end().success());
 }
 

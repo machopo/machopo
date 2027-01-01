@@ -27,12 +27,13 @@ use raster::{
 
 use super::*;
 use crate::display::DirectRenderer;
+use crate::gpu_context::Tolerating;
 use crate::picture_reader::PictureToRead;
-use crate::wgpu_renderer::drawing_tests;
 use crate::wgpu_renderer::drawing_tests::video::decoded::{
     Later, Textures, on_gpu_till, surrounded,
 };
 use crate::wgpu_renderer::drawing_tests::video::{ALL_COLOR_SPACES, HD, Picture};
+use crate::wgpu_renderer::{AlphaType, SurfaceOrigin, drawing_tests, shared_image_of_tile};
 use crate::{CanvasReading, GpuSharedImages, WgpuRenderer};
 
 static LATO: &[u8] = include_bytes!("../../../../resources/test_fonts/Lato-Medium.ttf");
@@ -644,9 +645,9 @@ fn images_that_a_batch_draws_wrong_are_refused() {
     ]) {
         let process = tiles_of(n);
         assert!(renderer.before_tiles(process, BeforeTiles::Begin));
-        crate::gpu_context::TOLERATE_VALIDATION.store(why == Some(failed), Ordering::Release);
+        let tolerating = (why == Some(failed)).then(Tolerating::new);
         let made = draw_images(&mut renderer, process, &size, &drawn, &words);
-        crate::gpu_context::TOLERATE_VALIDATION.store(false, Ordering::Release);
+        drop(tolerating);
         assert_eq!(made.err(), why, "{drawn:?}");
     }
     let mut other = Process::new(OTHER);
@@ -679,9 +680,9 @@ fn images_that_fail_are_their_processs_last() {
         if refused {
             renderer.no_more_tiles(ONE.process, NoMoreTiles::Refused);
         } else {
-            crate::gpu_context::TOLERATE_VALIDATION.store(true, Ordering::Release);
+            let tolerating = Tolerating::new();
             let made = renderer.before_tiles(ONE, too_large());
-            crate::gpu_context::TOLERATE_VALIDATION.store(false, Ordering::Release);
+            drop(tolerating);
             assert!(!made);
         }
         for before in [BeforeTiles::LetGo, too_large(), BeforeTiles::Begin] {
@@ -858,9 +859,9 @@ fn tiles_that_fail_are_their_processs_last() {
     process.draw(&mut renderer, &tiles).unwrap();
     let (words, _) = Process::new(ONE).batch(&tiles);
     let size = Size::new(1 << 20, 1);
-    crate::gpu_context::TOLERATE_VALIDATION.store(true, Ordering::Release);
+    let tolerating = Tolerating::new();
     let drawn = draw_anew(&mut renderer, ONE, &[size], &words);
-    crate::gpu_context::TOLERATE_VALIDATION.store(false, Ordering::Release);
+    drop(tolerating);
     assert_eq!(drawn.err(), Some(TilesNotDrawn::Failed));
     let drawn = Process::new(ONE).draw(&mut renderer, &tiles);
     assert_eq!(drawn.err(), Some(TilesNotDrawn::Dropped));
@@ -980,6 +981,10 @@ struct Snapshot {
 impl TextureBacking for Snapshot {
     fn read(&self) -> Option<Vec<u8>> {
         Some(self.pixels.clone())
+    }
+
+    fn is_lost(&self) -> bool {
+        false
     }
 }
 
@@ -1162,6 +1167,199 @@ fn a_canvas_is_drawn_with_anothers_picture() {
         one.draw(&mut renderer, &mut process, &back);
         one.assert_is_drawn(&images);
     }
+}
+
+/// How WebGL has what a page drew, upright and as its colors are multiplied or not.
+type HowDrawn = (SurfaceOrigin, AlphaType, gfx::PredefinedColorSpace);
+
+const HOW_DRAWN: [HowDrawn; 8] = {
+    use AlphaType::{Premultiplied, Unpremultiplied};
+    use SurfaceOrigin::{BottomLeft, TopLeft};
+    use gfx::PredefinedColorSpace::{DisplayP3, Srgb};
+    [
+        (TopLeft, Premultiplied, Srgb),
+        (BottomLeft, Premultiplied, Srgb),
+        (TopLeft, Unpremultiplied, Srgb),
+        (BottomLeft, Unpremultiplied, Srgb),
+        (TopLeft, Premultiplied, DisplayP3),
+        (BottomLeft, Premultiplied, DisplayP3),
+        (TopLeft, Unpremultiplied, DisplayP3),
+        (BottomLeft, Unpremultiplied, DisplayP3),
+    ]
+};
+
+/// `pixels`, as WebGL has drawn them so.
+fn of_webgl(
+    images: &GpuSharedImages,
+    size: Size,
+    pixels: &[u8],
+    (origin, alpha_type, color_space): HowDrawn,
+) -> SharedImageHandle {
+    let gpu = images.gpu().unwrap();
+    let drawn = UploadedResource {
+        origin,
+        alpha_type,
+        color_space,
+        ..gpu.upload(size, pixels)
+    };
+    gpu.queue.submit(gpu.take_staged());
+    shared_image_of_tile(&gpu, drawn)
+}
+
+/// A pixel that isn't multiplied by its alpha, as sRGB has it.
+fn of_srgb([red, green, blue, alpha]: [u8; 4]) -> [u8; 4] {
+    let light = [red, green, blue].map(|byte| {
+        let value = f64::from(byte) / 255.0;
+        if value <= 0.040_45 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let [red, green, blue] = [
+        [1.224_940_2, -0.224_940_2, 0.0],
+        [-0.042_057, 1.042_057, 0.0],
+        [-0.019_637_6, -0.078_636, 1.098_273_6],
+    ]
+    .map(|of: [f64; 3]| {
+        let light: f64 = of.iter().zip(light).map(|(of, light)| of * light).sum();
+        let light = light.clamp(0.0, 1.0);
+        let value = if light <= 0.003_130_8 {
+            light * 12.92
+        } else {
+            1.055 * light.powf(1.0 / 2.4) - 0.055
+        };
+        (value * 255.0).round() as u8
+    });
+    [red, green, blue, alpha]
+}
+
+fn premultiplied([red, green, blue, alpha]: [u8; 4]) -> [u8; 4] {
+    let by = |byte: u8| (f32::from(byte) * f32::from(alpha) / 255.0).round() as u8;
+    [by(red), by(green), by(blue), alpha]
+}
+
+/// However WebGL has it, it is as 2D canvases have their pictures: its uppermost row first,
+/// of sRGB, and multiplied by its alpha. Others are drawn with it then.
+#[test]
+fn what_webgl_drew_is_as_canvases_are() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let mut process = Process::new(CANVASES);
+    let size = Size::new(17, 6);
+    // Each another, with all of one color and others that sRGB has none of.
+    let pixel = |at: u32| -> [u8; 4] {
+        let alpha = [255, 128, 0, 51, 254][at as usize % 5];
+        let part = |times: u32| (at * times % 256) as u8;
+        match at % 7 {
+            0 => [255, 0, 0, alpha],
+            1 => [0, 255, 0, alpha],
+            _ => [part(5), part(11), part(29), alpha],
+        }
+    };
+    let pixels: Vec<_> = (0..size.width * size.height).map(pixel).collect();
+    for how @ (origin, alpha_type, color_space) in HOW_DRAWN {
+        let is_multiplied = alpha_type == AlphaType::Premultiplied;
+        let had = if is_multiplied {
+            pixels.iter().copied().map(premultiplied).collect()
+        } else {
+            pixels.clone()
+        };
+        let drawn = of_webgl(&images, size, had.as_flattened(), how);
+        let made = renderer.draw_webgl(ONE.process, &drawn, size);
+        let made = made.unwrap().unwrap();
+        let of_srgb = |pixel: &[u8; 4]| {
+            let pixel = match color_space {
+                gfx::PredefinedColorSpace::Srgb => *pixel,
+                gfx::PredefinedColorSpace::DisplayP3 => of_srgb(*pixel),
+            };
+            premultiplied(pixel)
+        };
+        let mut rows: Vec<_> = pixels.chunks(size.width as usize).collect();
+        if origin == SurfaceOrigin::BottomLeft {
+            rows.reverse();
+        }
+        let wanted: Vec<_> = rows.concat().iter().map(of_srgb).collect();
+        // What was multiplied by less has less of its color left.
+        let of_little = is_multiplied && color_space == gfx::PredefinedColorSpace::DisplayP3;
+        let off = off(&images, &made, wanted.as_flattened());
+        assert!(off <= if of_little { 2 } else { 1 }, "{how:?}: {off}");
+
+        let snapshot = Snapshot {
+            picture: made,
+            pixels: wanted.into_flattened(),
+        };
+        let image = ImageData::on_gpu(size, snapshot);
+        let mut canvas = Canvas::new(Size::new(80, 60));
+        let red = half(1.0, Color::rgb(200, 0, 0));
+        canvas.draw(&mut renderer, &mut process, &[red, shown(&image, 4.0, 3.0)]);
+        canvas.assert_is_drawn(&images);
+    }
+}
+
+/// A page may have more of a color than its alpha has room for: it is all of that color then,
+/// before it is one of sRGB's, as where the CPU does this.
+#[test]
+fn what_webgl_drew_has_no_more_than_all_of_a_color() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let how = (
+        SurfaceOrigin::TopLeft,
+        AlphaType::Premultiplied,
+        gfx::PredefinedColorSpace::DisplayP3,
+    );
+    let size = Size::new(1, 1);
+    let drawn = of_webgl(&images, size, &[200, 60, 30, 100], how);
+    let made = renderer.draw_webgl(ONE.process, &drawn, size);
+    let wanted = premultiplied(of_srgb([255, 153, 77, 100]));
+    let off = off(&images, &made.unwrap().unwrap(), &wanted);
+    assert!(off <= 2, "{off}");
+}
+
+/// There is none of what isn't as large as the process said, or is on a device that is lost,
+/// nor for a process that draws its canvases itself: as it does once the GPU couldn't make
+/// one.
+#[test]
+fn there_is_no_picture_of_what_webgl_didnt_draw_so() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let size = Size::new(5, 3);
+    let drawn = of_webgl(&images, size, &[200; 5 * 3 * 4], HOW_DRAWN[1]);
+    let (one, other) = (ONE.process, OTHER.process);
+    let is_there = |made: Result<Option<SharedImageHandle>, _>| made.map(|made| made.is_some());
+    for size in [Size::new(5, 4), Size::new(3, 5), Size::new(4, 3)] {
+        let made = renderer.draw_webgl(one, &drawn, size);
+        assert_eq!(is_there(made), Ok(false), "{size:?}");
+    }
+    assert_eq!(is_there(renderer.draw_webgl(one, &drawn, size)), Ok(true));
+
+    // No texture is as large.
+    let large = Size::new(1 << 20, 1);
+    let gpu = images.gpu().unwrap();
+    let claimed = UploadedResource {
+        size: large,
+        ..gpu.upload(size, &[200; 5 * 3 * 4])
+    };
+    let claimed = shared_image_of_tile(&gpu, claimed);
+    let tolerating = Tolerating::new();
+    let made = renderer.draw_webgl(one, &claimed, large);
+    assert_eq!(is_there(made), Err(TilesNotDrawn::Failed));
+    drop(tolerating);
+    assert_eq!(is_there(renderer.draw_webgl(one, &drawn, size)), Ok(false));
+    assert_eq!(is_there(renderer.draw_webgl(other, &drawn, size)), Ok(true));
+
+    let mut display = crate::Display::new(renderer, drawing_tests::SINK);
+    display.lose_context();
+    let made = display.renderer_mut().draw_webgl(other, &drawn, size);
+    assert_eq!(is_there(made), Ok(false));
+    let frame = drawing_tests::frame(Size::new(8, 8), Default::default(), Vec::new());
+    display.submit_compositor_frame(drawing_tests::SINK, Default::default(), frame);
+    assert!(display.draw_and_swap());
+    let made = display.renderer_mut().draw_webgl(other, &drawn, size);
+    assert_eq!(is_there(made), Ok(false));
 }
 
 /// A batch is lent what its recorders drew, and nothing that is called as another image:

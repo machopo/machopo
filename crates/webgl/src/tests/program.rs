@@ -246,6 +246,9 @@ fn a_uniforms_numbers_go_as_they_are() {
         fn present(&self) -> Option<()> {
             None
         }
+        fn snapshot(&self, _: Size) -> Option<ImageData> {
+            None
+        }
         fn submit(&self) {}
         fn video(&self, _: &ImageData, _: VideoConversion) -> bool {
             false

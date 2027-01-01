@@ -1180,6 +1180,15 @@ fn snapshot_webgl<'gc>(
     canvas: CanvasHost<'gc>,
     size: (u32, u32),
 ) -> ImageBitmapSourceData {
+    if let Some((data, _)) = crate::webgl::canvas_to_keep(cx, canvas) {
+        return ImageBitmapSourceData::Pixels {
+            data,
+            size,
+            premultiplied: true,
+            color_space: PredefinedColorSpace::Srgb,
+            origin_clean: true,
+        };
+    }
     match crate::webgl::canvas_pixels(cx, canvas) {
         Some(canvas) => ImageBitmapSourceData::Pixels {
             data: gfx::ImageData::decoded(canvas.size, canvas.pixels),
@@ -3426,7 +3435,7 @@ fn webgl_source<'gc>(
     canvas: CanvasHost<'gc>,
     size: (u32, u32),
 ) -> SourceImage {
-    let Some((image, alpha)) = crate::webgl::canvas_image(cx, canvas) else {
+    let Some((image, alpha)) = crate::webgl::canvas_to_draw(cx, canvas) else {
         return image::canvas_source(None, [0; 4], size);
     };
     let mut bitmap = webgl_bitmap(image, alpha);
