@@ -23,7 +23,7 @@
 | 2b　硬體解碼的影片 | ✅ | 2027-01-01 |
 | 2c　WebGL 畫到 2D 的畫布 | ✅ | 2027-01-01 |
 | 2d　2D 的畫布當 WebGL 的 texture | ✅ | 2027-01-01 |
-| 2e　小的畫布畫了 GPU 上的東西時，改用 GPU | | |
+| 2e　小的畫布畫了 GPU 上的東西時，改用 GPU | ✅ | 2027-01-01 |
 | 2f　收尾：`bench.py canvas`、整個階段的檢查 | | |
 | 3 worker 的 `OffscreenCanvas` | | |
 | 4 記憶體和三個平台 | | |
@@ -181,3 +181,11 @@
 - 等畫布的測試（`viz`）24 個一起跑，共 4,000 次，沒有失敗。第一次跑 1,000 次失敗 72 次，是兩個測試假設兩個 process 照順序聽到「可以畫了」，其實沒有一定；改成可以畫之後第二個才連上。
 - mutation test 52 個都抓到（`mutants-textures.toml`），其中「等到了卻不往下做」是等到逾時才發現。第一輪 54 個漏掉 2 個，都是多餘的程式，拿掉了（輪到之前先看有沒有事做、另外看是不是 sRGB）。
 - `test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗（程式已經含 2e，它沒有新的訊息）。
+
+**2e，小的畫布**（2027-01-01）。一樣要 `--gpu-canvas`：
+
+- 理由在 `details.md` 的「小的畫布」。搬過去的路是第 1 段做的，這裡只多了什麼時候走。
+- 五個 60×50 左右的畫布畫別的畫布、WebGL 和圖案，再被大畫布放大來畫：由 GPU 畫和由 CPU 畫最後一張最多差 6/255，一次都沒有讀回來。拿掉這一步，同一頁讀回來 6 次。有顯示卡的和 lavapipe 都過。
+- 查了 Chrome 之後改了 `details.md` 的比較表：它搬的是畫了「在 GPU 上的 canvas」的畫布，影片不算。它的小畫布一開始就在 GPU 上，結果和這裡一樣。
+- `canvas` 34、`compositor` 371、`dom_api` 91 + 333、`dom_js` 11 + 1,334 + 1、`renderer` 546、`shell` 225 + 26 + 1 + 1,357、`viz` 565 + 1、`webgl` 177 個測試，除了 `shell` 的 `event_loop::a_parser_parses_on_while_responses_keep_coming` 都過。那一個在機器很忙時會逾時，以前就有；單獨跑三次都過。
+- mutation test 7 個都抓到（`mutants-small.toml`）。用整個瀏覽器的那一個在 overlay 裡開不起瀏覽器，直接在工作目錄裡弄壞、跑完再還原。

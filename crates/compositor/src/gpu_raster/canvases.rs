@@ -272,8 +272,18 @@ impl GpuCanvases {
     /// the CPU: the GPU process draws none, or none so small or so large, or there is
     /// no room for its pictures.
     pub fn canvas(self: &Arc<Self>, size: Size) -> Option<GpuCanvas> {
+        self.canvas_from(size, LEAST_PIXELS)
+    }
+
+    /// As [`Self::canvas`], one to draw with what the GPU process has: however small it is,
+    /// as all of that would have to be read to draw it on the CPU, each time.
+    pub fn canvas_for_its_images(self: &Arc<Self>, size: Size) -> Option<GpuCanvas> {
+        self.canvas_from(size, 1)
+    }
+
+    fn canvas_from(self: &Arc<Self>, size: Size, least_pixels: u64) -> Option<GpuCanvas> {
         let pixels = u64::from(size.width).saturating_mul(size.height.into());
-        if pixels < LEAST_PIXELS || size.width.max(size.height) > MAX_TEXTURE_SIZE {
+        if pixels < least_pixels || size.width.max(size.height) > MAX_TEXTURE_SIZE {
             return None;
         }
         let (room, lost) = self.room(size, CANVAS_PICTURES)?;

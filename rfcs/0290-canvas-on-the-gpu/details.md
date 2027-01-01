@@ -409,6 +409,14 @@ WebGL 在 GPU process 的另一條 thread 上畫，renderer 送出指令就走�
 - **誰交給誰**：context 先聽到編號，做出一個「等的」和一個「給的」。「給的」跟著 Viz 收到的那一則走，到 `CrGpuMain` 才把圖放進去。走到哪裡被丟掉都一樣：context 聽到沒有這張圖，接著往下做。沒有圖的時候，`texImage2D()` 得到一張透明的，`texSubImage2D()` 不改原來的。
 - **記憶體**：context 拿著的圖，畫布可能早就放掉、不算了。讓 WebGL 停著，一直畫新的、給它、再放掉，GPU 的記憶體就沒有上限。所以另外數 context 拿著多少，和畫布用同一個上限，超過的就不給。在路上的也算，一張至少算 64 KiB，所以一個 context 最多等 256 張。
 
+### 小的畫布
+
+面積不到 128×128 的由 CPU 畫，因為自己一層比畫它還貴。但是畫了 GPU 上的東西時，CPU 要先把那張圖整張讀回來，通常比小畫布自己大得多，所以這時候也改用 GPU，之後一直是。
+
+- **算不算「GPU 上的東西」看那一次錄的指令裡有沒有這種圖片**，包括當圖案的。錄的時候本來就要數它們佔多少（上面的「一個畫布畫到另一個」），不用另外找。
+- **和 Chrome 不一樣的**：Chrome 的小畫布一開始就在 GPU 上，它搬的是設了 `willReadFrequently`、或讀過兩次的。這裡這兩種不搬：網頁說了要常讀，搬過去之後每次讀都要等 GPU。所以常讀的畫布畫影片時，和以前一樣把整張影片讀回來。
+- **一次建很多**：從一張大畫布切出幾百個小的，每一個都變成 GPU 的。和 Chrome 一樣；記憶體和張數的上限照舊擋著，放不下的由 CPU 畫。
+
 ## 三家的做法
 
 2026-12-31 讀的，都是各自的 `main`。Chromium 是 `f7fea509a2b8`，其他兩家沒有記 commit。
@@ -421,7 +429,7 @@ WebGL 在 GPU process 的另一條 thread 上畫，renderer 送出指令就走�
 | 最大 | 面積 32,768×8,192，邊長 65,535（用不用 GPU 都一樣） | 邊長 8,192（`max-size`） | 沒有查 |
 | 常讀 | 第 2 次 `getImageData()` 就搬回 CPU（`kFallbackToCPUAfterReadbacks`）；設了 `willReadFrequently` 的一開始就是 | 前 10 格裡超過三成退回 CPU 或重新上傳太多，就改用 CPU（`UsageProfile`） | 只看 `willReadFrequently` |
 | 很多畫布 | 搬回 CPU 的超過 100 個、佔 95% 時，新的都用 CPU | 沒有查 | 沒有查 |
-| 從 CPU 搬到 GPU | 畫了 GPU 上的東西時 | 沒有查 | 沒有查 |
+| 從 CPU 搬到 GPU | 畫了別的在 GPU 上的 canvas 時（`WillDrawImage`），影片不算；設了 `willReadFrequently` 的也搬（Linux 的 AMD 除外，會畫壞） | 沒有查 | 沒有查 |
 
 2027-01-01 在 Chrome 160（Linux，打開 GPU）上確認過：16×16 的畫布也有自己的 layer；加上 `--disable-blink-features=AcceleratedSmallCanvases` 之後 128×128 的沒有，128×129 的有。
 

@@ -384,6 +384,23 @@ fn a_canvas_of_some_size_is_the_gpu_processs() {
     assert!(!is_there(8193, 128) && !is_there(128, 8193) && !is_there(0, 8000));
 }
 
+/// One to draw with what the GPU process has is, however small it is, if it is a canvas that
+/// it can draw.
+#[test]
+fn a_small_canvas_is_the_gpu_processs_for_its_images() {
+    let page = Page::new();
+    let is_there = |width, height| {
+        let canvas = page
+            .canvases
+            .canvas_for_its_images(Size::new(width, height));
+        canvas.is_some()
+    };
+    assert!(is_there(1, 1) && is_there(128, 127) && is_there(8192, 8192));
+    assert!(!is_there(8193, 1) && !is_there(1, 8193) && !is_there(0, 8000));
+    page.canvases.told(GpuRasterClientMsg::Off);
+    assert!(!is_there(1, 1));
+}
+
 /// A canvas takes as much as the pictures of it that there may be at once, till the last
 /// that shows it is gone.
 #[test]
