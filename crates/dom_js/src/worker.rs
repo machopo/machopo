@@ -1178,6 +1178,20 @@ impl WorkerEngine for V8WorkerEngine {
         self.state().dom.mutate(|cx| cx.webgl_news());
     }
 
+    fn canvases_lost(&mut self) {
+        let state = self.state();
+        if let Some(layout) = state.layouts.get_mut(dom_api::FrameId(0)) {
+            let lost = layout.lost_canvases();
+            state.dom.mutate(|cx| cx.lose_offscreen_contexts(&lost));
+        }
+    }
+
+    fn release_canvases(&mut self) {
+        if let Some(layout) = self.state().layouts.get_mut(dom_api::FrameId(0)) {
+            layout.release_canvases();
+        }
+    }
+
     fn is_webgl_behind(&mut self) -> bool {
         self.state().dom.mutate(|cx| cx.is_webgl_behind())
     }

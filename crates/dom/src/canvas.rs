@@ -35,7 +35,7 @@ use canvas::{
     CanvasSettings, CanvasStyle, CanvasStyleTarget, DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH,
     PredefinedColorSpace, TextMetricsValues, parse_non_negative_integer,
 };
-use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent};
+use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent, WeakMember};
 use webgl::{Presented, WebGlContextId};
 
 use crate::{
@@ -332,6 +332,12 @@ pub struct OffscreenCanvasRenderingContext2d {
     /// [`CanvasRenderingContext2d`].
     styles: Member<HeapVector<CanvasStyleSlot>>,
     wrapper: JsEdge,
+}
+
+/// The 2D context of one of a DOM's `OffscreenCanvas`es, as long as its page can reach it.
+#[derive(GcObject)]
+pub(crate) struct OffscreenContextRef {
+    context: WeakMember<OffscreenCanvasRenderingContext2d>,
 }
 
 /// Either a `<canvas>` or an `OffscreenCanvas` 2D context (Blink's
@@ -871,10 +877,28 @@ impl<'gc> Cx<'_, 'gc> {
         let host = self.offscreen_canvas_data(canvas);
         host.mode.set(OffscreenCanvasMode::Context2d as u8);
         host.context_2d.set(self.gc, Some(context));
+        self.remember_offscreen_context(context);
         if !settings.alpha {
             self.mark_offscreen_placeholder_dirty(canvas);
         }
         context
+    }
+
+    /// `context` is found by its bitmap from now on ([`Self::lose_offscreen_contexts`]).
+    fn remember_offscreen_context(&self, context: Gc<'gc, OffscreenCanvasRenderingContext2d>) {
+        let slot = &self.changes.offscreen_contexts;
+        let contexts = slot
+            .take()
+            .unwrap_or_else(|| Persistent::new(self.gc, HeapVector::new(self.gc, 1)));
+        let all = contexts.get(self.gc);
+        crate::intersection::prune(self, all, |one: Gc<'gc, OffscreenContextRef>| {
+            one.context.get(self.gc).is_some()
+        });
+        let one = OffscreenContextRefInit {
+            context: Some(context),
+        };
+        all.push(self.gc, self.gc.alloc_in(&sites::OTHER, one));
+        slot.set(Some(contexts));
     }
 
     /// The `OffscreenCanvas` owning `context`.
@@ -1304,28 +1328,80 @@ impl<'gc> Cx<'_, 'gc> {
     /// if script lets it ([`Self::restore_canvas_context`]); at once if there is no one to
     /// hear it.
     pub fn lose_canvas_context(&self, canvas: NodeRef<'gc>, bitmap: &Arc<CanvasResource>) {
-        let Some(context) = self.canvas_context(canvas) else {
+        if let Some(context) = self.canvas_context(canvas) {
+            let context = CanvasContext2dRef::Html(context);
+            self.lose_context_2d(context, |its| Arc::ptr_eq(its, bitmap));
+        }
+    }
+
+    /// As [`Self::lose_canvas_context`], of each `OffscreenCanvas` whose bitmap is one of
+    /// `lost`.
+    pub fn lose_offscreen_contexts(&self, lost: &[Arc<CanvasResource>]) {
+        let slot = &self.changes.offscreen_contexts;
+        let Some(contexts) = slot.take() else {
             return;
         };
-        let size = self.with_canvas_data(context, |data| {
+        let all = contexts.get(self.gc);
+        slot.set(Some(contexts));
+        for index in 0..all.len() {
+            let context = all.get(self.gc, index);
+            if let Some(context) = context.and_then(|it| it.context.get(self.gc)) {
+                let context = CanvasContext2dRef::Offscreen(context);
+                self.lose_context_2d(context, |its| {
+                    lost.iter().any(|bitmap| Arc::ptr_eq(its, bitmap))
+                });
+            }
+        }
+    }
+
+    /// How many contexts, or places of those that are gone, [`Self::lose_offscreen_contexts`]
+    /// looks at.
+    pub fn offscreen_contexts_for_testing(&self) -> usize {
+        let slot = &self.changes.offscreen_contexts;
+        let contexts = slot.take();
+        let count = contexts.as_ref().map_or(0, |it| it.get(self.gc).len());
+        slot.set(contexts);
+        count
+    }
+
+    fn lose_context_2d(
+        &self,
+        context: CanvasContext2dRef<'gc>,
+        is_lost: impl FnOnce(&Arc<CanvasResource>) -> bool,
+    ) {
+        let size = self.with_canvas_2d_data(context, |data| {
             let its = data.resource.as_ref();
-            its.is_some_and(|its| Arc::ptr_eq(its, bitmap))
-                .then_some(data.size)
+            its.is_some_and(is_lost).then_some(data.size)
         });
         let Some(size) = size else {
             return;
         };
-        self.reset_canvas_context(context, size);
+        self.reset_canvas_2d_context(context, size);
+        let canvas = match context {
+            CanvasContext2dRef::Html(context) => self.canvas_context_canvas(context).into(),
+            CanvasContext2dRef::Offscreen(context) => {
+                self.offscreen_canvas_context_canvas(context).into()
+            }
+        };
         let is_to_hear = self.queue_canvas_lost_task(canvas);
-        self.with_canvas_data(context, |data| data.is_lost = is_to_hear);
+        self.with_canvas_2d_data(context, |data| data.is_lost = is_to_hear);
         // There is nothing on it.
-        self.record_canvas_draw(canvas);
+        match canvas {
+            CanvasHost::Html(canvas) => self.record_canvas_draw(canvas),
+            CanvasHost::Offscreen(canvas) => self.mark_offscreen_placeholder_dirty(canvas),
+        }
     }
 
     /// The context of `canvas`, which is lost, has another bitmap, with nothing on it.
-    pub fn restore_canvas_context(&self, canvas: NodeRef<'gc>) {
-        if let Some(context) = self.canvas_context(canvas) {
-            self.with_canvas_data(context, |data| {
+    pub fn restore_canvas_context(&self, canvas: CanvasHost<'gc>) {
+        let context = match canvas {
+            CanvasHost::Html(canvas) => self.canvas_context(canvas).map(CanvasContext2dRef::Html),
+            CanvasHost::Offscreen(canvas) => self
+                .offscreen_canvas_context_2d(canvas)
+                .map(CanvasContext2dRef::Offscreen),
+        };
+        if let Some(context) = context {
+            self.with_canvas_2d_data(context, |data| {
                 data.drop_drawn();
                 data.is_lost = false;
             });

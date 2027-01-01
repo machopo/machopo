@@ -717,13 +717,23 @@ impl<'gc> Cx<'_, 'gc> {
     }
 
     /// A task in which `canvas` hears that its 2D context is lost: whether it was queued
-    /// (its document has a window).
-    pub(crate) fn queue_canvas_lost_task(&self, canvas: NodeRef<'gc>) -> bool {
-        let Some(window) = self.window_of(self.document_of(canvas)) else {
-            return false;
-        };
-        let event = crate::names::event::CONTEXTLOST;
-        self.push_element_task(window, canvas, event, CANVAS_LOST, 0);
+    /// (its document has a window, or it a context).
+    pub(crate) fn queue_canvas_lost_task(&self, canvas: CanvasHost<'gc>) -> bool {
+        match canvas {
+            CanvasHost::Html(canvas) => {
+                let Some(window) = self.window_of(self.document_of(canvas)) else {
+                    return false;
+                };
+                let event = crate::names::event::CONTEXTLOST;
+                self.push_element_task(window, canvas, event, CANVAS_LOST, 0);
+            }
+            CanvasHost::Offscreen(canvas) => {
+                let Some(context) = self.offscreen_canvas_execution_context(canvas) else {
+                    return false;
+                };
+                self.push_target_task(context, canvas, CANVAS_LOST, 0);
+            }
+        }
         true
     }
 

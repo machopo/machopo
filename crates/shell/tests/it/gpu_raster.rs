@@ -817,44 +817,79 @@ fn webgl_has_textures_of_canvases_where_they_are() {
 
 /// Canvases that hear in `log` that they are lost, and are drawn again as they are there
 /// again: one that is shown, one that isn't, for it wants to be lost, and one that the CPU
-/// draws, as it is small.
+/// draws, as it is small. And two that are shown of `OffscreenCanvas`es, one of them a
+/// worker's.
 const LOST: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
     body { margin: 8px; background: #eef; }\
     #gone { visibility: hidden; }\
     </style><p>Sphinx of black quartz<p>\
     <canvas id=back width=160 height=140></canvas>\
     <canvas id=small width=90 height=90></canvas>\
-    <canvas id=gone width=160 height=140></canvas>\
+    <canvas id=gone width=160 height=140></canvas><br>\
+    <canvas id=near width=160 height=140></canvas>\
+    <canvas id=far width=160 height=140></canvas>\
     <script>\
-    const log = [];\
-    const all = ['back', 'small', 'gone'].map(id => document.getElementById(id).getContext('2d'));\
     function draw(context) {\
         context.fillStyle = '#07c8'; context.fillRect(10, 10, 60, 60);\
         context.beginPath(); context.arc(60, 60, 25, 0, 7);\
         context.fillStyle = '#c37a'; context.fill();\
     }\
-    const has = context => context.getImageData(20, 20, 1, 1).data[3] > 0;\
-    for (const context of all) {\
+    function has(context) { return context.getImageData(20, 20, 1, 1).data[3] > 0; }\
+    function listen(name, context, tell) {\
         const { canvas } = context;\
         canvas.oncontextlost = event => {\
-            log.push(`${canvas.id} is lost: ${context.isContextLost()}, ${has(context)}`);\
-            if (canvas.id == 'gone') event.preventDefault();\
+            tell(`${name} is lost: ${context.isContextLost()}, ${has(context)}`);\
+            if (name == 'gone') event.preventDefault();\
         };\
         canvas.oncontextrestored = () => {\
-            log.push(`${canvas.id} is back: ${!context.isContextLost()}, ${has(context)}`);\
+            tell(`${name} is back: ${!context.isContextLost()}, ${has(context)}`);\
             draw(context);\
         };\
     }\
+    const log = [], tell = what => log.push(what);\
+    const all = ['back', 'small', 'gone', 'near'].map(id => {\
+        const canvas = document.getElementById(id);\
+        const offscreen = id == 'near' ? canvas.transferControlToOffscreen() : canvas;\
+        const context = offscreen.getContext('2d');\
+        listen(id, context, tell);\
+        return context;\
+    });\
+    const far = document.getElementById('far');\
+    const worker = new Worker(URL.createObjectURL(new Blob([draw, has, listen, `\
+        let context;\
+        onmessage = ({ data }) => {\
+            if (data) listen('far', context = data.getContext('2d'), postMessage);\
+            else draw(context);\
+        };`])));\
+    worker.onmessage = ({ data }) => tell(data);\
+    const farther = far.transferControlToOffscreen();\
+    worker.postMessage(farther, [farther]);\
+    async function until(is) {\
+        while (!is()) await new Promise(done => setTimeout(done, 5));\
+    }\
+    function shows(id) {\
+        const context = new OffscreenCanvas(160, 140).getContext('2d');\
+        context.drawImage(document.getElementById(id), 0, 0);\
+        return has(context);\
+    }\
+    const shown = () => until(() => shows('near') && shows('far'));\
+    function drawn() {\
+        all.forEach(draw);\
+        worker.postMessage(null);\
+        return shown();\
+    }\
     async function hear() {\
-        while (log.length < 3) await new Promise(done => setTimeout(done, 5));\
-        draw(all[2]);\
-        const are = all.map(context => [context.isContextLost(), has(context)].join());\
         const expected = [\
-            ...['back is lost: true, false', 'back is back: true, false'],\
+            ...['back', 'near', 'far'].flatMap(name =>\
+                [`${name} is lost: true, false`, `${name} is back: true, false`]),\
             'gone is lost: true, false',\
         ];\
+        await until(() => log.length >= expected.length);\
+        draw(all[2]);\
+        await shown();\
+        const are = all.map(context => [context.isContextLost(), has(context)].join());\
         const told = [...log].sort().join() == [...expected].sort().join();\
-        if (!told || are.join(' ') != 'false,true false,true true,false')\
+        if (!told || are.join(' ') != 'false,true false,true true,false false,true')\
             throw new Error(JSON.stringify([log, are]));\
     }\
     </script>";
@@ -868,7 +903,7 @@ fn canvases_are_lost_with_the_gpu_process() {
     let session = machopo.browser.attach();
     machopo.browser.navigate(&session, &server.url("/"));
     machopo.capture_after(0);
-    machopo.change(&session, "all.forEach(draw)");
+    machopo.change(&session, "drawn()");
     let before = machopo.browser.capture().1;
     assert!(machopo.logged("canvases_on_gpu=") > 0);
     machopo.change(&session, "if (log.length) throw 0");

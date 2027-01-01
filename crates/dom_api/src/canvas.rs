@@ -1640,11 +1640,10 @@ pub(crate) fn is_context_lost<'gc>(
 /// `canvas` hears that its context is lost, and that it has another bitmap then, unless
 /// script prevents that (the rest of HTML's "context lost steps"). There always can be one:
 /// where the GPU process draws none, the renderer does.
-pub(crate) fn run_lost<H: ScriptHost>(host: &mut H, canvas: &NodeRoot) {
-    let target = TargetRoot::Node(canvas.clone());
-    if crate::fire_event(host, &target, names::event::CONTEXTLOST, false, true) {
-        host.mutate(|cx| cx.restore_canvas_context(canvas.get(cx.gc)));
-        crate::fire_event(host, &target, names::event::CONTEXTRESTORED, false, false);
+pub(crate) fn run_lost<H: ScriptHost>(host: &mut H, canvas: &TargetRoot) {
+    if crate::fire_event(host, canvas, names::event::CONTEXTLOST, false, true) {
+        host.mutate(|cx| cx.restore_canvas_context(crate::webgl::canvas_of(cx, canvas)));
+        crate::fire_event(host, canvas, names::event::CONTEXTRESTORED, false, false);
     }
 }
 

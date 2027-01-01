@@ -40,6 +40,7 @@ use layout::{BoxFragment, BoxTree, TextContext};
 use paint::PrePaint;
 use protocol::LocalFrameToken;
 
+use crate::canvas_raster::CanvasOf;
 use crate::compositing::{self, ShownVideo};
 use crate::scroll::{self, ScrollState};
 use crate::style_images::StyleImages;
@@ -4667,8 +4668,9 @@ impl Frame {
         if let Some(context) = context {
             let settings = cx.canvas_context_settings(context);
             let raster = &mut self.canvas_raster;
+            let of = CanvasOf::Element(canvas);
             cx.with_canvas_data(context, |data| {
-                crate::canvas::flush_data(data, settings, flush, Some(canvas), raster, items);
+                crate::canvas::flush_data(data, settings, flush, of, raster, items);
             });
         }
     }
@@ -4698,11 +4700,18 @@ impl Frame {
     pub(crate) fn lose_canvases(&self, dom: &mut Dom) {
         let lost = self.canvas_raster.lost();
         dom.mutate(|cx| {
-            for (canvas, bitmap) in &lost {
-                if let Some(canvas) = cx.node_by_id(*canvas) {
-                    cx.lose_canvas_context(canvas, bitmap);
+            let mut offscreen = Vec::new();
+            for (of, bitmap) in lost {
+                match of {
+                    CanvasOf::Element(canvas) => {
+                        if let Some(canvas) = cx.node_by_id(canvas) {
+                            cx.lose_canvas_context(canvas, &bitmap);
+                        }
+                    }
+                    CanvasOf::Offscreen => offscreen.push(bitmap),
                 }
             }
+            cx.lose_offscreen_contexts(&offscreen);
         });
     }
 
@@ -5560,7 +5569,8 @@ impl dom_api::FrameLayout for Frame {
     ) {
         let mut items = self.canvas_raster.releases();
         let raster = &mut self.canvas_raster;
-        crate::canvas::flush_data(data, settings, flush, None, raster, &mut items);
+        let of = CanvasOf::Offscreen;
+        crate::canvas::flush_data(data, settings, flush, of, raster, &mut items);
         self.canvas_raster.send(items, false);
     }
 
@@ -8423,7 +8433,7 @@ mod tests {
                         data,
                         settings,
                         canvas::CanvasFlush::Read,
-                        Some(canvas),
+                        CanvasOf::Element(canvas),
                         &mut raster,
                         &mut items,
                     );

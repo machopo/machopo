@@ -935,6 +935,36 @@ enum Asked {
     Terminate(u64),
 }
 
+/// A worker's `OffscreenCanvas`es hear of it that are lost, and the others are as they were.
+/// What no context has any more is let go of as the worker's thread says so.
+#[test]
+fn a_workers_contexts_that_are_lost_are_there_again() {
+    use crate::canvas::{Bitmaps, OFFSCREEN, OFFSCREEN_HEARD};
+    let (mut engine, _) = worker();
+    let bitmaps = Bitmaps::default();
+    engine.bind_hosts(dom_api::WorkerHostBundle {
+        canvas_layout: Some(bitmaps.layout()),
+        ..Default::default()
+    });
+    run(&mut engine, OFFSCREEN);
+    engine.canvases_lost();
+    bitmaps.lose(2);
+    engine.canvases_lost();
+    run(
+        &mut engine,
+        "log.push(contexts.map(it => it.isContextLost()).join())",
+    );
+    run_tasks_till_idle(&mut engine);
+    run(
+        &mut engine,
+        "log.push(contexts.map(it => it.isContextLost()).join(), contexts[2].globalAlpha)",
+    );
+    assert_eq!(result(&mut engine, "log.join(' / ')"), OFFSCREEN_HEARD);
+    assert_eq!(bitmaps.len(), 3);
+    engine.release_canvases();
+    assert_eq!(bitmaps.len(), 1);
+}
+
 /// A window's workers' host: it numbers its workers from 1, and keeps the
 /// messages posted to them whole (`posted`), to give back as theirs.
 #[derive(Default)]

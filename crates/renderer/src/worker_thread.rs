@@ -64,6 +64,7 @@ use protocol::{DedicatedWorkerToken, LocalFrameToken, SharedWorkerToken, WorkerT
 pub type WorkerEngineMake = fn(EngineSettings, dom::WorkerKind) -> Box<dyn WorkerEngine>;
 
 use crate::canvas_encoder::CanvasEncoder;
+use crate::canvas_raster::{CanvasOf, CanvasRaster};
 use crate::crypto_worker::CryptoWorker;
 use crate::render_thread::SystemFontSource;
 use crate::resource_timing::{AskedResource, LoadEnd, LoadTimings};
@@ -93,14 +94,14 @@ impl WorkerFonts {
     }
 }
 
-/// Minimal `FrameLayout` installed on a worker thread: lazily creates a CPU
-/// `RasterCache` (no extra raster thread per worker) and a `TextContext`
-/// backed by built-in test fonts or `BrowserFontDataService`.
+/// Minimal `FrameLayout` installed on a worker thread: lazily creates a
+/// `CanvasRaster` (with a thread only once the GPU process draws some of its canvases) and
+/// a `TextContext` backed by built-in test fonts or `BrowserFontDataService`.
 struct WorkerCanvasLayout {
     fonts: WorkerFonts,
     to_browser: BrowserSender,
     scheduler: Arc<MainThreadScheduler>,
-    raster_cache: Option<raster::RasterCache>,
+    canvas_raster: CanvasRaster,
     text: Option<Option<layout::TextContext>>,
     /// What it draws WebGL with, if there is a GPU process.
     webgl: Option<WebGlOfThread>,
@@ -120,7 +121,7 @@ impl WorkerCanvasLayout {
             fonts,
             to_browser,
             scheduler,
-            raster_cache: None,
+            canvas_raster: CanvasRaster::of_worker(),
             text: None,
             webgl,
             local_root,
@@ -180,22 +181,24 @@ impl dom_api::FrameLayout for WorkerCanvasLayout {
         &mut self,
         data: &mut canvas::CanvasData,
         settings: canvas::CanvasSettings,
-        _flush: canvas::CanvasFlush,
+        flush: canvas::CanvasFlush,
     ) {
-        let ops = std::mem::take(&mut data.ops);
-        data.matrix = None;
-        data.drawn_here = true;
-        if ops.is_empty() || !data.has_valid_size() {
-            return;
-        }
-        let cache = self.raster_cache.get_or_insert_with(Default::default);
-        crate::canvas::draw_here_with_cache(
-            data,
-            ops,
-            !settings.alpha,
-            canvas::background(settings),
-            cache,
-        );
+        let raster = &mut self.canvas_raster;
+        raster.draw_by(|| self.scheduler.gpu_canvases());
+        let mut items = Vec::new();
+        let of = CanvasOf::Offscreen;
+        crate::canvas::flush_data(data, settings, flush, of, raster, &mut items);
+        raster.send(items, false);
+    }
+
+    fn lost_canvases(&self) -> Vec<Arc<canvas::CanvasResource>> {
+        let lost = self.canvas_raster.lost().into_iter();
+        lost.map(|(_, bitmap)| bitmap).collect()
+    }
+
+    fn release_canvases(&mut self) {
+        let items = self.canvas_raster.releases();
+        self.canvas_raster.send(items, false);
     }
 
     fn shape_canvas_text(
@@ -310,6 +313,8 @@ pub(crate) enum WorkerTask {
     /// From the IO thread, or whoever draws WebGL: a context of the worker's is lost, or
     /// there may be room for one (`WorkerEngine::webgl_news`).
     WebGlNews,
+    /// The GPU process lost the canvases that it drew (`WorkerEngine::canvases_lost`).
+    CanvasesLost,
     /// What the worker it made numbered `id` sends its `Worker`. Boxed, as
     /// `Browser`.
     Child { id: u64, event: Box<WorkerEvent> },
@@ -356,6 +361,7 @@ impl WorkerTask {
             | Self::CryptoReady { .. }
             | Self::BeginFrame { .. }
             | Self::WebGlNews
+            | Self::CanvasesLost
             | Self::PlatformTasks(dom_api::PlatformTaskPriority::Normal) => WorkerQueue::Internal,
             Self::PlatformTasks(dom_api::PlatformTaskPriority::Low) => {
                 WorkerQueue::LowPriorityPlatform
@@ -3334,6 +3340,7 @@ impl WorkerRuntime {
                 engine.flush_dirty_placeholders();
             }
             engine.end_webgl_task();
+            engine.release_canvases();
             let wanted = |queue| ran || queue != WorkerQueue::Owner;
             // A task of the DOM's due a while ago with nothing in the scheduler
             // for it never runs (its token was lost), and nothing else says
@@ -3395,6 +3402,7 @@ impl WorkerRuntime {
                     }
                 }
                 WorkerTask::WebGlNews => engine.webgl_news(),
+                WorkerTask::CanvasesLost => engine.canvases_lost(),
                 WorkerTask::PlatformTasks(priority) => {
                     platform_posted.of(priority).store(false, Ordering::Release);
                     engine.run_platform_tasks(priority);
@@ -4556,6 +4564,103 @@ mod tests {
         assert!(asked.context != context && matches!(asked.msg, WebGlMsg::Create { .. }));
         workers.terminate_all();
         assert_eq!(said.try_iter().next(), Some("there is none"));
+    }
+
+    /// Who hears what the engine that draws with a 2D context does.
+    static DRAWS_2D: Mutex<Option<crossbeam_channel::Sender<String>>> = Mutex::new(None);
+
+    /// An engine whose script draws on a canvas, which it has till that is lost.
+    #[derive(Default)]
+    struct Draws2d {
+        layout: Option<Box<dyn dom_api::FrameLayout>>,
+        canvas: Option<canvas::CanvasData>,
+    }
+
+    impl Draws2d {
+        fn says(what: impl Into<String>) {
+            let draws = DRAWS_2D.lock().unwrap();
+            draws.as_ref().unwrap().send(what.into()).unwrap();
+        }
+    }
+
+    impl WorkerEngine for Draws2d {
+        idle_engine!(but_hosts_and_script);
+
+        fn bind_hosts(&mut self, hosts: dom_api::WorkerHostBundle) {
+            // They come in two parts.
+            self.layout = self.layout.take().or(hosts.canvas_layout);
+        }
+
+        fn run_classic_script(&mut self, _: &ClassicScript<'_>) -> ScriptRunOutcome {
+            let mut data = canvas::CanvasData::new((200, 100));
+            data.ops.push(compositor_paint::PaintOp::Save);
+            let flush = canvas::CanvasFlush::Draw;
+            let layout = self.layout.as_mut().unwrap();
+            layout.flush_canvas_data(&mut data, canvas::CanvasSettings::default(), flush);
+            let (is_there, is_here) = (data.resource.is_some(), data.pixels.is_some());
+            Self::says(format!("draws: {is_there}, {is_here}"));
+            self.canvas = Some(data);
+            ScriptRunOutcome::Ran
+        }
+
+        fn canvases_lost(&mut self) {
+            let lost = self.layout.as_ref().unwrap().lost_canvases();
+            Self::says(format!("lost: {}", lost.len()));
+            self.canvas = None;
+        }
+
+        fn release_canvases(&mut self) {
+            self.layout.as_mut().unwrap().release_canvases();
+            Self::says("releases");
+        }
+    }
+
+    /// The GPU process draws a worker's canvas, which the worker hears is lost as a task. It
+    /// has room for another once the worker has none.
+    #[test]
+    fn a_worker_draws_on_a_canvas_in_the_gpu_process() {
+        use protocol::gpu_raster::GpuRasterClientMsg;
+        const LONG: std::time::Duration = std::time::Duration::from_secs(30);
+
+        let (says, said) = crossbeam_channel::unbounded();
+        *DRAWS_2D.lock().unwrap() = Some(says);
+        let next = || said.recv_timeout(LONG).unwrap();
+        let scheduler = Arc::new(MainThreadScheduler::default());
+        let (to_gpu, sent) = crossbeam_channel::unbounded();
+        let link = compositor::GpuRasterLink::new(
+            move |msg| {
+                to_gpu.send(msg).unwrap();
+                Ok(())
+            },
+            |_| Err(protocol::viz::NoRegion::Gone),
+        );
+        let hears = scheduler.clone();
+        let canvases = compositor::GpuCanvases::new(
+            link,
+            |_, _| None,
+            |_| None,
+            move || hears.canvases_lost(),
+        );
+        // For one.
+        let on = GpuRasterClientMsg::On {
+            image_bytes: 0,
+            canvas_bytes: 200 * 100 * 4 * protocol::viz::CANVAS_PICTURES as u64,
+        };
+        canvases.told(on);
+        scheduler.set_gpu_canvases(&canvases);
+        let (mut workers, _to_browser) =
+            make_shared_workers(|_, _| Box::new(Draws2d::default()), scheduler);
+        workers.create(make_shared_init(SharedWorkerToken([8; 16]), 1, b"1"));
+        assert_eq!([next(), next()], ["draws: true, false", "releases"]);
+        sent.recv_timeout(LONG).expect("its thread recorded it");
+        let size = gfx::Size::new(200, 100);
+        assert!(canvases.canvas(size).is_none());
+
+        canvases.told(on);
+        while next() != "lost: 1" {}
+        assert_eq!(next(), "releases");
+        assert!(canvases.canvas(size).is_some());
+        workers.terminate_all();
     }
 
     /// A shared worker's start is answered once, by what its thread says

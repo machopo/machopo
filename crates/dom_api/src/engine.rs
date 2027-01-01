@@ -3245,6 +3245,14 @@ pub trait WorkerEngine {
     /// There is news of its WebGL contexts (`Cx::webgl_news`).
     fn webgl_news(&mut self) {}
 
+    /// The GPU process lost canvases that it drew: those of them that are this worker's
+    /// lose their contexts (`Cx::lose_offscreen_contexts`).
+    fn canvases_lost(&mut self) {}
+
+    /// Lets go of the bitmaps that no 2D context has any more, at a task's end
+    /// (`FrameLayout::release_canvases`).
+    fn release_canvases(&mut self) {}
+
     /// Whether it is to skip a frame, as the GPU is behind (`Cx::is_webgl_behind`).
     fn is_webgl_behind(&mut self) -> bool {
         false
