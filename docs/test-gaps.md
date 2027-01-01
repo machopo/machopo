@@ -212,6 +212,7 @@
 | `bindings` 和 rusty_v8 的 fork 讀 V8 的 heap 的 `unsafe`，在那裡被隨意改掉時（V8 的 sandbox 的假設）也只碰得到對的記憶體 | 改掉 V8 的 heap 要 V8 的測試用 API，一般編的 V8 沒有；知道有問題的四種各有測試（字串、wrapper 的 handle、context 的 slot、scavenge 的參照），新的 `unsafe` 沒有 | 審查，論證在 `crates/bindings/soundness.md` 的「V8 的 heap 不能相信（V8 的 sandbox）」；2026-12-27 另外用帶那個 API 的 V8 跑過隨機的攻擊頁，沒有越界 | 改了讀 V8 的 heap 的 `unsafe`、或換 V8 的分支時，再編一份那樣的 V8 跑一次 |
 | V8 的 sandbox 的位址不夠時，`bindings` 的 `sandbox_allocator` 一次少保留一半，太少就讓 V8 用自己的配置器；清空記憶體的 thread 要結束、剛好又有 buffer 還回來時，不會兩邊都以為對方會處理（`should_reclaim`、`reclaim` 的 `SeqCst`） | 前者要位址很少的系統；後者是兩個 thread 之間幾個指令的空隙，錯了也只是多留一點記憶體，到下一次有 buffer 還回來為止 | 審查 | 支援位址很少的平台時在那裡跑一次 |
 | 同步 XHR 沒有得到 Browser 的回答時照樣有 Resource Timing 的 entry（`renderer` 的 `render_thread/documents.rs` 的 `fetch_sync`，`failed` 那一條） | 只有請求送不出去、Browser 放掉它，或文件、renderer 正在結束時才走到：請求的每個欄位都有上限，所以送得出去，其他的時候頁面多半看不到了；連不上、斷掉的走另一條，有 `shell` 的 `resource_timing.rs` | 審查；拿掉時只少一筆 entry | 有了能讓 Browser 丟掉一個請求的測試 hook 時補 |
+| renderer process 真的接上「compositor thread panic 時結束 process」（`renderer` 的 `run_child_process` 呼叫 `crashes_with_its_compositor`） | 要真的 renderer process 的 compositor thread panic，正常的程式沒有從外面做得到的辦法；拿掉這個呼叫沒有測試失敗 | 審查；接上之後會異常終止、別的 thread panic 時不會，各有測試。2027-01-01 在 macOS 用故意弄壞的 build 看過：1 秒內顯示 sad tab，可以重新載入 | 有能讓 renderer 的某個 thread panic 的測試用指令時補 |
 
 ## 只做過手動確認
 

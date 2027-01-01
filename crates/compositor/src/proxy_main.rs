@@ -82,6 +82,7 @@ pub fn channel() -> (CompositorSender, CompositorReceiver) {
             tx,
             videos,
             gpu_raster: None,
+            on_panic: None,
         },
     )
 }
@@ -229,9 +230,21 @@ pub struct CompositorReceiver {
     /// For the `ProxyMain`s too.
     videos: Arc<VideoRoutes>,
     gpu_raster: Option<GpuRasterLink>,
+    on_panic: Option<PanicHook>,
 }
 
 impl CompositorReceiver {
+    /// Has the compositor thread call `on_panic`, if it panics, before any of
+    /// what it has is dropped. Without the thread nothing is shown any more and
+    /// no input comes, but the main thread would go on.
+    #[must_use]
+    pub fn on_panic(self, on_panic: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self {
+            on_panic: Some(Box::new(on_panic)),
+            ..self
+        }
+    }
+
     /// Has the GPU process that `link` goes to draw the tiles of the process's
     /// local roots, whenever it says that it does.
     #[must_use]
@@ -255,6 +268,7 @@ impl CompositorReceiver {
             tx,
             videos,
             gpu_raster,
+            on_panic,
         } = self;
         (
             CompositorHandle {
@@ -268,6 +282,7 @@ impl CompositorReceiver {
             CompositorRunner {
                 rx,
                 gpu: GpuRaster::new(gpu_raster),
+                on_panic,
             },
         )
     }
@@ -367,6 +382,22 @@ pub struct CompositorRunner {
     /// The process's half of what draws its tiles in the GPU process, lent to
     /// the local root whose tiles are drawn.
     gpu: GpuRaster,
+    on_panic: Option<PanicHook>,
+}
+
+type PanicHook = Box<dyn FnOnce() + Send + Sync>;
+
+/// Calls what it has as a panic unwinds past it.
+struct OnPanic(Option<PanicHook>);
+
+impl Drop for OnPanic {
+    fn drop(&mut self) {
+        if let Some(on_panic) = self.0.take()
+            && std::thread::panicking()
+        {
+            on_panic();
+        }
+    }
 }
 
 /// Tells each local root what the others hold of their process's tile
@@ -426,7 +457,11 @@ impl CompositorRunner {
     /// [`CompositorTask::Exit`] (or all senders drop). Viz may still hold a
     /// sender then; what it sends after is dropped.
     pub fn run(self) {
-        let Self { rx, mut gpu } = self;
+        let Self {
+            rx,
+            mut gpu,
+            on_panic,
+        } = self;
         let mut proxies: HashMap<LocalFrameToken, ProxyImpl> = HashMap::new();
         // External messages for a local root can arrive before the main
         // thread posts `Initialize(token, ...)`; keep them in order per local
@@ -442,6 +477,8 @@ impl CompositorRunner {
         // what the sink sent, which it sends once it is here, and a context
         // lost has no images of a sink's yet to make again.
         let mut sinks: HashMap<FrameSinkId, LocalFrameToken> = HashMap::new();
+        // Declared last, so dropped first: what is above may not be whole.
+        let _on_panic = OnPanic(on_panic);
 
         loop {
             // What the last task left each local root's tiles holding: the
@@ -1186,6 +1223,31 @@ mod tests {
         fn did_not_produce_frame(&mut self) {
             let _ = self.0.send(ToViz::DidNotProduceFrame);
         }
+    }
+
+    #[test]
+    fn a_compositor_thread_that_panics_says_so() {
+        let (panicked, panics) = unbounded();
+        let receiver = || {
+            let (_, compositor) = channel();
+            let panicked = panicked.clone();
+            compositor.on_panic(move || panicked.send(()).unwrap())
+        };
+        let spawn = || CompositorHandle::spawn(receiver(), 1, 0).unwrap();
+        assert!(spawn().shutdown());
+        // Another thread's, which has what the thread is made of.
+        let receiver = receiver();
+        let other = std::thread::spawn(move || {
+            let _receiver = receiver;
+            panic!("not the compositor thread");
+        });
+        assert!(other.join().is_err());
+        assert_eq!(panics.len(), 0);
+
+        let handle = spawn();
+        assert!(handle.post_barrier(|| panic!("the compositor thread panics")));
+        assert!(!handle.shutdown());
+        assert_eq!(panics.len(), 1);
     }
 
     #[test]

@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use crate::video_decoder::GpuVideoDecoders;
 use crate::webgl::WebGlContexts;
 use crate::{
-    RendererEndpoints, RendererFlags, RendererSender, ScriptEngineFactory, SystemFontSource,
-    spawn_renderer_main_thread,
+    RendererEndpoints, RendererFlags, RendererReceiver, RendererSender, ScriptEngineFactory,
+    SystemFontSource, spawn_renderer_main_thread,
 };
 
 /// What a renderer process starts with: the first message on its channel,
@@ -73,7 +73,8 @@ pub enum ChildExit {
     Ended,
     /// It could not start: no IO thread, or no threads of the renderer's.
     NotStarted,
-    /// Its main thread panicked.
+    /// Its main thread panicked. (A panic of its compositor thread ends the
+    /// process there and then.)
     Crashed,
 }
 
@@ -311,6 +312,16 @@ impl<P: Platform> Handler<P> for FromGpu<P> {
     }
 }
 
+/// Has the process crash as its compositor thread panics. The main thread alone
+/// would go on with a page that shows nothing new and hears no input: the browser
+/// says that it crashed, and can load it again.
+fn crashes_with_its_compositor(receiver: RendererReceiver) -> RendererReceiver {
+    RendererReceiver {
+        compositor: receiver.compositor.on_panic(|| crash()),
+        ..receiver
+    }
+}
+
 /// What the process exits with there and then as its channel is over
 /// for `gone`, if it does.
 fn ends_at_once(gone: Gone) -> Option<u8> {
@@ -339,7 +350,7 @@ fn crash() -> ! {
     // first, and the process isn't over (its channel isn't closed) until
     // that is done with its memory: half a minute and more, measured on a
     // machine that pipes them to a collector. A crash that was asked for
-    // has nothing in it to look at.
+    // has nothing in it to look at, and a thread that panicked has said where.
     // If it can't be, the process still ends, only later.
     #[cfg(target_os = "linux")]
     if let Err(error) =
@@ -366,6 +377,7 @@ pub fn run_child_process(channel: Channel, script_engine: ScriptEngineFactory) -
         return ChildExit::NotStarted;
     };
     let (to_main, to_compositor, from_browser) = crate::channel();
+    let from_browser = crashes_with_its_compositor(from_browser);
     let scheduler = from_browser.scheduler.clone();
     // Install the port bridge (and its isolate-free codec) before the IO
     // thread starts serving so early port messages arriving right after
@@ -484,5 +496,33 @@ mod tests {
         );
         // It closed it itself: it ends as it was told to.
         assert_eq!(ends_at_once(Gone::Closed), None);
+    }
+
+    /// Started again by itself: a process with a compositor thread that panics.
+    #[test]
+    fn the_process_crashes_with_its_compositor_thread() {
+        const PANICS: &str = "MACHOPO_TEST_COMPOSITOR_PANICS";
+        if std::env::var_os(PANICS).is_some() {
+            let (_to_main, _to_compositor, receiver) = crate::channel();
+            let compositor = crashes_with_its_compositor(receiver).compositor;
+            let compositor = compositor::CompositorHandle::spawn(compositor, 1, 0).unwrap();
+            assert!(compositor.post_barrier(|| panic!("the compositor thread panics")));
+            // Over only if nothing ends the process.
+            compositor.shutdown();
+            std::process::exit(0);
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("child_process::tests::the_process_crashes_with_its_compositor_thread")
+            .env(PANICS, "1")
+            .stderr(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        #[cfg(unix)]
+        let (crashed, aborted) = (std::os::unix::process::ExitStatusExt::signal(&status), 6);
+        #[cfg(windows)]
+        let (crashed, aborted) = (status.code(), 0xC000_0409_u32.cast_signed());
+        assert_eq!(crashed, Some(aborted), "{status:?}");
     }
 }
