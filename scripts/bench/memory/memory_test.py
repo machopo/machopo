@@ -73,7 +73,11 @@ class Clock:
         self.now = 100.0
 
     def monotonic(self) -> float:
-        return self.now
+        """As coarse as Windows'."""
+        return self.now // (1 / 64) / 64
+
+    def perf_counter(self) -> float:
+        return self.now - 90
 
     def sleep(self, seconds: float) -> None:
         self.now += seconds
@@ -133,6 +137,14 @@ class MemoryTests(unittest.TestCase):
         names = [name for name, _ in memory.rows([memory.by_kind([nothing])])]
         self.assertIn("GPU (not in the total)", names)
 
+    def test_what_says_only_what_is_in_use_has_its_line_too(self):
+        # Else that looks like the line before's.
+        only = process("browser", 10, 4)
+        only["sources"].append({"name": "Shared memory", "inUse": MB, "inTotal": False})
+        lines = memory.rows([memory.by_kind([only])])
+        self.assertEqual([name for name, _ in lines][3:5], ["Shared memory (not in the total)", "– in use"])
+        self.assertEqual(values(lines, "Shared memory (not in the total)"), [["–"]])
+
     def test_a_run_is_blank_the_page_and_blank_once_a_second(self):
         browser = Browser()
         samples = self.run_with(browser, memory.run, Path("machopo"), "https://a.example/", None, 5, True, None)
@@ -161,10 +173,11 @@ class MemoryTests(unittest.TestCase):
     def test_how_long_an_answer_took_is_from_its_question(self):
         clock = Clock()
         browser = mock.Mock()
-        browser.call.side_effect = lambda _: clock.sleep(0.25) or {"processes": []}
+        browser.call.side_effect = lambda _: clock.sleep(0.01) or {"processes": []}
         with mock.patch.object(memory, "time", clock):
             said = memory.ask(browser, 90, "page")
-        self.assertEqual(said, {"at": 10.25, "took": 250, "step": "page", "processes": []})
+        self.assertAlmostEqual(said.pop("took"), 10)
+        self.assertEqual(said, {"at": 10, "step": "page", "processes": []})
 
     def test_two_versions_are_compared_by_their_middle_runs(self):
         def went(size: float) -> list[dict]:

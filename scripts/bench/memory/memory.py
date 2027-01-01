@@ -104,8 +104,9 @@ def rows(kinds: list[dict]) -> list[tuple[str, list]]:
     to nothing everywhere isn't there."""
     lines: list[tuple[str, list]] = [("**All**", [whole(each) for each in kinds])]
 
-    def line(name: str, values: list) -> None:
-        if any(megabytes(value) not in ("–", "0.0") for value in values):
+    def line(name: str, values: list, under: list = ()) -> None:
+        # One with a line under it has its own, if it says nothing itself.
+        if any(megabytes(value) not in ("–", "0.0") for value in (*values, *under)):
             lines.append((name, values))
 
     for key, title in KINDS.items():
@@ -114,8 +115,9 @@ def rows(kinds: list[dict]) -> list[tuple[str, list]]:
         for source in dict.fromkeys(name for column in columns for name in column["sources"]):
             of = [column["sources"].get(source, {}) for column in columns]
             apart = "" if any(each.get("inTotal") for each in of) else " (not in the total)"
-            line(f"{source}{apart}", [each.get("held") for each in of])
-            line("– in use", [each.get("inUse") for each in of])
+            in_use = [each.get("inUse") for each in of]
+            line(f"{source}{apart}", [each.get("held") for each in of], in_use)
+            line("– in use", in_use)
             if source == "Rust":
                 parts = {name for column in columns for name in column["parts"]}
                 most = {name: max(column["parts"].get(name, 0) for column in columns) for name in parts}
@@ -229,15 +231,16 @@ def started(binary: Path, parts: bool, switches: list[str], log, window: bool = 
 
 def ask(pipe: common.CdpPipe, started_at: float, step: str) -> dict:
     """What there is now: `{at (s), took (ms), step, processes}`."""
-    asked = time.monotonic()
+    # Not `monotonic`, which on Windows moves 16 ms at a time.
+    asked = time.perf_counter()
     try:
         processes = pipe.call("Machopo.getMemory")["processes"]
     except RuntimeError as e:
         if "wasn't found" in str(e):
             raise SystemExit("this version of machopo can't say what it uses memory for")
         raise
-    answered = time.monotonic()
-    return {"at": answered - started_at, "took": (answered - asked) * 1000, "step": step, "processes": processes}
+    took = time.perf_counter() - asked
+    return {"at": time.monotonic() - started_at, "took": took * 1000, "step": step, "processes": processes}
 
 
 def run(binary: Path, url: str, pages: replay.PageServer | None, seconds: float, parts: bool, log) -> list[dict]:
