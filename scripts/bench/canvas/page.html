@@ -17,7 +17,8 @@
   // A canvas on no page, as large. For `texture` it has what is drawn, and WebGL the page's.
   const other = document.createElement("canvas");
   [other.width, other.height] = [width, height];
-  const x = (kind === "texture" ? other : canvas).getContext("2d");
+  const isWorkers = kind === "worker" || kind === "bitmap";
+  const x = (kind === "texture" || isWorkers ? other : canvas).getContext("2d");
   const gl = { texture: canvas, webgl: other }[kind]?.getContext("webgl");
 
   // The same numbers each frame, so that what moves is the same too.
@@ -173,6 +174,34 @@
     }
   }
 
+  // The chart again, which a worker draws each frame of its own: on the page's canvas
+  // (`worker`), or on one of no page's, which it hands over for the page to show (`bitmap`).
+  function drawnByAWorker() {
+    const text = `
+      const { chart } = { ${kinds.chart} };
+      let x, width, height, scale;
+      onmessage = ({ data }) => {
+        ({ width, height, scale } = data);
+        const on = data.canvas ?? new OffscreenCanvas(width, height);
+        x = on.getContext("2d");
+        let frames = 0;
+        requestAnimationFrame(function frame() {
+          chart(frames++);
+          const bitmap = data.canvas ? null : on.transferToImageBitmap();
+          postMessage({ frames, bitmap }, bitmap ? [bitmap] : []);
+          requestAnimationFrame(frame);
+        });
+      };`;
+    const worker = new Worker(URL.createObjectURL(new Blob([text])));
+    const shows = kind === "bitmap" ? canvas.getContext("bitmaprenderer") : null;
+    worker.onmessage = ({ data }) => {
+      shows?.transferFromImageBitmap(data.bitmap);
+      frames = data.frames;
+    };
+    const its = shows ? null : canvas.transferControlToOffscreen();
+    worker.postMessage({ canvas: its, width, height, scale }, its ? [its] : []);
+  }
+
   const draw = kinds[kind];
   const video = document.createElement("video");
   async function played() {
@@ -183,7 +212,8 @@
   let image;
   // How many frames were drawn.
   let frames = 0;
-  Promise.all([createImageBitmap(dot), played()]).then(([bitmap]) => {
+  if (isWorkers) drawnByAWorker();
+  else Promise.all([createImageBitmap(dot), played()]).then(([bitmap]) => {
     image = bitmap;
     requestAnimationFrame(function frame() {
       draw(frames++);

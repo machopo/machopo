@@ -8,13 +8,15 @@ labels, as a chart; 1,500 small circles; 800 small pictures; 30 large
 gradients; 500 circles that overlap, by `lighter`, `multiply` and `darken`;
 and another canvas as large, a video (`--video FILE`) and what WebGL drew,
 each once over all of it and 20 times smaller. In `texture` the page's canvas
-is WebGL's, which draws the chart, a texture made of a 2D canvas. Each browser (`BROWSERS`) runs it headless, one after the other,
-`--runs` times over: machopo with its canvases drawn by its renderer's CPU and
-by its GPU process, and Chrome for Testing, with the GPU. After `SETTLE`
-seconds the tool looks for `--seconds` at the frames the page drew, the CPU
-time of all of the browser's processes (Linux and Windows), and how busy they
-kept the GPU and what memory of it they have (Linux, where the driver tells:
-`drm-engine-*` in `/proc/PID/fdinfo`).
+is WebGL's, which draws the chart, a texture made of a 2D canvas. In `worker`
+and `bitmap` a worker draws the chart, on the page's canvas or on one of its
+own whose `ImageBitmap` the page shows. Each browser (`BROWSERS`) runs it
+headless, one after the other, `--runs` times over: machopo with its canvases
+drawn by its renderer's CPU and by its GPU process, and Chrome for Testing,
+with the GPU. After `SETTLE` seconds the tool looks for `--seconds` at the
+frames the page drew, the CPU time of all of the browser's processes (Linux
+and Windows), and how busy they kept the GPU and what memory of it they have
+(Linux, where the driver tells: `drm-engine-*` in `/proc/PID/fdinfo`).
 
 The report (`target/bench/canvas/canvas.md`, and `canvas.json`) has each
 number a frame, the runs' median, for each of `--scales`, the device scale
@@ -47,7 +49,7 @@ import common  # noqa: E402
 RESULTS = common.ROOT / "target" / "bench" / "canvas"
 PAGE = Path(__file__).resolve().parent / "page.html"
 KINDS = ("blank", "chart", "shapes", "sprites", "fills", "lighter", "multiply", "darken", "canvas", "webgl", "texture",
-         "video")
+         "worker", "bitmap", "video")
 
 # machopo's window, CSS px, and Chrome's, whose page is as large: what is above it is higher.
 WINDOW = (1280, 800)

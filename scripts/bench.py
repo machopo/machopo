@@ -135,7 +135,8 @@ def main() -> int:
     )
     canvas.add_argument("--kinds", help="only these (comma-separated): blank, chart, shapes, sprites, fills, lighter, "
                         "multiply, darken; with another canvas, what WebGL drew or a video: canvas, webgl, video; "
-                        "and as a texture of WebGL's: texture")
+                        "as a texture of WebGL's: texture; and drawn by a worker, on the page's or as an ImageBitmap: "
+                        "worker, bitmap")
     canvas.add_argument("--video", help="the file that video is drawn with, which Chrome plays too; not drawn without")
     canvas.add_argument("--scales", default="2,3", help="the device scale factors (default 2,3: a high-DPI laptop's "
                         "screen and a 4K one)")
