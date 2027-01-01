@@ -330,11 +330,11 @@ fn a_gpu_process_that_reaches_outside_its_process_is_ended() {
     assert_eq!(syscall(libc::SYS_tgkill, &[other, other, 0]), SIGSYS);
 }
 
-/// An `ioctl` is made of the GPU's kinds alone (DRM's, dma-buf's,
-/// udmabuf's, NVIDIA's), or asks whether a descriptor is a terminal; any
-/// other (a terminal's that does something, a socket's, a file's) ends
-/// the process, on every thread. Tried on standard input (`/dev/null`):
-/// what is let through the kernel answers is no terminal.
+/// An `ioctl` is made of the GPU's kinds alone (DRM's, dma-buf's, sync
+/// files', udmabuf's, NVIDIA's), or asks whether a descriptor is a
+/// terminal; any other (a terminal's that does something, a socket's, a
+/// file's) ends the process, on every thread. Tried on standard input
+/// (`/dev/null`): what is let through the kernel answers is no terminal.
 #[test]
 fn a_gpu_processs_ioctls_are_the_gpus_kinds() {
     let not_a_tty = Outcome::Errno(libc::ENOTTY);
@@ -346,7 +346,7 @@ fn a_gpu_processs_ioctls_are_the_gpus_kinds() {
         )
     };
     for thread in THREADS {
-        for kind in *b"dbuF" {
+        for kind in *b"db>uF" {
             // A request of the kind, with a size and a direction.
             let request = 0xc010_0000 | (u64::from(kind) << 8) | 0x42;
             assert_eq!(ioctl(thread, request), not_a_tty, "{thread:?} {kind}");
