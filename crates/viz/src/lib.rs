@@ -87,6 +87,7 @@ mod viz_main;
 mod vp9_stream;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod webgl;
+mod webgl_converter;
 mod webgl_images;
 mod wgpu_renderer;
 

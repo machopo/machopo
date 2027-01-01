@@ -71,6 +71,21 @@ struct Process {
     of_plane: Option<i32>,
     /// Whether it has the pictures of videos that are on the GPU.
     has_videos: bool,
+    /// Whether it has room for what is on canvases, for others to be drawn with.
+    has_room: bool,
+}
+
+/// What is on a canvas, which nobody here reads.
+struct Kept;
+
+impl gfx::TextureBacking for Kept {
+    fn read(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn is_lost(&self) -> bool {
+        false
+    }
 }
 
 /// Those of `which` of something drawn that is 3 pixels wide and 2 high: their bytes are 1,
@@ -196,6 +211,15 @@ impl Gpu for Fake {
         let mut process = self.0.lock().unwrap();
         process.told.push("presents".into());
         process.loss.is_none().then_some(())
+    }
+
+    fn snapshot(&self, size: gfx::Size) -> Option<gfx::ImageData> {
+        let mut process = self.0.lock().unwrap();
+        if !process.has_room {
+            return None;
+        }
+        process.told.push(format!("keeps {size:?}"));
+        Some(gfx::ImageData::on_gpu(size, Kept))
     }
 
     fn submit(&self) {

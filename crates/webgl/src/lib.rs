@@ -91,6 +91,10 @@ pub trait Gpu: Send {
     /// for a canvas that no frame of the page's waits for. The context goes on with another
     /// picture. None if it is lost.
     fn present(&self) -> Option<()>;
+    /// What it drew till now, which is of `size`, as an image to draw that the GPU process
+    /// has: upright, of sRGB, and multiplied by its alpha. What it drew stays, to go on with.
+    /// None if there is no room for it there, or it is lost.
+    fn snapshot(&self, size: Size) -> Option<ImageData>;
     /// The GPU begins with what it was asked for till now, though nothing of it is shown.
     fn submit(&self);
     /// The video's picture that `image` is, which a decoder left on the GPU, is what textures
@@ -215,6 +219,8 @@ pub struct Context {
     size: Size,
     /// What the page called since the last were sent.
     batch: Vec<u8>,
+    /// What is on its canvas, as long as it is asked for nothing more.
+    snapshot: Option<ImageData>,
     /// Whether the GPU process was sent some that nothing has the GPU begin with yet.
     is_to_submit: bool,
     /// Its errors that the GPU process doesn't know of, each once, in the order they came.
@@ -274,6 +280,7 @@ impl Context {
             color_spaces: ColorSpaces::default(),
             size: limits.drawing_buffer(canvas),
             batch: Vec::new(),
+            snapshot: None,
             is_to_submit: false,
             errors: Vec::new(),
             numbers: SequenceNumber::starting_at(1),
@@ -399,6 +406,9 @@ impl Context {
     /// The GPU process does `command` after those before it, unless the context is lost by
     /// the time that they are sent.
     pub fn run(&mut self, command: &Command<'_>) {
+        // Most draw, or have something drawn otherwise, and few pages would be the better for
+        // telling the others apart.
+        self.snapshot = None;
         if push(&mut self.batch, command).is_err() {
             self.send();
             // None is longer than a batch on its own, but for a source of a shader.
@@ -548,7 +558,24 @@ impl Context {
     pub fn show(&mut self) -> Option<WebGlPictureId> {
         let shown = self.wait(|gpu| gpu.show());
         self.is_to_submit = false;
+        // Its canvas may have nothing on it now.
+        self.snapshot = None;
         shown
+    }
+
+    /// What is on its canvas, which the next frame would show, as an image to draw that the
+    /// GPU process has ([`Gpu::snapshot`]): the same one as before if nothing was asked of it
+    /// since (Blink's `WebGLRenderingContextBase::PaintRenderingResultsToSnapshot`). None if
+    /// it has to be [read](Self::read_canvas), or it is lost.
+    pub fn snapshot(&mut self) -> Option<ImageData> {
+        self.snapshot.take_if(|snapshot| snapshot.is_lost());
+        if let Some(snapshot) = &self.snapshot {
+            return Some(snapshot.clone());
+        }
+        self.send();
+        let snapshot = self.gpu.as_ref().ok()?.snapshot(self.size)?;
+        self.is_to_submit = false;
+        Some(self.snapshot.insert(snapshot).clone())
     }
 
     /// What was drawn till now is on the canvas from now on, if `is_new`, which is another
@@ -557,6 +584,7 @@ impl Context {
         if is_new {
             let presented = self.wait(|gpu| gpu.present());
             self.is_to_submit = false;
+            self.snapshot = None;
             presented?;
         }
         self.gpu.as_ref().ok().map(|gpu| gpu.presented())

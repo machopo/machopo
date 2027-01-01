@@ -257,6 +257,15 @@ impl Context {
         self.drawing_buffer.show(&mut gl)
     }
 
+    /// The same for who draws with it, and it stays for the page to go on with.
+    pub(super) fn copy(
+        &mut self,
+        display: &mut Display,
+    ) -> Result<Option<SharedImageHandle>, Over> {
+        let mut gl = display.make_current(&mut self.context).map_err(failed)?;
+        self.drawing_buffer.copy(&mut gl)
+    }
+
     pub(super) fn answer(
         &mut self,
         display: &mut Display,

@@ -18,6 +18,8 @@
 //! has for the browser (a copy, the GPU it draws with, that it can't draw)
 //! goes by Viz's way to the browser itself.
 
+mod canvas_commands;
+
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,7 +34,8 @@ use ipc::TimeTicks;
 use protocol::SharedBuffer;
 use protocol::gpu_raster::{
     BatchImage, BatchTile, CanvasRead, DrawnOver, GpuRasterClient, GpuRasterClientMsg,
-    GpuRasterMsg, ImagePixels, LentPicture, LentVideo, TileBatch, TilePart, ToGpuRaster,
+    GpuRasterMsg, ImagePixels, LentPicture, LentVideo, PictureOfWebGl, RasterRecorder, TileBatch,
+    TilePart, ToGpuRaster,
 };
 use protocol::message_name::Named;
 use protocol::viz::{
@@ -44,7 +47,7 @@ use protocol::viz::{
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
 use crate::display::{
-    BeforeTiles, DisplayCore, ImageOwner, Lent, NoMoreTiles, Pixels, RecorderId,
+    BeforeTiles, DisplayCore, ImageOwner, Lent, NoMoreTiles, NotMade, Pixels, RecorderId,
     SharedImageFailure, SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn, VideoToLend,
 };
 use crate::gpu_watchdog::WatchedThread;
@@ -57,6 +60,7 @@ use crate::{
     AggregatedFrame, BeginFrameSource, CopyFailure, DirectRenderer, DisplayScheduler,
     OwnedAggregatedFrame,
 };
+use canvas_commands::{CanvasCommands, Images};
 
 /// Viz's way to the browser (`mojom::FrameSinkManagerClient`), for what it
 /// tells the browser ([`VizHostMsg`]). Called on Viz's threads, so it only
@@ -81,6 +85,21 @@ struct SharedImageId(u64);
 struct SharedImageLease {
     id: SharedImageId,
     release_tx: Sender<VizToGpu>,
+    /// What draws it waits here yet ([`CanvasCommands`]), for this thread alone to know.
+    is_held_back: AtomicBool,
+}
+
+impl SharedImageLease {
+    fn set_held_back(&self, is_held_back: bool) {
+        self.is_held_back.store(is_held_back, Ordering::Relaxed);
+    }
+}
+
+/// Whether `image` is one that `CrGpuMain` has yet to be told to draw: a frame that shows it
+/// isn't to be drawn before.
+pub(crate) fn is_held_back(image: &SharedImageHandle) -> bool {
+    let image = image.downcast_ref::<SharedImageLease>();
+    image.is_some_and(|image| image.is_held_back.load(Ordering::Relaxed))
 }
 
 /// A tile for `CrGpuMain` to have drawn.
@@ -236,6 +255,14 @@ enum VizToGpu {
         words: u32,
         commands: Vec<SharedBuffer>,
     },
+    /// What WebGL drew is a picture of `process`'s canvases, if it did draw it.
+    DrawWebGl {
+        process: ChildProcessId,
+        mailbox: Mailbox,
+        id: SharedImageId,
+        picture: PromisedImageLease,
+        size: Size,
+    },
     /// The shaders that draw them are compiled, or can't be. No one's command:
     /// `CrGpuMain` finds it so as it waits for one.
     Compiled,
@@ -260,6 +287,13 @@ enum VizToGpu {
     /// watchdog to end the GPU process (`about:gpuhang`).
     Hang,
     Shutdown,
+}
+
+impl VizToGpu {
+    /// Whether it is for a picture that WebGL has yet to draw.
+    fn waits_for_webgl(&self) -> bool {
+        matches!(self, Self::DrawWebGl { picture, .. } if !picture.is_settled())
+    }
 }
 
 /// Viz's threads as a watchdog watches them ([`WatchedThread`]): none
@@ -439,8 +473,9 @@ enum RasterTask {
     Draw(TileBatch),
     BeforeTiles(BeforeTiles),
     Read(CanvasRead),
+    WebGl(PictureOfWebGl),
     DestroyPicture(Mailbox),
-    DestroyPictures,
+    DestroyPictures(Mailbox),
 }
 
 impl From<GpuRasterMsg> for RasterTask {
@@ -458,7 +493,8 @@ impl From<GpuRasterMsg> for RasterTask {
             GpuRasterMsg::Draw(batch) => return Self::Draw(batch),
             GpuRasterMsg::Read(read) => return Self::Read(read),
             GpuRasterMsg::DestroyPicture(picture) => return Self::DestroyPicture(picture),
-            GpuRasterMsg::DestroyPictures => return Self::DestroyPictures,
+            GpuRasterMsg::WebGl(picture) => return Self::WebGl(picture),
+            GpuRasterMsg::DestroyPictures(before) => return Self::DestroyPictures(before),
         })
     }
 }
@@ -657,6 +693,39 @@ fn run_gpu_main<R: DirectRenderer>(
                     }
                     Some(TilesNotDrawn::Failed) => {
                         told.push(GpuToViz::GpuRasterFailed(of.process));
+                    }
+                }
+                if told.into_iter().any(|told| tx.send(told).is_err()) {
+                    break;
+                }
+            }
+            VizToGpu::DrawWebGl {
+                process,
+                mailbox,
+                id,
+                picture,
+                size,
+            } => {
+                let picture = picture.into_image();
+                let image = picture.as_ref().and_then(|picture| picture.image());
+                let image = image.map(|image| renderer.draw_webgl(process, image, size));
+                // The context draws on it again.
+                drop(picture);
+                let mut told = Vec::new();
+                match image.unwrap_or(Ok(None)) {
+                    Ok(Some(image)) => {
+                        gpu_images.insert(id, image);
+                    }
+                    made => {
+                        told.push(GpuToViz::SharedImageFailed {
+                            owner: ImageOwner::Canvases(process),
+                            mailbox,
+                            id,
+                            failure: SharedImageFailure::NoGpu,
+                        });
+                        if made.is_err() {
+                            told.push(GpuToViz::GpuRasterFailed(process));
+                        }
                     }
                 }
                 if told.into_iter().any(|told| tx.send(told).is_err()) {
@@ -963,7 +1032,11 @@ where
             let mut new_shared_image = move || {
                 let id = SharedImageId(next_shared_image_id.get_next());
                 let release_tx = releases.clone();
-                let lease: SharedImageHandle = Arc::new(SharedImageLease { id, release_tx });
+                let lease: SharedImageHandle = Arc::new(SharedImageLease {
+                    id,
+                    release_tx,
+                    is_held_back: AtomicBool::new(false),
+                });
                 (id, lease)
             };
             // What renderer processes may send their sinks: this thread's
@@ -977,6 +1050,7 @@ where
             // The renderer processes' whose tiles the GPU may draw, and whether
             // it does now.
             let mut gpu_raster = GpuRasterClients::new(&init.shared_image_limits);
+            let mut canvas_commands = CanvasCommands::default();
 
             let start = Instant::now();
             // A VSync tick that fired while all interested clients were still
@@ -1033,6 +1107,18 @@ where
                     ImagesRefused::NoMemory => raster_failed(process, core, gpu_raster, clients),
                 }
                 VizToGpu::NoMoreTiles(process, NoMoreTiles::Refused)
+            };
+
+            // `process` may have no image that it wanted drawn: what it is told.
+            let not_drawn = |process: ChildProcessId,
+                             not_made: NotMade,
+                             core: &mut DisplayCore,
+                             clients: &HashMap<FrameSinkId, FrameSinkClient>| {
+                let tell = core.refuse(not_made);
+                let sinks = core.sinks_of(Some(process));
+                if let Some(msg) = tell.tell(sinks.filter_map(|s| clients.get(&s))) {
+                    host(msg);
+                }
             };
 
             let handle_gpu_msg = |msg: GpuToViz,
@@ -1141,6 +1227,9 @@ where
                         handle_gpu_msg(msg, &mut scheduler, &mut core, &mut gpu_raster, &clients);
                     }
                     WakeEvent::WebGlImages => {
+                        if canvas_commands.go_on(&to_gpu).is_err() {
+                            break 'run;
+                        }
                         let told = core.images_settled();
                         notify_activated(&mut core, told);
                     }
@@ -1302,7 +1391,8 @@ where
                             gpu_raster.set(process, client);
                             if gone {
                                 core.lose_raster_images(process);
-                                core.destroy_canvases(process);
+                                canvas_commands.process_gone(process);
+                                core.destroy_canvases(process, None);
                                 let gone = VizToGpu::NoMoreTiles(process, NoMoreTiles::Gone);
                                 if to_gpu.send(gone).is_err() {
                                     break 'run;
@@ -1339,15 +1429,19 @@ where
                                 }
                                 let owner = sink
                                     .map_or(ImageOwner::Canvases(process), ImageOwner::Sink);
-                                let id_of = |core: &DisplayCore, image| {
+                                let mut its = Images::default();
+                                let mut id_of = |core: &DisplayCore, image| {
                                     let image = core.shared_image(owner, image)?;
-                                    Some(image.downcast_ref::<SharedImageLease>()?.id)
+                                    let id = image.downcast_ref::<SharedImageLease>()?.id;
+                                    its.used.push(Arc::clone(image));
+                                    Some(id)
                                 };
                                 let to_lend = |LentPicture { picture, image }| {
                                     (image, id_of(&core, picture))
                                 };
                                 let lent = lent.into_iter().map(to_lend).collect();
                                 let mut to_make = Vec::with_capacity(tiles.len());
+                                let mut drawn = Vec::with_capacity(tiles.len());
                                 for tile in tiles {
                                     let BatchTile { mailbox, size, over } = tile;
                                     let was = match over {
@@ -1362,16 +1456,12 @@ where
                                     {
                                         Ok(charge) => {
                                             let (id, lease) = new_shared_image();
+                                            drawn.push(Arc::clone(&lease));
                                             core.insert_shared_image(owner, mailbox, lease, charge);
                                             Some(id)
                                         }
                                         Err(not_made) => {
-                                            let tell = core.refuse(not_made);
-                                            let sinks = core.sinks_of(Some(process));
-                                            let sinks = sinks.filter_map(|s| clients.get(&s));
-                                            if let Some(msg) = tell.tell(sinks) {
-                                                host(msg);
-                                            }
+                                            not_drawn(process, not_made, &mut core, &clients);
                                             None
                                         }
                                     };
@@ -1387,18 +1477,70 @@ where
                                     words,
                                     commands: commands.into_iter().map(Into::into).collect(),
                                 };
-                                if to_gpu.send(draw).is_err() {
+                                its.drawn = drawn;
+                                let sent = match recorder {
+                                    RasterRecorder::Tiles => {
+                                        to_gpu.send(draw).map_err(|_| Closed)
+                                    }
+                                    RasterRecorder::Canvases => {
+                                        canvas_commands.send(process, draw, its, &to_gpu)
+                                    }
+                                };
+                                if sent.is_err() {
                                     break 'run;
+                                }
+                            }
+                            RasterTask::WebGl(PictureOfWebGl {
+                                mailbox,
+                                picture,
+                                size,
+                            }) => {
+                                let owner = ImageOwner::Canvases(process);
+                                let charge = core.validate_drawn_image(owner, mailbox, size);
+                                // Whether it may have one or not, nobody asks for it again.
+                                match (core.take_webgl_image(process, picture), charge) {
+                                    (Some(picture), Ok(charge)) => {
+                                        let (id, lease) = new_shared_image();
+                                        let its = Images {
+                                            drawn: vec![Arc::clone(&lease)],
+                                            used: Vec::new(),
+                                        };
+                                        core.insert_shared_image(owner, mailbox, lease, charge);
+                                        let draw = VizToGpu::DrawWebGl {
+                                            process,
+                                            mailbox,
+                                            id,
+                                            picture,
+                                            size,
+                                        };
+                                        let sent =
+                                            canvas_commands.send(process, draw, its, &to_gpu);
+                                        if sent.is_err() {
+                                            break 'run;
+                                        }
+                                    }
+                                    (None, Ok(_)) => {}
+                                    (_, Err(not_made)) => {
+                                        not_drawn(process, not_made, &mut core, &clients);
+                                    }
                                 }
                             }
                             RasterTask::Read(read) => match gpu_raster.read(process, read) {
                                 Ok(Some(reading)) => {
                                     let picture = core
-                                        .shared_image(ImageOwner::Canvases(process), read.picture)
-                                        .and_then(|it| it.downcast_ref::<SharedImageLease>());
-                                    if let Some(picture) = picture {
-                                        let read = VizToGpu::ReadCanvas(picture.id, reading);
-                                        if to_gpu.send(read).is_err() {
+                                        .shared_image(ImageOwner::Canvases(process), read.picture);
+                                    let id = picture
+                                        .and_then(|it| it.downcast_ref::<SharedImageLease>())
+                                        .map(|picture| picture.id);
+                                    if let Some(id) = id {
+                                        let its = Images {
+                                            drawn: Vec::new(),
+                                            used: picture.cloned().into_iter().collect(),
+                                        };
+                                        let read = VizToGpu::ReadCanvas(id, reading);
+                                        let sent =
+                                            canvas_commands.send(process, read, its, &to_gpu);
+                                        if sent.is_err() {
                                             break 'run;
                                         }
                                     }
@@ -1414,14 +1556,25 @@ where
                             RasterTask::DestroyPicture(picture) => {
                                 core.destroy_shared_image(ImageOwner::Canvases(process), picture);
                             }
-                            RasterTask::DestroyPictures => core.destroy_canvases(process),
+                            RasterTask::DestroyPictures(before) => {
+                                core.destroy_canvases(process, Some(before));
+                            }
                             RasterTask::BeforeTiles(what) => {
                                 let of = RecorderId { process, recorder };
-                                let command = match core.before_tiles(of, &what) {
-                                    Ok(is_for_gpu) => {
-                                        is_for_gpu.then_some(VizToGpu::BeforeTiles(of, what))
+                                let now = |command| to_gpu.send(command).map_err(|_| Closed);
+                                let sent = match (core.before_tiles(of, &what), recorder) {
+                                    (Ok(false), _) => Ok(()),
+                                    (Ok(true), RasterRecorder::Tiles) => {
+                                        now(VizToGpu::BeforeTiles(of, what))
                                     }
-                                    Err(why) => Some(images_refused(
+                                    (Ok(true), RasterRecorder::Canvases) => canvas_commands.send(
+                                        process,
+                                        VizToGpu::BeforeTiles(of, what),
+                                        Images::default(),
+                                        &to_gpu,
+                                    ),
+                                    // What waits builds on nothing then, as what comes after.
+                                    (Err(why), _) => now(images_refused(
                                         process,
                                         why,
                                         &mut core,
@@ -1429,7 +1582,7 @@ where
                                         &clients,
                                     )),
                                 };
-                                if command.is_some_and(|command| to_gpu.send(command).is_err()) {
+                                if sent.is_err() {
                                     break 'run;
                                 }
                             }

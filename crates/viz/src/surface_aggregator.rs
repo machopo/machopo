@@ -25,6 +25,7 @@ use protocol::viz::{
 use protocol::webgl::WebGlContextId;
 
 use crate::display::SharedImageHandle;
+use crate::thread::is_held_back;
 use crate::video_streams::VideoStreams;
 use crate::webgl_images::{ContextOf, PromisedImageLease, ShownPicture, ShownPictures};
 
@@ -75,11 +76,11 @@ impl Surface {
 
     /// Whether some image that the frame draws is yet to be drawn itself.
     fn awaits_images(&self) -> bool {
-        let promised = |image: &SharedImageHandle| {
-            let image = image.downcast_ref::<PromisedImageLease>();
-            image.is_some_and(|image| !image.is_settled())
+        let is_to_come = |image: &SharedImageHandle| {
+            let promised = image.downcast_ref::<PromisedImageLease>();
+            promised.is_some_and(|image| !image.is_settled()) || is_held_back(image)
         };
-        self.images.values().any(promised)
+        self.images.values().any(is_to_come)
     }
 }
 

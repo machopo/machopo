@@ -252,7 +252,7 @@ impl Gpu {
         let [GpuRasterMsg::LetGo, lost @ ..] = &sent[..] else {
             return false;
         };
-        let is_it = |msg| matches!(msg, &GpuRasterMsg::DestroyPictures);
+        let is_it = |msg| matches!(msg, &GpuRasterMsg::DestroyPictures(_));
         !lost.is_empty() && lost.iter().all(is_it)
     }
 }
@@ -441,7 +441,8 @@ impl Kept {
                 }
                 msg @ (GpuRasterMsg::Read(_)
                 | GpuRasterMsg::DestroyPicture(_)
-                | GpuRasterMsg::DestroyPictures) => panic!("{msg:?} of tiles"),
+                | GpuRasterMsg::WebGl(_)
+                | GpuRasterMsg::DestroyPictures(_)) => panic!("{msg:?} of tiles"),
             }
         }
         (regions, batches)

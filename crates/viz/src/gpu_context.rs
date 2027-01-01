@@ -25,8 +25,10 @@ use crate::display::{PixelBytes, Pixels};
 use crate::picture_reader::PlanePipelines;
 use crate::video::{PICTURE_WGSL, UploadedVideo, VIDEO_WGSL};
 use crate::video_converter::{CONVERTED_FORMAT, ConverterPipelines};
+use crate::webgl_converter::WebGlConverter;
 use crate::wgpu_renderer::{
-    AlphaType, QUAD_WGSL, QuadShader, SHADER, SurfaceOrigin, UploadedResource, Vertex,
+    AlphaType, DISPLAY_P3_WGSL, QUAD_WGSL, QuadShader, SHADER, SurfaceOrigin, UploadedResource,
+    Vertex,
 };
 
 /// The environment variable that picks the adapter: `cpu` for the CPU
@@ -192,6 +194,8 @@ pub(crate) struct GpuContext {
     plane_pipelines: OnceLock<PlanePipelines>,
     /// What a video's picture is made RGB by for WebGL, made when one first is.
     converter_pipelines: OnceLock<ConverterPipelines>,
+    /// What makes what WebGL drew a canvas's picture, made when one first is.
+    webgl_converter: OnceLock<WebGlConverter>,
     /// The quads' pipeline for each output format drawn to.
     pipelines: Mutex<HashMap<PipelineKey, wgpu::RenderPipeline>>,
     /// 1x1 opaque white, used for solid color quads.
@@ -283,7 +287,7 @@ pub(crate) fn needs_backdrop(blend: BlendMode) -> bool {
 /// The quads' shader, whole.
 pub(crate) fn quad_shader() -> String {
     format!(
-        "{QUAD_WGSL}{SHADER}{}{}",
+        "{QUAD_WGSL}{DISPLAY_P3_WGSL}{SHADER}{}{}",
         crate::rounded_corner::ROUNDED_CLIP_WGSL,
         crate::filters::COLOR_MATRIX_WGSL
     )
@@ -359,7 +363,27 @@ fn tolerating_validation() -> bool {
 }
 
 #[cfg(test)]
-pub(crate) static TOLERATE_VALIDATION: AtomicBool = AtomicBool::new(false);
+static TOLERATE_VALIDATION: AtomicBool = AtomicBool::new(false);
+
+/// Lets Viz's tests of catching a validation error make one without a
+/// panic in a debug build, while it is held.
+#[cfg(test)]
+pub(crate) struct Tolerating;
+
+#[cfg(test)]
+impl Tolerating {
+    pub(crate) fn new() -> Self {
+        TOLERATE_VALIDATION.store(true, Ordering::Release);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for Tolerating {
+    fn drop(&mut self) {
+        TOLERATE_VALIDATION.store(false, Ordering::Release);
+    }
+}
 
 #[cfg(test)]
 fn tolerating_validation() -> bool {
@@ -938,6 +962,7 @@ impl GpuContext {
             video_shader: OnceLock::new(),
             plane_pipelines: OnceLock::new(),
             converter_pipelines: OnceLock::new(),
+            webgl_converter: OnceLock::new(),
             pipelines: Mutex::default(),
             white,
             submit_lock: Arc::new(Mutex::new(())),
@@ -1086,6 +1111,11 @@ impl GpuContext {
         self.converter_pipelines.get_or_init(|| {
             ConverterPipelines::new(&self.device, &self.video_layout, &self.uniforms_layout)
         })
+    }
+
+    pub(crate) fn webgl_converter(&self) -> &WebGlConverter {
+        self.webgl_converter
+            .get_or_init(|| WebGlConverter::new(&self.device, &self.bind_group_layout))
     }
 
     fn make_video_shader(&self) -> (wgpu::ShaderModule, wgpu::PipelineLayout) {

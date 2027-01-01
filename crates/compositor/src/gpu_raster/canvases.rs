@@ -12,7 +12,8 @@
 //! One canvas is drawn on another by its picture there ([`GpuCanvas::snapshot`]), which
 //! the batch names: its pixels stay where they are. A thread that draws what another
 //! has drawn waits till that is sent, before it takes its turn to record. Videos' pictures
-//! that a decoder left there are named too ([`VideoOnGpu`]).
+//! that a decoder left there are named too ([`VideoOnGpu`]), and what WebGL drew is such a
+//! picture once it is asked for ([`GpuCanvases::of_webgl`]).
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
@@ -23,12 +24,12 @@ use compositor_paint::PaintOp;
 use gfx::{ImageData, Size, TextureBacking};
 use protocol::gpu_raster::{
     BatchTile, CanvasRead, DrawnOver, GpuRasterClientMsg, GpuRasterMsg, LentPicture,
-    MAX_BATCH_TILES, MAX_CANVAS_PIXELS, RasterRecorder,
+    MAX_BATCH_TILES, MAX_CANVAS_PIXELS, PictureOfWebGl, RasterRecorder,
 };
 use protocol::viz::{
     CANVAS_IMAGES_PER_PROCESS, CANVAS_PICTURES, DecodedPictureId, MAX_TEXTURE_SIZE, Mailbox,
 };
-use protocol::webgl::VideoConversion;
+use protocol::webgl::{VideoConversion, WebGlPictureId};
 use raster::{CanvasDrawing, LentImage, NotRecorded, RasterCache};
 
 use super::{GpuRasterLink, Recording};
@@ -82,6 +83,8 @@ struct State {
     used_images: usize,
     /// How many times all that was there was lost.
     lost: u64,
+    /// What was there as it was lost last is called less than this.
+    lost_before: u64,
 }
 
 /// What the GPU process has of them, for whoever records one.
@@ -157,9 +160,15 @@ impl GpuCanvases {
     /// What was lost by now goes from there, for nothing is to build on it: the pictures
     /// too, which script may hold for long yet, of no use to it.
     fn keep_up(&self, there: &mut There) {
-        let (lost, image_bytes, has_pictures) = {
-            let state = self.state();
-            (state.lost, state.image_bytes, state.used_images > 0)
+        let (lost, lost_before, image_bytes, has_pictures) = {
+            let State {
+                lost,
+                lost_before,
+                image_bytes,
+                used_images,
+                ..
+            } = *self.state();
+            (lost, lost_before, image_bytes, used_images > 0)
         };
         if there.lost == lost {
             return;
@@ -167,7 +176,7 @@ impl GpuCanvases {
         there.let_go(&self.link);
         (there.lost, there.image_bytes) = (lost, image_bytes);
         if has_pictures {
-            self.send_or_gone(GpuRasterMsg::DestroyPictures);
+            self.send_or_gone(GpuRasterMsg::DestroyPictures(Mailbox(lost_before)));
         }
     }
 
@@ -218,6 +227,8 @@ impl GpuCanvases {
 
     fn lose_all(&self, mut state: MutexGuard<'_, State>) {
         state.lost = state.lost.saturating_add(1);
+        // Of what WebGL draws, the next may be told of before these are destroyed.
+        state.lost_before = self.mailboxes.get_next();
         let are_any_lost = state.used_images > 0;
         drop(state);
         self.let_go_if_unused();
@@ -266,6 +277,44 @@ impl GpuCanvases {
             lost,
             room: Arc::new(room),
         })
+    }
+
+    /// What a WebGL context drew, of `size`, as an image to draw, as [`GpuCanvas::snapshot`]
+    /// gives one: `copy` has the context give it ([`WebGlMsg::Copy`]), if there is room for
+    /// it. `None` if there isn't, or `copy` gives none.
+    ///
+    /// Any thread's: the GPU process hears of it at once, and waits for it to be drawn.
+    ///
+    /// [`WebGlMsg::Copy`]: protocol::webgl::WebGlMsg::Copy
+    pub fn of_webgl(
+        self: &Arc<Self>,
+        size: Size,
+        copy: impl FnOnce() -> Option<WebGlPictureId>,
+    ) -> Option<ImageData> {
+        let sides = [size.width, size.height];
+        let is_one = |side| (1..=MAX_TEXTURE_SIZE).contains(side);
+        if !sides.iter().all(is_one) {
+            return None;
+        }
+        let (room, lost) = self.room(size, 1)?;
+        let picture = copy()?;
+        let image = ClientSharedImage::of_canvas(self, self.next_mailbox());
+        let made = PictureOfWebGl {
+            mailbox: image.mailbox(),
+            picture,
+            size,
+        };
+        let sent = self
+            .link
+            .send(RasterRecorder::Canvases, GpuRasterMsg::WebGl(made));
+        sent.ok()?;
+        let picture = Picture {
+            image,
+            size,
+            lost,
+            room,
+        };
+        Some(ImageData::on_gpu(size, picture))
     }
 
     /// Has the GPU process draw `canvases`, each as its next picture: in batches, each
@@ -671,7 +720,7 @@ impl GpuCanvas {
     }
 }
 
-/// What the GPU process has the pixels of a canvas's snapshot as.
+/// What the GPU process has the pixels of a canvas's snapshot as, whoever drew it.
 struct Picture {
     image: ClientSharedImage,
     size: Size,
@@ -684,9 +733,11 @@ struct Picture {
 impl TextureBacking for Picture {
     fn read(&self) -> Option<Vec<u8>> {
         self.image.wait_until_sent();
-        let canvases = &self.room.canvases;
-        let is_lost = canvases.state().lost != self.lost;
-        (!is_lost).then(|| canvases.read(&self.image, self.size))?
+        (!self.is_lost()).then(|| self.room.canvases.read(&self.image, self.size))?
+    }
+
+    fn is_lost(&self) -> bool {
+        self.room.canvases.state().lost != self.lost
     }
 }
 

@@ -240,6 +240,16 @@ pub trait DirectRenderer {
     ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
         Err(TilesNotDrawn::Dropped)
     }
+    /// `picture`, which WebGL drew for `process`, as a picture of canvases, if it is of
+    /// `size`. None too if it isn't there any more, or the GPU draws nothing for that.
+    fn draw_webgl(
+        &mut self,
+        _process: ChildProcessId,
+        _picture: &SharedImageHandle,
+        _size: Size,
+    ) -> Result<Option<SharedImageHandle>, TilesNotDrawn> {
+        Ok(None)
+    }
     /// What hangs up once the shaders that draw tiles are compiled, or can't
     /// be: [`compiled`](Self::compiled) then says which. None while none are
     /// being compiled.
@@ -869,8 +879,7 @@ impl DisplayCore {
     ) -> TellClient {
         // Whether it may have one or not, nobody asks for this picture again.
         let process = self.surfaces.processes.get(&sink);
-        let image = process.and_then(|&process| self.webgl_images.take(process, picture));
-        let lease = image.map(|image| PromisedImageLease::new(image, Arc::clone(&self.let_go)));
+        let lease = process.and_then(|&process| self.take_webgl_image(process, picture));
         let owner = ImageOwner::Sink(sink);
         let charge = match self.room_for(owner, mailbox, 0, ImageKind::Tile) {
             Ok(charge) => charge,
@@ -881,6 +890,16 @@ impl DisplayCore {
             None => tracing::debug!(?sink, ?picture, "viz: no such picture of WebGL's"),
         }
         TellClient::Nothing
+    }
+
+    /// What `process` was promised as `picture`: once.
+    pub(crate) fn take_webgl_image(
+        &self,
+        process: ChildProcessId,
+        picture: WebGlPictureId,
+    ) -> Option<PromisedImageLease> {
+        let image = self.webgl_images.take(process, picture)?;
+        Some(PromisedImageLease::new(image, Arc::clone(&self.let_go)))
     }
 
     /// Some of the images that were promised are drawn, or never will be.
@@ -1119,14 +1138,18 @@ impl DisplayCore {
         }
     }
 
-    /// As [`Self::destroy_shared_image`], of all the pictures of `process`'s canvases.
-    pub(crate) fn destroy_canvases(&mut self, process: ChildProcessId) {
-        self.destroy_all_of(ImageOwner::Canvases(process));
+    /// As [`Self::destroy_shared_image`], of the pictures of `process`'s canvases: all, or
+    /// those with a number less than that.
+    pub(crate) fn destroy_canvases(&mut self, process: ChildProcessId, before: Option<Mailbox>) {
+        self.destroy_all_of(ImageOwner::Canvases(process), before);
         self.usage.destroyed(process);
     }
 
-    fn destroy_all_of(&mut self, owner: ImageOwner) {
-        let gone = self.shared_images.extract_if(|(of, _), _| *of == owner);
+    fn destroy_all_of(&mut self, owner: ImageOwner, before: Option<Mailbox>) {
+        let is_gone = |&(of, mailbox): &(ImageOwner, Mailbox)| {
+            of == owner && before.is_none_or(|before| mailbox.0 < before.0)
+        };
+        let gone = self.shared_images.extract_if(|its, _| is_gone(its));
         for (_, (_, charge)) in gone {
             self.usage.remove(charge);
         }
@@ -1309,7 +1332,7 @@ impl DisplayCore {
         }
         let activated = self.surfaces.remove(sink);
         // Its shared images go with it (its channel to the GPU closed).
-        self.destroy_all_of(ImageOwner::Sink(sink));
+        self.destroy_all_of(ImageOwner::Sink(sink), None);
         self.embedded.remove(&sink);
         self.needs_draw = true;
         self.told(activated)
@@ -3457,7 +3480,7 @@ mod tests {
         assert_eq!(made(&mut display, OTHER, 5), TellClient::ContextLost);
         display.core.destroy_shared_image(canvases, Mailbox(1));
         assert_eq!(made(&mut display, OTHER, 6), TellClient::Nothing, "stands");
-        display.core.destroy_canvases(ChildProcessId(2));
+        display.core.destroy_canvases(ChildProcessId(2), None);
         assert_eq!(made(&mut display, OTHER, 7), TellClient::ContextLost);
 
         // The GPU out of memory: its room given back, told once.

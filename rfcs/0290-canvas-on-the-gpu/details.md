@@ -376,6 +376,23 @@ Chromium 的 shared image 也屬於 process 的 GPU 通道，不屬於哪個 fra
 - **顏色的邊緣和 CPU 畫的不一樣**：影片每四個像素才有一個顏色，GPU 從旁邊平均過去，和 `<video>` 自己顯示的一樣，CPU 取最近的。所以測試比的是平均差：樣本的影片差 0.5 到 0.7（滿分 255），畫歪一個像素會超過 1.3。
 - **還是走 CPU 的**：CPU 解碼的影片轉好再送過去；`createImageBitmap(video)` 要像素，照舊讀回來。
 
+### WebGL 畫的
+
+WebGL 在 GPU process 的另一條 thread 上畫，renderer 送出指令就走，不等它。所以 2D 的畫布要畫它時，那張圖多半還沒好。三家都只擋 2D 的那一串指令（讀原始碼）：
+
+| | 怎麼拿 | 沒畫好時誰等 |
+|---|---|---|
+| Chromium | 在 GPU 上複製一份（`RasterInterface::CopySharedImage`），沒再畫之前一直用同一份 | GPU process 的排程只擋那一串指令（`SyncToken`） |
+| Firefox | 兩種畫布在同一條 thread 上畫，WebGL 做一張快照給 2D 那一側（`CanvasChild::SnapshotExternalCanvas`） | 2D 那一串指令停在那裡，等快照做好（`CanvasTranslator::PauseUntilSync`） |
+| WebKit | WebGL 做一張快照放進 GPU process 裡共用的快取，2D 那一側用編號拿（`RemoteSharedResourceCache`） | 2D 那一串指令延後，thread 照樣做別的（`cacheNativeImageFromSharedNativeImage`） |
+| 這裡 | 和 Chromium 一樣 | 和 Chromium 一樣：只擋那個 process 的畫布（`CanvasCommands`） |
+
+- **為什麼要複製一份**：WebGL 的圖上下顛倒，可能沒有乘上 alpha，也可能是 `display-p3`。轉成和別的畫布一樣，錄、借、讀回像素的程式都不用分。
+- **WebGL 那一側**：交出去的是原本那張，自己複製一份接著畫，和 `preserveDrawingBuffer` 時顯示一個 frame 一樣（`DrawingBuffer::hand_over`）。
+- **不讓它堆起來**：頁面可以在同一格裡一直「畫一點、拿一張」。顯示的圖有 frame 在擋，這種沒有，所以 Viz 用完之前都算在路上，一個 context 最多四張，再多就等。
+- **哪些還是讀回來**：`toDataURL()` 這些要像素的；`createImageBitmap()` 和 `transferToImageBitmap()` 遇到沒有乘上 alpha 或 `display-p3` 的畫布時，因為它們之後可能再變成 texture，要原來的值；worker 裡的 WebGL，等第 3 段。
+- **不見了的和新的**：context 不見時 renderer 說「之前的都丟掉」，但 WebGL 的圖不是由畫布的那條 thread 送的，新的第一張可能比這句話先到。所以這句話帶一個編號，只丟比它小的。
+
 ## 三家的做法
 
 2026-12-31 讀的，都是各自的 `main`。Chromium 是 `f7fea509a2b8`，其他兩家沒有記 commit。

@@ -477,6 +477,10 @@ mod tests {
                 *self.0.lock().unwrap() += 1;
                 Some(vec![0, 0, 0, 255, 255, 255, 255, 255])
             }
+
+            fn is_lost(&self) -> bool {
+                false
+            }
         }
         let reads = Arc::new(Mutex::new(0));
         let data = ImageData::on_gpu(Size::new(2, 1), Kept(reads.clone()));

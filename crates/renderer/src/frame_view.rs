@@ -5636,6 +5636,7 @@ impl dom_api::FrameLayout for Frame {
         let webgl = self.shared.webgl.as_ref();
         let webgl = webgl.ok_or(webgl::NoContext::NoGpu)?;
         let (context, created) = webgl.create(wanted, Some(self.local_root))?;
+        let context = context.with_canvases(self.widget.gpu_canvases.clone());
         Ok((Box::new(context), created))
     }
 
@@ -8653,6 +8654,9 @@ mod tests {
             Some(webgl::WebGlPictureId { context, number })
         }
         fn present(&self) -> Option<()> {
+            None
+        }
+        fn snapshot(&self, _: gfx::Size) -> Option<gfx::ImageData> {
             None
         }
         fn submit(&self) {}

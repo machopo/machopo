@@ -21,7 +21,7 @@
 | 2 來源：都不讀回來 | 🚧 | |
 | 2a　另一個畫布；畫布的圖片改成屬於整個 renderer process | ✅ | 2027-01-01 |
 | 2b　硬體解碼的影片 | ✅ | 2027-01-01 |
-| 2c　WebGL 畫到 2D 的畫布 | | |
+| 2c　WebGL 畫到 2D 的畫布 | ✅ | 2027-01-01 |
 | 2d　2D 的畫布當 WebGL 的 texture | | |
 | 2e　小的畫布畫了 GPU 上的東西時，改用 GPU | | |
 | 2f　收尾：`bench.py canvas`、整個階段的檢查 | | |
@@ -160,3 +160,13 @@
 - `browser` 的 `video_element::a_flash_is_seen_as_its_beep_is_heard` 在九個測試程式同時跑時失敗過一次：兩個 MP4 各數到 5 次閃光，應該是 4。它沒有畫布，也不用顯示卡解碼，走不到這一步改的程式。之後單獨跑 6 次、把 CPU 占滿跑 150 次都過，沒有重現。讀程式的推測：renderer 收回一張已經告訴 Viz、還沒到時間的畫面，之後再說一次時會複製成新的圖（`video_output.rs` 的 `show`），而測試數的是白色的圖有幾張，把收回的也算進去。
 - mutation test 34 個都抓到（`mutants-videos.toml`）。第一輪漏掉 1 個：轉換用的 texture 從池子拿出來卻沒有用，補了測試。
 - `browser` 的 `made_messages_have_tiles_drawn` 用亂數做訊息，一批多了「影片」之後，64 個 byte 做出來的幾乎沒有一批全對，要看的情況一次都沒有出現。改成長短不一的輸入（沒有的部分是空的），一萬次裡各出現二三十次。
+- `test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗。
+
+**2c，WebGL 畫到 2D 的畫布**（2027-01-01）。一樣要 `--gpu-canvas`：
+
+- 怎麼做在 `docs/architecture.md` 的同一段，理由在 `details.md` 的「WebGL 畫的」。
+- 同一個頁面由 GPU 畫和由 CPU 畫，最多差 2/255。由 CPU 畫時 WebGL 讀回來 36 次，由 GPU 畫時 WebGL 和畫布都是 0 次。
+- `browser` 425 + 605、`canvas` 34、`compositor` 368、`dom_api` 91 + 333、`dom_js` 11 + 1,333 + 1、`gfx` 52、`protocol` 158 + 28、`raster` 190、`renderer` 543、`shell` 225 + 26 + 1 + 1,355、`viz` 552 + 1、`webgl` 175 個測試都過；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。
+- 等 WebGL 畫好的測試（`viz` 的 `thread::tests::tiles::webgl`）24 個一起跑，共 4,000 次，沒有失敗。
+- mutation test 74 個都抓到（`mutants-webgl.toml`）。第一輪 75 個漏掉 4 個：3 個補了測試（超過一種顏色最亮的光、等著要讀的圖片先被放掉、複製之後畫布上的東西還在）；1 個是多餘的程式，拿掉了（分開看沒有 alpha 的畫布）。
+- `test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗。

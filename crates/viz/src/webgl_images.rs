@@ -29,16 +29,25 @@ const MAX_PROMISED: usize = 8 * MAX_CONTEXTS;
 
 /// One that is drawn, or yet to be.
 #[derive(Default)]
-pub(crate) struct PromisedImage(OnceLock<Option<SharedImageHandle>>);
+pub(crate) struct PromisedImage(OnceLock<Option<Drawn>>);
+
+struct Drawn {
+    image: SharedImageHandle,
+    /// What goes once nobody has the image any more.
+    _counted: Option<Box<dyn Send + Sync>>,
+}
 
 impl PromisedImage {
     fn drawn(image: SharedImageHandle) -> Self {
-        Self(OnceLock::from(Some(image)))
+        Self(OnceLock::from(Some(Drawn {
+            image,
+            _counted: None,
+        })))
     }
 
     /// None as long as it isn't drawn, or if it never will be.
     pub(crate) fn image(&self) -> Option<&SharedImageHandle> {
-        self.0.get()?.as_ref()
+        Some(&self.0.get()?.as_ref()?.image)
     }
 }
 
@@ -72,6 +81,11 @@ impl PromisedImageLease {
     pub(crate) fn image(&self) -> Option<&SharedImageHandle> {
         self.image.as_ref()?.image()
     }
+
+    /// It itself, for a thread that may wait for the driver.
+    pub(crate) fn into_image(mut self) -> Option<Arc<PromisedImage>> {
+        self.image.take()
+    }
 }
 
 impl Drop for PromisedImageLease {
@@ -90,8 +104,25 @@ pub(crate) struct Promise {
 
 impl Promise {
     pub(crate) fn keep(self, image: Option<SharedImageHandle>) {
+        self.settle(image, None);
+    }
+
+    /// As that, and `counted` goes once nobody has the image any more.
+    pub(crate) fn keep_counted(
+        self,
+        image: Option<SharedImageHandle>,
+        counted: impl Send + Sync + 'static,
+    ) {
+        self.settle(image, Some(Box::new(counted)));
+    }
+
+    fn settle(self, image: Option<SharedImageHandle>, counted: Option<Box<dyn Send + Sync>>) {
+        let drawn = image.map(|image| Drawn {
+            image,
+            _counted: counted,
+        });
         // Only this can have settled it.
-        drop(self.image.0.set(image));
+        drop(self.image.0.set(drawn));
     }
 }
 

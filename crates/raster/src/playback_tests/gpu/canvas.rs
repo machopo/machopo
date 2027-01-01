@@ -559,6 +559,10 @@ impl gfx::TextureBacking for OfAnother {
         *self.reads.lock().unwrap() += 1;
         Some(self.pixels.clone())
     }
+
+    fn is_lost(&self) -> bool {
+        false
+    }
 }
 
 /// An image that the GPU has is drawn as if it had been sent, however it is drawn: smaller

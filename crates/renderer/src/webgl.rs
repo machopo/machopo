@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use base::{AtomicSequenceNumber, SequenceNumber};
-use gfx::ImageData;
+use compositor::GpuCanvases;
+use gfx::{ImageData, Size};
 use ipc::endpoint::Platform;
 use media::{LeftPixels, left_picture};
 use protocol::control_channel::SendError;
@@ -297,6 +298,7 @@ impl InProcess {
         Some(WebGlContext {
             opened: Arc::new(Opened { all, context }),
             shown: AtomicSequenceNumber::default(),
+            canvases: None,
         })
     }
 
@@ -516,9 +518,17 @@ pub struct WebGlContext {
     opened: Arc<Opened>,
     /// Its pictures' numbers.
     shown: AtomicSequenceNumber<u64>,
+    /// Of whom other canvases are drawn with what it draws, if that is the GPU process.
+    canvases: Option<Arc<GpuCanvases>>,
 }
 
 impl WebGlContext {
+    /// Others may be drawn with what it draws by `canvases`, if there are any.
+    pub(crate) fn with_canvases(mut self, canvases: Option<Arc<GpuCanvases>>) -> Self {
+        self.canvases = canvases;
+        self
+    }
+
     /// Why it draws nothing any more, and never will, once that is so.
     pub fn loss(&self) -> Option<Loss> {
         let state = self.opened.context.state();
@@ -542,15 +552,27 @@ impl WebGlContext {
     /// it isn't waited for, but the pictures before it may be, if they are too many. None if
     /// the context is lost.
     pub fn show(&self) -> Option<WebGlPictureId> {
+        self.give_picture(WebGlMsg::Show)
+    }
+
+    fn give_picture(&self, give: impl FnOnce(u64) -> WebGlMsg) -> Option<WebGlPictureId> {
         if !self.waits_for_room(SHOWN_ON_THE_WAY) {
             return None;
         }
         let number = self.shown.get_next();
-        self.opened.tell(WebGlMsg::Show(number));
+        self.opened.tell(give(number));
         Some(WebGlPictureId {
             context: self.opened.context.id,
             number,
         })
+    }
+
+    /// What it drew till now, of `size`, as an image to draw that the GPU process has, if it
+    /// has room for that: it isn't waited for, but those before it may be, if the GPU has too
+    /// many yet to draw. None too if the context is lost.
+    pub fn snapshot(&self, size: Size) -> Option<ImageData> {
+        let canvases = self.canvases.as_ref()?;
+        canvases.of_webgl(size, || self.give_picture(WebGlMsg::Copy))
     }
 
     /// Has it present what it drew till now, wherever its canvas is on the screen, once that
@@ -610,6 +632,9 @@ impl WebGlContext {
 
     /// What it answers, once what it was sent before is done. None if it is lost.
     pub fn ask(&self, question: Question) -> Option<Answer> {
+        if let Question::CanvasPixels(which) = &question {
+            tracing::debug!(webgl_read = 1, ?which, "what WebGL drew read back");
+        }
         self.wait_for_answer(WebGlMsg::Ask(question))
     }
 
@@ -638,6 +663,10 @@ impl webgl::Gpu for WebGlContext {
 
     fn present(&self) -> Option<()> {
         Self::present(self)
+    }
+
+    fn snapshot(&self, size: Size) -> Option<ImageData> {
+        Self::snapshot(self, size)
     }
 
     fn submit(&self) {
@@ -682,8 +711,10 @@ impl Drop for WebGlContext {
 mod tests {
     use std::time::Duration;
 
+    use compositor::GpuRasterLink;
     use crossbeam_channel::{Receiver, Sender, unbounded};
-    use gfx::{Size, VideoRotation};
+    use gfx::VideoRotation;
+    use protocol::gpu_raster::{GpuRasterClientMsg, GpuRasterMsg, ToGpuRaster};
     use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
     use protocol::webgl::{
         Compiled, DrawingBufferAttributes, Limits, Log, ShaderId, WebGl2Limits, WebGlVersion,
@@ -985,6 +1016,75 @@ mod tests {
         });
         assert_eq!(context.show(), None);
         assert!(gpu.sent.try_recv().is_err());
+    }
+
+    /// A frame sink's channel to a GPU process, which keeps what it is told of canvases.
+    struct ToCanvases(Arc<GpuCanvases>, Receiver<GpuRasterMsg>);
+
+    impl ToCanvases {
+        fn new() -> Self {
+            let (sender, told) = unbounded();
+            let link = GpuRasterLink::new(
+                move |ToGpuRaster { msg, .. }| {
+                    sender.send(msg).unwrap();
+                    Ok(())
+                },
+                |_| unreachable!("nothing is recorded"),
+            );
+            let canvases = GpuCanvases::new(link, |_, _| None, |_| None, || ());
+            canvases.told(GpuRasterClientMsg::On {
+                image_bytes: 0,
+                canvas_bytes: 1 << 20,
+            });
+            Self(canvases, told)
+        }
+    }
+
+    /// What it drew is copied for other canvases by a number that no picture that is shown
+    /// has, and they hear what is theirs then: nothing is, without them, or once it is lost,
+    /// and nothing has to be copied that they have no room for.
+    #[test]
+    fn a_canvas_is_copied_for_others() {
+        let gpu = Gpu::new();
+        let ToCanvases(canvases, told) = &ToCanvases::new();
+        let context = gpu.create();
+        assert!(context.snapshot(SIZE).is_none());
+        assert!(gpu.sent.try_recv().is_err());
+        let context = context.with_canvases(Some(Arc::clone(canvases)));
+        let id = context.opened.context.id;
+        let shown = context.show().unwrap();
+        assert_eq!(gpu.next().msg, WebGlMsg::Show(shown.number));
+        let is_copied = || {
+            // That the one before is let go of.
+            told.try_iter().count();
+            let image = context.snapshot(SIZE).unwrap();
+            assert_eq!(image.decoded, Some(SIZE));
+            let WebGlMsg::Copy(number) = gpu.next().msg else {
+                panic!("it is to be copied");
+            };
+            match told.try_recv() {
+                Ok(GpuRasterMsg::WebGl(made)) => {
+                    let picture = WebGlPictureId {
+                        context: id,
+                        number,
+                    };
+                    assert_eq!((made.picture, made.size), (picture, SIZE));
+                }
+                msg => panic!("{msg:?}"),
+            }
+            number
+        };
+        let copied = [is_copied(), is_copied()];
+        assert!(copied[0] != copied[1] && !copied.contains(&shown.number));
+        assert_eq!(
+            context.opened.context.state().on_the_way,
+            3 * SHOWN_ON_THE_WAY
+        );
+        told.try_iter().count();
+        assert!(context.snapshot(Size::new(1024, 1024)).is_none());
+        gpu.says(id, WebGlClientMsg::Lost);
+        assert!(context.snapshot(SIZE).is_none());
+        assert!(gpu.sent.try_recv().is_err() && told.try_recv().is_err());
     }
 
     /// What is presented is on the way till the GPU has drawn it: who draws hears when it is

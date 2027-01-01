@@ -16,7 +16,7 @@ use protocol::gpu_channel::{GpuInit, ToClient, ToGpu, VSyncTick};
 use protocol::gpu_raster::{
     BatchImage, BatchTile, CanvasRead, CanvasRows, DrawnOver, GpuRasterClientMsg, GpuRasterMsg,
     LentPicture, LentVideo, MAX_BATCH_IMAGES, MAX_BATCH_LENT, MAX_BATCH_TILES, MAX_BATCH_VIDEOS,
-    MAX_IMAGES, MAX_READ_BYTES, RasterRecorder, TileBatch, TilePart, ToGpuRaster,
+    MAX_IMAGES, MAX_READ_BYTES, PictureOfWebGl, RasterRecorder, TileBatch, TilePart, ToGpuRaster,
 };
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
@@ -259,6 +259,7 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
             },
         },
         WebGlMsg::Show(9),
+        WebGlMsg::Copy(u64::MAX),
         WebGlMsg::Present,
         WebGlMsg::Submit,
         WebGlMsg::ReadPresented { from: u32::MAX },
@@ -547,12 +548,24 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
         (GpuRasterMsg::DestroyPicture(Mailbox(u64::MAX)), |msg| {
             matches!(msg, GpuRasterMsg::DestroyPicture(Mailbox(u64::MAX)))
         }),
-        (GpuRasterMsg::DestroyPictures, |msg| {
-            matches!(msg, GpuRasterMsg::DestroyPictures)
+        (GpuRasterMsg::DestroyPictures(Mailbox(u64::MAX)), |msg| {
+            matches!(msg, GpuRasterMsg::DestroyPictures(Mailbox(u64::MAX)))
         }),
     ] {
         assert!(is_it(round_trip(&msg)), "{msg:?}");
     }
+    let of_webgl = PictureOfWebGl {
+        mailbox: Mailbox(u64::MAX),
+        picture: WebGlPictureId {
+            context: WebGlContextId(3),
+            number: u64::MAX,
+        },
+        size: gfx::Size::new(300, 150),
+    };
+    let GpuRasterMsg::WebGl(came) = round_trip(&GpuRasterMsg::WebGl(of_webgl)) else {
+        panic!("not what was sent");
+    };
+    assert_eq!(came, of_webgl);
     for recorder in [RasterRecorder::Tiles, RasterRecorder::Canvases] {
         let msg = GpuRasterMsg::LetGo;
         let came = round_trip(&ToGpuRaster { recorder, msg });
