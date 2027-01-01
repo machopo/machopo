@@ -1,0 +1,163 @@
+# RFC 0292 的細節：每個 process 的記憶體用在哪裡
+
+這份是 `README.md` 的補充，放支撐它的細節。`README.md` 裡的結論和決定以那邊為準，這裡不重複。
+
+## 量到的
+
+2027-01-01，`0328806c0`（`perf` profile），MacBook Air M4，24 GB，macOS 26.7。單位 MB，都是 phys footprint。
+
+### 一個人操作的一次
+
+真的視窗，同一個分頁依序開，最後開新分頁、關掉 YouTube 那一頁。每秒記一次。
+
+| 頁面 | 合計 | GPU process | 網頁的 renderer | browser process |
+| --- | --- | --- | --- | --- |
+| 剛開的 `about:blank` | 121 | 68 | 16 | 36 |
+| x.com，停著不動時 | 381 | 151 | 182（三個） | 48 |
+| Google 地圖 | 約 1,090 | 529 | 494 | 64 |
+| YouTube，最高 | 1,292 | 600 | 575（兩個） | 117 |
+| 回到 `about:blank` | 302 | 188 | 16 | 98 |
+
+### renderer 的大類
+
+不開視窗，scale 2，載入 12 秒後。用 `footprint` 的標籤分的。
+
+| | YouTube（一個頻道的影片頁） | Google 地圖 |
+| --- | --- | --- |
+| V8 | 139 | 120 |
+| Rust（mimalloc） | 136 | 132 |
+| C++ 的 malloc | 78 | 166 |
+| 合計（含其他） | 372 | 437 |
+
+- YouTube 上，`Runtime.getHeapUsage` 說 JavaScript 的 heap 要了 135 MB，用了 59 MB。
+- 沒有標籤的記憶體約 10 MB。elise 的 heap 自己用 `mmap` 要頁，應該在這裡面，所以 Rust 的 136 MB 不包含 DOM 的 GC heap。
+
+### browser process 留著的
+
+診斷用的版本（開發組態）三次進出同一頁、回到空白頁之後，走訪 mimalloc 的每一頁：
+
+| | YouTube | Google 地圖 |
+| --- | --- | --- |
+| browser process 的總量 | 86 | 121 |
+| mimalloc 的頁合計 | 75.7 | 98.6 |
+| 裡面在用的 | 9.7 | 9.7 |
+| 強制歸還（`mi_collect`）之後的總量 | 86 | 71 |
+
+- Google 地圖之後是還沒到時間、也沒有下一次配置來觸發的歸還。正式組態下把 `MIMALLOC_PURGE_DELAY` 設成 0，三次之後是 75 MB，預設的是 138 MB。
+- YouTube 之後是大頁被少數還在用的卡住：放 64 到 512 KiB 的有 13 頁、共 43.6 MB，在用的 4.9 MB。
+- 重複九次後不再增加（YouTube 約 115 MB，Wikipedia 42 MB），不是漏。
+
+### GPU process
+
+- 驅動畫東西時佔約 94 MB，最小的 Metal 程式也一樣；停 1 到 2 秒後放掉。一直有動畫的頁面不會放掉。
+- 每一批還沒做完的工作，驅動另外配約 2 MB（一塊 1,024 KiB、一塊 768 KiB，加上許多小塊）。錄好的 YouTube 頁最多約 97 批、246 MB。
+- texture 的池子最多留 32 MB，閒置時不放。
+
+### 標工作的小程式
+
+一個獨立的小程式，同一份 mimalloc（v3），每個部分一個 heap，輪流替各部分配置 16 到 415 bytes 的塊，留下三分之一。不是真的瀏覽器，只有 macOS。
+
+多佔多少（一條 thread，留下的資料都是約 33 MB）：
+
+| | phys footprint |
+| --- | --- |
+| 不分 | 45 MB |
+| 1 個部分 | 46 MB |
+| 4 個部分 | 50 MB |
+| 12 個部分 | 54 MB |
+
+一次配置（和多半跟著的釋放）要多久，兩次的範圍：
+
+| | 一條 thread | 四條 thread |
+| --- | --- | --- |
+| 不分 | 10.5–10.7 ns | 16.8–17.6 ns |
+| 分 12 個部分，不記帳 | 9.4–9.5 ns | 18.6–18.8 ns |
+| 分 12 個部分，每次都記 | 20.7–21.3 ns | 34.5–36.1 ns |
+
+對帳（四條 thread 互相交換、釋放，然後結束；留下 37,781,184 bytes，跑四輪）：
+
+- 每次都記的，四輪都和逐塊問大小的總和完全相等。
+- 走訪的最多多 13,088 bytes（0.03%），是別條 thread 釋放了、mimalloc 還沒收回的。
+
+走訪是在所有 thread 結束之後做的。mimalloc 的標頭檔（`mi_heap_visit_blocks`）寫明走訪時別條 thread 不能在那個 heap 配置或釋放，所以真的瀏覽器上不能直接用。
+
+## 已經看到的
+
+沒有這份 RFC 也查出來的，記著給之後省記憶體的工作，不在這份做：
+
+- 同時送給 GPU 的批次太多。
+- browser process 閒下來時不歸還。
+- brotli 的解壓縮一次用到兩塊 16 MB 的緩衝區（`net` 的 `content_encoding`）。
+- texture 的池子沒有閒置逾時（`docs/limitations.md` 的「Viz、GPU 和記憶體」）。
+- V8 的 heap 在 YouTube 上要的是用的兩倍多。
+
+## 三種做法
+
+| | 記到各部分 | 只做總量和大類 | 記每次配置的呼叫堆疊 |
+| --- | --- | --- | --- |
+| 看得到什麼 | 三層 | 前兩層 | 每個呼叫堆疊，分不出在用的是哪種東西 |
+| 平常的成本 | 看總帳怎麼記（`README.md` 的「待決定」） | 幾乎沒有 | 每次配置都記，要特製版本 |
+| 要寫的程式 | 一個 allocator、入口各一行、細查的走訪 | 最少 | 一份，但每個平台取堆疊的方式不同 |
+| 會漏嗎 | Rust 的不會，沒標到的列成「其他」 | 細節全部沒有 | 不會 |
+| 三個平台 | 前兩層各寫一份，第三層共用 | 各寫一份 | 各寫一份 |
+| 誰這樣做 | Chromium、Firefox | 各系統的工作管理員 | Firefox 的 DMD、macOS 的 `malloc_history` |
+
+## 各部分怎麼記
+
+| | 標工作 | 標型別 | 手寫最大的幾個 |
+| --- | --- | --- | --- |
+| 怎麼算 | 在配置的地方記 | 從資料結構往下加 | 從資料結構往下加 |
+| 加起來等於 Rust 的總量 | 是 | 不一定 | 否 |
+| 重複算 | 不會 | 共用的要另外處理 | 共用的要另外處理 |
+| 外部函式庫的內部 | 算得到 | 看不到 | 看不到 |
+| 看得到是哪個結構 | 否 | 是 | 只有寫了的 |
+| 第一次要改的 | 估計二三十處 | 約 1,500 個型別 | 一二十個結構 |
+| 漏了會怎樣 | 算到叫它的部分或「其他」 | 編不過 | 落在「沒算到的」 |
+| 平常的成本 | 有 | 沒有 | 沒有 |
+
+標型別的數字是 2027-01-01 在 `0328806c0` 上用名字粗略比對的，會多算一些：26 個 crate 裡有 3,712 個型別，從網頁的資料往下走得到約 2,100 個，其中約 1,500 個自己或底下的欄位擁有記憶體。其中 17 個 crate 的欄位裡，約 1,100 個是 `Arc` 或 `Rc`，約 240 個是 trait object 或 closure。
+
+選的是標工作，加上手寫最大的幾個；後者走到的每一塊都問 allocator 是誰的，所以不會超過總帳。
+
+## Chromium 和 Firefox 怎麼做
+
+2027-01-01 讀的。
+
+**Chromium**：
+
+- 一個部分實作 `MemoryDumpProvider::OnMemoryDump`，用 `ProcessMemoryDump::CreateAllocatorDump` 建一個有路徑名稱的項目，加上 `size`。它登記時給一個 task runner，之後就在那條 thread 上被叫（[Adding MemoryInfra Tracing](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/memory-infra/adding_memory_infra_tracing.md)）。
+- 一塊記憶體被兩邊看到時（PartitionAlloc 配給 Skia 的），用擁有者的邊表示，`effective_size` 只算在一邊，全部加起來才等於真的用量（[MemoryInfra](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/memory-infra/README.md)）。我們的總帳裡每一塊只屬於一個部分，不需要這種邊。
+- 匿名的共用記憶體每一塊只指定給一個 process，不照使用的人數平分（[Key Concepts](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/memory/key_concepts.md)）。
+- 細度有 background、light、detailed 三種；觸發有定期、明確要求、只要摘要三種（`base/trace_event/memory_dump_request_args.h`）。
+- 協調者向每個登記的 process 要，15 秒逾時，用已經收到的結束；中途斷線的記成那樣（`services/resource_coordinator/memory_instrumentation/coordinator_impl.cc`）。
+- 總量：Linux 是 `rss_anon` 加 `vm_swap`，macOS 是 `phys_footprint`，Windows 是 private bytes（同一個目錄的 `os_metrics_linux.cc`、`os_metrics_mac.cc`、`os_metrics_win.cc`）。
+
+**Firefox**（`source.firefox.dev/docs/performance/memory/` 的 `about_colon_memory.html`、`memory_reporting.html`）：
+
+- `about:memory` 每個 process 一段，「explicit」底下是一棵樹，節點是底下的和。
+- 沒有人回報的是「heap-unclassified」，平常佔一到兩成；更高就代表要補回報的程式。DMD 找得出是哪些。
+- 走訪的優先於計數的：錯比較少、不問就沒有成本。計數只用在改不了的程式。
+- 大小問 allocator（`mallocSizeOf`），不用 `sizeof` 或公式算，因為公式漏掉 allocator 多給的部分。
+
+## 各平台的資料從哪裡來
+
+| | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| 總量 | `proc_pid_rusage` | `/proc/<pid>/status` | `GetProcessMemoryInfo` |
+| C++ 的 malloc | `malloc_zone_statistics` | `mallinfo2`（glibc 2.33 起） | `HeapWalk` 或 `HeapSummary` |
+| 顯示卡 | `MTLDevice.currentAllocatedSize` | `VK_EXT_memory_budget`；沒有時用 wgpu 的配置報告 | `IDXGIAdapter3::QueryVideoMemoryInfo` |
+
+- 總量的最高值，`scripts/bench/common.py` 的 `peak_memory` 已經在三個平台上讀。現在的量和其他幾列還沒有在 Linux 和 Windows 上試過。
+- wgpu 的 `generate_allocator_report` 在 Vulkan 和 DirectX 12 有，在 Metal 沒有；它的計數（`counters` feature）在 Metal 也沒有實作。所以 macOS 要向 `MTLDevice` 問。
+- macOS 的 malloc 裡也有 Metal 自己配的，例如每批工作的資源清單，GPU process 的那一類因此不只是我們的 C++。
+- mimalloc 在 macOS 用 `MADV_FREE_REUSABLE` 歸還，不需要重新 commit，`committed` 可能不會跟著減少；原型要確認。
+
+## 參考資料
+
+Chromium 的連結在上面各條。
+
+- <https://source.firefox.dev/docs/performance/memory/about_colon_memory.html>
+- <https://source.firefox.dev/docs/performance/memory/memory_reporting.html>
+- <https://source.firefox.dev/docs/performance/memory/dmd.html>
+- <https://docs.rs/tracking-allocator/latest/tracking_allocator/>
+- <https://microsoft.github.io/mimalloc/group__analysis.html>
