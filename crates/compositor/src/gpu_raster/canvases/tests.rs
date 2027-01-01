@@ -1511,8 +1511,8 @@ fn what_webgl_drew_after_others_were_lost_is_there() {
     assert!(!after.is_lost());
 }
 
-/// A WebGL context hears that it is to wait for a canvas's picture, and then the GPU process
-/// that the context is to have it: once that is sent, and with another number each time. What
+/// A WebGL context hears that it is to wait for a canvas's picture at once, and the GPU
+/// process that the context is to have it after that is sent; each time by another number. What
 /// WebGL drew is such a picture too.
 #[test]
 fn webgl_has_textures_made_of_what_a_canvas_has() {
@@ -1523,41 +1523,36 @@ fn webgl_has_textures_made_of_what_a_canvas_has() {
     let gives = |image, is_told| {
         let mut heard = None;
         let is_there = page.canvases.for_webgl(image, |number, size| {
-            heard = Some((number, size, page.sent.take()));
+            heard = Some((number, size));
             is_told
         });
         assert!(is_there);
         heard.unwrap()
     };
-    let (number, size, before) = std::thread::scope(|scope| {
-        let waits = scope.spawn(|| gives(&image, true));
-        while canvas.picture().waiting() < 1 {
-            assert!(!waits.is_finished());
-            std::thread::yield_now();
-        }
-        assert!(page.sent.take().is_empty());
-        page.draw(vec![drawn]);
-        waits.join().unwrap()
-    });
-    assert_eq!(size, LEAST);
-    assert!(
-        matches!(&before[..], [GpuRasterMsg::Begin, GpuRasterMsg::Draw(_)]),
-        "{before:?}"
-    );
-    let is_given = |image: &ClientSharedImage, number| {
-        let wanted = PictureForWebGl {
-            mailbox: image.mailbox(),
-            picture: number,
-        };
-        match &page.sent.take()[..] {
-            [GpuRasterMsg::ForWebGl(given)] => assert_eq!(*given, wanted),
-            sent => panic!("{sent:?}"),
-        }
+    let given = |image: &ClientSharedImage, picture| PictureForWebGl {
+        mailbox: image.mailbox(),
+        picture,
     };
-    is_given(canvas.picture(), number);
-    let (again, ..) = gives(&image, true);
+    let (number, size) = gives(&image, true);
+    assert_eq!(size, LEAST);
+    assert!(page.sent.take().is_empty());
+    page.draw(vec![drawn]);
+    let first = given(canvas.picture(), number);
+    match &page.sent.take()[..] {
+        [
+            GpuRasterMsg::Begin,
+            GpuRasterMsg::Draw(_),
+            GpuRasterMsg::ForWebGl(it),
+        ] => assert_eq!(*it, first),
+        sent => panic!("{sent:?}"),
+    }
+    let (again, _) = gives(&image, true);
     assert_ne!(again, number);
-    is_given(canvas.picture(), again);
+    let second = given(canvas.picture(), again);
+    match &page.sent.take()[..] {
+        [GpuRasterMsg::ForWebGl(it)] => assert_eq!(*it, second),
+        sent => panic!("{sent:?}"),
+    }
     // A context that is lost waits for nothing.
     gives(&image, false);
     assert!(page.sent.take().is_empty());
@@ -1565,6 +1560,42 @@ fn webgl_has_textures_made_of_what_a_canvas_has() {
     let size = Size::new(3, 2);
     let of_webgl = page.canvases.of_webgl(size, || Some(of_webgl(7))).unwrap();
     assert_eq!(gives(&of_webgl, true).1, size);
+}
+
+/// What WebGL draws for canvases may be of what contexts wait for: that is sent first, as the
+/// GPU process waits for the one before it does what comes after. One that is never drawn is
+/// waited for by nobody.
+#[test]
+fn what_webgl_waits_for_is_sent_before_what_it_draws() {
+    let page = Page::new();
+    let (mut one, mut other) = (page.canvas(LEAST), page.canvas(LEAST));
+    let drawn = [one.drawn(square(1)), other.drawn(square(2))];
+    for canvas in [&one, &other] {
+        let image = canvas.gpu.snapshot(canvas.picture()).unwrap();
+        assert!(page.canvases.for_webgl(&image, |_, _| true));
+    }
+    let [first, last] = drawn;
+    std::thread::scope(|scope| {
+        let copies = scope.spawn(|| {
+            let copy = || {
+                let sent = page.sent.take();
+                let given = |msg: &&GpuRasterMsg| matches!(msg, GpuRasterMsg::ForWebGl(_));
+                assert_eq!(sent.iter().filter(given).count(), 2, "{sent:?}");
+                Some(of_webgl(7))
+            };
+            page.canvases.of_webgl(LEAST, copy).is_some()
+        });
+        page.draw(vec![first]);
+        assert_eq!(page.canvases.state().to_give, 1);
+        // As long as the other is to come, it waits: nothing says that it does but this.
+        for _ in 0..100 {
+            assert!(!copies.is_finished());
+            std::thread::yield_now();
+        }
+        drop(last);
+        assert!(copies.join().unwrap());
+    });
+    assert!(matches!(&page.sent.take()[..], [GpuRasterMsg::WebGl(_)]));
 }
 
 /// What is in memory is none of its, nor what is lost.

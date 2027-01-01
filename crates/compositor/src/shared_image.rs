@@ -610,6 +610,18 @@ impl ClientSharedImage {
         waiting.is_some()
     }
 
+    /// Has `and_then` called once Viz was told of it, or never will be, by the thread that
+    /// has it told; or now, if it was: what it sends comes after the image.
+    pub(crate) fn once_sent(&self, and_then: impl FnOnce() + Send + 'static) {
+        if let Some(sent) = &self.0.sent
+            && let Some(waiting) = &mut *sent.waiting()
+        {
+            waiting.push(Box::new(and_then));
+            return;
+        }
+        and_then();
+    }
+
     /// Waits till Viz was told of it, or never will be: what has it there is sent after.
     pub(crate) fn wait_until_sent(&self) {
         let (on_sent, sent) = mpsc::channel();

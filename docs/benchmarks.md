@@ -44,9 +44,10 @@ machopo 和 Chrome 的效能怎麼量：`scripts/bench.py` 的 benchmark 工具�
 - **對不上的請求**：網址裡有亂數或時間的，用路徑相同、參數最像的那一個回答；網域的第一段是亂數的（廣告、playground 的 iframe），用同一個上層網域的；影片的一段從錄到的整個檔案切。都沒有的回 404。頁面的時鐘和 `Math.random()` 不動（Web Page Replay 會固定它們），所以每次抽不同廣告的頁，重播時廣告的位置可能是空的。
 - 需要 `openssl` 指令（Windows 上用 Git 附的）。伺服器和錄檔不認得是哪一種量測，其他工具要用時把 `PageServer.switches()` 交給瀏覽器；Chrome 有同樣的 `--host-resolver-rules`，憑證的開關不同，還沒接。
 
-**2D 的 canvas 一格要多少用 `python3 scripts/bench.py canvas`**（`--kinds`、`--scales`、`--runs`、`--seconds`、`--no-chrome`、`--binary`）：一頁只有一個和視窗一樣大的 canvas，每一格重畫，八種內容各開一次新的瀏覽器（headless），輪流量 machopo 用 CPU 畫、machopo 用 GPU 畫（`--gpu-canvas`）和 Chrome 用 GPU 畫。報告（`target/bench/canvas/canvas.md`）列每一格所有 process 的 CPU 時間（macOS 上沒有）、GPU 忙多久和佔多少記憶體（只有 Linux，驅動在 `/proc/PID/fdinfo` 說的）、每秒幾格，都是幾輪的中位數。
+**2D 的 canvas 一格要多少用 `python3 scripts/bench.py canvas`**（`--kinds`、`--scales`、`--runs`、`--seconds`、`--no-chrome`、`--binary`、`--video`）：一頁只有一個和視窗一樣大的 canvas，每一格重畫，每種內容各開一次新的瀏覽器（headless）。八種是自己畫的；另外幾種看來源要不要從 GPU 讀回來：`canvas`、`webgl` 和 `video` 把另一個 canvas、WebGL 畫的和影片畫上去，`texture` 把 2D 的 canvas 當 WebGL 的 texture。輪流量 machopo 用 CPU 畫、machopo 用 GPU 畫（`--gpu-canvas`）和 Chrome 用 GPU 畫。報告（`target/bench/canvas/canvas.md`）列每一格所有 process 的 CPU 時間（macOS 上沒有）、GPU 忙多久和佔多少記憶體（只有 Linux，驅動在 `/proc/PID/fdinfo` 說的）、每秒幾格，都是幾輪的中位數。
 
 - **要在沒有別的事的電腦上量**，而且插著電：數字小，別的程式一忙就差很多。
+- **`video` 要自己給檔案**（`--video`，沒給就跳過），兩個瀏覽器都要能播，例如 `ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60:duration=12 -c:v libvpx-vp9 -b:v 8M -pix_fmt yuv420p 影片.webm`。它的 CPU 時間包括解碼：machopo 用顯示卡解，這樣開的 Chrome 不一定，所以這一項不要直接和 Chrome 比。
 - **工具自己確認是誰畫的**：machopo 看 log，Chrome 問 `SystemInfo.getInfo`，和該有的不同就停下來。Chrome 在 Linux 上不開視窗時預設不用 GPU，工具加了開關讓它用。
 
 **影片播得順不順、花多少 CPU 用 `python3 scripts/bench.py video`**（`-h`），有兩種：

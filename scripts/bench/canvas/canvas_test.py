@@ -71,13 +71,21 @@ class Running(unittest.TestCase):
 
     def test_each_kind_is_drawn_by_whom_it_is_to_be(self):
         binary = common.machopo_binary()
-        by_any = {"machopo, GPU": ["--gpu-raster=any", "--gpu-canvas"], "machopo, CPU": ["--gpu-raster=off"]}
+        # The video is decoded by the CPU, as all tests have it.
+        both = ["--webgl=any", "--disable-accelerated-video-decode"]
+        by_any = {"machopo, GPU": ["--gpu-raster=any", "--gpu-canvas", *both],
+                  "machopo, CPU": ["--gpu-raster=off", *both]}
+        video = common.ROOT / "crates" / "media" / "tests" / "data" / "moving.webm"
         with mock.patch.object(canvas, "SETTLE", 1.0), mock.patch.dict(canvas.SWITCHES, by_any):
             for kind in canvas.KINDS:
-                got = canvas.measure("machopo, GPU", binary, kind, 1, 0.3)
+                got = canvas.measure("machopo, GPU", binary, kind, 1, 0.3, video)
                 self.assertEqual(got["size"], "1280×726", kind)
                 self.assertGreater(got["fps"], 0, kind)
             canvas.measure("machopo, CPU", binary, "blank", 1, 0.3)
+            # Nor are those of what is read back to be drawn.
+            with mock.patch.object(canvas, "READ", canvas.ON_GPU):
+                with self.assertRaisesRegex(SystemExit, "was read for canvas"):
+                    canvas.measure("machopo, GPU", binary, "canvas", 1, 0.3)
             # The CPU's numbers aren't taken for the GPU's.
             with mock.patch.dict(canvas.SWITCHES, {"machopo, GPU": ["--gpu-raster=off", "--gpu-canvas"]}):
                 with self.assertRaisesRegex(SystemExit, "the CPU drew the canvas of blank"):
