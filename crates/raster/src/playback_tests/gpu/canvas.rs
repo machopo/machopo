@@ -633,7 +633,9 @@ fn what_the_gpu_has_is_drawn_without_its_pixels() {
             .draw(&gpu, &[vec![clear.clone()], ops].concat())
             .unwrap();
         let off = pixels_off(&canvas.pixels(&gpu), &canvas.by_cpu);
-        let most = if name.contains("filter: None") { 15 } else { 0 };
+        // Not smoothed, a pixel that is right between two of the image's is either, as each
+        // driver rounds: of 960 that are drawn.
+        let most = if name.contains("filter: None") { 24 } else { 0 };
         assert!(off <= most, "{off} pixels, {}: {name}", canvas.off(&gpu));
         assert!(name.contains("x: 50.0") || canvas.by_cpu.iter().any(|&c| c != 0));
     }

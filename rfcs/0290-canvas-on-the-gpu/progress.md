@@ -207,6 +207,7 @@
 - 沒有打開開關時：reftest 的 `canvas`、`effects`、`images` 都過；WPT 的 `html/canvas/element`、`html/canvas/offscreen` 和 `the-canvas-element` 沒有和預期不同的。
 - 把下限暫時改成 1，同樣的 WPT 由 GPU 畫再跑一次（3,439 項，由 GPU 畫了 943 次），也沒有和預期不同的。跑完還原。
 - 第 1 段 push 之後 CI 失敗了一次：`renderer` 的 `a_canvas_that_was_lost_begins_anew_once_its_page_heard`。讀像素的 thread 先回答、後放掉圖，main thread 夠快時圖佔的位置還沒還，下一張畫布就由 CPU 畫。真的網頁也碰得到，只是晚一點才改用 GPU。改成先放掉再回答：`renderer` 的畫布測試 24 個一起跑，2,000 次裡從失敗 177 次變成 0 次。
+- 第 2 段 push 之後 CI 又失敗了一次：`raster` 的 `what_the_gpu_has_is_drawn_without_its_pixels`。旋轉過、不平滑的圖片，取樣點落在兩個像素中間的，每個驅動選的那一邊不一樣：960 個像素裡，Radeon 和 CPU 畫的差 14 個，lavapipe 差 16 個，CI 的機器差 17 個，測試只容許 15 個。改成 24 個。在本機用 lavapipe 就能重現，之前 `raster` 只在 Radeon 上跑。
 
 ### 第 3 段
 
