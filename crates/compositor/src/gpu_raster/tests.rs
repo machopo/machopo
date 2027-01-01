@@ -442,6 +442,7 @@ impl Kept {
                 msg @ (GpuRasterMsg::Read(_)
                 | GpuRasterMsg::DestroyPicture(_)
                 | GpuRasterMsg::WebGl(_)
+                | GpuRasterMsg::ForWebGl(_)
                 | GpuRasterMsg::DestroyPictures(_)) => panic!("{msg:?} of tiles"),
             }
         }

@@ -22,7 +22,7 @@
 | 2a　另一個畫布；畫布的圖片改成屬於整個 renderer process | ✅ | 2027-01-01 |
 | 2b　硬體解碼的影片 | ✅ | 2027-01-01 |
 | 2c　WebGL 畫到 2D 的畫布 | ✅ | 2027-01-01 |
-| 2d　2D 的畫布當 WebGL 的 texture | | |
+| 2d　2D 的畫布當 WebGL 的 texture | ✅ | 2027-01-01 |
 | 2e　小的畫布畫了 GPU 上的東西時，改用 GPU | | |
 | 2f　收尾：`bench.py canvas`、整個階段的檢查 | | |
 | 3 worker 的 `OffscreenCanvas` | | |
@@ -170,3 +170,14 @@
 - 等 WebGL 畫好的測試（`viz` 的 `thread::tests::tiles::webgl`）24 個一起跑，共 4,000 次，沒有失敗。
 - mutation test 74 個都抓到（`mutants-webgl.toml`）。第一輪 75 個漏掉 4 個：3 個補了測試（超過一種顏色最亮的光、等著要讀的圖片先被放掉、複製之後畫布上的東西還在）；1 個是多餘的程式，拿掉了（分開看沒有 alpha 的畫布）。
 - `test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗。
+
+**2d，2D 的畫布當 WebGL 的 texture**（2027-01-01）。一樣要 `--gpu-canvas`：
+
+- 怎麼做在 `docs/architecture.md` 的同一段，理由在 `details.md` 的「2D 的畫布當 WebGL 的 texture」。
+- 同一個頁面由 GPU 畫和由 CPU 畫，最後一張最多差 5/255（三張都在測試的界線 8 以內），兩種畫布都沒有讀回來；有顯示卡的和 lavapipe 都過。比的時候先乘上 alpha：沒有乘的，很淡的邊緣兩邊的顏色差很多，看不出來。
+- 找到一個錯：兩個以上的 context 都用顯示卡解碼的影片當 texture 時，GPU process 被自己的 sandbox 結束。和 2D 的畫布無關，第 1 段的程式就重現得出來。驅動送一件「只要等、沒有東西要畫」的工作時，把幾個 sync file 合成一個（`SYNC_IOC_MERGE`），這一類 `ioctl` 沒有放行；單獨一個 commit 修掉，修完再開同一頁就沒有了。Chromium 的 GPU process 放行所有的 `ioctl`。
+- 2c 的整個瀏覽器的測試在沒有顯示卡的機器上沒有 WebGL，會失敗，加上 `--webgl=any`。
+- `browser` 425 + 605、`canvas` 34、`compositor` 370、`dom_api` 91 + 333、`dom_js` 11 + 1,334 + 1、`gfx` 52、`protocol` 159 + 28、`raster` 190、`renderer` 544、`shell` 225 + 26 + 1 + 1,356、`viz` 565 + 1、`webgl` 177 個測試都過；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。
+- 等畫布的測試（`viz`）24 個一起跑，共 4,000 次，沒有失敗。第一次跑 1,000 次失敗 72 次，是兩個測試假設兩個 process 照順序聽到「可以畫了」，其實沒有一定；改成可以畫之後第二個才連上。
+- mutation test 52 個都抓到（`mutants-textures.toml`），其中「等到了卻不往下做」是等到逾時才發現。第一輪 54 個漏掉 2 個，都是多餘的程式，拿掉了（輪到之前先看有沒有事做、另外看是不是 sRGB）。
+- `test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗（程式已經含 2e，它沒有新的訊息）。

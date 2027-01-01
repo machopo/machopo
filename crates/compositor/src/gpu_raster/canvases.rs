@@ -13,7 +13,8 @@
 //! the batch names: its pixels stay where they are. A thread that draws what another
 //! has drawn waits till that is sent, before it takes its turn to record. Videos' pictures
 //! that a decoder left there are named too ([`VideoOnGpu`]), and what WebGL drew is such a
-//! picture once it is asked for ([`GpuCanvases::of_webgl`]).
+//! picture once it is asked for ([`GpuCanvases::of_webgl`]). What a WebGL context makes a
+//! texture of is such a picture too ([`GpuCanvases::for_webgl`]).
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
@@ -24,12 +25,12 @@ use compositor_paint::PaintOp;
 use gfx::{ImageData, Size, TextureBacking};
 use protocol::gpu_raster::{
     BatchTile, CanvasRead, DrawnOver, GpuRasterClientMsg, GpuRasterMsg, LentPicture,
-    MAX_BATCH_TILES, MAX_CANVAS_PIXELS, PictureOfWebGl, RasterRecorder,
+    MAX_BATCH_TILES, MAX_CANVAS_PIXELS, PictureForWebGl, PictureOfWebGl, RasterRecorder,
 };
 use protocol::viz::{
     CANVAS_IMAGES_PER_PROCESS, CANVAS_PICTURES, DecodedPictureId, MAX_TEXTURE_SIZE, Mailbox,
 };
-use protocol::webgl::{VideoConversion, WebGlPictureId};
+use protocol::webgl::{CanvasForWebGl, VideoConversion, WebGlPictureId};
 use raster::{CanvasDrawing, LentImage, NotRecorded, RasterCache};
 
 use super::{GpuRasterLink, Recording};
@@ -68,6 +69,8 @@ pub struct GpuCanvases {
     on_lost: Box<dyn Fn() + Send + Sync>,
     /// What their pictures are called there.
     mailboxes: AtomicSequenceNumber<u64>,
+    /// What those are called that WebGL's textures are made of, each time.
+    for_webgl: AtomicSequenceNumber<u64>,
     state: Mutex<State>,
     there: Mutex<There>,
 }
@@ -124,6 +127,7 @@ impl GpuCanvases {
             video: Box::new(video),
             on_lost: Box::new(on_lost),
             mailboxes: AtomicSequenceNumber::<u64>::starting_at(1),
+            for_webgl: AtomicSequenceNumber::<u64>::starting_at(1),
             state: Mutex::default(),
             there: Mutex::default(),
         })
@@ -185,7 +189,8 @@ impl GpuCanvases {
         self.send_or_gone(GpuRasterMsg::DestroyPicture(picture));
     }
 
-    /// Of what the GPU process is to let go of: gone, it has nothing.
+    /// Of what the GPU process is to let go of, or to do with what it has: gone, it has
+    /// nothing.
     fn send_or_gone(&self, msg: GpuRasterMsg) {
         self.link.send(RasterRecorder::Canvases, msg).ok();
     }
@@ -315,6 +320,36 @@ impl GpuCanvases {
             room,
         };
         Some(ImageData::on_gpu(size, picture))
+    }
+
+    /// Has the GPU process give `image` to a WebGL context that is told to wait for it by
+    /// `tell` ([`WebGlMsg::Canvas`]), if it is a canvas's picture that is there: false if not.
+    /// `tell` says whether the context was told.
+    ///
+    /// Waits till the picture is sent, which takes the thread that records it no longer than
+    /// it would take this one. Else what this one has the context draw next, for a canvas
+    /// ([`Self::of_webgl`]), would be before it among what the GPU process does for canvases:
+    /// that would wait for the context, and the context for this.
+    ///
+    /// [`WebGlMsg::Canvas`]: protocol::webgl::WebGlMsg::Canvas
+    pub fn for_webgl(
+        &self,
+        image: &ImageData,
+        tell: impl FnOnce(CanvasForWebGl, Size) -> bool,
+    ) -> bool {
+        let picture = image.backing::<Picture>().filter(|it| !it.is_lost());
+        let Some(Picture { image, size, .. }) = picture else {
+            return false;
+        };
+        image.wait_until_sent();
+        let number = CanvasForWebGl(self.for_webgl.get_next());
+        if tell(number, *size) {
+            self.send_or_gone(GpuRasterMsg::ForWebGl(PictureForWebGl {
+                mailbox: image.mailbox(),
+                picture: number,
+            }));
+        }
+        true
     }
 
     /// Has the GPU process draw `canvases`, each as its next picture: in batches, each

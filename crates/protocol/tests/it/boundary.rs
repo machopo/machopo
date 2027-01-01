@@ -16,7 +16,8 @@ use protocol::gpu_channel::{GpuInit, ToClient, ToGpu, VSyncTick};
 use protocol::gpu_raster::{
     BatchImage, BatchTile, CanvasRead, CanvasRows, DrawnOver, GpuRasterClientMsg, GpuRasterMsg,
     LentPicture, LentVideo, MAX_BATCH_IMAGES, MAX_BATCH_LENT, MAX_BATCH_TILES, MAX_BATCH_VIDEOS,
-    MAX_IMAGES, MAX_READ_BYTES, PictureOfWebGl, RasterRecorder, TileBatch, TilePart, ToGpuRaster,
+    MAX_IMAGES, MAX_READ_BYTES, PictureForWebGl, PictureOfWebGl, RasterRecorder, TileBatch,
+    TilePart, ToGpuRaster,
 };
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
@@ -39,7 +40,7 @@ use protocol::video_decoder::{
 use protocol::viz::{
     AggregatedHitTestRegion, AggregatedHitTestRegions, BeginFrameArgs,
     CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, CopyOutputResult,
-    DecodedPictureId, DisplayMsg, FrameSinkClient, FrameSinkId, GpuInfo, HeldForBatch,
+    DecodedPictureId, DisplayMsg, FrameSinkClient, FrameSinkId, GpuInfo, HeldForRaster,
     HitTestFlags, I420Layout, LocalSurfaceId, MAX_AGGREGATED_HIT_TEST_REGIONS,
     MAX_COPY_OUTPUT_BYTES, MAX_GPU_TEXT_BYTES, MAX_VIDEO_IMAGE_BYTES, Mailbox, PlaneLayout,
     SharedImageFormat, SharedImageLimits, ShownVideoFrame, ToSink, VideoDecoderId,
@@ -48,11 +49,11 @@ use protocol::viz::{
 };
 use protocol::webdriver::WebDriverCommand;
 use protocol::webgl::{
-    ActiveInfo, Answer, Awaited, BytesOf, Command, Compiled, Created, DrawingBufferAttributes,
-    Extension, FromWebGl, Limits, Linked, Log, MAX_BATCH_BYTES, Numbers, Pixels, PixelsOf,
-    PresentedRows, ProgramId, QueryId, Question, ShaderId, SyncId, Text, TextOf, ToWebGl,
-    UniformBlock, UniformPlace, VideoConversion, WebGl2Limits, WebGlAsk, WebGlClientMsg,
-    WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion, commands, push,
+    ActiveInfo, Answer, Awaited, BytesOf, CanvasConversion, CanvasForWebGl, Command, Compiled,
+    Created, DrawingBufferAttributes, Extension, FromWebGl, Limits, Linked, Log, MAX_BATCH_BYTES,
+    Numbers, Pixels, PixelsOf, PresentedRows, ProgramId, QueryId, Question, ShaderId, SyncId, Text,
+    TextOf, ToWebGl, UniformBlock, UniformPlace, VideoConversion, WebGl2Limits, WebGlAsk,
+    WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlPictureId, WebGlVersion, commands, push,
 };
 use protocol::websocket::{WebSocketClientEvent, WebSocketHostRequest};
 use protocol::{
@@ -256,6 +257,14 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
                 },
                 rotation: gfx::VideoRotation::ThreeQuarters,
                 is_flipped: true,
+            },
+        },
+        WebGlMsg::Canvas {
+            picture: CanvasForWebGl(u64::MAX),
+            size: gfx::Size::new(300, 150),
+            conversion: CanvasConversion {
+                is_flipped: true,
+                is_unpremultiplied: false,
             },
         },
         WebGlMsg::Show(9),
@@ -566,6 +575,14 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
         panic!("not what was sent");
     };
     assert_eq!(came, of_webgl);
+    let for_webgl = PictureForWebGl {
+        mailbox: Mailbox(u64::MAX),
+        picture: CanvasForWebGl(5),
+    };
+    let GpuRasterMsg::ForWebGl(came) = round_trip(&GpuRasterMsg::ForWebGl(for_webgl)) else {
+        panic!("not what was sent");
+    };
+    assert_eq!(came, for_webgl);
     for recorder in [RasterRecorder::Tiles, RasterRecorder::Canvases] {
         let msg = GpuRasterMsg::LetGo;
         let came = round_trip(&ToGpuRaster { recorder, msg });
@@ -957,7 +974,7 @@ fn what_the_browser_tells_a_gpu_process_is_its_message() {
                 recorder: RasterRecorder::Canvases,
                 msg: GpuRasterMsg::LetGo,
             },
-            HeldForBatch::default(),
+            HeldForRaster::default(),
         ),
         VizMsg::GpuRasterClient(process, None),
     ] {

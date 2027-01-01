@@ -652,6 +652,115 @@ fn canvases_are_drawn_with_what_webgl_drew_where_it_is() {
     assert!(gpu.browser.end().success());
 }
 
+/// WebGL canvases whose textures are made of what 2D canvases have: each way that a page may
+/// want it, all of a texture and a part of one, with smaller levels made of it, of a bitmap, of
+/// another WebGL canvas, and as it is at one time after another of the same task. One of them
+/// is drawn with what was drawn with itself.
+const TEXTURES: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
+    body { margin: 8px; background: #eef; }\
+    canvas { margin: 3px; vertical-align: top; }\
+    </style><p>Sphinx of black quartz<p>\
+    <canvas id=source width=150 height=130></canvas>\
+    <canvas id=one width=320 height=270></canvas>\
+    <canvas id=two width=270 height=270></canvas>\
+    <canvas id=back width=380 height=200></canvas>\
+    <script>\
+    const of = (id, kind) => document.getElementById(id).getContext(kind);\
+    const source = of('source', '2d'), back = of('back', '2d');\
+    const nowhere = new OffscreenCanvas(150, 130).getContext('2d');\
+    const one = of('one', 'webgl'), two = of('two', 'webgl2');\
+    for (const gl of [one, two]) {\
+        const program = gl.createProgram();\
+        for (const [kind, text] of [[gl.VERTEX_SHADER, `attribute vec2 corner;\
+            uniform vec4 place; varying vec2 at; void main() {\
+                at = corner; gl_Position = vec4(place.xy + corner * place.zw, 0, 1); }`],\
+            [gl.FRAGMENT_SHADER, `precision highp float; uniform sampler2D all;\
+            uniform bool multiplies; varying vec2 at; void main() {\
+                vec4 color = texture2D(all, at);\
+                gl_FragColor = vec4(color.rgb * (multiplies ? color.a : 1.), color.a); }`]]) {\
+            const shader = gl.createShader(kind);\
+            gl.shaderSource(shader, text);\
+            gl.compileShader(shader);\
+            gl.attachShader(program, shader);\
+        }\
+        gl.linkProgram(program);\
+        gl.useProgram(program);\
+        gl.place = gl.getUniformLocation(program, 'place');\
+        gl.multiplies = gl.getUniformLocation(program, 'multiplies');\
+        gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());\
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);\
+        gl.enableVertexAttribArray(0);\
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);\
+        gl.enable(gl.BLEND);\
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);\
+    }\
+    function shows(gl, [x, y, width, height], how, fill) {\
+        gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());\
+        for (const [name, value] of [['MIN_FILTER', how.levels ? 'LINEAR_MIPMAP_NEAREST' : 'NEAREST'],\
+            ['MAG_FILTER', 'NEAREST'], ['WRAP_S', 'CLAMP_TO_EDGE'], ['WRAP_T', 'CLAMP_TO_EDGE']])\
+            gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + name], gl[value]);\
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, !!how.flips);\
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, !!how.multiplied);\
+        fill();\
+        if (how.levels) gl.generateMipmap(gl.TEXTURE_2D);\
+        const { width: w, height: h } = gl.canvas;\
+        gl.uniform4f(gl.place, 2 * x / w - 1, 2 * y / h - 1, 2 * width / w, 2 * height / h);\
+        gl.uniform1i(gl.multiplies, !how.multiplied);\
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);\
+    }\
+    const all = (gl, from) => () =>\
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, from);\
+    function shapes(to, n) {\
+        to.clearRect(0, 0, 150, 130);\
+        to.fillStyle = `rgb(${60 + 70 * n} 130 200 / 0.6)`;\
+        to.fillRect(10 + 15 * n, 10, 90, 70);\
+        to.fillStyle = '#c36';\
+        to.beginPath();\
+        to.arc(60, 75 + 10 * n, 32, 0, 7);\
+        to.fill();\
+        to.fillStyle = '#2b4b';\
+        to.fillRect(90, 100 - 20 * n, 55, 25);\
+    }\
+    async function draw(n) {\
+        shapes(source, n);\
+        shapes(nowhere, 2 - n);\
+        const bitmap = await createImageBitmap(nowhere.canvas);\
+        one.clear(one.COLOR_BUFFER_BIT);\
+        two.clear(two.COLOR_BUFFER_BIT);\
+        shows(one, [5, 5, 150, 130], {}, all(one, source.canvas));\
+        shows(one, [160, 5, 150, 130], { flips: 1 }, all(one, source.canvas));\
+        source.fillStyle = '#049c';\
+        source.fillRect(5, 40 * n, 60, 30);\
+        shows(one, [5, 138, 150, 130], { multiplied: 1 }, all(one, source.canvas));\
+        shows(one, [160, 138, 150, 130], { flips: 1, multiplied: 1 }, all(one, nowhere.canvas));\
+        back.drawImage(one.canvas, 0, 0, 320, 270, 60 * n, 5, 150, 120);\
+        shows(one, [60, 40, 190, 100], { flips: 1 }, all(one, back.canvas));\
+        back.drawImage(one.canvas, 220 + 5 * n, 10 + 60 * n, 150, 120);\
+        shows(two, [5, 5, 130, 130], { levels: 1, multiplied: 1 }, () => {\
+            two.texStorage2D(two.TEXTURE_2D, 3, two.RGBA8, 260, 260);\
+            for (const at of [[0, 0], [105, 125]]) two.texSubImage2D(two.TEXTURE_2D, 0, ...at,\
+                two.RGBA, two.UNSIGNED_BYTE, source.canvas);\
+        });\
+        shapes(nowhere, n);\
+        shows(two, [110, 5, 150, 130], { multiplied: 1 }, all(two, bitmap));\
+        shows(two, [5, 138, 150, 130], { flips: 1, multiplied: 1 }, () => two.texImage2D(two.TEXTURE_2D, 0,\
+            two.RGB, two.RGB, two.UNSIGNED_BYTE, source.canvas));\
+        shows(one, [0, 0, 60, 60], { flips: 1, multiplied: 1 }, all(one, nowhere.canvas));\
+        shows(two, [110, 138, 155, 125], { flips: 1, multiplied: 1 }, all(two, one.canvas));\
+        back.drawImage(two.canvas, 5 + 50 * n, 130, 60, 60);\
+    }\
+    </script>";
+
+/// WebGL's textures have what the GPU process drew on canvases, where that is, and canvases
+/// what WebGL drew with those: none of it is read back.
+#[test]
+fn webgl_has_textures_of_canvases_where_they_are() {
+    let gpu = draws_canvases_as_the_cpu_does("canvas-textures", TEXTURES, &[]);
+    assert_eq!(gpu.logged("canvases_read="), 0);
+    assert_eq!(gpu.logged("webgl_read="), 0);
+    assert!(gpu.browser.end().success());
+}
+
 /// Canvases that hear in `log` that they are lost, and are drawn again as they are there
 /// again: one that is shown, one that isn't, for it wants to be lost, and one that the CPU
 /// draws, as it is small.

@@ -1058,6 +1058,17 @@ impl DisplayCore {
         Some(image)
     }
 
+    /// A picture of a canvas of `process`'s, if there is that one, and how many bytes it is.
+    pub(crate) fn canvas(
+        &self,
+        process: ChildProcessId,
+        mailbox: Mailbox,
+    ) -> Option<(&SharedImageHandle, u64)> {
+        let owner = ImageOwner::Canvases(process);
+        let (image, charge) = self.shared_images.get(&(owner, mailbox))?;
+        Some((image, charge.bytes))
+    }
+
     pub(crate) fn insert_shared_image(
         &mut self,
         owner: ImageOwner,

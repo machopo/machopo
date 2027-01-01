@@ -1,6 +1,7 @@
-//! The pictures of videos that a context's textures get: Viz's device makes them RGB, in a
-//! texture that ANGLE has as well, and ANGLE copies them from there. None of them is in the
-//! memory of the page's process, but for those that are decoded there.
+//! The pictures of videos and canvases that a context's textures get: Viz's device makes them
+//! what the page asked for, in a texture that ANGLE has as well, and ANGLE copies them from
+//! there. None of them is in the memory of the page's process, but for the videos' that are
+//! decoded there.
 
 use std::cell::OnceCell;
 use std::sync::{Arc, Weak};
@@ -8,22 +9,24 @@ use std::sync::{Arc, Weak};
 use gfx::Size;
 use gl_angle::{Current, Display};
 use protocol::viz::chroma_size;
-use protocol::webgl::VideoConversion;
+use protocol::webgl::{CanvasConversion, VideoConversion};
 
 use super::context::{Over, lost};
 use super::pictures::{LentTexture, Maker, draw};
+use crate::canvases_for_webgl::AwaitedCanvas;
 use crate::gpu_context::GpuContext;
 use crate::picture_reader::PictureToRead;
 use crate::video::{UploadedVideo, VideoPicture};
-use crate::wgpu_renderer::GpuSharedImages;
+use crate::webgl_converter;
+use crate::wgpu_renderer::{GpuSharedImages, UploadedResource, uploaded};
 
 /// One context's.
-pub(super) struct Videos {
+pub(super) struct Sources {
     images: Arc<GpuSharedImages>,
     maker: Maker,
     /// Viz's device, that all of this is on.
     device: OnceCell<Weak<GpuContext>>,
-    /// The planes of one that a decoder left in memory.
+    /// The planes of a video's that a decoder left in memory.
     planes: Option<UploadedVideo>,
     converted: Option<Converted>,
     /// There was no room for the picture that is meant.
@@ -42,14 +45,45 @@ struct Converted {
     is_there: bool,
 }
 
-/// A picture that a decoder left: on the GPU, or in the context's planes.
+/// A picture that a decoder left, on the GPU or in the context's planes, or one that a canvas
+/// has, and what is to be made of it.
 pub(super) enum Left {
-    /// None if it isn't there any more.
-    OnGpu(Option<PictureToRead>),
-    InPlanes,
+    /// None if it isn't there any more, as the canvas's may not be.
+    OnGpu(Option<PictureToRead>, VideoConversion),
+    InPlanes(VideoConversion),
+    OnCanvas(Arc<AwaitedCanvas>, CanvasConversion),
 }
 
-impl Videos {
+/// The same with what it is drawn by.
+enum Picture<'a> {
+    Video(VideoPicture, &'a VideoConversion),
+    Canvas(&'a UploadedResource, CanvasConversion),
+}
+
+impl Picture<'_> {
+    /// How large it is as textures get it.
+    fn size(&self) -> Size {
+        match self {
+            Self::Video(picture, conversion) => picture.upright_size(conversion.rotation),
+            Self::Canvas(picture, _) => picture.size,
+        }
+    }
+
+    /// What draws it so over all of `target`. None if there is nothing of it.
+    fn converted(&self, gpu: &GpuContext, target: &wgpu::Texture) -> Option<wgpu::CommandBuffer> {
+        match self {
+            Self::Video(picture, conversion) => picture.converted(gpu, conversion, target),
+            Self::Canvas(picture, conversion) => Some(webgl_converter::for_texture(
+                gpu,
+                picture,
+                *conversion,
+                target,
+            )),
+        }
+    }
+}
+
+impl Sources {
     pub(super) fn new(display: &Display, images: Arc<GpuSharedImages>) -> Self {
         Self {
             images,
@@ -84,13 +118,13 @@ impl Videos {
         planes_bytes(size).saturating_add(self.converted_bytes())
     }
 
-    /// The same once what is `left` is made RGB.
-    pub(super) fn bytes_with(&self, left: &Left, conversion: &VideoConversion) -> u64 {
-        let Some((picture, _)) = self.picture(left, conversion) else {
+    /// The same once textures can have what is `left`.
+    pub(super) fn bytes_with(&self, left: &Left) -> u64 {
+        let Some((picture, _)) = self.picture(left) else {
             return self.bytes();
         };
         let planes = self.planes.as_ref().map_or(0, |its| planes_bytes(its.size));
-        planes.saturating_add(rgb_bytes(picture.upright_size(conversion.rotation)))
+        planes.saturating_add(rgb_bytes(picture.size()))
     }
 
     /// Has planes for a picture of `size`.
@@ -161,16 +195,21 @@ impl Videos {
 
     /// The picture that is `left` with what it is drawn by, and its device: none if that is
     /// gone, or no longer Viz's.
-    fn picture(
-        &self,
-        left: &Left,
-        conversion: &VideoConversion,
-    ) -> Option<(VideoPicture, Arc<GpuContext>)> {
+    fn picture<'a>(&self, left: &'a Left) -> Option<(Picture<'a>, Arc<GpuContext>)> {
         let gpu = self.gpu()?;
-        let color_space = conversion.color_space;
         let picture = match left {
-            Left::OnGpu(picture) => picture.as_ref()?.on(&gpu, color_space)?,
-            Left::InPlanes => VideoPicture::uploaded(self.planes.as_ref()?, color_space),
+            Left::OnGpu(picture, conversion) => {
+                let picture = picture.as_ref()?.on(&gpu, conversion.color_space)?;
+                Picture::Video(picture, conversion)
+            }
+            Left::InPlanes(conversion) => {
+                let planes = self.planes.as_ref()?;
+                let picture = VideoPicture::uploaded(planes, conversion.color_space);
+                Picture::Video(picture, conversion)
+            }
+            Left::OnCanvas(canvas, conversion) => {
+                Picture::Canvas(uploaded(&gpu, canvas.image()?)?, *conversion)
+            }
         };
         Some((picture, gpu))
     }
@@ -188,30 +227,27 @@ impl Videos {
     }
 
     /// What is `left` is the picture that textures get from now on.
-    pub(super) fn convert(
-        &mut self,
-        gl: &mut Current<'_>,
-        left: Left,
-        conversion: &VideoConversion,
-    ) {
+    pub(super) fn convert(&mut self, gl: &mut Current<'_>, left: Left) {
         self.is_not_there();
         // It stays so for one that there were no planes for.
-        self.has_no_room &= matches!(left, Left::InPlanes) && self.planes.is_none();
-        let Some((picture, gpu)) = self.picture(&left, conversion) else {
+        self.has_no_room &= matches!(left, Left::InPlanes(_)) && self.planes.is_none();
+        let Some((picture, gpu)) = self.picture(&left) else {
             return;
         };
-        let _span = trace_event::trace_event!("WebGl::ConvertVideo");
-        let size = picture.upright_size(conversion.rotation);
+        let _span = trace_event::trace_event!("WebGl::ConvertSource");
+        let size = picture.size();
         if self.converted.as_ref().is_some_and(|its| its.size != size)
             && let Some(before) = self.converted.take()
         {
             gl.delete_texture(before.texture);
         }
-        let drawn = self.draw(gl, &gpu, &picture, size, conversion);
+        let drawn = self.draw(gl, &gpu, &picture, size);
         if let Err(error) = drawn {
-            tracing::warn!(%error, "viz: a video isn't made a texture");
+            tracing::warn!(%error, "viz: a video or a canvas isn't made a texture");
         }
-        if let Left::OnGpu(Some(picture)) = left {
+        // A canvas's is drawn on again once it is let go of, by what the GPU is asked for after
+        // this: there is nothing to wait for.
+        if let Left::OnGpu(Some(picture), _) = left {
             // The decoder writes over it once it has it back.
             picture.drop_once_read(&gpu);
         }
@@ -221,9 +257,8 @@ impl Videos {
         &mut self,
         gl: &mut Current<'_>,
         gpu: &GpuContext,
-        picture: &VideoPicture,
+        picture: &Picture<'_>,
         size: Size,
-        conversion: &VideoConversion,
     ) -> Result<(), String> {
         let converted = match &mut self.converted {
             Some(converted) => converted,
@@ -239,8 +274,8 @@ impl Videos {
                 })
             }
         };
-        let (drawn, error) = gpu.scoped("a video for WebGL", || {
-            let commands = picture.converted(gpu, conversion, converted.lent.target());
+        let (drawn, error) = gpu.scoped("a picture for WebGL", || {
+            let commands = picture.converted(gpu, converted.lent.target());
             let commands = commands.ok_or("there is nothing of it")?;
             let to = (&mut converted.lent, converted.texture);
             draw(gl, gpu, to, converted.is_read, commands)
@@ -309,6 +344,8 @@ mod tests {
     use super::super::tests::with_angle;
     use super::super::textures::{own, read_all, read_one};
     use super::*;
+    use crate::canvases_for_webgl::CanvasToGive;
+    use crate::canvases_for_webgl::tests::{canvas, given};
     use crate::wgpu_renderer::drawing_tests;
     use crate::wgpu_renderer::drawing_tests::video::decoded::{
         Later, Textures, on_gpu_till, surrounded,
@@ -371,7 +408,7 @@ mod tests {
                 gl::GL_RGBA
             },
             kind: gl::GL_UNSIGNED_BYTE,
-            pixels: Texels::Video,
+            pixels: Texels::Picture,
         }
     }
 
@@ -384,7 +421,7 @@ mod tests {
             size: [width, height, 1],
             format,
             kind: gl::GL_UNSIGNED_BYTE,
-            pixels: Texels::Video,
+            pixels: Texels::Picture,
         }
     }
 
@@ -438,7 +475,9 @@ mod tests {
                         match left {
                             Some(textures) => {
                                 let left = on_gpu(images, textures, visible);
-                                context.video(display, Some(left), &conversion).unwrap();
+                                context
+                                    .takes_picture(display, Left::OnGpu(Some(left), conversion))
+                                    .unwrap();
                             }
                             None => {
                                 let mut commands = rows(&picture, 3);
@@ -564,7 +603,7 @@ mod tests {
                 border: 1,
                 format: gl::GL_RGBA,
                 kind: gl::GL_UNSIGNED_BYTE,
-                pixels: Texels::Video,
+                pixels: Texels::Picture,
             };
             run(display, context, &[wrong, first]);
             assert_eq!(error(display, context), gl::GL_INVALID_VALUE);
@@ -616,7 +655,9 @@ mod tests {
             let textures = &Textures::each(&device, &coded)[0];
             for _ in 0..2 {
                 let left = on_gpu(images, textures, visible);
-                context.video(display, Some(left), &UPRIGHT).unwrap();
+                context
+                    .takes_picture(display, Left::OnGpu(Some(left), UPRIGHT))
+                    .unwrap();
                 run(display, context, &texture);
                 assert_within(
                     2,
@@ -624,7 +665,9 @@ mod tests {
                     [128, 128, 128, 255],
                     "",
                 );
-                context.video(display, None, &UPRIGHT).unwrap();
+                context
+                    .takes_picture(display, Left::OnGpu(None, UPRIGHT))
+                    .unwrap();
                 run(display, context, &texture);
                 assert_eq!(read_one(display, context, size), [0; 4]);
             }
@@ -660,7 +703,9 @@ mod tests {
             let device = images.decoding_device().unwrap();
             let textures = &Textures::each(&device, &coded)[0];
             let left = on_gpu(images, textures, visible);
-            context.video(display, Some(left), &UPRIGHT).unwrap();
+            context
+                .takes_picture(display, Left::OnGpu(Some(left), UPRIGHT))
+                .unwrap();
             assert_eq!(context.bytes(), canvas + (8 + 2 * 2) + RGB);
 
             run(display, context, &shown(&small));
@@ -690,16 +735,154 @@ mod tests {
             }
             context.has_room(has - 32 + RGB - 1);
             let left = on_gpu(images, textures, visible);
-            context.video(display, Some(left), &UPRIGHT).unwrap();
+            context
+                .takes_picture(display, Left::OnGpu(Some(left), UPRIGHT))
+                .unwrap();
             assert_eq!(context.bytes(), has);
             run(display, context, &texture);
             assert_eq!(error(display, context), gl::GL_OUT_OF_MEMORY);
             // One that isn't there any more is another matter.
-            context.video(display, None, &UPRIGHT).unwrap();
+            context
+                .takes_picture(display, Left::OnGpu(None, UPRIGHT))
+                .unwrap();
             run(display, context, &texture);
             context.has_room(has - 32 + RGB);
             let left = on_gpu(images, textures, visible);
-            context.video(display, Some(left), &UPRIGHT).unwrap();
+            context
+                .takes_picture(display, Left::OnGpu(Some(left), UPRIGHT))
+                .unwrap();
+            assert_eq!(error(display, context), gl::GL_NO_ERROR);
+        });
+    }
+
+    const AS_IT_IS: CanvasConversion = CanvasConversion {
+        is_flipped: false,
+        is_unpremultiplied: false,
+    };
+
+    /// What a canvas may have: of each alpha, and no more of a color than that.
+    fn varied(size: Size) -> Vec<[u8; 4]> {
+        let pixel = |at: u32| {
+            let alpha = [255, 128, 0, 51, 254][at as usize % 5];
+            let part = |times: u32| (at * times % (alpha + 1)) as u8;
+            [part(5), part(11), part(29), alpha as u8]
+        };
+        (0..size.width * size.height).map(pixel).collect()
+    }
+
+    /// Each way that it is to be had: also one whose sides are odd, and of another size than
+    /// the one before.
+    #[test]
+    fn a_texture_gets_what_a_canvas_has() {
+        let _gpu = drawing_tests::gpu();
+        for version in [WebGlVersion::One, WebGlVersion::Two] {
+            with_context(version, move |display, context, images| {
+                for size in [Size::new(17, 6), Size::new(5, 9)] {
+                    let pixels = varied(size);
+                    let image = given(canvas(images, size, pixels.as_flattened()));
+                    let all = [(false, false), (false, true), (true, false), (true, true)];
+                    for (is_flipped, is_unpremultiplied) in all {
+                        let conversion = CanvasConversion {
+                            is_flipped,
+                            is_unpremultiplied,
+                        };
+                        let left = Left::OnCanvas(Arc::clone(&image), conversion);
+                        context.takes_picture(display, left).unwrap();
+                        let texture = tex_image(0, gl::GL_RGBA, sides(size));
+                        run(display, context, &[texture]);
+                        assert_eq!(error(display, context), gl::GL_NO_ERROR);
+                        let mut rows: Vec<_> = pixels.chunks(size.width as usize).collect();
+                        if is_flipped {
+                            rows.reverse();
+                        }
+                        let is = |pixel: [u8; 4]| match pixel {
+                            [.., 0] => [0; 4],
+                            [red, green, blue, alpha] if is_unpremultiplied => {
+                                let of_all = |part: u8| {
+                                    (f32::from(part) * 255.0 / f32::from(alpha)).round() as u8
+                                };
+                                [of_all(red), of_all(green), of_all(blue), alpha]
+                            }
+                            pixel => pixel,
+                        };
+                        let wanted: Vec<_> = rows.concat().into_iter().map(is).collect();
+                        let has = read_all(display, context, sides(size));
+                        assert_all(&has, &wanted, (version, size, conversion));
+                    }
+                }
+            });
+        }
+    }
+
+    /// Nor what there was before: a video's, or another canvas's.
+    #[test]
+    fn a_canvas_that_isnt_there_is_nothing() {
+        let _gpu = drawing_tests::gpu();
+        with_context(WebGlVersion::One, |display, context, images| {
+            let size = Size::new(8, 8);
+            let red = [255, 0, 0, 255];
+            let texture = [tex_image(0, gl::GL_RGBA, sides(size))];
+            let gray = Picture::solid(size, HD, [126, 128, 128]);
+            let mut video = rows(&gray, 8);
+            video.push(Command::Video(UPRIGHT));
+            for is_video in [true, false] {
+                if is_video {
+                    run(display, context, &video);
+                } else {
+                    let image = given(canvas(images, size, &red.repeat(64)));
+                    let left = Left::OnCanvas(image, AS_IT_IS);
+                    context.takes_picture(display, left).unwrap();
+                }
+                run(display, context, &texture);
+                let had = read_one(display, context, sides(size));
+                assert_within(
+                    2,
+                    had,
+                    if is_video { [128, 128, 128, 255] } else { red },
+                    "",
+                );
+                let (_, none) = CanvasToGive::new(|| ());
+                let left = Left::OnCanvas(none, AS_IT_IS);
+                context.takes_picture(display, left).unwrap();
+                run(display, context, &texture);
+                assert_eq!(read_one(display, context, sides(size)), [0; 4]);
+            }
+            assert_eq!(error(display, context), gl::GL_NO_ERROR);
+        });
+    }
+
+    /// What a canvas's is made counts as a video's does, and the canvas's own doesn't.
+    #[test]
+    fn a_canvass_picture_has_its_share_of_a_contexts_memory() {
+        let _gpu = drawing_tests::gpu();
+        with_context(WebGlVersion::Two, |display, context, images| {
+            let of = |size: Size| {
+                let pixels = [255].repeat(size.checked_byte_size().unwrap());
+                Left::OnCanvas(given(canvas(images, size, &pixels)), AS_IT_IS)
+            };
+            let (large, small) = (Size::new(16, 8), Size::new(4, 2));
+            let none = context.bytes();
+            context.takes_picture(display, of(large)).unwrap();
+            assert_eq!(context.bytes(), none + 16 * 8 * 4);
+            context.takes_picture(display, of(small)).unwrap();
+            assert_eq!(context.bytes(), none + 4 * 2 * 4);
+            let texture = [tex_image(0, gl::GL_RGBA8, [4, 2])];
+            run(display, context, &texture);
+            assert_eq!(read_one(display, context, [4, 2]), [255; 4]);
+
+            let has = context.bytes();
+            let room = has - 4 * 2 * 4 + 16 * 8 * 4;
+            context.has_room(room - 1);
+            context.takes_picture(display, of(large)).unwrap();
+            assert_eq!(context.bytes(), has);
+            assert_eq!(error(display, context), gl::GL_NO_ERROR);
+            run(display, context, &texture);
+            assert_eq!(error(display, context), gl::GL_OUT_OF_MEMORY);
+            assert_eq!(read_one(display, context, [4, 2]), [0; 4]);
+            context.has_room(room);
+            context.takes_picture(display, of(large)).unwrap();
+            run(display, context, &texture);
+            assert_eq!(read_one(display, context, [4, 2]), [255; 4]);
             assert_eq!(error(display, context), gl::GL_NO_ERROR);
         });
     }
@@ -760,23 +943,23 @@ mod tests {
         with_angle(move |display| {
             let mut viz = Viz::new();
             let mut context = display.create_context(gl_angle::WebGl::Two).unwrap();
-            let mut videos = Videos::new(display, Arc::clone(&viz.images));
-            let mut next = Videos::new(display, Arc::clone(&viz.images));
+            let mut videos = Sources::new(display, Arc::clone(&viz.images));
+            let mut next = Sources::new(display, Arc::clone(&viz.images));
             let mut gl = display.make_current(&mut context).unwrap();
             let picture = Picture::solid(Size::new(8, 4), HD, [126, 128, 128]);
             let left = |images: &GpuSharedImages| {
                 let device = images.decoding_device().unwrap();
                 let whole = Rect::new(0, 0, 8, 4);
                 let left = on_gpu(images, &Textures::each(&device, &picture)[0], whole);
-                Left::OnGpu(Some(left))
+                Left::OnGpu(Some(left), UPRIGHT)
             };
-            videos.convert(&mut gl, left(&viz.images), &UPRIGHT);
+            videos.convert(&mut gl, left(&viz.images));
             assert_eq!(videos.bytes(), 8 * 4 * 4);
             let made = videos.converted.as_ref().unwrap().texture;
             let small = Size::new(2, 2);
             videos.make_planes(small);
             assert!(videos.has_planes(small));
-            videos.convert(&mut gl, Left::InPlanes, &UPRIGHT);
+            videos.convert(&mut gl, Left::InPlanes(UPRIGHT));
             assert!(videos.converted.as_ref().unwrap().is_there);
             let has = videos.converted.as_ref().unwrap().texture;
             // Its number is free again: nothing else is bound by one.
@@ -785,15 +968,18 @@ mod tests {
             assert!(made == has || is_free);
 
             let of_first = left(&viz.images);
+            let canvas_of_first = given(canvas(&viz.images, small, &[255; 16]));
             viz.replace_device();
-            next.convert(&mut gl, of_first, &UPRIGHT);
+            next.convert(&mut gl, of_first);
             assert_eq!(next.bytes(), 0);
-            next.convert(&mut gl, left(&viz.images), &UPRIGHT);
+            next.convert(&mut gl, Left::OnCanvas(canvas_of_first, AS_IT_IS));
+            assert_eq!(next.bytes(), 0);
+            next.convert(&mut gl, left(&viz.images));
             assert_eq!(next.bytes(), 8 * 4 * 4);
             // One that has begun on the first is about to be lost.
             videos.make_planes(small);
             assert!(!videos.has_planes(small));
-            videos.convert(&mut gl, left(&viz.images), &UPRIGHT);
+            videos.convert(&mut gl, left(&viz.images));
             assert!(!videos.converted.as_ref().unwrap().is_there);
         });
     }
@@ -812,7 +998,9 @@ mod tests {
             let gpu = images.gpu().unwrap();
             gpu.finish();
             let later = Later::new(&gpu);
-            context.video(display, Some(left), &UPRIGHT).unwrap();
+            context
+                .takes_picture(display, Left::OnGpu(Some(left), UPRIGHT))
+                .unwrap();
             let is_back = given_back.try_recv() == Err(TryRecvError::Disconnected);
             assert!(!is_back || later.is_now());
             gpu.finish();
@@ -839,7 +1027,9 @@ mod tests {
             let gpu = images.gpu().unwrap();
             gpu.finish();
             let later = Later::new(&gpu);
-            context.video(display, Some(left), &UPRIGHT).unwrap();
+            context
+                .takes_picture(display, Left::OnGpu(Some(left), UPRIGHT))
+                .unwrap();
             drop(image);
             images.release_decoded_picture(PROCESS, PICTURE);
             let is_back = move || given_back.try_recv() == Err(TryRecvError::Disconnected);

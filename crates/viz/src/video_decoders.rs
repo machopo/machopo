@@ -28,7 +28,7 @@ use protocol::video_decoder::{
     MAX_PICTURES_HELD, PictureSamples, ToVideoDecoder, VideoCodec, VideoDecoderClientMsg,
     VideoDecoderConfig, VideoDecoderMsg,
 };
-use protocol::viz::{ChildProcessId, DecodedPictureId, HeldForBatch, VideoDecoderId};
+use protocol::viz::{ChildProcessId, DecodedPictureId, HeldForRaster, VideoDecoderId};
 
 use crate::decoded_pictures::{DecodedPicture, DecodingDevice};
 use crate::wgpu_renderer::GpuSharedImages;
@@ -555,14 +555,14 @@ impl ClientVideoDecoders {
     }
 
     /// The pictures of `videos`, which the client may say next that it is done with.
-    pub(crate) fn hold(&self, videos: &[LentVideo]) -> HeldForBatch {
+    pub(crate) fn hold(&self, videos: &[LentVideo]) -> HeldForRaster {
         let images = self.all.images();
         let held = |video: &LentVideo| {
             let picture = images?.decoded_picture_to_read(self.process, video.picture)?;
             let picture: Arc<dyn Any + Send + Sync> = Arc::new(picture);
             Some(picture)
         };
-        HeldForBatch(videos.iter().map(held).collect())
+        HeldForRaster(videos.iter().map(held).collect())
     }
 
     fn create(&mut self, id: VideoDecoderId, config: VideoDecoderConfig) -> Result<(), PastRoom> {

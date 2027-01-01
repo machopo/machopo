@@ -18,9 +18,9 @@ mod framebuffers;
 mod local_storage;
 mod memory;
 mod pictures;
+mod sources;
 #[cfg(test)]
 mod textures;
-mod videos;
 #[cfg(test)]
 mod volumes;
 

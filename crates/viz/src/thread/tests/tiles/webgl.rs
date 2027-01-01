@@ -1,12 +1,14 @@
-//! What WebGL drew as pictures of canvases, and what waits for those.
+//! What WebGL drew as pictures of canvases, what waits for those, and canvases' pictures for
+//! WebGL.
 
 use std::sync::Weak;
 
-use protocol::gpu_raster::PictureOfWebGl;
+use protocol::gpu_raster::{PictureForWebGl, PictureOfWebGl};
 use protocol::viz::{ResourceFormat, ResourceId, SharedImage, SharedImageOf, TransferableResource};
-use protocol::webgl::{WebGlContextId, WebGlPictureId};
+use protocol::webgl::{CanvasForWebGl, WebGlContextId, WebGlPictureId};
 
 use super::*;
+use crate::canvases_for_webgl::AwaitedCanvas;
 use crate::webgl_images::Promise;
 
 /// What WebGL drew, this wide.
@@ -23,6 +25,11 @@ fn drew(promise: Promise, width: u32) -> Weak<Drawn> {
     let left = Arc::downgrade(&drawn);
     promise.keep(Some(drawn));
     left
+}
+
+fn width_of(awaited: &AwaitedCanvas) -> Option<u32> {
+    assert!(awaited.is_settled());
+    Some(awaited.image()?.downcast_ref::<Tile>().unwrap().0)
 }
 
 impl Viz {
@@ -43,6 +50,35 @@ impl Viz {
     /// The renderer's next is to make a picture this wide of what WebGL drew.
     fn made_of_webgl(&self, process: ChildProcessId, of: u32, width: u32) {
         self.did(Did::WebGl(process, of, width));
+    }
+
+    /// A context waits for this picture, which its process says is there. What it has of it,
+    /// once the other says that it isn't to wait any more.
+    fn for_webgl(
+        &self,
+        process: ChildProcessId,
+        mailbox: u64,
+    ) -> (Arc<AwaitedCanvas>, Receiver<()>) {
+        let (settle, settled) = bounded(1);
+        let (give, awaited) = CanvasToGive::new(move || settle.send(()).unwrap());
+        let recorder = RasterRecorder::Canvases;
+        let msg = GpuRasterMsg::ForWebGl(PictureForWebGl {
+            mailbox: Mailbox(mailbox),
+            picture: CanvasForWebGl(1),
+        });
+        self.send(VizMsg::GpuRasterFrom(
+            process,
+            ToGpuRaster { recorder, msg },
+            HeldForRaster(vec![Some(Arc::new(give))]),
+        ));
+        (awaited, settled)
+    }
+
+    /// How wide the picture is that a context of `process` has by that, if it has it.
+    fn given(&self, process: ChildProcessId, mailbox: u64) -> (Option<u32>, Arc<AwaitedCanvas>) {
+        let (awaited, settled) = self.for_webgl(process, mailbox);
+        settled.recv_timeout(BUSY).unwrap();
+        (width_of(&awaited), awaited)
     }
 
     fn destroy(&self, mailbox: u64) {
@@ -327,5 +363,145 @@ fn pictures_made_after_others_were_lost_stay() {
     viz.did(Did::Drop(30));
     viz.pictures(ONE, &[(6, 60)], &[(1, 3), (2, 5)]);
     viz.drew_pictures(ONE, &[60], &[(1, None), (2, Some(50))]);
+    viz.end();
+}
+
+/// A context that waits for a canvas's picture has it as soon as it is drawn, as long as it
+/// wants, though its process lets go of it meanwhile.
+#[test]
+fn a_canvas_is_given_to_the_context_that_waits_for_it() {
+    let mut viz = Viz::new(true, SharedImageLimits::default(), []);
+    viz.connect(ONE);
+    viz.compile();
+    viz.told(Told::GpuRaster(ONE, ON));
+    viz.pictures(ONE, &[(1, 10), (2, 20)], &[]);
+    let (awaited, settled) = viz.for_webgl(ONE, 2);
+    viz.destroy(2);
+    viz.drew_pictures(ONE, &[10, 20], &[]);
+    settled.recv_timeout(BUSY).unwrap();
+    assert_eq!(width_of(&awaited), Some(20));
+    // All that was sent before is done by then.
+    assert_eq!(viz.given(ONE, 1).0, Some(10));
+    assert!(viz.did.is_empty());
+    drop(awaited);
+    viz.did(Did::Drop(20));
+    viz.end();
+}
+
+/// The context hears that there is none: of one that its process hasn't, or that the GPU
+/// couldn't make.
+#[test]
+fn a_context_hears_that_a_canvas_isnt_there() {
+    let mut viz = Viz::new(true, SharedImageLimits::default(), []);
+    viz.compile();
+    for process in [ONE, OTHER] {
+        viz.connect(process);
+        viz.told(Told::GpuRaster(process, ON));
+    }
+    viz.pictures(ONE, &[(1, 10), (2, NOT_MADE)], &[]);
+    viz.drew_pictures(ONE, &[10, NOT_MADE], &[]);
+    // A tile of the same number is no canvas.
+    viz.tiles(ONE, TAB, &[(4, 11)]);
+    viz.drew(ONE, &[11]);
+    for (process, mailbox) in [(OTHER, 1), (ONE, 2), (ONE, 3), (ONE, 4)] {
+        let (width, _) = viz.given(process, mailbox);
+        assert_eq!(width, None, "{process:?} {mailbox}");
+    }
+    assert_eq!(viz.given(ONE, 1).0, Some(10));
+    // Nobody waits for it: as its context was closed.
+    let msg = GpuRasterMsg::ForWebGl(PictureForWebGl {
+        mailbox: Mailbox(1),
+        picture: CanvasForWebGl(1),
+    });
+    viz.says_as(canvases_of(ONE), msg);
+    viz.send(VizMsg::GpuRasterClient(ONE, None));
+    viz.did(Did::Drop(10));
+    viz.did(Did::NoMore(ONE, NoMoreTiles::Gone));
+    assert_eq!(viz.given(ONE, 1).0, None);
+    viz.end();
+}
+
+/// A canvas that is drawn with what WebGL has yet to draw is there after that, and who waits
+/// for it does so as long.
+#[test]
+fn what_is_for_webgl_waits_for_what_webgl_draws() {
+    let mut viz = Viz::new(true, SharedImageLimits::default(), []);
+    viz.connect(ONE);
+    viz.compile();
+    viz.told(Told::GpuRaster(ONE, ON));
+    let promises = [1, 2].map(|number| viz.promise(ONE, number));
+    viz.of_webgl(ONE, 1, 1, 10);
+    viz.pictures(ONE, &[(2, 20)], &[(7, 1)]);
+    let (awaited, settled) = viz.for_webgl(ONE, 2);
+    viz.destroy(2);
+    viz.of_webgl(ONE, 3, 2, 30);
+    let (never, is_known) = viz.for_webgl(ONE, 3);
+    viz.shows(OTHERS, &[]);
+    assert_eq!(viz.shown.recv_timeout(BUSY), Ok(OTHERS));
+    assert!(!awaited.is_settled() && settled.is_empty());
+    let [first, second] = promises;
+    drew(first, 100);
+    settled.recv_timeout(BUSY).unwrap();
+    assert_eq!(width_of(&awaited), Some(20));
+    assert!(!never.is_settled());
+    viz.made_of_webgl(ONE, 100, 10);
+    viz.drew_pictures(ONE, &[20], &[(7, Some(10))]);
+    assert!(viz.did.is_empty(), "the context has it");
+    drop(second);
+    is_known.recv_timeout(BUSY).unwrap();
+    assert_eq!(width_of(&never), None);
+    // Once its process is gone nothing will draw it.
+    let promise = viz.promise(ONE, 4);
+    viz.of_webgl(ONE, 4, 4, 40);
+    let (never, is_known) = viz.for_webgl(ONE, 4);
+    viz.send(VizMsg::GpuRasterClient(ONE, None));
+    is_known.recv_timeout(BUSY).unwrap();
+    assert_eq!(width_of(&never), None);
+    drop(promise);
+    viz.end();
+}
+
+/// Its contexts may have no more of a process's canvases than it may have of those, which they
+/// could otherwise once it lets go of them.
+#[test]
+fn contexts_have_so_much_of_a_processs_canvases() {
+    let limits = SharedImageLimits {
+        canvas_bytes_per_client: 20 * 4,
+        ..SharedImageLimits::default()
+    };
+    let mut viz = Viz::new(true, limits, []);
+    viz.compile();
+    let GpuRasterClientMsg::On { image_bytes, .. } = ON else {
+        unreachable!();
+    };
+    let on = GpuRasterClientMsg::On {
+        image_bytes,
+        canvas_bytes: 20 * 4,
+    };
+    for process in [ONE, OTHER] {
+        viz.connect(process);
+        viz.told(Told::GpuRaster(process, on));
+        viz.pictures(process, &[(1, 10)], &[]);
+        viz.drew_pictures(process, &[10], &[]);
+    }
+    let (width, first) = viz.given(ONE, 1);
+    assert_eq!(width, Some(10));
+    let (width, second) = viz.given(ONE, 1);
+    assert_eq!(width, Some(10));
+    assert_eq!(viz.given(ONE, 1).0, None);
+    assert_eq!(viz.given(OTHER, 1).0, Some(10));
+    drop(first);
+    let (width, _third) = viz.given(ONE, 1);
+    assert_eq!(width, Some(10));
+    assert_eq!(viz.given(ONE, 1).0, None);
+    // One that begins anew has none yet.
+    viz.send(VizMsg::GpuRasterClient(ONE, None));
+    viz.did(Did::NoMore(ONE, NoMoreTiles::Gone));
+    viz.connect(ONE);
+    viz.told(Told::GpuRaster(ONE, on));
+    viz.pictures(ONE, &[(1, 20)], &[]);
+    viz.drew_pictures(ONE, &[20], &[]);
+    assert_eq!(viz.given(ONE, 1).0, Some(20));
+    drop(second);
     viz.end();
 }

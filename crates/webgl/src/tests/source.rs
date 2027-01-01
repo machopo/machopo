@@ -1,4 +1,5 @@
-//! A video's picture as a texture: which are left to the GPU, and how often it hears of one.
+//! A video's picture or a canvas's as a texture: which are left to the GPU, and how often it
+//! hears of one.
 
 use gfx::VideoRotation;
 use protocol::viz::{YuvColorSpace, YuvMatrix, YuvRange};
@@ -63,8 +64,16 @@ fn converted(is_flipped: bool) -> String {
 }
 
 fn tex_image() -> String {
-    "TexImage All [3, 5, 1] Video".into()
+    "TexImage All [3, 5, 1] Picture".into()
 }
+
+/// As the page has it otherwise.
+const UPRIGHT: Unpack = Unpack {
+    is_flipped: false,
+    is_premultiplied: false,
+    color_space: PredefinedColorSpace::Srgb,
+    keeps_files_colors: false,
+};
 
 /// What `f` has the GPU process told.
 fn heard(context: &mut Context, gpu: &Fake, f: impl FnOnce(&mut Context)) -> Vec<String> {
@@ -101,7 +110,7 @@ fn the_gpu_hears_of_a_picture_once() {
         let of = By::TexSubImage { at: [1, 2, 0] };
         assert!(context.tex_image_of_video(&image([3, 5]), of, &on_gpu(&other)));
     });
-    let part = "TexSubImage All [1, 2, 0] [3, 5, 1] Video".into();
+    let part = "TexSubImage All [1, 2, 0] [3, 5, 1] Picture".into();
     let all = [
         tex_image(),
         ready(false),
@@ -269,4 +278,105 @@ fn one_that_the_gpu_hasnt_any_more_is_an_image() {
     };
     context.lose_by_page();
     assert_eq!(heard(&mut context, &gpu, loses), Vec::<String>::new());
+}
+
+/// As with a video's, for each way that it is to be.
+#[test]
+fn the_gpu_hears_of_a_canvas_once() {
+    let (mut context, gpu, _texture) = bound(context());
+    let (one, other) = (some_image(), some_image());
+    gpu.process().on_gpu = vec![one.id, other.id];
+    let is = |context: &mut Context, canvas: &ImageData, unpack: &Unpack| {
+        assert!(context.tex_image_of_canvas(&image([1, 1]), to_all(RGBA), canvas, unpack));
+    };
+    let flipped = Unpack {
+        is_flipped: true,
+        ..UPRIGHT
+    };
+    let premultiplied = Unpack {
+        is_premultiplied: true,
+        ..UPRIGHT
+    };
+    let all = heard(&mut context, &gpu, |context| {
+        // What was called before is about the picture before.
+        context.run(&Command::Flush);
+        for unpack in [&UPRIGHT, &flipped, &premultiplied] {
+            is(context, &one, unpack);
+            is(context, &one, unpack);
+        }
+        is(context, &other, &premultiplied);
+        let of = By::TexSubImage { at: [1, 2, 0] };
+        let of_part = context.tex_image_of_canvas(&image([1, 1]), of, &other, &premultiplied);
+        assert!(of_part);
+    });
+    let ready = |is_flipped, is_unpremultiplied| {
+        let conversion = CanvasConversion {
+            is_flipped,
+            is_unpremultiplied,
+        };
+        format!("canvas true {conversion:?}")
+    };
+    let made = || "TexImage All [1, 1, 1] Picture".to_owned();
+    let wanted = [
+        "Flush".into(),
+        ready(false, true),
+        made(),
+        made(),
+        ready(true, true),
+        made(),
+        made(),
+        ready(false, false),
+        made(),
+        made(),
+        ready(false, false),
+        made(),
+        "TexSubImage All [1, 2, 0] [1, 1, 1] Picture".into(),
+    ];
+    assert_eq!(all, wanted);
+}
+
+/// It is an image as any other if the GPU can't make it the same, or hasn't it.
+#[test]
+fn only_a_canvas_that_the_gpu_has_is_left_to_it() {
+    let canvas = some_image();
+    let takes = |of: Image, by: By, unpack: Unpack, change: &dyn Fn(&mut Context)| {
+        let (mut context, gpu, _texture) = bound(context_2());
+        change(&mut context);
+        context.send();
+        gpu.told();
+        gpu.process().on_gpu = vec![canvas.id];
+        let is_taken = context.tex_image_of_canvas(&of, by, &canvas, &unpack);
+        context.send();
+        assert_eq!(is_taken, !gpu.told().is_empty());
+        assert!(errors(&mut context).is_empty());
+        is_taken
+    };
+    let right = image([1, 1]);
+    let nothing = |_: &mut Context| {};
+    assert!(takes(right, to_all(RGBA), UPRIGHT, &nothing));
+    assert!(takes(right, from(0, 0), UPRIGHT, &nothing));
+    assert!(!takes(right, from(0, -1), UPRIGHT, &nothing));
+    assert!(!takes(image([1, 2]), to_all(RGBA), UPRIGHT, &nothing));
+    let float = Image {
+        kind: gl::FLOAT,
+        ..right
+    };
+    assert!(!takes(float, to_all(RGBA), UPRIGHT, &nothing));
+    assert!(!takes(right, to_all(RGBA), UPRIGHT, &|context| {
+        context.pixel_store(gl::UNPACK_SKIP_ROWS, 1);
+    }));
+    // Colors of files alone may be left as they are.
+    let p3 = Unpack {
+        color_space: PredefinedColorSpace::DisplayP3,
+        keeps_files_colors: true,
+        ..UPRIGHT
+    };
+    assert!(!takes(right, to_all(RGBA), p3, &nothing));
+
+    let (mut context, gpu, _texture) = bound(context());
+    let mut is_taken =
+        |canvas: &ImageData| context.tex_image_of_canvas(&right, to_all(RGBA), canvas, &UPRIGHT);
+    assert!(!is_taken(&canvas));
+    assert!(!is_taken(&canvas), "it is asked for again");
+    assert_eq!(gpu.told().len(), 2);
 }

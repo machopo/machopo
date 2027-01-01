@@ -29,13 +29,15 @@ use protocol::gpu_channel::{
     self, BufferId, BufferReleased, GpuDebug, GpuInit, GpuOutput, GpuRasterDrivers,
     RendererChannel, ToClient, ToGpu, to_browser, to_gpu,
 };
-use protocol::gpu_raster::{GpuRasterClient, GpuRasterMsg, InvalidGpuRasterMsg, ToGpuRaster};
+use protocol::gpu_raster::{
+    GpuRasterClient, GpuRasterMsg, InvalidGpuRasterMsg, PictureForWebGl, ToGpuRaster,
+};
 use protocol::message_name::Named;
 use protocol::video_decoder::ToVideoDecoder;
 #[cfg(target_os = "macos")]
 use protocol::viz::CaContextId;
 use protocol::viz::{
-    ChildProcessId, DisplayMsg, FrameSinkBadMessage, FrameSinkClient, FrameSinkId, HeldForBatch,
+    ChildProcessId, DisplayMsg, FrameSinkBadMessage, FrameSinkClient, FrameSinkId, HeldForRaster,
     SinkGrant, ToSink, VizHostMsg, VizMsg,
 };
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -504,7 +506,12 @@ impl<P: Platform> Handler<P> for FromRenderer<P> {
                 }
                 let held = match &to_raster.msg {
                     GpuRasterMsg::Draw(batch) => self.video_decoders.hold(&batch.videos),
-                    _ => HeldForBatch::default(),
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                    GpuRasterMsg::ForWebGl(PictureForWebGl { picture, .. }) => {
+                        let give = self.webgl.canvas(*picture);
+                        HeldForRaster(vec![give.map(|give| Arc::new(give) as _)])
+                    }
+                    _ => HeldForRaster::default(),
                 };
                 VizMsg::GpuRasterFrom(self.process, to_raster, held)
             }
@@ -1224,7 +1231,8 @@ mod tests {
 
     use protocol::BoundedBigBuffer;
     use protocol::webgl::{
-        Answer, FromWebGl, ToWebGl, WebGlClientMsg, WebGlContextId, WebGlMsg, WebGlVersion,
+        Answer, CanvasConversion, CanvasForWebGl, FromWebGl, ToWebGl, WebGlClientMsg,
+        WebGlContextId, WebGlMsg, WebGlVersion,
     };
 
     use super::*;
@@ -1865,10 +1873,10 @@ mod tests {
                 &of_tiles(GpuRasterMsg::LetGo),
             )
             .unwrap();
-        let VizMsg::GpuRasterFrom(PROCESS, _, HeldForBatch(held)) = gpu.next_for_viz() else {
+        let VizMsg::GpuRasterFrom(PROCESS, _, HeldForRaster(held)) = gpu.next_for_viz() else {
             panic!("not the batch");
         };
-        let VizMsg::GpuRasterFrom(PROCESS, _, HeldForBatch(none)) = gpu.next_for_viz() else {
+        let VizMsg::GpuRasterFrom(PROCESS, _, HeldForRaster(none)) = gpu.next_for_viz() else {
             panic!("not what is after it");
         };
         assert!(none.is_empty());
@@ -2090,6 +2098,61 @@ mod tests {
             ))
         );
         none_is_left();
+    }
+
+    /// What gives a canvas's picture to the context that waits for it goes to Viz with where
+    /// that is, once. What no context waits for is no mistake: one may be closed meanwhile.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn a_canvas_goes_to_viz_with_the_context_that_waits() {
+        let gpu = Gpu::new();
+        let (renderer, _heard) = gpu.renderer(PROCESS, true, None);
+        let send = |msg| {
+            let context = WebGlContextId(1);
+            let msg = ToWebGl { context, msg };
+            renderer
+                .send(frame_sink_channel::to_gpu::WEBGL, &msg)
+                .unwrap();
+        };
+        send(WebGlMsg::Create {
+            version: WebGlVersion::One,
+            size: gfx::Size::new(4, 4),
+            buffer: Default::default(),
+            local_root: None,
+        });
+        send(WebGlMsg::Canvas {
+            picture: CanvasForWebGl(3),
+            size: gfx::Size::new(4, 4),
+            conversion: CanvasConversion {
+                is_flipped: false,
+                is_unpremultiplied: false,
+            },
+        });
+        for picture in [4, 3, 3] {
+            let msg = GpuRasterMsg::ForWebGl(PictureForWebGl {
+                mailbox: protocol::viz::Mailbox(9),
+                picture: CanvasForWebGl(picture),
+            });
+            let recorder = RasterRecorder::Canvases;
+            renderer
+                .send(
+                    frame_sink_channel::to_gpu::GPU_RASTER,
+                    &ToGpuRaster { recorder, msg },
+                )
+                .unwrap();
+        }
+        for is_waited_for in [false, true, false] {
+            let VizMsg::GpuRasterFrom(PROCESS, _, HeldForRaster(held)) = gpu.next_for_viz() else {
+                panic!("not where it is");
+            };
+            let [give] = &held[..] else {
+                panic!("{}", held.len());
+            };
+            let is_there = |give: &Arc<dyn std::any::Any + Send + Sync>| {
+                give.is::<crate::canvases_for_webgl::CanvasToGive>()
+            };
+            assert_eq!(give.as_ref().is_some_and(is_there), is_waited_for);
+        }
     }
 
     /// So are its WebGL contexts, of which some show only as they are drawn with that what

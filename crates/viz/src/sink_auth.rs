@@ -389,7 +389,7 @@ mod tests {
     use super::*;
     use protocol::gpu_raster::{RasterRecorder, ToGpuRaster};
     use protocol::viz::{
-        CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, HeldForBatch,
+        CompositorFrame, CompositorFrameMetadata, CompositorRenderPass, DrawQuad, HeldForRaster,
         HitTestFlags, HitTestRegion, HitTestRegionList, LocalSurfaceId, Material, RenderPassId,
         SharedQuadState, SurfaceId, SurfaceRange,
     };
@@ -1128,7 +1128,7 @@ mod tests {
             let msg = VizMsg::GpuRasterFrom(
                 process,
                 ToGpuRaster { recorder, msg },
-                HeldForBatch::default(),
+                HeldForRaster::default(),
             );
             match grants.check(msg) {
                 Checked::Take(VizMsg::GpuRasterFrom(of, msg, _)) if of == process => {

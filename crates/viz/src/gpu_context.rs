@@ -195,7 +195,9 @@ pub(crate) struct GpuContext {
     /// What a video's picture is made RGB by for WebGL, made when one first is.
     converter_pipelines: OnceLock<ConverterPipelines>,
     /// What makes what WebGL drew a canvas's picture, made when one first is.
-    webgl_converter: OnceLock<WebGlConverter>,
+    canvas_converter: OnceLock<WebGlConverter>,
+    /// And what makes a canvas's picture what WebGL's textures get.
+    texture_converter: OnceLock<WebGlConverter>,
     /// The quads' pipeline for each output format drawn to.
     pipelines: Mutex<HashMap<PipelineKey, wgpu::RenderPipeline>>,
     /// 1x1 opaque white, used for solid color quads.
@@ -962,7 +964,8 @@ impl GpuContext {
             video_shader: OnceLock::new(),
             plane_pipelines: OnceLock::new(),
             converter_pipelines: OnceLock::new(),
-            webgl_converter: OnceLock::new(),
+            canvas_converter: OnceLock::new(),
+            texture_converter: OnceLock::new(),
             pipelines: Mutex::default(),
             white,
             submit_lock: Arc::new(Mutex::new(())),
@@ -1113,9 +1116,14 @@ impl GpuContext {
         })
     }
 
-    pub(crate) fn webgl_converter(&self) -> &WebGlConverter {
-        self.webgl_converter
-            .get_or_init(|| WebGlConverter::new(&self.device, &self.bind_group_layout))
+    pub(crate) fn canvas_converter(&self) -> &WebGlConverter {
+        self.canvas_converter
+            .get_or_init(|| WebGlConverter::to_canvas(&self.device, &self.bind_group_layout))
+    }
+
+    pub(crate) fn texture_converter(&self) -> &WebGlConverter {
+        self.texture_converter
+            .get_or_init(|| WebGlConverter::to_texture(&self.device, &self.bind_group_layout))
     }
 
     fn make_video_shader(&self) -> (wgpu::ShaderModule, wgpu::PipelineLayout) {

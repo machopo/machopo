@@ -11,7 +11,7 @@ use protocol::BoundedVec;
 use protocol::gpu_raster::{
     BatchImage, CanvasRows, DrawnOver, ImagePart, LentPicture, LentVideo, RasterRecorder, TilePart,
 };
-use protocol::viz::{HeldForBatch, SharedImageLimits, SinkGrant, VideoDecoderId};
+use protocol::viz::{HeldForRaster, SharedImageLimits, SinkGrant, VideoDecoderId};
 use protocol::webgl::VideoConversion;
 
 use super::*;
@@ -462,7 +462,11 @@ impl Viz {
 
     fn says_as(&self, RecorderId { process, recorder }: RecorderId, msg: GpuRasterMsg) {
         let msg = ToGpuRaster { recorder, msg };
-        self.send(VizMsg::GpuRasterFrom(process, msg, HeldForBatch::default()));
+        self.send(VizMsg::GpuRasterFrom(
+            process,
+            msg,
+            HeldForRaster::default(),
+        ));
     }
 
     /// It reads `read`.
@@ -1131,7 +1135,7 @@ fn a_batch_has_the_videos_that_came_with_it() {
         recorder: of.recorder,
         msg: GpuRasterMsg::Draw(batch),
     };
-    let held = HeldForBatch(vec![None, Some(Arc::new(its))]);
+    let held = HeldForRaster(vec![None, Some(Arc::new(its))]);
     viz.send(VizMsg::GpuRasterFrom(ONE, msg, held));
     viz.did(Did::Draw {
         of,

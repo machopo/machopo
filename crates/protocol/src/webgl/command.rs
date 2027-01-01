@@ -531,9 +531,9 @@ pub enum Texels<'a> {
         offset: u32,
         params: PixelStoreParams,
     },
-    /// The picture of a video that was named last: a texture of two dimensions gets all of it,
-    /// for which the page gives the format of RGB or RGBA, a byte each.
-    Video,
+    /// The picture that was named last, a video's or a canvas's: a texture of two dimensions
+    /// gets all of it, for which the page gives the format of RGB or RGBA, a byte each.
+    Picture,
 }
 
 /// How rows of pixels are where a page has them: OpenGL's numbers for that, none of which is
@@ -1070,7 +1070,7 @@ mod tests {
                 border: 0,
                 format: 0x1907,
                 kind: 0x1401,
-                pixels: Texels::Video,
+                pixels: Texels::Picture,
             },
         ];
         let mut batch = Vec::new();

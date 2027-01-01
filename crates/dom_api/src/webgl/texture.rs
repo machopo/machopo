@@ -435,6 +435,25 @@ fn fill_with<'gc, O: OpFront>(
             return Ok(());
         }
     }
+    // What the GPU process has for a canvas stays there, as it does for an `ImageBitmap` of
+    // one: always of sRGB, and multiplied by its alpha.
+    if let ImageBitmapSourceData::Pixels {
+        data,
+        size: (width, height),
+        ..
+    } = &data
+        && data.is_on_gpu()
+    {
+        let mut image = image;
+        if is_whole {
+            image.place.size = [width.cast_signed(), height.cast_signed(), 1];
+        }
+        if cx.with_webgl(this, |context| {
+            context.tex_image_of_canvas(&image, by, data, &unpack)
+        }) {
+            return Ok(());
+        }
+    }
     let is_of_file = match source {
         ImageBitmapSourceParam::Node(node) => video.is_some() || cx.is_img(node),
         _ => false,
