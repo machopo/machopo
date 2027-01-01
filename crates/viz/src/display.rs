@@ -1073,6 +1073,12 @@ impl DisplayCore {
         Some((image, charge.bytes))
     }
 
+    /// How many bytes the pictures of `process`'s canvases are now.
+    pub(crate) fn canvas_bytes_of(&self, process: ChildProcessId) -> u64 {
+        let images = self.usage.by_process.get(&process);
+        images.map_or(0, |images| images.canvas_bytes)
+    }
+
     pub(crate) fn insert_shared_image(
         &mut self,
         owner: ImageOwner,

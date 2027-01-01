@@ -1,0 +1,98 @@
+# What a process's canvases may take: a quarter of the machine's memory, and half of what they
+# have each time that there is none for it.
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "thread::"]
+timeout = 200
+
+[[mutant]]
+name = "canvases may have half of the machine's memory"
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "gpu_memory"]
+file = "crates/browser/src/gpu_memory.rs"
+from = '''bytes / 4)'''
+to = '''bytes / 2)'''
+
+[[mutant]]
+name = "canvases have a fixed limit"
+test = ["cargo", "test", "-q", "-p", "browser", "--lib", "gpu_memory"]
+file = "crates/browser/src/gpu_memory.rs"
+from = '''canvas_bytes_per_client: canvas_memory_limit(physical_memory)'''
+to = '''canvas_bytes_per_client: CANVAS_MEMORY_PER_CLIENT'''
+
+[[mutant]]
+name = "a process may have all that it had"
+file = "crates/viz/src/thread.rs"
+from = '''its.canvas_bytes.min(bytes / 2)'''
+to = '''its.canvas_bytes.min(bytes)'''
+
+[[mutant]]
+name = "a process may have more than it might"
+file = "crates/viz/src/thread.rs"
+from = '''its.canvas_bytes.min(bytes / 2)'''
+to = '''bytes / 2'''
+
+[[mutant]]
+name = "a process isn't told of less"
+file = "crates/viz/src/thread.rs"
+from = '''        if self.draws && !its.has_failed {
+            its.hears(true);'''
+to = '''        if false {
+            its.hears(true);'''
+
+[[mutant]]
+name = "a process hears that the GPU draws before it does"
+file = "crates/viz/src/thread.rs"
+from = '''if self.draws && !its.has_failed {'''
+to = '''if !its.has_failed {'''
+
+[[mutant]]
+name = "a process that failed hears that the GPU draws"
+file = "crates/viz/src/thread.rs"
+from = '''if self.draws && !its.has_failed {'''
+to = '''if self.draws {'''
+
+[[mutant]]
+name = "each image refused lowers the limit"
+file = "crates/viz/src/thread.rs"
+from = '''                if tell == TellClient::ContextLost {
+                    gpu_raster'''
+to = '''                if matches!(not_made, NotMade::NoMemory(_)) {
+                    gpu_raster'''
+
+[[mutant]]
+name = "no image refused lowers the limit"
+file = "crates/viz/src/thread.rs"
+from = '''                if tell == TellClient::ContextLost {
+                    gpu_raster'''
+to = '''                if false {
+                    gpu_raster'''
+
+[[mutant]]
+name = "an image that the GPU didn't make lowers no limit"
+file = "crates/viz/src/thread.rs"
+from = '''if let (TellClient::ContextLost, Some(process)) = (tell, process) {'''
+to = '''if let (TellClient::BadMessage(_), Some(process)) = (tell, process) {'''
+
+[[mutant]]
+name = "WebGL may have as much as the canvases"
+file = "crates/viz/src/thread.rs"
+from = '''limits.canvas_bytes_per_client.min(CANVAS_MEMORY_PER_CLIENT)'''
+to = '''limits.canvas_bytes_per_client'''
+
+[[mutant]]
+name = "WebGL has the limit of a machine that isn't known"
+file = "crates/viz/src/thread.rs"
+from = '''limits.canvas_bytes_per_client.min(CANVAS_MEMORY_PER_CLIENT)'''
+to = '''CANVAS_MEMORY_PER_CLIENT'''
+
+[[mutant]]
+name = "a process that comes later isn't told"
+file = "crates/viz/src/thread.rs"
+from = '''                if self.draws {
+                    its.hears(true);'''
+to = '''                if false {
+                    its.hears(true);'''
+
+[[mutant]]
+name = "the bytes of a process's tiles are its canvases'"
+file = "crates/viz/src/display.rs"
+from = '''images.map_or(0, |images| images.canvas_bytes)'''
+to = '''images.map_or(0, |images| images.bytes)'''

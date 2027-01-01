@@ -43,8 +43,8 @@ pub fn tile_memory_limit(screen: Size, physical_memory: Option<u64>) -> u64 {
 /// and a renderer's tiles that go as others come: one local root's
 /// visible tiles come before another lets its prepainted ones go),
 /// [`VIDEO_MEMORY_PER_CLIENT`] of its videos' pictures besides, whatever
-/// the screen (a picture is as large as its video), and
-/// [`CANVAS_MEMORY_PER_CLIENT`] of its 2D canvases',
+/// the screen (a picture is as large as its video), what
+/// [`canvas_memory_limit`] gives its 2D canvases',
 /// [`SHARED_IMAGES_PER_CLIENT`] images a client process, what
 /// [`raster_image_memory_limit`] gives those its tiles are drawn with, and half
 /// the machine's `physical_memory` together (none when it isn't known).
@@ -55,11 +55,18 @@ pub fn shared_image_limits(
     SharedImageLimits {
         bytes_per_client: tile_memory_limit.saturating_mul(2),
         video_bytes_per_client: VIDEO_MEMORY_PER_CLIENT,
-        canvas_bytes_per_client: CANVAS_MEMORY_PER_CLIENT,
+        canvas_bytes_per_client: canvas_memory_limit(physical_memory),
         images_per_client: SHARED_IMAGES_PER_CLIENT,
         raster_image_bytes_per_client: raster_image_memory_limit(physical_memory),
         bytes: physical_memory.map_or(u64::MAX, |bytes| bytes / 2),
     }
+}
+
+/// How much the pictures of a renderer process's 2D canvases may take: a quarter
+/// of the machine's memory, as [`tile_memory_limit`] of its tiles. Chromium has no
+/// limit but what the GPU has; here one page leaves the others theirs.
+fn canvas_memory_limit(physical_memory: Option<u64>) -> u64 {
+    physical_memory.map_or(CANVAS_MEMORY_PER_CLIENT, |bytes| bytes / 4)
 }
 
 /// How much the images that a renderer process's tiles are drawn with may take on
@@ -126,7 +133,7 @@ mod tests {
             SharedImageLimits {
                 bytes_per_client: GIB,
                 video_bytes_per_client: 512 * MIB,
-                canvas_bytes_per_client: GIB,
+                canvas_bytes_per_client: 16 * GIB,
                 images_per_client: SHARED_IMAGES_PER_CLIENT,
                 raster_image_bytes_per_client: 256 * MIB,
                 bytes: 32 * GIB,
@@ -139,6 +146,10 @@ mod tests {
         ] {
             let limits = shared_image_limits(512 * MIB, memory);
             assert_eq!(limits.raster_image_bytes_per_client, limit, "{memory:?}");
+        }
+        for (memory, limit) in [(None, GIB), (Some(8 * GIB), 2 * GIB), (Some(GIB), GIB / 4)] {
+            let limits = shared_image_limits(512 * MIB, memory);
+            assert_eq!(limits.canvas_bytes_per_client, limit, "{memory:?}");
         }
         assert_eq!(shared_image_limits(512 * MIB, None).bytes, u64::MAX);
         assert_eq!(

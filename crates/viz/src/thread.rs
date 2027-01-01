@@ -39,17 +39,19 @@ use protocol::gpu_raster::{
 };
 use protocol::message_name::Named;
 use protocol::viz::{
-    AggregatedHitTestRegions, ChildProcessId, CompositorFrameSinkClientMsg, CompositorFrameSinkMsg,
-    CopyOutputRequestId, DecodedPictureId, DisplayMsg, FrameSinkBadMessage, FrameSinkClient,
-    FrameSinkId, HeldForRaster, Mailbox, ResourceId, SharedImageFormat, SharedImageLimits,
-    TransferableResource, VideoStreamId, VizHostMsg, VizInit, VizMsg, YuvColorSpace, gpu_text,
+    AggregatedHitTestRegions, CANVAS_MEMORY_PER_CLIENT, ChildProcessId,
+    CompositorFrameSinkClientMsg, CompositorFrameSinkMsg, CopyOutputRequestId, DecodedPictureId,
+    DisplayMsg, FrameSinkBadMessage, FrameSinkClient, FrameSinkId, HeldForRaster, Mailbox,
+    ResourceId, SharedImageFormat, SharedImageLimits, TransferableResource, VideoStreamId,
+    VizHostMsg, VizInit, VizMsg, YuvColorSpace, gpu_text,
 };
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
 use crate::canvases_for_webgl::{CanvasToGive, ForWebGl, HeldForWebGl};
 use crate::display::{
     BeforeTiles, DisplayCore, ImageOwner, Lent, NoMoreTiles, NotMade, Pixels, RecorderId,
-    SharedImageFailure, SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn, VideoToLend,
+    SharedImageFailure, SharedImageHandle, TellClient, TileToDraw, Tiles, TilesNotDrawn,
+    VideoToLend,
 };
 use crate::gpu_watchdog::WatchedThread;
 use crate::picture_reader::{CanvasReading, PictureToRead};
@@ -123,21 +125,43 @@ struct TileToMake {
 /// and whether it does.
 struct GpuRasterClients {
     clients: HashMap<ChildProcessId, RasterProcess>,
-    now: GpuRasterClientMsg,
-    /// What they are told once it does: how much each may have there.
-    on: GpuRasterClientMsg,
-    /// How much of its canvases' pictures the WebGL contexts of each may have.
+    draws: bool,
+    /// How much the images that each's tiles are drawn with may take there, and how much
+    /// its canvases' pictures may, to begin with.
+    image_bytes: u64,
     canvas_bytes: u64,
+    /// How much of its canvases' pictures the WebGL contexts of each may have: they are
+    /// on no other count.
+    webgl_bytes: u64,
 }
 
 struct RasterProcess {
     client: GpuRasterClient,
     /// The GPU draws no more of its, whatever it does for the others.
     has_failed: bool,
+    /// How much the images that its tiles are drawn with may take there.
+    image_bytes: u64,
+    /// How much its canvases' pictures may: less, each time that there is no memory for it.
+    canvas_bytes: u64,
     /// Some of a canvas's picture is being read for it.
     is_reading: Arc<AtomicBool>,
     /// What its WebGL contexts have of its canvases' pictures.
     for_webgl: ForWebGl,
+}
+
+impl RasterProcess {
+    /// It is told whether the GPU `draws` its tiles and canvases, and how much they may
+    /// have there.
+    fn hears(&self, draws: bool) {
+        self.client.send(if draws {
+            GpuRasterClientMsg::On {
+                image_bytes: self.image_bytes,
+                canvas_bytes: self.canvas_bytes,
+            }
+        } else {
+            GpuRasterClientMsg::Off
+        });
+    }
 }
 
 /// A process reads a second canvas before it has heard of the first.
@@ -148,12 +172,10 @@ impl GpuRasterClients {
     fn new(limits: &SharedImageLimits) -> Self {
         Self {
             clients: HashMap::new(),
-            now: GpuRasterClientMsg::Off,
-            on: GpuRasterClientMsg::On {
-                image_bytes: limits.raster_image_bytes_per_client,
-                canvas_bytes: limits.canvas_bytes_per_client,
-            },
+            draws: false,
+            image_bytes: limits.raster_image_bytes_per_client,
             canvas_bytes: limits.canvas_bytes_per_client,
+            webgl_bytes: limits.canvas_bytes_per_client.min(CANVAS_MEMORY_PER_CLIENT),
         }
     }
 
@@ -162,15 +184,17 @@ impl GpuRasterClients {
     fn set(&mut self, process: ChildProcessId, client: Option<GpuRasterClient>) {
         match client {
             Some(client) => {
-                if self.now != GpuRasterClientMsg::Off {
-                    client.send(self.now);
-                }
                 let its = RasterProcess {
                     client,
                     has_failed: false,
+                    image_bytes: self.image_bytes,
+                    canvas_bytes: self.canvas_bytes,
                     is_reading: Arc::default(),
                     for_webgl: ForWebGl::default(),
                 };
+                if self.draws {
+                    its.hears(true);
+                }
                 self.clients.insert(process, its);
             }
             None => {
@@ -181,17 +205,12 @@ impl GpuRasterClients {
 
     /// Whether it does is now `draws`, which each hears if it is new.
     fn tell(&mut self, draws: bool) {
-        let now = if draws {
-            self.on
-        } else {
-            GpuRasterClientMsg::Off
-        };
-        if self.now == now {
+        if self.draws == draws {
             return;
         }
-        self.now = now;
+        self.draws = draws;
         for its in self.clients.values().filter(|its| !its.has_failed) {
-            its.client.send(now);
+            its.hears(draws);
         }
     }
 
@@ -201,6 +220,23 @@ impl GpuRasterClients {
         if let Some(its) = its.filter(|its| !its.has_failed) {
             its.has_failed = true;
             its.client.send(GpuRasterClientMsg::Off);
+        }
+    }
+
+    /// There is no memory for an image of `process`'s, whose canvases had `bytes` of it: they
+    /// may have half of that from now on. They are lost by it, as its tiles are, and its page
+    /// draws them again at once, which would end as this did, again and again.
+    fn no_memory(&mut self, process: ChildProcessId, bytes: u64) {
+        let Some(its) = self.clients.get_mut(&process) else {
+            return;
+        };
+        let bytes = its.canvas_bytes.min(bytes / 2);
+        if bytes == its.canvas_bytes {
+            return;
+        }
+        its.canvas_bytes = bytes;
+        if self.draws && !its.has_failed {
+            its.hears(true);
         }
     }
 
@@ -226,7 +262,7 @@ impl GpuRasterClients {
     /// pictures that its contexts have yet, and have more of them drawn.
     fn for_webgl(&self, process: ChildProcessId, bytes: u64) -> Option<HeldForWebGl> {
         let its = self.clients.get(&process)?;
-        its.for_webgl.hold(bytes, self.canvas_bytes)
+        its.for_webgl.hold(bytes, self.webgl_bytes)
     }
 }
 
@@ -1145,8 +1181,12 @@ where
             let not_drawn = |process: ChildProcessId,
                              not_made: NotMade,
                              core: &mut DisplayCore,
+                             gpu_raster: &mut GpuRasterClients,
                              clients: &HashMap<FrameSinkId, FrameSinkClient>| {
                 let tell = core.refuse(not_made);
+                if tell == TellClient::ContextLost {
+                    gpu_raster.no_memory(process, core.canvas_bytes_of(process));
+                }
                 let sinks = core.sinks_of(Some(process));
                 if let Some(msg) = tell.tell(sinks.filter_map(|s| clients.get(&s))) {
                     host(msg);
@@ -1181,7 +1221,11 @@ where
                         },
                         failure,
                     );
-                    let process = core.sinks_of(core.process_of(owner));
+                    let process = core.process_of(owner);
+                    if let (TellClient::ContextLost, Some(process)) = (tell, process) {
+                        gpu_raster.no_memory(process, core.canvas_bytes_of(process));
+                    }
+                    let process = core.sinks_of(process);
                     if let Some(msg) = tell.tell(process.filter_map(|s| clients.get(&s))) {
                         host(msg);
                     }
@@ -1493,7 +1537,13 @@ where
                                             Some(id)
                                         }
                                         Err(not_made) => {
-                                            not_drawn(process, not_made, &mut core, &clients);
+                                            not_drawn(
+                                                process,
+                                                not_made,
+                                                &mut core,
+                                                &mut gpu_raster,
+                                                &clients,
+                                            );
                                             None
                                         }
                                     };
@@ -1553,7 +1603,13 @@ where
                                     }
                                     (None, Ok(_)) => {}
                                     (_, Err(not_made)) => {
-                                        not_drawn(process, not_made, &mut core, &clients);
+                                        not_drawn(
+                                            process,
+                                            not_made,
+                                            &mut core,
+                                            &mut gpu_raster,
+                                            &clients,
+                                        );
                                     }
                                 }
                             }
