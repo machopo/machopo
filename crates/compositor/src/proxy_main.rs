@@ -645,6 +645,9 @@ impl CompositorRunner {
                     if let Some(proxy) = proxies.get_mut(&token) {
                         proxy.set_visible(visible, &mut gpu);
                     }
+                    if !visible && !proxies.values().any(ProxyImpl::is_visible) {
+                        gpu.hidden();
+                    }
                 }
                 CompositorTask::DocumentCommitted(token, from_commit) => {
                     if let Some(proxy) = proxies.get_mut(&token) {

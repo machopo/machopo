@@ -95,6 +95,9 @@ struct State {
     lost: u64,
     /// What was there as it was lost last is called less than this.
     lost_before: u64,
+    /// None of the process's pages is shown any more, and what the canvases are recorded with
+    /// is there yet.
+    is_to_go: bool,
 }
 
 /// What the GPU process has of them, for whoever records one.
@@ -250,15 +253,23 @@ impl GpuCanvases {
         }
     }
 
+    /// None of the process's pages is shown any more: of its canvases their pictures stay,
+    /// as script may read them. One that is drawn on all the same begins anew.
+    pub(crate) fn hidden(&self) {
+        self.state().is_to_go = true;
+        self.let_go_if_unused();
+    }
+
     /// What they are recorded with goes, here and in the GPU process, if there is no
-    /// canvas nor picture of one, or it was lost. Whoever changes either calls this after, and never waits:
-    /// so does the one that has it now, once it doesn't.
+    /// canvas nor picture of one, or it was lost, or is [to go](State::is_to_go). Whoever
+    /// changes any of these calls this after, and never waits: so does the one that has it
+    /// now, once it doesn't.
     fn let_go_if_unused(&self) {
         let mut last = None;
         loop {
             let now = {
                 let state = self.state();
-                (state.lost, state.used_images == 0)
+                (state.lost, state.used_images == 0, state.is_to_go)
             };
             if last.replace(now) == Some(now) {
                 return;
@@ -269,8 +280,9 @@ impl GpuCanvases {
                 Err(TryLockError::WouldBlock) => return,
             };
             self.keep_up(&mut there);
-            let (_, is_unused) = now;
-            if is_unused {
+            let (_, is_unused, _) = now;
+            let is_to_go = std::mem::take(&mut self.state().is_to_go);
+            if is_unused || is_to_go {
                 there.let_go(&self.link);
             }
         }

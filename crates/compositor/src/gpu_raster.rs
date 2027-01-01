@@ -368,6 +368,13 @@ impl GpuRaster {
         self.let_go();
     }
 
+    /// None of the process's local roots is shown any more.
+    pub(crate) fn hidden(&self) {
+        if let Some(canvases) = &self.canvases {
+            canvases.hidden();
+        }
+    }
+
     /// What tiles are recorded with now, if the GPU process draws them.
     pub(crate) fn recorder(&self) -> Option<&TileRecorder> {
         self.recording.as_ref().map(|recording| &recording.recorder)

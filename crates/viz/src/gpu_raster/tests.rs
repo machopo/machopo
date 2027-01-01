@@ -1786,8 +1786,8 @@ fn a_picture_that_isnt_the_canvass_is_refused() {
     }
 }
 
-/// A canvas's picture let go of gives its texture to the next: as many bytes are kept
-/// as there are pictures, none once they are gone, and none of a tile's.
+/// A canvas's picture let go of gives its texture to the next: more are kept the more
+/// pictures there are, none once they are gone, and none of a tile's.
 #[test]
 fn a_canvass_textures_go_with_it() {
     let _gpu = drawing_tests::gpu();

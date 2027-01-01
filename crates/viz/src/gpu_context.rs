@@ -15,6 +15,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use gfx::{PredefinedColorSpace, Size};
 use protocol::SharedBuffer;
@@ -408,14 +409,28 @@ pub(crate) struct TexturePool {
 }
 
 /// The textures of 2D canvases' pictures. A canvas that is drawn on has another
-/// picture each frame, of its size, while the last is shown: as many bytes are kept
-/// as there are pictures, however large they are, and none once the canvases are
-/// gone.
+/// picture each frame, of its size, while the last is shown, and more that are of no use by
+/// the next: [`CANVAS_SPARES`] are kept for each there is, and none once the canvases are
+/// gone. Those that none has needed for [`CANVAS_SPARES_LAST`] go: of canvases that aren't
+/// drawn on any more, or whose page is hidden, each has its last picture alone.
 #[derive(Default)]
 struct FreeCanvases {
-    free: FreeTextures<UploadedResource>,
+    free: FreeTextures<FreeCanvas>,
     /// The bytes of the pictures that there are.
     pictures: usize,
+}
+
+struct FreeCanvas {
+    texture: UploadedResource,
+    since: Instant,
+}
+
+impl FreeCanvases {
+    /// How many bytes to keep.
+    fn most(&self) -> usize {
+        let spares = self.pictures.saturating_mul(CANVAS_SPARES);
+        spares.min(CANVAS_SPARE_BYTES).max(self.pictures)
+    }
 }
 
 struct FreeTextures<T> {
@@ -448,6 +463,20 @@ impl Pooled for UploadedResource {
 
     fn bytes(&self) -> usize {
         self.size.checked_byte_size().unwrap_or(usize::MAX)
+    }
+
+    fn usage(&self) -> wgpu::TextureUsages {
+        self.texture.usage()
+    }
+}
+
+impl Pooled for FreeCanvas {
+    fn size(&self) -> Size {
+        self.texture.size()
+    }
+
+    fn bytes(&self) -> usize {
+        self.texture.bytes()
     }
 
     fn usage(&self) -> wgpu::TextureUsages {
@@ -494,11 +523,19 @@ impl<T: Pooled> FreeTextures<T> {
             self.textures.push_back(texture);
         }
         while self.bytes > most || self.textures.len() > POOL_TEXTURES {
-            let Some(oldest) = self.textures.pop_front() else {
+            if !self.let_go_of_oldest() {
                 break;
-            };
-            self.bytes = self.bytes.saturating_sub(oldest.bytes());
+            }
         }
+    }
+
+    /// Whether there was one.
+    fn let_go_of_oldest(&mut self) -> bool {
+        let Some(oldest) = self.textures.pop_front() else {
+            return false;
+        };
+        self.bytes = self.bytes.saturating_sub(oldest.bytes());
+        true
     }
 }
 
@@ -534,6 +571,17 @@ const DRAWN_IMAGE: wgpu::TextureUsages =
 pub(crate) const POOL_BYTES: usize = 32 * 1024 * 1024;
 /// And how many, whatever their size: taking one looks through them.
 pub(crate) const POOL_TEXTURES: usize = 256;
+
+/// How many textures a canvas's picture has free beside it: with it, as many as a canvas has
+/// pictures at once ([`protocol::viz::CANVAS_PICTURES`]). Chromium keeps as many for a canvas
+/// (`kMaxRecycledCanvasResources`).
+const CANVAS_SPARES: usize = protocol::viz::CANVAS_PICTURES - 1;
+/// But no more than this, where there are more bytes of pictures than a third of it: they
+/// are on nobody's count.
+const CANVAS_SPARE_BYTES: usize = 256 * 1024 * 1024;
+/// And how long, without being used: as `cc::ResourcePool` its tiles'
+/// (`kDefaultExpirationDelay`).
+const CANVAS_SPARES_LAST: Duration = Duration::from_secs(5);
 
 impl TexturePool {
     fn free(&self) -> std::sync::MutexGuard<'_, FreeTextures<UploadedResource>> {
@@ -578,10 +626,28 @@ impl TexturePool {
 
     /// As [`Self::put`], a canvas's picture's.
     pub(crate) fn put_canvas(&self, texture: UploadedResource) {
+        self.put_canvas_at(texture, Instant::now());
+    }
+
+    pub(crate) fn put_canvas_at(&self, texture: UploadedResource, since: Instant) {
         let mut canvases = self.canvases();
-        let pictures = canvases.pictures.saturating_sub(texture.bytes());
-        canvases.pictures = pictures;
-        canvases.free.put(texture, pictures);
+        canvases.pictures = canvases.pictures.saturating_sub(texture.bytes());
+        let most = canvases.most();
+        canvases.free.put(FreeCanvas { texture, since }, most);
+    }
+
+    /// Lets go of canvases' textures that were free for [`CANVAS_SPARES_LAST`] by `now`: how
+    /// long after that the next of them will have been, if there is one.
+    pub(crate) fn let_go_of_unused(&self, now: Instant) -> Option<Duration> {
+        let mut canvases = self.canvases();
+        loop {
+            let oldest = canvases.free.textures.front()?;
+            let left = CANVAS_SPARES_LAST.checked_sub(now.saturating_duration_since(oldest.since));
+            if let Some(left) = left.filter(|left| !left.is_zero()) {
+                return Some(left);
+            }
+            canvases.free.let_go_of_oldest();
+        }
     }
 
     /// Lets every texture go (the GPU's memory is out).
@@ -604,7 +670,7 @@ impl TexturePool {
     #[cfg(test)]
     pub(crate) fn canvas_sizes(&self) -> Vec<Size> {
         let canvases = self.canvases();
-        canvases.free.textures.iter().map(|t| t.size).collect()
+        canvases.free.textures.iter().map(Pooled::size).collect()
     }
 }
 
@@ -1220,7 +1286,7 @@ impl GpuContext {
     /// As [`Self::tile`], a canvas's picture.
     pub(crate) fn canvas(&self, size: Size) -> UploadedResource {
         let free = self.pool.canvases().free.take(size, DRAWN_ON);
-        free.unwrap_or_else(|| self.drawn_on(size))
+        free.map_or_else(|| self.drawn_on(size), |free| free.texture)
     }
 
     fn drawn_on(&self, size: Size) -> UploadedResource {
