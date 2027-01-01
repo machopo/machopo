@@ -3,19 +3,14 @@
 
 use compositor_paint::{BlendMode, PaintFlags};
 use gfx::{Color, RRectF, RectF, SizeF};
-use protocol::gpu_raster::{GpuRasterMsg, ToGpuRaster};
-use protocol::viz::Mailbox;
+use protocol::gpu_raster::{GpuRasterMsg, MAX_BATCH_LENT, ToGpuRaster};
+use protocol::viz::{Mailbox, SharedImage, SharedImageOf};
 use raster::TileRecorder;
 
 use super::*;
-use crate::fake_gpu::FakeGpu;
+use crate::SharedImages;
 use crate::gpu_raster::limits;
 use crate::gpu_raster::tests::{Batch, Gpu, words};
-
-const SINK: FrameSinkId = FrameSinkId {
-    client_id: 3,
-    sink_id: 1,
-};
 
 const IMAGE_BYTES: u64 = 1 << 20;
 
@@ -30,9 +25,7 @@ const LEAST: Size = Size::new(128, 128);
 /// The canvases of a page, with a GPU process that draws them.
 struct Page {
     canvases: Arc<GpuCanvases>,
-    sink: CanvasSink,
     sent: Gpu,
-    viz: FakeGpu,
     cache: RasterCache,
 }
 
@@ -49,27 +42,25 @@ impl Page {
         msg: GpuRasterClientMsg,
         read: impl Fn(CanvasRead, Size) -> Option<Vec<u8>> + Send + Sync + 'static,
     ) -> Self {
-        let (sent, viz) = (Gpu::of(RasterRecorder::Canvases), FakeGpu::default());
+        let sent = Gpu::of(RasterRecorder::Canvases);
         let canvases = GpuCanvases::new(sent.link(), read, || ());
         canvases.told(msg);
         Self {
-            sink: CanvasSink::new(canvases.clone(), viz.images.clone(), SINK),
             canvases,
             sent,
-            viz,
             cache: RasterCache::default(),
         }
     }
 
     fn canvas(&self, size: Size) -> Canvas {
         Canvas {
-            gpu: self.sink.canvas(size).expect("one for the GPU"),
+            gpu: self.canvases.canvas(size).expect("one for the GPU"),
             picture: None,
         }
     }
 
     fn draw(&self, canvases: Vec<CanvasToDraw>) {
-        self.sink.draw(canvases, &self.cache);
+        self.canvases.draw(canvases, &self.cache);
     }
 
     /// The batches sent since last asked, each as the GPU process takes it.
@@ -148,7 +139,7 @@ fn recorded(drawings: &[CanvasDrawing<'_>]) -> Vec<Vec<u32>> {
 }
 
 /// What `batch`'s only canvas is drawn over.
-fn over(batch: &Batch) -> Option<PictureUnder> {
+fn over(batch: &Batch) -> Option<LentPicture> {
     match batch.tiles[..] {
         [
             BatchTile {
@@ -166,23 +157,22 @@ fn over(batch: &Batch) -> Option<PictureUnder> {
     }
 }
 
-/// What is read is the picture as the local root's own sink has it, all of it.
+/// What is read is the picture as the GPU process has it, all of it.
 #[test]
 fn a_canvas_is_read_by_its_picture() {
     let page = Page::that_reads(ON, |read, size| {
         let CanvasRead {
-            sink,
             picture: Mailbox(picture),
             from,
         } = read;
-        assert_eq!((sink, from, size), (SINK, 0, LEAST));
+        assert_eq!((from, size), (0, LEAST));
         Some(picture.to_le_bytes().to_vec())
     });
     let canvas = page.canvas(LEAST);
     for _ in 0..2 {
         let (image, _) = canvas.gpu.next_picture();
         let Mailbox(number) = image.mailbox();
-        let pixels = page.sink.read(&image, LEAST).unwrap();
+        let pixels = page.canvases.read(&image, LEAST).unwrap();
         assert_eq!(pixels, number.to_le_bytes());
     }
 }
@@ -236,7 +226,10 @@ fn what_the_gpu_process_has_no_room_for_is_drawn_here() {
         }]);
         let (mut batches, images) = page.sent.batches_and_images();
         let drawn: Vec<_> = batches.iter().map(|batch| batch.tiles[0].mailbox).collect();
-        let under: Vec<_> = batches.iter().map(|it| over(it).map(|it| it.of)).collect();
+        let under: Vec<_> = batches
+            .iter()
+            .map(|it| over(it).map(|it| it.picture))
+            .collect();
         assert_eq!(drawn.last(), Some(&canvas.picture().mailbox()));
         // Once, as the last of what was drawn there.
         let at = drawn[..apart].last().copied().unwrap_or(before);
@@ -255,6 +248,7 @@ fn what_the_gpu_process_has_no_room_for_is_drawn_here() {
             size: SIZE,
             opaque,
             has_picture: true,
+            on_gpu: &[],
         };
         rest.draw_into(&page.cache, &mut by_cpu);
         let row = WIDTH as usize * 4;
@@ -280,6 +274,7 @@ fn what_the_gpu_process_has_no_room_for_is_drawn_here() {
             size: SIZE,
             opaque,
             has_picture,
+            on_gpu: &[],
         };
         let recorded = recorded(&[
             drawing(&first, 0..1, false, false),
@@ -348,19 +343,18 @@ fn a_new_canvas_that_is_drawn_here_isnt_read() {
 /// Till it says so there is none, nor if it has no room for any.
 #[test]
 fn canvases_are_the_gpu_processs_while_it_draws_them() {
-    let (sent, viz) = (Gpu::of(RasterRecorder::Canvases), FakeGpu::default());
+    let sent = Gpu::of(RasterRecorder::Canvases);
     let canvases = GpuCanvases::new(sent.link(), |_, _| None, || ());
-    let sink = CanvasSink::new(canvases.clone(), viz.images.clone(), SINK);
-    assert!(sink.canvas(LEAST).is_none());
+    assert!(canvases.canvas(LEAST).is_none());
     canvases.told(ON);
-    assert!(sink.canvas(LEAST).is_some());
+    assert!(canvases.canvas(LEAST).is_some());
     canvases.told(GpuRasterClientMsg::Off);
-    assert!(sink.canvas(LEAST).is_none());
+    assert!(canvases.canvas(LEAST).is_none());
     canvases.told(GpuRasterClientMsg::On {
         image_bytes: IMAGE_BYTES,
         canvas_bytes: 0,
     });
-    assert!(sink.canvas(LEAST).is_none());
+    assert!(canvases.canvas(LEAST).is_none());
 }
 
 /// One so small is less to draw than to have a layer for, however long, and no texture
@@ -368,7 +362,7 @@ fn canvases_are_the_gpu_processs_while_it_draws_them() {
 #[test]
 fn a_canvas_of_some_size_is_the_gpu_processs() {
     let page = Page::new();
-    let is_there = |width, height| page.sink.canvas(Size::new(width, height)).is_some();
+    let is_there = |width, height| page.canvases.canvas(Size::new(width, height)).is_some();
     assert!(is_there(128, 128) && is_there(8192, 2));
     assert!(!is_there(128, 127) && !is_there(8191, 2));
     assert!(is_there(8192, 8192));
@@ -387,32 +381,33 @@ fn a_canvas_has_its_room_till_its_last_picture_is_gone() {
     });
     let one = page.canvas(LEAST);
     let mut other = page.canvas(larger);
-    assert!(page.sink.canvas(LEAST).is_none());
+    assert!(page.canvases.canvas(LEAST).is_none());
     drop(one);
-    assert!(page.sink.canvas(larger).is_none());
+    assert!(page.canvases.canvas(larger).is_none());
     drop(page.canvas(LEAST));
 
     page.draw(vec![other.drawn(square(1))]);
     let Canvas { gpu, picture } = other;
     drop(gpu);
-    assert!(page.sink.canvas(larger).is_none());
+    assert!(page.canvases.canvas(larger).is_none());
     drop(picture);
-    assert!(page.sink.canvas(larger).is_some());
+    assert!(page.canvases.canvas(larger).is_some());
 }
 
 /// However small they are, there are no more than Viz takes the pictures of.
 #[test]
 fn a_process_has_only_so_many_canvases() {
+    const CANVASES: usize = CANVAS_IMAGES_PER_PROCESS / CANVAS_PICTURES;
     let page = Page::told(GpuRasterClientMsg::On {
         image_bytes: 0,
         canvas_bytes: u64::MAX,
     });
-    let canvas = |_| page.sink.canvas(LEAST);
-    let mut canvases: Vec<_> = (0..CANVASES_PER_PROCESS).map_while(canvas).collect();
-    assert_eq!(canvases.len(), CANVASES_PER_PROCESS);
-    assert!(page.sink.canvas(LEAST).is_none());
+    let canvas = |_| page.canvases.canvas(LEAST);
+    let mut canvases: Vec<_> = (0..CANVASES).map_while(canvas).collect();
+    assert_eq!(canvases.len(), CANVASES);
+    assert!(page.canvases.canvas(LEAST).is_none());
     canvases.pop();
-    assert!(page.sink.canvas(LEAST).is_some());
+    assert!(page.canvases.canvas(LEAST).is_some());
 }
 
 /// Each is drawn as its recording says, over what it was, which goes once that is on its
@@ -427,7 +422,7 @@ fn a_canvas_is_drawn_over_what_it_was() {
     let [batch] = &batches[..] else {
         panic!("{batches:?}");
     };
-    assert_eq!((batch.sink, batch.first), (SINK, true));
+    assert_eq!((batch.sink, batch.first), (None, true));
     let drawn = |canvas: &Canvas, size| BatchTile {
         mailbox: canvas.picture().mailbox(),
         size,
@@ -437,7 +432,7 @@ fn a_canvas_is_drawn_over_what_it_was() {
         batch.tiles[..],
         [drawn(&one, LEAST), drawn(&other, Size::new(300, 200))]
     );
-    assert!(page.viz.take_sent().is_empty());
+    assert!(page.sent.destroyed().is_empty());
 
     let ops = square(3);
     page.draw(vec![one.drawn(ops.clone())]);
@@ -446,9 +441,9 @@ fn a_canvas_is_drawn_over_what_it_was() {
         panic!("{batches:?}");
     };
     assert!(!batch.first);
-    assert_eq!(over(batch).unwrap().of, first);
+    assert_eq!(over(batch).unwrap().picture, first);
     assert_eq!(batch.tiles[0].mailbox, one.picture().mailbox());
-    assert_eq!(page.viz.destroyed(), [first]);
+    assert_eq!(page.sent.destroyed(), [first]);
 
     // Alone, and as large, it is what a recorder says.
     let page = Page::new();
@@ -462,6 +457,7 @@ fn a_canvas_is_drawn_over_what_it_was() {
         size: LEAST,
         opaque: false,
         has_picture,
+        on_gpu: &[],
     };
     let sent: Vec<_> = page.batches().iter().map(|batch| words(batch)).collect();
     let first = square(1);
@@ -498,7 +494,7 @@ fn a_canvas_drawn_twice_at_once_is_in_two_batches() {
     let DrawnOver::Picture(under) = second.over else {
         panic!("{second:?}");
     };
-    assert_eq!(under.of, was);
+    assert_eq!(under.picture, was);
     assert_eq!(third.mailbox, other.picture().mailbox());
 }
 
@@ -545,7 +541,7 @@ fn a_picture_too_much_for_a_batch_is_drawn_in_parts() {
     page.draw(vec![canvas.drawn(square(1))]);
     let was = canvas.picture().mailbox();
     page.batches();
-    page.viz.take_sent();
+    page.sent.destroyed();
 
     let ops = dots(200_000);
     let much = canvas.drawn(ops.clone());
@@ -555,13 +551,13 @@ fn a_picture_too_much_for_a_batch_is_drawn_in_parts() {
     let [first, second, last] = &batches[..] else {
         panic!("{} batches", batches.len());
     };
-    assert_eq!(over(first).unwrap().of, was);
+    assert_eq!(over(first).unwrap().picture, was);
     let between = first.tiles[0].mailbox;
-    assert_eq!(over(second).unwrap().of, between);
+    assert_eq!(over(second).unwrap().picture, between);
     assert_eq!(second.tiles[0].mailbox, done);
-    assert_eq!(over(last).unwrap().of, done);
+    assert_eq!(over(last).unwrap().picture, done);
     assert_eq!(last.tiles[0].mailbox, canvas.picture().mailbox());
-    assert_eq!(page.viz.destroyed(), [was, between, done]);
+    assert_eq!(page.sent.destroyed(), [was, between, done]);
     assert!(canvas.is_settled());
 
     let middle = ops.len() / 2;
@@ -571,6 +567,7 @@ fn a_picture_too_much_for_a_batch_is_drawn_in_parts() {
         size: LEAST,
         opaque: false,
         has_picture: true,
+        on_gpu: &[],
     };
     let parts = [part(0..middle), part(middle..ops.len())];
     // As the recorder has them that drew the one before, and first tried it whole.
@@ -644,6 +641,7 @@ fn a_canvas_is_recorded_as_what_it_is() {
             size,
             opaque,
             has_picture: false,
+            on_gpu: &[],
         }]);
         assert_eq!(words(&page.batches()[0]), theirs[0], "{size:?} {opaque}");
     }
@@ -678,7 +676,7 @@ fn what_breaks_the_recorder_is_left_out() {
             let DrawnOver::Picture(under) = batch.tiles[0].over else {
                 panic!("{batch:?}");
             };
-            assert_eq!(under.of, was);
+            assert_eq!(under.picture, was);
         } else {
             assert_eq!(drawn, [other]);
         }
@@ -700,7 +698,7 @@ fn nothing_goes_on_over_what_was_lost() {
         assert!(!canvas.is_settled());
         lose();
         assert!(canvas.gpu.is_lost());
-        assert!(page.sent.lets_go());
+        assert!(page.sent.loses_all());
         page.draw(vec![to_draw]);
         assert!(canvas.is_settled());
         assert!(page.sent.take().is_empty());
@@ -726,13 +724,14 @@ fn nothing_is_recorded_with_what_was_lost() {
     let mut canvas = page.canvas(LEAST);
     page.draw(vec![canvas.drawn(square(1))]);
     page.batches();
-    let others = page.canvases.recording();
+    let others = page.canvases.there();
     page.canvases.lost_context();
     drop(others);
     page.draw(vec![page.canvas(LEAST).drawn(square(2))]);
     let sent = page.sent.take();
     let [
         GpuRasterMsg::LetGo,
+        GpuRasterMsg::DestroyPictures,
         GpuRasterMsg::Begin,
         GpuRasterMsg::Draw(_),
     ] = &sent[..]
@@ -741,19 +740,89 @@ fn nothing_is_recorded_with_what_was_lost() {
     };
 }
 
+/// A picture that another thread is to have drawn is waited for till that did, or never
+/// will; one that is drawn never is.
+#[test]
+fn a_picture_to_come_is_waited_for() {
+    let page = Page::new();
+    let (tell, told) = std::sync::mpsc::channel();
+    let tells = |image: &ClientSharedImage| {
+        let tell = tell.clone();
+        image.when_sent(move || tell.send(()).unwrap())
+    };
+    let told = || told.try_iter().count();
+    let held = Arc::new(());
+    let (image, to_come) = page.canvases.to_come(held.clone());
+    assert!(tells(&image) && tells(&image.clone()));
+    assert_eq!(told(), 0);
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| image.wait_until_sent());
+        // The two above, and that thread's.
+        while image.waiting() < 3 {
+            std::thread::yield_now();
+        }
+        assert!(!waits.is_finished());
+        drop(to_come);
+    });
+    assert_eq!(told(), 2);
+    assert!(!tells(&image));
+    image.wait_until_sent();
+    assert_eq!(told(), 0);
+    let drawn = ClientSharedImage::of_canvas(&page.canvases, Mailbox(7));
+    assert!(!tells(&drawn));
+    drop(drawn);
+    assert_eq!(page.sent.destroyed(), [Mailbox(7)]);
+
+    // Viz is told it is gone, as of any other, and what it held goes.
+    assert!(page.sent.destroyed().is_empty() && Arc::strong_count(&held) == 2);
+    let mailbox = image.mailbox();
+    drop(image);
+    assert_eq!(page.sent.destroyed(), [mailbox]);
+    assert_eq!(Arc::strong_count(&held), 1);
+}
+
+/// What is lost goes from the GPU process, once nobody builds on it: the pictures too,
+/// though some are held yet, and whether or not there is a canvas. Not if there are none.
+#[test]
+fn what_is_lost_goes_from_there() {
+    let page = Page::new();
+    let mut canvas = page.canvas(LEAST);
+    page.draw(vec![canvas.drawn(square(1))]);
+    let snapshot = canvas.gpu.snapshot(canvas.picture());
+    page.sent.take();
+
+    let others = page.canvases.there();
+    page.canvases.lost_context();
+    assert!(page.sent.take().is_empty());
+    drop(others);
+    page.canvases.let_go_if_unused();
+    assert!(page.sent.loses_all());
+
+    drop(canvas);
+    assert!(page.sent.take().is_empty());
+    page.canvases.lost_context();
+    assert!(matches!(
+        page.sent.take()[..],
+        [GpuRasterMsg::DestroyPictures]
+    ));
+    drop(snapshot);
+    page.canvases.lost_context();
+    assert!(page.sent.take().is_empty());
+}
+
 /// They hear what the compositor does of the GPU process.
 #[test]
 fn canvases_are_told_what_tiles_are() {
     let page = Page::told(GpuRasterClientMsg::Off);
     let mut tiles = crate::gpu_raster::GpuRaster::new(None, Some(page.canvases.clone()));
-    assert!(page.sink.canvas(LEAST).is_none());
+    assert!(page.canvases.canvas(LEAST).is_none());
     tiles.told(ON);
     let canvas = page.canvas(LEAST);
     tiles.lost_context();
     assert!(canvas.gpu.is_lost());
-    assert!(page.sink.canvas(LEAST).is_some());
+    assert!(page.canvases.canvas(LEAST).is_some());
     tiles.told(GpuRasterClientMsg::Off);
-    assert!(page.sink.canvas(LEAST).is_none());
+    assert!(page.canvases.canvas(LEAST).is_none());
 }
 
 /// While it draws none, what was still to be drawn goes nowhere.
@@ -764,7 +833,11 @@ fn nothing_is_drawn_by_a_gpu_process_that_draws_none() {
     let to_draw = canvas.drawn(square(1));
     page.canvases.told(GpuRasterClientMsg::Off);
     page.draw(vec![to_draw]);
-    assert!(canvas.is_settled() && page.sent.take().is_empty());
+    assert!(canvas.is_settled());
+    assert!(matches!(
+        page.sent.take()[..],
+        [GpuRasterMsg::DestroyPictures]
+    ));
 }
 
 /// With no GPU process there, nobody waits for what it would draw; the next begins anew.
@@ -863,18 +936,278 @@ fn an_image_is_sent_once_for_all_canvases() {
     assert_eq!(page.batches().len(), 1);
 }
 
+/// `image` as large as it is.
+fn shown(image: &ImageData) -> PaintOp {
+    let size = image.decoded.unwrap();
+    PaintOp::DrawImage {
+        image: image.clone(),
+        src: None,
+        dst: RectF::new(5.0, 5.0, size.width as f32, size.height as f32),
+        filter: compositor_paint::FilterQuality::Low,
+        flags: None,
+    }
+}
+
+/// What `batch` is lent, but for what it calls that.
+fn lent(batch: &Batch) -> Vec<Mailbox> {
+    batch.lent.iter().map(|lent| lent.picture).collect()
+}
+
+/// A canvas is drawn on another by its picture, which is there for as long as that is to be
+/// drawn or held: none of its pixels are read or sent. It is in a batch before that.
+#[test]
+fn a_canvas_is_drawn_with_anothers_picture() {
+    let page = Page::that_reads(ON, |read, _| panic!("{read:?}"));
+    let (mut one, mut other) = (page.canvas(LEAST), page.canvas(LEAST));
+    let first = one.drawn(square(1));
+    let was = one.picture().mailbox();
+    let snapshot = one.gpu.snapshot(one.picture()).unwrap();
+    assert_eq!(snapshot.decoded, Some(LEAST));
+    let mut smaller = shown(&snapshot);
+    if let PaintOp::DrawImage { dst, filter, .. } = &mut smaller {
+        (dst.width, dst.height) = (30.0, 30.0);
+        *filter = compositor_paint::FilterQuality::Medium;
+    }
+    let twice = vec![shown(&snapshot), smaller];
+    page.draw(vec![first, other.drawn(twice.clone())]);
+    let batches = page.batches();
+    let [first, second] = &batches[..] else {
+        panic!("{batches:?}");
+    };
+    assert_eq!((lent(first), lent(second)), (vec![], vec![was]));
+    let drawing = |ops, on_gpu| CanvasDrawing {
+        ops,
+        part: 0..ops.len(),
+        size: LEAST,
+        opaque: false,
+        has_picture: false,
+        on_gpu,
+    };
+    let (drawn, kept) = (square(1), [snapshot.clone()]);
+    let theirs = recorded(&[drawing(&drawn, &[]), drawing(&twice, &kept)]);
+    assert_eq!([words(first), words(second)], theirs[..]);
+
+    drop((twice, kept));
+    page.sent.destroyed();
+    page.draw(vec![
+        one.drawn(square(2)),
+        other.drawn(vec![shown(&snapshot)]),
+    ]);
+    let batches = page.batches();
+    assert_eq!((batches.len(), lent(&batches[0])), (1, vec![was]));
+    assert!(!page.sent.destroyed().contains(&was));
+    drop(snapshot);
+    assert_eq!(page.sent.destroyed(), [was]);
+}
+
+/// What is drawn with more pictures than a batch is lent is drawn in parts, with no part
+/// of it lent more, and none read.
+#[test]
+fn a_canvas_drawn_with_many_pictures_is_drawn_in_parts() {
+    let page = Page::that_reads(ON, |read, _| panic!("{read:?}"));
+    let mut others = page.canvas(LEAST);
+    page.draw(vec![others.drawn(square(1))]);
+    let snapshots: Vec<_> = (0..=MAX_BATCH_LENT)
+        .map(|_| others.gpu.snapshot(others.picture()).unwrap())
+        .collect();
+    page.batches();
+
+    let mut canvas = page.canvas(LEAST);
+    page.draw(vec![canvas.drawn(snapshots.iter().map(shown).collect())]);
+    let batches = page.batches();
+    let lent: Vec<_> = batches.iter().map(|batch| batch.lent.len()).collect();
+    assert!(lent.len() > 1 && lent.iter().all(|lent| *lent <= MAX_BATCH_LENT));
+    assert_eq!(lent.iter().sum::<usize>(), snapshots.len());
+    assert_eq!(
+        batches.last().unwrap().tiles[0].mailbox,
+        canvas.picture().mailbox()
+    );
+}
+
+/// What of it is needed here is read from there, once it was sent: nothing, if it is lost.
+#[test]
+fn a_snapshots_pixels_are_read_when_they_are_needed() {
+    let (told, read) = std::sync::mpsc::channel();
+    let page = Page::that_reads(ON, move |read, size| {
+        told.send(read.picture).unwrap();
+        Some(vec![7; size.checked_byte_size().unwrap()])
+    });
+    let mut canvas = page.canvas(LEAST);
+    let to_draw = canvas.drawn(square(1));
+    let snapshot = canvas.gpu.snapshot(canvas.picture()).unwrap();
+    std::thread::scope(|threads| {
+        let reader = threads.spawn(|| snapshot.wait_ready());
+        while canvas.picture().waiting() == 0 {
+            assert!(!reader.is_finished(), "it is read before it is sent");
+            std::thread::yield_now();
+        }
+        assert!(read.try_recv().is_err());
+        page.draw(vec![to_draw]);
+        assert!(reader.join().unwrap());
+    });
+    assert!(snapshot.wait_ready());
+    assert_eq!(snapshot.as_bytes(), [7; 128 * 128 * 4]);
+    assert_eq!(
+        read.try_iter().collect::<Vec<_>>(),
+        [canvas.picture().mailbox()]
+    );
+
+    let another = canvas.gpu.snapshot(canvas.picture()).unwrap();
+    page.canvases.lost_context();
+    assert!(!another.wait_ready() && read.try_recv().is_err());
+    assert!(canvas.gpu.snapshot(canvas.picture()).is_none());
+}
+
+/// A thread that draws what another is yet to draw waits for that, while the other may draw.
+#[test]
+fn what_another_thread_is_to_draw_is_waited_for() {
+    let page = Page::that_reads(ON, |read, _| panic!("{read:?}"));
+    let mut others = page.canvas(LEAST);
+    let to_draw = others.drawn(square(1));
+    let was = others.picture().mailbox();
+    let snapshot = others.gpu.snapshot(others.picture()).unwrap();
+    let mut canvas = page.canvas(LEAST);
+    let ours = canvas.drawn(vec![shown(&snapshot)]);
+    std::thread::scope(|threads| {
+        let drawer = threads.spawn(|| page.draw(vec![ours]));
+        while others.picture().waiting() == 0 {
+            assert!(!drawer.is_finished(), "it is drawn before the other's");
+            std::thread::yield_now();
+        }
+        page.draw(vec![to_draw]);
+    });
+    let batches = page.batches();
+    let drew: Vec<_> = batches
+        .iter()
+        .map(|it| (it.tiles[0].mailbox, lent(it)))
+        .collect();
+    let ours = canvas.picture().mailbox();
+    assert_eq!(drew, [(was, vec![]), (ours, vec![was])]);
+}
+
+/// Of what was lost nothing is drawn, nor lent: what another GPU process has may be called
+/// so.
+#[test]
+fn what_was_lost_isnt_lent() {
+    let page = Page::that_reads(ON, |read, _| panic!("{read:?}"));
+    let mut lost = page.canvas(LEAST);
+    page.draw(vec![lost.drawn(square(1))]);
+    let snapshot = lost.gpu.snapshot(lost.picture()).unwrap();
+    page.sent.take();
+    page.canvases.lost_context();
+    assert!(page.sent.loses_all());
+    let mut canvas = page.canvas(LEAST);
+    page.draw(vec![canvas.drawn(vec![shown(&snapshot)])]);
+    let (batches, images) = page.sent.batches_and_images();
+    assert_eq!((batches.len(), images.len()), (1, 0));
+    assert!(lent(&batches[0]).is_empty());
+}
+
+/// A frame names a canvas's picture as the process's, whichever sink it is for: it isn't of
+/// those that a compositor has made for one.
+#[test]
+fn a_frame_names_a_picture_as_the_processs() {
+    let page = Page::new();
+    let mut canvas = page.canvas(LEAST);
+    page.draw(vec![canvas.drawn(square(1))]);
+    let named = canvas.picture().shared_image();
+    let of = SharedImageOf::Canvases;
+    let mailbox = canvas.picture().mailbox();
+    assert_eq!(named, SharedImage { mailbox, of });
+    assert!(!canvas.picture().is_of(&SharedImages::new(|_| Ok(()))));
+}
+
+/// What is lent is called what the commands call it.
+#[test]
+fn what_is_lent_is_called_as_it_was_recorded() {
+    let page = Page::new();
+    let mut canvas = page.canvas(LEAST);
+    page.draw(vec![canvas.drawn(square(1))]);
+    let image = canvas.gpu.snapshot(canvas.picture()).unwrap();
+    let lent = lent_pictures(&[LentImage { id: 7, image }]);
+    let picture = canvas.picture().mailbox();
+    assert_eq!(lent, [LentPicture { picture, image: 7 }]);
+}
+
+/// What the GPU process has no room for, and is drawn here, is drawn with the pixels of what
+/// it has of others: read once those are there.
+#[test]
+fn what_is_drawn_here_has_anothers_pixels() {
+    const WIDE: Size = Size::new(8192, 200);
+    let page = Page::that_reads(ON, |_, size| {
+        Some([9, 9, 9, 255].repeat(size.checked_byte_size().unwrap() / 4))
+    });
+    let (mut one, mut other) = (page.canvas(LEAST), page.canvas(WIDE));
+    let first = one.drawn(square(1));
+    let snapshot = one.gpu.snapshot(one.picture()).unwrap();
+    let written = PaintOp::WritePixels {
+        x: 0,
+        y: 0,
+        size: WIDE,
+        pixels: [7, 7, 7, 255].repeat(8192 * 200).into(),
+    };
+    page.draw(vec![first, other.drawn(vec![written, shown(&snapshot)])]);
+    let (batches, images) = page.sent.batches_and_images();
+    assert!(batches.iter().all(|it| it.lent.is_empty()));
+    let pixels = images.concat();
+    let at = |x: usize, y: usize| &pixels[(y * 8192 + x) * 4..][..4];
+    assert_eq!(
+        (at(4, 4), at(5, 5), at(132, 132), at(133, 133)),
+        (
+            &[7, 7, 7, 255][..],
+            &[9, 9, 9, 255][..],
+            &[9, 9, 9, 255][..],
+            &[7, 7, 7, 255][..],
+        )
+    );
+}
+
+/// A snapshot has room of its own, for as long as it is held, for its one picture: there is
+/// none where there is no more, in bytes or in pictures. It is no canvas.
+#[test]
+fn a_snapshot_has_room_of_its_own() {
+    let bytes = LEAST.checked_byte_size().unwrap() as u64;
+    let page = Page::told(GpuRasterClientMsg::On {
+        image_bytes: 0,
+        canvas_bytes: bytes * (CANVAS_PICTURES as u64 + 2),
+    });
+    let mut canvas = page.canvas(LEAST);
+    page.draw(vec![canvas.drawn(square(1))]);
+    page.batches();
+    let take = || canvas.gpu.snapshot(canvas.picture());
+    let two = [take(), take()];
+    assert!(two.iter().all(Option::is_some) && take().is_none());
+    drop(two);
+    let last = take().unwrap();
+    drop(canvas);
+    // Nor is the picture any: what they are recorded with goes with the canvas's room.
+    assert!(page.sent.take().is_empty());
+    drop(last);
+    assert!(page.sent.lets_go());
+
+    let page = Page::told(GpuRasterClientMsg::On {
+        image_bytes: 0,
+        canvas_bytes: u64::MAX,
+    });
+    let mut canvas = page.canvas(LEAST);
+    page.draw(vec![canvas.drawn(square(1))]);
+    let take = |_| canvas.gpu.snapshot(canvas.picture());
+    let all = CANVAS_IMAGES_PER_PROCESS - CANVAS_PICTURES;
+    let kept: Vec<_> = (0..=all).map_while(take).collect();
+    assert_eq!(kept.len(), all);
+}
+
 /// Whoever is to hear that canvases are lost does as some are: not if there are none, or
 /// only what is shown of them yet.
 #[test]
 fn it_is_told_that_canvases_are_lost() {
-    let (sent, viz) = (Gpu::of(RasterRecorder::Canvases), FakeGpu::default());
+    let sent = Gpu::of(RasterRecorder::Canvases);
     let (lost, losses) = crossbeam_channel::unbounded();
     let canvases = GpuCanvases::new(sent.link(), |_, _| None, move || lost.send(()).unwrap());
-    let sink = CanvasSink::new(canvases.clone(), viz.images.clone(), SINK);
     let times = || losses.try_iter().count();
     canvases.told(ON);
     assert_eq!(times(), 0);
-    let canvas = sink.canvas(LEAST).unwrap();
+    let canvas = canvases.canvas(LEAST).unwrap();
     assert!(!canvas.is_lost());
     for lose in [|| GpuRasterClientMsg::Off, || ON] {
         canvases.told(lose());

@@ -10,8 +10,8 @@ use vello_gpu::{RenderSettings, TextureBindings, TextureId};
 
 use super::*;
 use crate::{
-    DrawnImage, GpuRasterLimits, ImageChanges, ImageDecodeRequest, MipmapTarget, NewImage,
-    NotRecorded, PlaybackOptions, TilePixels, TileRecorder,
+    DrawnImage, GpuRasterLimits, ImageChanges, ImageDecodeRequest, MipmapTarget, NotRecorded,
+    PlaybackOptions, TilePixels, TileRecorder,
 };
 
 mod canvas;
@@ -29,6 +29,7 @@ const LIMITS: GpuRasterLimits = GpuRasterLimits {
     image_bytes: 4 << 20,
     images: 64,
     batch_images: 8,
+    batch_lent: 4,
 };
 
 /// The device, which the tests share, and take one after the other: what
@@ -85,10 +86,10 @@ impl Gpu {
         })
     }
 
-    fn upload(&self, image: &NewImage) -> wgpu::Texture {
+    fn upload(&self, size: Size, pixels: &[u8]) -> wgpu::Texture {
         let size = wgpu::Extent3d {
-            width: image.size().width,
-            height: image.size().height,
+            width: size.width,
+            height: size.height,
             depth_or_array_layers: 1,
         };
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -103,7 +104,7 @@ impl Gpu {
         });
         self.queue.write_texture(
             texture.as_image_copy(),
-            image.pixels(),
+            pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(size.width * 4),
@@ -153,6 +154,8 @@ struct Halves {
     recorder: TileRecorder,
     player: Player,
     images: HashMap<u64, wgpu::Texture>,
+    /// What may be lent to a batch, by the images' ids.
+    to_lend: HashMap<u64, wgpu::Texture>,
     cache: RasterCache,
     /// What the last batch drew itself.
     drawn: Vec<DrawnImage>,
@@ -169,6 +172,7 @@ impl Halves {
             recorder: TileRecorder::new(limits),
             player: Player::new(&gpu.programs, settings, batch),
             images: HashMap::new(),
+            to_lend: HashMap::new(),
             cache: RasterCache::default(),
             drawn: Vec::new(),
         }
@@ -212,14 +216,22 @@ impl Halves {
         pictures: &[(u64, &wgpu::Texture)],
     ) -> Vec<wgpu::Texture> {
         let mut words = Vec::new();
-        let ImageChanges { gone, new, drawn } = self.recorder.finish(&mut words);
+        let changes = self.recorder.finish(&mut words);
+        let ImageChanges {
+            gone,
+            new,
+            drawn,
+            lent,
+        } = changes;
         for id in &gone {
             assert!(self.images.remove(id).is_some());
         }
         let gone: Vec<_> = gone.into_iter().map(TextureId).collect();
         self.player.forget(&gone);
         for image in &new {
-            let before = self.images.insert(image.id(), gpu.upload(image));
+            let before = self
+                .images
+                .insert(image.id(), gpu.upload(image.size(), image.pixels()));
             assert!(before.is_none());
         }
         let tiles: Vec<_> = sizes.iter().map(|size| gpu.target(*size)).collect();
@@ -236,12 +248,15 @@ impl Halves {
             .collect();
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let mut bindings = TextureBindings::new();
-        let pictures = pictures.iter().copied();
+        let lent = lent
+            .iter()
+            .map(|lent| (lent.id, &self.to_lend[&lent.image.id]));
+        let for_this: Vec<_> = pictures.iter().copied().chain(lent).collect();
         for (id, image) in self
             .images
             .iter()
             .map(|(&id, image)| (id, image))
-            .chain(pictures)
+            .chain(for_this.iter().copied())
         {
             bindings.insert(TextureId(id), image.create_view(&Default::default()));
         }
@@ -249,6 +264,8 @@ impl Halves {
             .play(&gpu.programs, &mut encoder, &words, &views, &bindings)
             .unwrap();
         gpu.queue.submit([encoder.finish()]);
+        let for_this: Vec<_> = for_this.iter().map(|&(id, _)| TextureId(id)).collect();
+        self.player.forget(&for_this);
         tiles
     }
 
@@ -282,6 +299,12 @@ fn params(x: f32, y: f32, side: f32, scale: f32) -> PlaybackParams {
 fn farthest(a: &[u8], b: &[u8]) -> u8 {
     assert_eq!(a.len(), b.len());
     a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+/// How many pixels differ by more than rounding does.
+fn pixels_off(a: &[u8], b: &[u8]) -> usize {
+    let pixels = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
+    pixels.filter(|(a, b)| farthest(&a[..], &b[..]) > 3).count()
 }
 
 /// [`one_of_everything`] in pieces that each draw one thing: an op, or a
@@ -376,13 +399,9 @@ fn picture(image: &ImageData, src: Option<RectF>, dst: RectF, filter: FilterQual
     }
 }
 
-/// An image a GPU draws is the one a CPU draws: all of it or a part, smoothed
-/// or not, larger or smaller, turned, seen through, or as a pattern.
-#[test]
-fn a_gpu_draws_images_as_a_cpu_does() {
-    let gpu = gpu();
-    let mut halves = Halves::new(&gpu, &LIMITS);
-    let image = mosaic();
+/// Draws of `image`, all of it or a part, smoothed or not, larger or smaller, turned,
+/// seen through, or as a pattern.
+fn draws_of(image: &ImageData) -> Vec<Vec<PaintOp>> {
     let at = |width, height| RectF::new(5.3, 7.4, width, height);
     let parts = [
         None,
@@ -409,7 +428,7 @@ fn a_gpu_draws_images_as_a_cpu_does() {
             .iter()
             .flat_map(|&src| [at(40.0, 24.0), at(70.0, 60.0), at(9.1, 7.3)].map(|dst| (src, dst)))
         {
-            let draw = picture(&image, src, dst, filter);
+            let draw = picture(image, src, dst, filter);
             lists.push(vec![draw.clone()]);
             lists.push(vec![turned.clone(), draw]);
         }
@@ -436,15 +455,21 @@ fn a_gpu_draws_images_as_a_cpu_does() {
             lists.push(vec![turned.clone(), draw]);
         }
     }
+    lists
+}
+
+/// An image a GPU draws is the one a CPU draws, however it is drawn.
+#[test]
+fn a_gpu_draws_images_as_a_cpu_does() {
+    let gpu = gpu();
+    let mut halves = Halves::new(&gpu, &LIMITS);
     let params = params(0.0, 0.0, 96.0, 1.0);
-    for ops in lists {
+    for ops in draws_of(&mosaic()) {
         let name = format!("{ops:?}");
         let list = list_of(ops);
         let cpu = crate::playback(&list, &params, &halves.cache);
         let drawn = halves.draw(&gpu, &list, &params);
-        let pixels = drawn.as_chunks::<4>().0.iter();
-        let off = pixels.zip(cpu.pixels.as_chunks::<4>().0);
-        let off = off.filter(|(a, b)| farthest(&a[..], &b[..]) > 3).count();
+        let off = pixels_off(&drawn, &cpu.pixels);
         // Not smoothed, a pixel that is right between two of the image's is
         // either.
         let most = if name.contains("filter: None") { 15 } else { 0 };

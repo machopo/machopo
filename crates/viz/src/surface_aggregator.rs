@@ -3809,9 +3809,7 @@ mod tests {
                     id: ResourceId(1),
                     size: Size::new(4, 4),
                     format: ResourceFormat::Rgba8Premul,
-                    shared_image: SharedImage {
-                        mailbox: protocol::viz::Mailbox(mailbox),
-                    },
+                    shared_image: SharedImage::from_mailbox(protocol::viz::Mailbox(mailbox)),
                 }],
                 color,
             );
@@ -3884,15 +3882,11 @@ mod tests {
             }
             assert_eq!(
                 agg.resources[&tex_ids[0]].shared_image,
-                SharedImage {
-                    mailbox: Mailbox(10),
-                }
+                SharedImage::from_mailbox(Mailbox(10))
             );
             assert_eq!(
                 agg.resources[&tex_ids[1]].shared_image,
-                SharedImage {
-                    mailbox: Mailbox(20),
-                }
+                SharedImage::from_mailbox(Mailbox(20))
             );
             assert_eq!(*agg.images[&tex_ids[0]].downcast_ref::<u32>().unwrap(), 101);
             assert_eq!(*agg.images[&tex_ids[1]].downcast_ref::<u32>().unwrap(), 202);

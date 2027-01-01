@@ -4612,7 +4612,7 @@ impl Frame {
         widget: crate::frame_widget::FrameWidget,
         local_root: LocalFrameToken,
     ) -> Self {
-        let canvas_raster = crate::canvas_raster::CanvasRaster::new(widget.canvas_sink.clone());
+        let canvas_raster = crate::canvas_raster::CanvasRaster::new(widget.gpu_canvases.clone());
         Self {
             view,
             document,

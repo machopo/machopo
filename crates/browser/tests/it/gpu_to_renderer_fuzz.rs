@@ -789,7 +789,6 @@ impl Renderer {
         let size = gfx::Size::new(3, 5);
         let row = 3 * 4;
         let first = CanvasRead {
-            sink: SINK,
             picture: Mailbox(1),
             from: 0,
         };

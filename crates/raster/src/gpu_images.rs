@@ -24,6 +24,8 @@ enum Key {
     /// An image's level: its id, which frame of it, and how many times it
     /// was halved.
     Level(u64, u32, u32),
+    /// An image that is [lent](LentImage), by its id.
+    Lent(u64),
     /// What is no image's, by its texture's id: a pattern's cell is told by
     /// what it is of ([`Cell::is`]).
     Other(u64),
@@ -66,6 +68,16 @@ pub struct DrawnImage {
     pub after: u32,
 }
 
+/// An image whose pixels the GPU process has as something else than a
+/// recorder's, such as a canvas's picture: it is there to draw with for this
+/// batch alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LentImage {
+    /// As [`NewImage::id`].
+    pub id: u64,
+    pub image: ImageData,
+}
+
 /// What the GPU process does before it draws a batch: it lets go of some
 /// images, and only then has room for others.
 #[derive(Debug, Default)]
@@ -75,6 +87,7 @@ pub struct ImageChanges {
     pub new: Vec<NewImage>,
     /// In the order that they are drawn in.
     pub drawn: Vec<DrawnImage>,
+    pub lent: Vec<LentImage>,
 }
 
 /// Why there is no texture for an image.
@@ -228,11 +241,21 @@ impl Texture {
     }
 }
 
+/// An image that is lent to the batch.
+struct Lent {
+    id: TextureId,
+    image: ImageData,
+    size: (u16, u16),
+    /// The first tile that draws it.
+    tile: u64,
+}
+
 pub(crate) struct GpuImages {
     max_side: u16,
     max_bytes: usize,
     max_count: usize,
     max_drawn: usize,
+    max_lent: usize,
     textures: BTreeMap<Key, Texture>,
     /// What `textures` are together.
     bytes: usize,
@@ -254,6 +277,10 @@ pub(crate) struct GpuImages {
     batch_draws: Vec<DrawnImage>,
     drew_before: usize,
     gone: Vec<u64>,
+    /// Those that the canvas being recorded may have lent, and those that the
+    /// batch has, by their ids.
+    to_lend: HashMap<u64, ImageData>,
+    lent: BTreeMap<u64, Lent>,
     /// The picture that the canvas being recorded has, which is the GPU
     /// process's own: what the batch calls it, and its size.
     picture: Option<(TextureId, (u16, u16))>,
@@ -266,6 +293,7 @@ impl GpuImages {
             max_bytes: limits.image_bytes,
             max_count: limits.images,
             max_drawn: limits.batch_images,
+            max_lent: limits.batch_lent,
             textures: BTreeMap::new(),
             bytes: 0,
             ids: SequenceNumber::new(),
@@ -279,12 +307,56 @@ impl GpuImages {
             batch_draws: Vec::new(),
             drew_before: 0,
             gone: Vec::new(),
+            to_lend: HashMap::new(),
+            lent: BTreeMap::new(),
             picture: None,
         }
     }
 
+    /// The tile being recorded is a canvas's picture, for which the GPU process
+    /// has `images` already.
+    pub(crate) fn lend(&mut self, images: &[ImageData]) {
+        let images = images.iter().map(|image| (image.id, image.clone()));
+        self.to_lend.extend(images);
+    }
+
+    /// `data`'s size, if it is one that is lent.
+    pub(crate) fn lends(&self, data: &ImageData) -> Option<(u16, u16)> {
+        let size = self.to_lend.get(&data.id)?.decoded?;
+        Some((size.width.try_into().ok()?, size.height.try_into().ok()?))
+    }
+
+    /// What the batch calls `data`, for the tile to draw, if it is [lent](Self::lends),
+    /// and its size. `None` if it isn't, or if there is [no room](Self::no_room).
+    pub(crate) fn lent(&mut self, data: &ImageData) -> Option<(TextureId, (u16, u16))> {
+        let size = self.lends(data)?;
+        if !self.lent.contains_key(&data.id) {
+            if size.0.max(size.1) > self.max_side {
+                self.no_room = Some(NoRoom::AtAll);
+                return None;
+            }
+            if self.lent.len() >= self.max_lent {
+                self.no_room = Some(NoRoom::InBatch);
+                return None;
+            }
+            let lent = Lent {
+                id: TextureId(self.ids.get_next()),
+                image: data.clone(),
+                size,
+                tile: self.tile,
+            };
+            self.lent.insert(data.id, lent);
+        }
+        let id = self.lent.get(&data.id)?.id;
+        self.drawn.insert(id, Key::Lent(data.id));
+        Some((id, size))
+    }
+
     /// `data`'s size, if there is a texture of it.
     pub(crate) fn whole(&self, data: &ImageData) -> Option<(u16, u16)> {
+        if let Some(size) = self.lends(data) {
+            return Some(size);
+        }
         let level = |level| Key::Level(data.id, data.frame_index, level);
         let (_, texture) = self.textures.range(level(0)..=level(u32::MAX)).next()?;
         let Of::Image { whole, .. } = texture.of else {
@@ -501,14 +573,18 @@ impl GpuImages {
         if let Some((_, size)) = self.picture.filter(|&(picture, _)| picture == id) {
             return Some(size);
         }
-        let key = self.drawn.get(&id)?;
-        self.textures.get(key).map(|texture| texture.size)
+        match self.drawn.get(&id)? {
+            Key::Lent(image) => self.lent.get(image).map(|lent| lent.size),
+            key => self.textures.get(key).map(|texture| texture.size),
+        }
     }
 
     /// The tile is in the batch, or isn't: then those it alone draws are no
     /// more, as nothing would be drawn with them, but for those of a cell
     /// that is in the batch all the same.
     pub(crate) fn end_tile(&mut self, recorded: bool) {
+        // Not kept any longer: the GPU process has them for as long as anybody does.
+        self.to_lend.clear();
         if recorded || self.batch_draws.len() > self.drew_before {
             for key in self.drawn.values() {
                 if let Some(texture) = self.textures.get_mut(key) {
@@ -522,6 +598,8 @@ impl GpuImages {
                 self.remove(key);
             }
         }
+        let tile = self.tile;
+        self.lent.retain(|_, lent| lent.tile != tile);
     }
 
     /// What the images that go with the batch are together.
@@ -550,6 +628,10 @@ impl GpuImages {
             gone: std::mem::take(&mut self.gone),
             new: std::mem::take(&mut self.new),
             drawn: std::mem::take(&mut self.batch_draws),
+            lent: std::mem::take(&mut self.lent)
+                .into_values()
+                .map(|Lent { id, image, .. }| LentImage { id: id.0, image })
+                .collect(),
         }
     }
 

@@ -600,6 +600,39 @@ pub enum UsageHint {
 /// Where an op may draw when that isn't known: everywhere, in effect.
 const EVERYWHERE: RectF = RectF::new(-1e30, -1e30, 2e30, 2e30);
 
+/// Has `each` told of every raster [`ImageData`] that `op` draws, by itself, a nested
+/// record, a clipped op or a tiled shader: those of [`op_has_image`].
+pub fn images_of<'a>(op: &'a PaintOp, each: &mut dyn FnMut(&'a ImageData)) {
+    let mut of_record = |record: &'a DisplayItemList| {
+        if record.has_images() {
+            for op in record.ops() {
+                images_of(op, each);
+            }
+        }
+    };
+    match op {
+        PaintOp::DrawImage { image, .. } => each(image),
+        PaintOp::DrawRecord { record, .. } => of_record(record),
+        PaintOp::DrawClipped { op, .. } => images_of(op, each),
+        PaintOp::DrawRect { flags, .. }
+        | PaintOp::DrawRRect { flags, .. }
+        | PaintOp::DrawDRRect { flags, .. }
+        | PaintOp::DrawLine { flags, .. }
+        | PaintOp::DrawShadow { flags, .. }
+        | PaintOp::DrawPath { flags, .. }
+        | PaintOp::DrawGlyphs { flags, .. } => {
+            if let Some(PaintShader::Tiled(tiled)) = flags.shader.as_deref() {
+                match &tiled.image {
+                    ShaderImage::Image(image) => each(image),
+                    ShaderImage::Record { record, .. } => of_record(record),
+                    ShaderImage::Gradient(_) => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether `op` (or any nested record, clipped op, or tiled shader inside it)
 /// references a raster [`ImageData`], matching what raster's image collector
 /// and animated-image tracker inspect.
@@ -1089,6 +1122,78 @@ mod tests {
         list.finalize();
         let everywhere = RectF::new(-1e6, -1e6, 2e6, 2e6);
         assert_eq!(list.bounds().intersect(&everywhere), everywhere);
+    }
+
+    /// The images that an op draws are found wherever they are in it, each time; most ops
+    /// have none.
+    #[test]
+    fn an_ops_images_are_found_wherever_they_are() {
+        let rect = RectF::new(0.0, 0.0, 1.0, 1.0);
+        let size = SizeF::new(1.0, 1.0);
+        let draw = |image: &ImageData| PaintOp::DrawImage {
+            image: image.clone(),
+            src: None,
+            dst: rect,
+            filter: FilterQuality::Low,
+            flags: None,
+        };
+        let record = |ops: Vec<PaintOp>| {
+            let mut list = DisplayItemList::new();
+            for op in ops {
+                list.push_op(op);
+            }
+            list.finalize();
+            Arc::new(list)
+        };
+        let fill = |shader: Option<ShaderImage>| {
+            let tiled = |image| {
+                Arc::new(PaintShader::Tiled(TiledShader {
+                    image,
+                    tile: rect,
+                    spacing: SizeF::new(0.0, 0.0),
+                    repeat_x: true,
+                    repeat_y: true,
+                    transform: Affine::IDENTITY,
+                    filter: FilterQuality::Low,
+                    decal: false,
+                }))
+            };
+            let flags = PaintFlags {
+                shader: shader.map(tiled),
+                ..PaintFlags::fill(Color::BLACK)
+            };
+            PaintOp::DrawRect { rect, flags }
+        };
+        let images = [(); 5].map(|()| ImageData::decoded(Size::new(1, 1), vec![0; 4]));
+        let [alone, first, second, clipped, tiled] = &images;
+        let nested = PaintOp::DrawRecord {
+            record: record(vec![draw(first), fill(None), draw(second), draw(first)]),
+            size,
+            dst: rect,
+        };
+        let clip = PaintOp::DrawClipped {
+            polygon: Arc::new([]),
+            op: Box::new(draw(clipped)),
+        };
+        let repeated = ShaderImage::Record {
+            record: record(vec![draw(second), nested.clone()]),
+            size,
+        };
+        for (op, its) in [
+            (draw(alone), vec![alone]),
+            (nested, vec![first, second, first]),
+            (clip, vec![clipped]),
+            (fill(Some(ShaderImage::Image(tiled.clone()))), vec![tiled]),
+            (fill(Some(repeated)), vec![second, first, second, first]),
+            (fill(None), vec![]),
+            (PaintOp::Save, vec![]),
+        ] {
+            let mut found = Vec::new();
+            images_of(&op, &mut |image| found.push(image.id));
+            let its: Vec<_> = its.iter().map(|image| image.id).collect();
+            assert_eq!(found, its, "{op:?}");
+            assert_eq!(op_has_image(&op), !its.is_empty());
+        }
     }
 
     #[test]

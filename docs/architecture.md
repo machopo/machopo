@@ -175,11 +175,12 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 
 **2D 的 canvas 也可以由 GPU process 上色**（`--gpu-canvas`，還在開發，沒有它時都由 CPU 畫）。面積 128×128 以上、邊長 8,192 以內、頁面上看得到、沒有設 `willReadFrequently` 的才是；其他的照舊由 CPU 畫，畫進頁面的 tile：
 
-- renderer 這一側是 `compositor` 的 `GpuCanvases`，每個 process 一個，所有 local root 的 `CanvasRaster` thread 共用；形狀由那條 thread 算，和 CPU 畫的照同一個順序。記憶體算在它那裡：一個 canvas 照同時最多四張圖算（`protocol::viz::CANVAS_PICTURES`），放不下的由 CPU 畫。
+- renderer 這一側是 `compositor` 的 `GpuCanvases`，每個 process 一個，所有 local root 的 `CanvasRaster` thread 共用；形狀由那條 thread 算，和 CPU 畫的照同一個順序。記憶體算在它那裡：一個 canvas 照同時最多四張圖算（`protocol::viz::CANVAS_PICTURES`），放不下的由 CPU 畫。畫出來的圖屬於整個 process，不屬於哪個 frame sink（`SharedImageOf::Canvases`）：視窗關掉之後，別的視窗還能拿它的 canvas 來畫；context 不見時全部一起放掉。
 - **每次 flush 是一張新的圖**，畫在上一張上面（`BatchTile::over`）；一開始就整張蓋掉的，不看上一張。一批放不下時切成幾段，一段畫在另一段上面。
 - 和 WebGL 的 canvas 一樣自己是一層，換一張圖不用重新 paint。
 - **頁面的 commit 等它的圖送出去才換上**（`ProxyImpl::unless_canvases_are_to_come`），和等圖片解碼是同一個位置：等的時候照樣捲得動，畫的是前一個 frame。送出去就好，不等 GPU 畫完：GPU process 照收到的順序做，所以 frame 用到時已經在了。看不到的頁面不等。
-- **讀像素**（`getImageData()`、`toDataURL()`、當成別的 canvas 的來源）：`CanvasRaster` thread 向 GPU process 要（`GpuRasterMsg::Read`），排在之前畫的後面，一次最多 8 MiB，一個 process 同時只有一個在讀。每次一定有回答，不見了的沒有像素，`getImageData()` 讀到的是空的；回答由 IO thread 直接交給等的那條 thread（`renderer` 的 `CanvasReadback`），不經過 compositor thread，因為它可能正在等 `CanvasRaster` 的圖。GPU process 這一側每次讀用一條臨時的 thread 等 GPU，不擋別的頁面。
+- **畫到另一個 canvas 不讀像素**：快照是 `gfx::ImageData::on_gpu`，只有編號，錄的時候借給那一批（`TileBatch::lent`），GPU process 直接拿那張圖來畫。要畫別條 thread 還沒送出去的圖時，先等它送出去。
+- **讀像素**（`getImageData()`、`toDataURL()`、畫到由 CPU 畫的 canvas）：`CanvasRaster` thread 向 GPU process 要（`GpuRasterMsg::Read`），排在之前畫的後面，一次最多 8 MiB，一個 process 同時只有一個在讀。每次一定有回答，不見了的沒有像素，`getImageData()` 讀到的是空的；回答由 IO thread 直接交給等的那條 thread（`renderer` 的 `CanvasReadback`），不經過 compositor thread，因為它可能正在等 `CanvasRaster` 的圖。GPU process 這一側每次讀用一條臨時的 thread 等 GPU，不擋別的頁面。
 - **兩邊搬**：`getImageData()` 第二次起搬回 main thread 畫，和 CPU 的 canvas 一樣。反過來，GPU process 說可以畫之前就有的 canvas，下一次畫時把像素當成第一張送過去。
 - 一批放不下的一筆，或比 GPU process 留的還大的圖片：把 canvas 讀回來，這次剩下的由 CPU 畫完，再把像素送過去。canvas 還是 GPU process 的。
 - **GPU process 換了一個、或 context 沒了，上面的圖就不見了**，照 HTML 的「context lost steps」做：`GpuCanvases` 叫 main thread 來看，每個 local root 的 `Frame::lose_canvases` 找出不見的，把 context 重設；接著在一個 task 裡發 `contextlost`，網頁沒有攔下來，就當場給一張空的，發 `contextrestored`。從不見到這時候畫的都不算。不等新的 GPU process（Chromium 等，每 500 ms 試一次）：在它說可以畫之前，新的這張由 CPU 畫，之後再搬過去。CPU 畫的 canvas 不會不見。

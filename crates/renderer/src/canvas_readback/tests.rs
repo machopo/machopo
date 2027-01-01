@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use crossbeam_channel::Receiver;
-use protocol::viz::{FrameSinkId, Mailbox};
+use protocol::viz::Mailbox;
 
 use super::*;
 
@@ -36,10 +36,6 @@ struct Gpu {
 /// The rows of picture `picture` from `from` on.
 fn rows_of(picture: u64, from: u32) -> CanvasRead {
     CanvasRead {
-        sink: FrameSinkId {
-            client_id: 2,
-            sink_id: 1,
-        },
         picture: Mailbox(picture),
         from,
     }

@@ -25,6 +25,7 @@ pub mod path;
 pub mod pixels;
 pub mod text;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use compositor_paint::{BlendMode, FilterQuality, LineCap, LineJoin, PaintOp};
@@ -232,6 +233,8 @@ pub struct CanvasData {
     /// The matrix the last `SetMatrix` in `ops` set, if any, and no
     /// `Restore` since: a draw under the same one records no other.
     pub matrix: Option<Affine>,
+    /// The images among `ops` that the GPU process keeps for them.
+    pub kept_images: KeptImages,
     /// The current default path (HTML's "current default path"; Blink's
     /// `CanvasPath`): in the current transform's space (each change of
     /// transform maps it into the new one), or in the bitmap's pixels
@@ -274,6 +277,24 @@ pub struct CanvasData {
     pub is_lost: bool,
 }
 
+/// The images of a recording that the GPU process keeps, each counted once however often
+/// it is drawn.
+#[derive(Debug, Default)]
+pub struct KeptImages {
+    ids: HashSet<u64>,
+    bytes: u64,
+}
+
+impl KeptImages {
+    fn add(&mut self, image: &gfx::ImageData) {
+        if image.is_on_gpu() && self.ids.insert(image.id) {
+            let bytes = image.decoded.and_then(Size::checked_byte_size);
+            let bytes = bytes.and_then(|it| u64::try_from(it).ok());
+            self.bytes = self.bytes.saturating_add(bytes.unwrap_or(u64::MAX));
+        }
+    }
+}
+
 impl CanvasData {
     /// A context's data for a bitmap of `size`: the default state, nothing
     /// recorded or drawn.
@@ -282,6 +303,7 @@ impl CanvasData {
             states: vec![CanvasDrawingState::default()],
             ops: Vec::new(),
             matrix: None,
+            kept_images: KeptImages::default(),
             path: Path::new(),
             size,
             pixels: None,
@@ -292,6 +314,14 @@ impl CanvasData {
             origin_clean: true,
             is_lost: false,
         }
+    }
+
+    /// Whether what is recorded is to be drawn now, without waiting for the next frame
+    /// (Blink's `FlushIfRecordingLimitExceeded`): so a script that draws without end
+    /// neither grows the recording without end, nor has the GPU process keep pictures.
+    pub fn is_recording_full(&self) -> bool {
+        self.ops.len() >= context::MAX_RECORDED_OPS
+            || self.kept_images.bytes > context::MAX_KEPT_IMAGE_BYTES
     }
 
     /// The current drawing state.

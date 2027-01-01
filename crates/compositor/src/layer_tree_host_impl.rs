@@ -14,7 +14,7 @@ use protocol::viz::{
     FilterOperation, HitTestFlags, HitTestRegion, HitTestRegionList, LocalSurfaceId,
     MAX_ACTIVATION_DEADLINE_IN_FRAMES, MAX_ACTIVATION_DEPENDENCIES, MAX_HIT_TEST_REGIONS,
     MAX_RENDER_PASS_AREAS, MAX_VIDEO_STREAMS, Material, RenderPassId, ResourceFormat, ResourceId,
-    SharedImage, SharedQuadState, SurfaceId, TransferableResource, VideoStreamId, pass_area,
+    SharedQuadState, SurfaceId, TransferableResource, VideoStreamId, pass_area,
 };
 use raster::PlaybackParams;
 
@@ -1193,7 +1193,7 @@ impl LayerTreeHostImpl {
                                 id: ResourceId(self.resource_ids.get_next()),
                                 size: *size,
                                 format: ResourceFormat::Rgba8Premul,
-                                shared_image: SharedImage::from_mailbox(image.mailbox()),
+                                shared_image: image.shared_image(),
                             }),
                             Some(Texture::Presented(_)) | None => None,
                         });
@@ -3689,7 +3689,7 @@ impl LayerTreeHostImpl {
                     id,
                     size,
                     format: ResourceFormat::Rgba8Premul,
-                    shared_image: SharedImage::from_mailbox(image.mailbox()),
+                    shared_image: image.shared_image(),
                 },
                 image,
             ));

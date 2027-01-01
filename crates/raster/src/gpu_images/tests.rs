@@ -17,6 +17,7 @@ const LIMITS: GpuRasterLimits = GpuRasterLimits {
     image_bytes: 10 * 16 * 16 * 4,
     images: 5,
     batch_images: 3,
+    batch_lent: 2,
 };
 
 fn image(side: u32) -> ImageData {
@@ -84,8 +85,14 @@ fn an_image_is_sent_once() {
     assert_eq!(table.0.size(half), None);
     table.0.end_tile(true);
     assert_eq!(table.0.new_bytes(), (256 + 64 + 256) * 4);
-    let ImageChanges { gone, new, drawn } = table.0.end_batch();
-    assert_eq!(drawn, []);
+    let changes = table.0.end_batch();
+    let ImageChanges {
+        gone,
+        new,
+        drawn,
+        lent,
+    } = changes;
+    assert_eq!((drawn, lent), (vec![], vec![]));
     assert_eq!(gone, []);
     let sizes: Vec<_> = new.iter().map(|i| (i.id(), i.size().width)).collect();
     assert_eq!(sizes, [(whole.0, 16), (half.0, 8), (other.0, 16)]);
@@ -124,6 +131,71 @@ fn it_tells_what_was_sent() {
     assert!(table.tile(&[&picture]));
     table.end_batch();
     assert_eq!(table.0.take_sent(), []);
+}
+
+/// What is lent is the batch's alone, which calls it by a name of its own, however often
+/// it is drawn: it isn't sent, nor takes room from what is. A batch has as many as it may.
+#[test]
+fn an_image_is_lent_to_each_batch() {
+    let mut table = Table::new();
+    let images: Vec<_> = (0..4).map(|_| image(40)).collect();
+    let mut batch = |lent: &[&ImageData], drawn: &[&ImageData]| {
+        table.0.begin_tile();
+        let lent: Vec<_> = lent.iter().copied().cloned().collect();
+        table.0.lend(&lent);
+        let ids: Option<Vec<_>> = drawn.iter().map(|image| table.0.lent(image)).collect();
+        let why = table.0.no_room();
+        table.0.end_tile(why.is_none());
+        (ids.unwrap_or_default(), why)
+    };
+    let all: Vec<_> = images.iter().collect();
+    let (ids, why) = batch(&all[..2], &[all[1], all[0], all[1]]);
+    assert_eq!((ids.len(), why), (3, None));
+    assert_eq!(ids[0], ids[2]);
+    assert_ne!(ids[0].0, ids[1].0);
+    assert_eq!(ids[0].1, (40, 40));
+    // Of this tile, which draws it itself.
+    let (again, why) = batch(&all[..1], &[all[0]]);
+    assert_eq!((again, why), (vec![ids[1]], None));
+    assert_eq!(
+        batch(&all, &[all[1], all[2]]),
+        (vec![], Some(NoRoom::InBatch))
+    );
+    assert_eq!(batch(&all[..1], &[all[1]]), (vec![], None), "it isn't lent");
+    assert_eq!(table.0.bytes, 0);
+    let ImageChanges { new, lent, .. } = table.0.end_batch();
+    assert!(new.is_empty());
+    let lent: Vec<_> = lent.into_iter().map(|it| (it.id, it.image)).collect();
+    let (first, second) = (ids[0].0.0, ids[1].0.0);
+    assert_eq!(
+        lent,
+        [(second, images[0].clone()), (first, images[1].clone())]
+    );
+
+    // The next has others, which one that isn't in it leaves no room for.
+    let two = [image(8), image(8)];
+    table.0.begin_tile();
+    table.0.lend(&two);
+    for image in &two {
+        assert!(table.0.lent(image).is_some());
+    }
+    table.0.end_tile(false);
+    table.0.begin_tile();
+    table.0.lend(&images);
+    let id = table.0.lent(&images[3]).unwrap().0;
+    assert_eq!(table.0.size(id), Some((40, 40)));
+    assert!(!ids.iter().any(|(old, _)| *old == id));
+    assert!(table.0.lent(&images[0]).is_some());
+    table.0.end_tile(true);
+    assert_eq!(table.0.end_batch().lent.len(), 2);
+    assert!(table.0.end_batch().lent.is_empty());
+
+    table.0.begin_tile();
+    let (fits, large) = (image(64), image(65));
+    table.0.lend(&[fits.clone(), large.clone()]);
+    assert!(table.0.lent(&fits).is_some());
+    assert_eq!(table.0.lent(&large), None);
+    assert_eq!(table.0.no_room(), Some(NoRoom::AtAll));
 }
 
 /// It is known by the level it is to be drawn from: another is none.

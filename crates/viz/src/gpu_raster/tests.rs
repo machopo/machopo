@@ -8,16 +8,18 @@ use bytes::Bytes;
 use compositor_paint::{
     DisplayItemList, FilterQuality, PaintFlags, PaintOp, ShaderImage, TiledShader,
 };
-use gfx::{Affine, Color, FontData, ImageData, PointF, RectF, Size, SizeF, Vector2dF};
+use gfx::{
+    Affine, Color, FontData, ImageData, PointF, RectF, Size, SizeF, TextureBacking, Vector2dF,
+};
 use protocol::SharedBuffer;
 use protocol::frame_sink_channel::TILE_REGION_LEN;
 use protocol::gpu_raster::{
-    CanvasRead, GpuRasterClient, IMAGE_MEMORY_PER_CLIENT, MAX_BATCH_IMAGES, MAX_IMAGES,
-    MAX_READ_BYTES, PictureUnder, TilePart,
+    CanvasRead, GpuRasterClient, IMAGE_MEMORY_PER_CLIENT, LentPicture, MAX_BATCH_IMAGES,
+    MAX_BATCH_LENT, MAX_IMAGES, MAX_READ_BYTES, TilePart,
 };
-use protocol::viz::{FrameSinkId, MAX_TEXTURE_SIZE, Mailbox};
+use protocol::viz::{MAX_TEXTURE_SIZE, Mailbox};
 use raster::{
-    CanvasDrawing, DrawnImage, GpuRasterLimits, ImageChanges, NewImage, PlaybackOptions,
+    CanvasDrawing, DrawnImage, GpuRasterLimits, ImageChanges, LentImage, NewImage, PlaybackOptions,
     PlaybackParams, RasterCache, TileRecorder,
 };
 
@@ -55,6 +57,7 @@ fn limits(recorder: RasterRecorder) -> GpuRasterLimits {
         image_bytes: IMAGE_MEMORY_PER_CLIENT.try_into().unwrap(),
         images: MAX_IMAGES,
         batch_images: MAX_BATCH_IMAGES,
+        batch_lent: MAX_BATCH_LENT,
     }
 }
 
@@ -227,6 +230,7 @@ fn draw_images(
         of,
         tiles: &sizes.iter().copied().map(whole).collect::<Vec<_>>(),
         images,
+        lent: &[],
         words: words.len().try_into().unwrap(),
         commands: regions(words),
     })
@@ -243,6 +247,7 @@ fn draw_parts(
         of,
         tiles,
         images: &[],
+        lent: &[],
         words: words.len().try_into().unwrap(),
         commands: regions(words),
     })
@@ -816,6 +821,7 @@ fn words_of_no_recorder_are_refused() {
         of,
         tiles: &[whole(size)],
         images: &[],
+        lent: &[],
         words: words.len().try_into().unwrap(),
         commands: Vec::new(),
     });
@@ -948,6 +954,44 @@ struct Canvas {
     pixels: Vec<u8>,
 }
 
+/// What a canvas's picture was, and what the CPU draws it as.
+struct Snapshot {
+    picture: SharedImageHandle,
+    pixels: Vec<u8>,
+}
+
+impl TextureBacking for Snapshot {
+    fn read(&self) -> Option<Vec<u8>> {
+        Some(self.pixels.clone())
+    }
+}
+
+/// Those of the images that `ops` draw that are snapshots, each once.
+fn snapshots(ops: &[PaintOp]) -> Vec<ImageData> {
+    let mut all: Vec<ImageData> = Vec::new();
+    for op in ops {
+        compositor_paint::images_of(op, &mut |image| {
+            if image.is_on_gpu() && all.iter().all(|it| it.id != image.id) {
+                all.push(image.clone());
+            }
+        });
+    }
+    all
+}
+
+/// What is lent to the batch that `changes` are before.
+fn lent(changes: &ImageChanges) -> Vec<Lent<'_>> {
+    let mut lent = Vec::new();
+    for LentImage { id, image } in &changes.lent {
+        let of = image.backing::<Snapshot>().unwrap();
+        lent.push(Lent {
+            image: *id,
+            picture: Some(&of.picture),
+        });
+    }
+    lent
+}
+
 impl Canvas {
     fn new(size: Size) -> Self {
         Self {
@@ -955,6 +999,12 @@ impl Canvas {
             picture: None,
             pixels: vec![0; size.checked_byte_size().unwrap()],
         }
+    }
+
+    /// What is on it, for another to be drawn with.
+    fn snapshot(&self) -> ImageData {
+        let (picture, pixels) = (self.picture.clone().unwrap(), self.pixels.clone());
+        ImageData::on_gpu(self.size, Snapshot { picture, pixels })
     }
 
     /// The words of a batch that draws `ops` on it, and what it is.
@@ -965,6 +1015,7 @@ impl Canvas {
             size: self.size,
             opaque: false,
             has_picture: true,
+            on_gpu: &snapshots(ops),
         };
         let recorded = process.recorder.record_canvas(0, &drawing, &process.cache);
         let mut words = Vec::new();
@@ -987,8 +1038,15 @@ impl Canvas {
         }
         process.send(renderer, &changes);
         let tile = picture_over(self.size, image, self.picture.as_ref());
-        let mut drawn = draw_parts(renderer, process.id, &[tile], &words).unwrap();
-        self.picture = Some(drawn.remove(0).unwrap());
+        let drawn = renderer.draw_tiles(Tiles {
+            of: process.id,
+            tiles: &[tile],
+            images: &its_own(&changes),
+            lent: &lent(&changes),
+            words: words.len().try_into().unwrap(),
+            commands: regions(&words),
+        });
+        self.picture = Some(drawn.unwrap().remove(0).unwrap());
     }
 
     fn assert_is_drawn(&self, images: &GpuSharedImages) {
@@ -998,10 +1056,10 @@ impl Canvas {
 
 /// A canvas's next picture, over `was`, which its batch calls `image`.
 fn picture_over(size: Size, image: u64, was: Option<&SharedImageHandle>) -> TileToDraw<'_> {
-    let of = Mailbox(1);
+    let picture = Mailbox(1);
     TileToDraw {
         size,
-        over: DrawnOver::Picture(PictureUnder { of, image }),
+        over: DrawnOver::Picture(LentPicture { picture, image }),
         was,
     }
 }
@@ -1055,6 +1113,104 @@ fn a_canvas_is_drawn_over_its_picture() {
     assert_eq!(drawn.err(), Some(TilesNotDrawn::Dropped));
 }
 
+/// Canvases are drawn with each other's pictures, as they were when they were taken, as
+/// large as they are and smaller: none of their pixels are sent. What one batch is lent
+/// the next may be lent again.
+#[test]
+fn a_canvas_is_drawn_with_anothers_picture() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let mut process = Process::new(CANVASES);
+    let sizes = [Size::new(80, 60), Size::new(64, 64)];
+    let [mut one, mut other] = sizes.map(Canvas::new);
+    let red = half(4.0, Color::rgb(200, 0, 0));
+    one.draw(&mut renderer, &mut process, &[red]);
+    for x in [30.0, 44.0] {
+        let was = one.snapshot();
+        let mut smaller = shown(&was, 2.0, 30.0);
+        let PaintOp::DrawImage { dst, filter, .. } = &mut smaller else {
+            unreachable!()
+        };
+        (dst.width, dst.height, *filter) = (20.0, 15.0, FilterQuality::Medium);
+        let blue = half(x, Color::rgb(0, 0, 200));
+        one.draw(&mut renderer, &mut process, std::slice::from_ref(&blue));
+        let ops = [shown(&was, x - 30.0, 1.0), blue, smaller];
+        other.draw(&mut renderer, &mut process, &ops);
+        other.assert_is_drawn(&images);
+        // And with that, on which it is itself.
+        let back = [shown(&other.snapshot(), 8.0, 2.0)];
+        one.draw(&mut renderer, &mut process, &back);
+        one.assert_is_drawn(&images);
+    }
+}
+
+/// A batch is lent what its recorders drew, and nothing that is called as another image:
+/// then none of its process's tiles are drawn. One that isn't there is an empty picture.
+#[test]
+fn only_pictures_are_lent() {
+    let _gpu = drawing_tests::gpu();
+    let images = GpuSharedImages::new();
+    let mut renderer = renderer(&images);
+    let size = Size::new(80, 60);
+    let red = [half(4.0, Color::rgb(200, 0, 0))];
+    let mut canvas = Canvas::new(size);
+    canvas.draw(&mut renderer, &mut Process::new(CANVASES), &red);
+    let snapshot = canvas.snapshot();
+    let made = canvas.picture.clone().unwrap();
+    let copied = images.create_shared_image(size, &[9; 80 * 60 * 4]).unwrap();
+    let blue = half(12.0, Color::rgb(0, 0, 200));
+    let (mut with, mut without) = (Canvas::new(size), Canvas::new(size));
+    for (n, (picture, is_called_as_its_own, why)) in (10..).zip([
+        (Some(&made), false, None),
+        (None, false, None),
+        (Some(&copied), false, Some(TilesNotDrawn::Invalid)),
+        (Some(&made), true, Some(TilesNotDrawn::Invalid)),
+        (None, true, Some(TilesNotDrawn::Invalid)),
+    ]) {
+        let of = RecorderId {
+            process: ChildProcessId(n),
+            ..CANVASES
+        };
+        with.pixels.fill(0);
+        without.pixels.fill(0);
+        let mut process = Process::new(of);
+        without.batch(&mut Process::new(of), std::slice::from_ref(&blue));
+        let ops = [shown(&snapshot, 0.0, 0.0), blue.clone()];
+        let (words, changes, image) = with.batch(&mut process, &ops);
+        let [LentImage { id, .. }] = changes.lent[..] else {
+            panic!("one");
+        };
+        let its_own = BatchImage {
+            image: id,
+            size: Size::new(1, 1),
+            after: 0,
+        };
+        assert!(renderer.before_tiles(of, BeforeTiles::Begin));
+        let drawn = renderer.draw_tiles(Tiles {
+            of,
+            tiles: &[picture_over(size, image, None)],
+            images: if is_called_as_its_own {
+                std::slice::from_ref(&its_own)
+            } else {
+                &[]
+            },
+            lent: &[Lent { image: id, picture }],
+            words: words.len().try_into().unwrap(),
+            commands: regions(&words),
+        });
+        match drawn {
+            Ok(drawn) => {
+                let expected = if picture.is_some() { &with } else { &without };
+                assert_eq!(why, None);
+                assert_is(&images, drawn[0].as_ref().unwrap(), &expected.pixels);
+            }
+            Err(error) => assert_eq!(Some(error), why, "{n}"),
+        }
+    }
+    assert_ne!(with.pixels, without.pixels);
+}
+
 /// A process is given the pixels of what was drawn, as many rows as go into an answer at a
 /// time, and may ask for the next as it hears; and nothing of rows or of a picture that
 /// aren't there.
@@ -1081,10 +1237,6 @@ fn a_canvas_is_read_in_parts() {
     let mut read = |picture: &SharedImageHandle, from| {
         is_reading.store(true, Ordering::Release);
         let read = CanvasRead {
-            sink: FrameSinkId {
-                client_id: 1,
-                sink_id: 1,
-            },
             picture: Mailbox(4),
             from,
         };
@@ -1200,6 +1352,7 @@ fn a_picture_that_isnt_the_canvass_is_refused() {
             of: id,
             tiles: &[picture_over(size, image, Some(was))],
             images: &its_own,
+            lent: &[],
             words: words.len().try_into().unwrap(),
             commands: regions(&words),
         });

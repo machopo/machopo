@@ -1719,9 +1719,10 @@ mod tests {
             over: DrawnOver::Nothing,
         };
         of_tiles(GpuRasterMsg::Draw(protocol::gpu_raster::TileBatch {
-            sink: SINK,
+            sink: Some(SINK),
             tiles: protocol::BoundedVec::try_new(vec![tile]).unwrap(),
             images: Default::default(),
+            lent: Default::default(),
             words: 0,
             commands: Default::default(),
         }))
@@ -1740,10 +1741,11 @@ mod tests {
         let gpu = Gpu::new();
         let (renderer, heard) = gpu.renderer(PROCESS, true, None);
         // What no tile is, a canvas's picture may be.
-        let picture = ToGpuRaster {
-            recorder: RasterRecorder::Canvases,
-            ..tiles(gfx::Size::new(8192, 8192))
-        };
+        let mut picture = tiles(gfx::Size::new(8192, 8192));
+        picture.recorder = RasterRecorder::Canvases;
+        if let GpuRasterMsg::Draw(batch) = &mut picture.msg {
+            batch.sink = None;
+        }
         let tile = tiles(gfx::Size::new(256, 256));
         for msg in [tile, picture, of_tiles(GpuRasterMsg::LetGo)] {
             renderer
@@ -1764,7 +1766,6 @@ mod tests {
             assert_eq!(next(&heard), Heard::GpuRaster(told));
         }
         let read = CanvasRead {
-            sink: SINK,
             picture: protocol::viz::Mailbox(3),
             from: 5,
         };
@@ -1780,11 +1781,14 @@ mod tests {
             assert_eq!(recorder, of);
             msg
         };
-        for recorder in [RasterRecorder::Tiles, RasterRecorder::Canvases] {
+        for (recorder, sink) in [
+            (RasterRecorder::Tiles, Some(SINK)),
+            (RasterRecorder::Canvases, None),
+        ] {
             let GpuRasterMsg::Draw(batch) = next_from(recorder) else {
                 panic!("not the tiles");
             };
-            assert_eq!((batch.sink, batch.tiles.len()), (SINK, 1));
+            assert_eq!((batch.sink, batch.tiles.len()), (sink, 1));
         }
         assert!(matches!(
             next_from(RasterRecorder::Tiles),

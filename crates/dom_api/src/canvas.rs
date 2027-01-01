@@ -9,7 +9,7 @@ use canvas::bitmap::{
     ColorSpaceConversion, ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData,
     ImageOrientation, PremultiplyAlpha, ResizeQuality,
 };
-use canvas::context::{self, MAX_RECORDED_OPS};
+use canvas::context;
 use canvas::export::{self, ExportBitmap};
 use canvas::image::{self, CanvasImage, SourceImage, SvgDrawing};
 use canvas::path::{CanvasPath, PathBuilder, PathError};
@@ -1489,8 +1489,8 @@ fn opaque_blank_frame(size: (u32, u32), alpha: bool) -> Option<(gfx::ImageData, 
 
 /// Records the draw `ops` (`context::record_ops_into`): as one draw,
 /// composited and shadowed as the state says unless not `composited`
-/// (`clearRect`'s); that the canvas has ops to draw; drawn now once there
-/// are `MAX_RECORDED_OPS` (Blink's `FlushIfRecordingLimitExceeded`).
+/// (`clearRect`'s); that the canvas has ops to draw; drawn now once the
+/// recording is full.
 fn record_ops<'gc>(
     cx: &ApiCx<'_, 'gc>,
     this: impl CanvasContext<'gc>,
@@ -1524,11 +1524,15 @@ fn record_ops_with<'gc>(
     let recorded = with_data(cx, this, |data| {
         context::record_ops_into(data, opaque, local, ops, composited)
     });
-    let Some(count) = recorded else {
-        return;
-    };
+    if recorded {
+        did_record(cx, this);
+    }
+}
+
+/// What is recorded is to be drawn for the next frame, or now if it is much.
+fn did_record<'gc>(cx: &ApiCx<'_, 'gc>, this: impl CanvasContext<'gc>) {
     record_draw(cx, this.as_2d());
-    if count >= MAX_RECORDED_OPS {
+    if with_data(cx, this, |data| data.is_recording_full()) {
         flush(cx, this, CanvasFlush::Draw);
     }
 }
@@ -4012,12 +4016,7 @@ pub(crate) fn put_image_data_part<'gc, O: OpFront>(
     match put {
         None | Some(canvas::pixels::Put::NoMemory) => {}
         Some(canvas::pixels::Put::Written) => record_draw(cx, this.as_2d()),
-        Some(canvas::pixels::Put::Recorded(count)) => {
-            record_draw(cx, this.as_2d());
-            if count >= MAX_RECORDED_OPS {
-                flush(cx, this, CanvasFlush::Draw);
-            }
-        }
+        Some(canvas::pixels::Put::Recorded) => did_record(cx, this),
     }
     Ok(())
 }

@@ -1026,9 +1026,10 @@ mod tests {
             let mut region = viz.wait_region(TILE_REGION_LEN).unwrap();
             region.bytes_mut()[..2].copy_from_slice(&first);
             tiles(GpuRasterMsg::Draw(crate::gpu_raster::TileBatch {
-                sink: SINK,
+                sink: Some(SINK),
                 tiles: Default::default(),
                 images: Default::default(),
+                lent: Default::default(),
                 words: 0,
                 commands: crate::BoundedVec::try_new(vec![region.into()]).unwrap(),
             }))

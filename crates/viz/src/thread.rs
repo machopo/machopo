@@ -31,7 +31,7 @@ use ipc::TimeTicks;
 use protocol::SharedBuffer;
 use protocol::gpu_raster::{
     BatchImage, BatchTile, CanvasRead, DrawnOver, GpuRasterClient, GpuRasterClientMsg,
-    GpuRasterMsg, ImagePixels, PictureUnder, TileBatch, TilePart, ToGpuRaster,
+    GpuRasterMsg, ImagePixels, LentPicture, TileBatch, TilePart, ToGpuRaster,
 };
 use protocol::message_name::Named;
 use protocol::viz::{
@@ -43,8 +43,8 @@ use protocol::viz::{
 use viz_platform::{DEFAULT_VSYNC_INTERVAL, SoftwareVSyncSource, VSyncSource, VSyncTick};
 
 use crate::display::{
-    BeforeTiles, DisplayCore, NoMoreTiles, Pixels, RecorderId, SharedImageFailure,
-    SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn,
+    BeforeTiles, DisplayCore, ImageOwner, Lent, NoMoreTiles, Pixels, RecorderId,
+    SharedImageFailure, SharedImageHandle, TileToDraw, Tiles, TilesNotDrawn,
 };
 use crate::gpu_watchdog::WatchedThread;
 use crate::picture_reader::CanvasReading;
@@ -225,9 +225,12 @@ enum VizToGpu {
     /// Tiles of a recorder's for the GPU to draw.
     DrawTiles {
         of: RecorderId,
-        sink: FrameSinkId,
+        owner: ImageOwner,
         tiles: Vec<TileToMake>,
         images: Vec<BatchImage>,
+        /// What the commands call each picture that is lent them, and the image that
+        /// it is, if there is that: as [`TileToMake::was`].
+        lent: Vec<(u64, Option<SharedImageId>)>,
         words: u32,
         commands: Vec<SharedBuffer>,
     },
@@ -279,7 +282,7 @@ enum GpuToViz {
     /// made none, so `VizCompositorThread` can reclaim the quota slot if
     /// still current, and tell the client why.
     SharedImageFailed {
-        sink: FrameSinkId,
+        owner: ImageOwner,
         mailbox: Mailbox,
         id: SharedImageId,
         failure: SharedImageFailure,
@@ -423,6 +426,8 @@ enum RasterTask {
     Draw(TileBatch),
     BeforeTiles(BeforeTiles),
     Read(CanvasRead),
+    DestroyPicture(Mailbox),
+    DestroyPictures,
 }
 
 impl From<GpuRasterMsg> for RasterTask {
@@ -439,6 +444,8 @@ impl From<GpuRasterMsg> for RasterTask {
             GpuRasterMsg::LetGo => BeforeTiles::LetGo,
             GpuRasterMsg::Draw(batch) => return Self::Draw(batch),
             GpuRasterMsg::Read(read) => return Self::Read(read),
+            GpuRasterMsg::DestroyPicture(picture) => return Self::DestroyPicture(picture),
+            GpuRasterMsg::DestroyPictures => return Self::DestroyPictures,
         })
     }
 }
@@ -543,7 +550,7 @@ fn run_gpu_main<R: DirectRenderer>(
                             reason = "legacy unhandled send result"
                         )]
                         let _ = tx.send(GpuToViz::SharedImageFailed {
-                            sink,
+                            owner: ImageOwner::Sink(sink),
                             mailbox,
                             id,
                             failure,
@@ -570,7 +577,7 @@ fn run_gpu_main<R: DirectRenderer>(
                 }
                 Err(failure) => {
                     let failed = GpuToViz::SharedImageFailed {
-                        sink,
+                        owner: ImageOwner::Sink(sink),
                         mailbox,
                         id,
                         failure,
@@ -582,9 +589,10 @@ fn run_gpu_main<R: DirectRenderer>(
             },
             VizToGpu::DrawTiles {
                 of,
-                sink,
+                owner,
                 tiles,
                 images,
+                lent,
                 words,
                 commands,
             } => {
@@ -593,10 +601,15 @@ fn run_gpu_main<R: DirectRenderer>(
                     over: to_make.tile.over,
                     was: to_make.was.and_then(|was| gpu_images.get(&was)),
                 };
+                let to_lend = |&(image, id): &(u64, Option<_>)| Lent {
+                    image,
+                    picture: id.and_then(|id| gpu_images.get(&id)),
+                };
                 let drawn = renderer.draw_tiles(Tiles {
                     of,
                     tiles: &tiles.iter().map(to_draw).collect::<Vec<_>>(),
                     images: &images,
+                    lent: &lent.iter().map(to_lend).collect::<Vec<_>>(),
                     words,
                     commands,
                 });
@@ -612,7 +625,7 @@ fn run_gpu_main<R: DirectRenderer>(
                             gpu_images.insert(id, image);
                         }
                         (Some(id), None) => told.push(GpuToViz::SharedImageFailed {
-                            sink,
+                            owner,
                             mailbox: tile.mailbox,
                             id,
                             // What the process is told of it comes with why,
@@ -1020,13 +1033,13 @@ where
                     core.requeue_copy_requests(retry_copy_requests);
                 }
                 GpuToViz::SharedImageFailed {
-                    sink,
+                    owner,
                     mailbox,
                     id,
                     failure,
                 } => {
                     let tell = core.shared_image_failed(
-                        sink,
+                        owner,
                         mailbox,
                         |handle| {
                             handle
@@ -1035,7 +1048,7 @@ where
                         },
                         failure,
                     );
-                    let process = core.sinks_in_process_of(sink);
+                    let process = core.sinks_of(core.process_of(owner));
                     if let Some(msg) = tell.tell(process.filter_map(|s| clients.get(&s))) {
                         host(msg);
                     }
@@ -1197,7 +1210,8 @@ where
                             ) {
                                 Ok(charge) => {
                                 let (id, lease) = new_shared_image();
-                                core.insert_shared_image(sink, mailbox, lease, charge);
+                                let owner = ImageOwner::Sink(sink);
+                                core.insert_shared_image(owner, mailbox, lease, charge);
                                 if to_gpu
                                     .send(VizToGpu::CreateSharedImage {
                                         sink,
@@ -1244,7 +1258,8 @@ where
                         ) => match core.validate_decoded_image(sink, mailbox) {
                             Ok(charge) => {
                                 let (id, lease) = new_shared_image();
-                                core.insert_shared_image(sink, mailbox, lease, charge);
+                                let owner = ImageOwner::Sink(sink);
+                                core.insert_shared_image(owner, mailbox, lease, charge);
                                 let create = VizToGpu::CreateDecodedImage {
                                     sink,
                                     mailbox,
@@ -1272,6 +1287,7 @@ where
                             gpu_raster.set(process, client);
                             if gone {
                                 core.lose_raster_images(process);
+                                core.destroy_canvases(process);
                                 let gone = VizToGpu::NoMoreTiles(process, NoMoreTiles::Gone);
                                 if to_gpu.send(gone).is_err() {
                                     break 'run;
@@ -1288,6 +1304,7 @@ where
                                     sink,
                                     tiles,
                                     images,
+                                    lent,
                                     words,
                                     commands,
                                 } = batch;
@@ -1303,25 +1320,32 @@ where
                                         break 'run;
                                     }
                                 }
+                                let owner = sink
+                                    .map_or(ImageOwner::Canvases(process), ImageOwner::Sink);
+                                let id_of = |core: &DisplayCore, image| {
+                                    let image = core.shared_image(owner, image)?;
+                                    Some(image.downcast_ref::<SharedImageLease>()?.id)
+                                };
+                                let to_lend = |LentPicture { picture, image }| {
+                                    (image, id_of(&core, picture))
+                                };
+                                let lent = lent.into_iter().map(to_lend).collect();
                                 let mut to_make = Vec::with_capacity(tiles.len());
                                 for tile in tiles {
                                     let BatchTile { mailbox, size, over } = tile;
                                     let was = match over {
                                         DrawnOver::Nothing => None,
                                         DrawnOver::Part(TilePart { of, .. })
-                                        | DrawnOver::Picture(PictureUnder { of, .. }) => Some(of),
+                                        | DrawnOver::Picture(LentPicture { picture: of, .. }) => Some(of),
                                     };
                                     // Before it is one itself.
-                                    let was = was
-                                        .and_then(|was| core.shared_image(sink, was))
-                                        .and_then(|was| was.downcast_ref::<SharedImageLease>())
-                                        .map(|was| was.id);
+                                    let was = was.and_then(|was| id_of(&core, was));
                                     let id = match core
-                                        .validate_drawn_image(recorder, sink, mailbox, size)
+                                        .validate_drawn_image(owner, mailbox, size)
                                     {
                                         Ok(charge) => {
                                             let (id, lease) = new_shared_image();
-                                            core.insert_shared_image(sink, mailbox, lease, charge);
+                                            core.insert_shared_image(owner, mailbox, lease, charge);
                                             Some(id)
                                         }
                                         Err(not_made) => {
@@ -1338,9 +1362,10 @@ where
                                 }
                                 let draw = VizToGpu::DrawTiles {
                                     of,
-                                    sink,
+                                    owner,
                                     tiles: to_make,
                                     images: images.into_inner(),
+                                    lent,
                                     words,
                                     commands: commands.into_iter().map(Into::into).collect(),
                                 };
@@ -1351,7 +1376,7 @@ where
                             RasterTask::Read(read) => match gpu_raster.read(process, read) {
                                 Ok(Some(reading)) => {
                                     let picture = core
-                                        .shared_image(read.sink, read.picture)
+                                        .shared_image(ImageOwner::Canvases(process), read.picture)
                                         .and_then(|it| it.downcast_ref::<SharedImageLease>());
                                     if let Some(picture) = picture {
                                         let read = VizToGpu::ReadCanvas(picture.id, reading);
@@ -1368,6 +1393,10 @@ where
                                     }
                                 }
                             },
+                            RasterTask::DestroyPicture(picture) => {
+                                core.destroy_shared_image(ImageOwner::Canvases(process), picture);
+                            }
+                            RasterTask::DestroyPictures => core.destroy_canvases(process),
                             RasterTask::BeforeTiles(what) => {
                                 let of = RecorderId { process, recorder };
                                 let command = match core.before_tiles(of, &what) {
@@ -1402,7 +1431,7 @@ where
                             sink,
                             CompositorFrameSinkMsg::DestroySharedImage { mailbox },
                         ) => {
-                            core.destroy_shared_image(sink, mailbox);
+                            core.destroy_shared_image(ImageOwner::Sink(sink), mailbox);
                         }
                         VizMsg::FrameSink(
                             sink,

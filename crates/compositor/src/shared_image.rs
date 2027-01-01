@@ -21,7 +21,8 @@
 //! them the video shows and when ([`crate::VideoStream`]): no frame of the
 //! compositor's names them. One its decoder has put on the GPU already goes
 //! by its name there, with no pixels ([`SharedImages::create_decoded`]), and
-//! so does what WebGL draws ([`SharedImages::create_webgl`]).
+//! so does what WebGL draws ([`SharedImages::create_webgl`]). The pictures of 2D
+//! canvases that the GPU process draws are no compositor's ([`GpuCanvases`]).
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -33,11 +34,13 @@ use gfx::Size;
 use protocol::control_channel::SendError;
 use protocol::viz::{
     CompositorFrameSinkMsg, DecodedPictureId, I420Layout, MAX_VIDEO_IMAGE_BYTES, Mailbox, NoRegion,
-    SharedImageFormat, VIDEO_IMAGES_PER_PROCESS, VIDEO_MEMORY_PER_PROCESS, YuvColorSpace,
+    SharedImage, SharedImageFormat, SharedImageOf, VIDEO_IMAGES_PER_PROCESS,
+    VIDEO_MEMORY_PER_PROCESS, YuvColorSpace,
 };
 use protocol::webgl::WebGlPictureId;
 use protocol::{RegionBuffer, SharedBufferWriter};
 
+use crate::GpuCanvases;
 use crate::video_stream::Videos;
 
 /// How many buffers the pool keeps for the next tiles: more than a frame
@@ -350,19 +353,6 @@ impl SharedImages {
         self.made(mailbox, None, None)
     }
 
-    /// An image that another thread is to have the GPU process draw, and what that has
-    /// till it did, or never will. `held` is let go of with the image, once Viz is told.
-    pub(crate) fn to_come(
-        self: &Arc<Self>,
-        held: impl Send + Sync + 'static,
-    ) -> (ClientSharedImage, ToCome) {
-        let sent = Arc::<Sending>::default();
-        let to_come = ToCome(sent.clone());
-        let held = Some(Box::new(held) as _);
-        let image = self.made_once(Some(sent), self.next_mailbox(), None, held);
-        (image, to_come)
-    }
-
     /// The image Viz was told of as `mailbox`.
     fn made(
         self: &Arc<Self>,
@@ -370,22 +360,10 @@ impl SharedImages {
         charge: Option<VideoCharge>,
         held: Option<Box<dyn Any + Send + Sync>>,
     ) -> ClientSharedImage {
-        self.made_once(None, mailbox, charge, held)
-    }
-
-    /// The image that Viz is told of as `mailbox`, once `sent` says so if it is another
-    /// thread that tells it.
-    fn made_once(
-        self: &Arc<Self>,
-        sent: Option<Arc<Sending>>,
-        mailbox: Mailbox,
-        charge: Option<VideoCharge>,
-        held: Option<Box<dyn Any + Send + Sync>>,
-    ) -> ClientSharedImage {
         ClientSharedImage(Arc::new(Owned {
             mailbox,
-            images: self.clone(),
-            sent,
+            maker: Maker::Compositor(self.clone()),
+            sent: None,
             _charge: charge,
             _held: held,
         }))
@@ -406,15 +384,15 @@ impl SharedImages {
     }
 }
 
-/// A shared image the compositor made, held by what shows it (a tile):
-/// cloned, it is the same one, and Viz is told it is done
+/// A shared image of the compositor's, or a canvas's picture, held by what shows it (a
+/// tile): cloned, it is the same one, and Viz is told it is done
 /// with (`DestroySharedImage`) when the last holder lets go.
 #[derive(Clone)]
 pub struct ClientSharedImage(Arc<Owned>);
 
 struct Owned {
     mailbox: Mailbox,
-    images: Arc<SharedImages>,
+    maker: Maker,
     /// Whether Viz was told of it, if another thread is to.
     sent: Option<Arc<Sending>>,
     // Both are given back after Viz is told (`Drop::drop` comes before the
@@ -423,6 +401,12 @@ struct Owned {
     _charge: Option<VideoCharge>,
     /// What a decoder's picture is held by.
     _held: Option<Box<dyn Any + Send + Sync>>,
+}
+
+/// Who made an image, and tells Viz that it is done with.
+enum Maker {
+    Compositor(Arc<SharedImages>),
+    Canvases(Arc<GpuCanvases>),
 }
 
 /// Whether Viz was told of an image, and else who waits for that. A thread has it told
@@ -565,8 +549,52 @@ where
 }
 
 impl ClientSharedImage {
+    /// The picture that the GPU process, which was told to, has drawn a canvas as.
+    pub(crate) fn of_canvas(canvases: &Arc<GpuCanvases>, mailbox: Mailbox) -> Self {
+        Self::of_canvas_once(None, canvases, mailbox, None)
+    }
+
+    /// One that another thread is to have it draw, and what that has till it did, or never
+    /// will. `held` is let go of with the picture, once Viz is told.
+    pub(crate) fn of_canvas_to_come(
+        canvases: &Arc<GpuCanvases>,
+        mailbox: Mailbox,
+        held: impl Send + Sync + 'static,
+    ) -> (Self, ToCome) {
+        let sent = Arc::<Sending>::default();
+        let to_come = ToCome(sent.clone());
+        let held = Some(Box::new(held) as _);
+        let image = Self::of_canvas_once(Some(sent), canvases, mailbox, held);
+        (image, to_come)
+    }
+
+    fn of_canvas_once(
+        sent: Option<Arc<Sending>>,
+        canvases: &Arc<GpuCanvases>,
+        mailbox: Mailbox,
+        held: Option<Box<dyn Any + Send + Sync>>,
+    ) -> Self {
+        Self(Arc::new(Owned {
+            mailbox,
+            maker: Maker::Canvases(canvases.clone()),
+            sent,
+            _charge: None,
+            _held: held,
+        }))
+    }
+
     pub fn mailbox(&self) -> Mailbox {
         self.0.mailbox
+    }
+
+    /// As a frame names it.
+    pub(crate) fn shared_image(&self) -> SharedImage {
+        let of = match self.0.maker {
+            Maker::Compositor(_) => SharedImageOf::Sink,
+            Maker::Canvases(_) => SharedImageOf::Canvases,
+        };
+        let mailbox = self.mailbox();
+        SharedImage { mailbox, of }
     }
 
     /// Has `on_sent` called once Viz was told of it, by the thread that has it told: false,
@@ -582,8 +610,7 @@ impl ClientSharedImage {
         waiting.is_some()
     }
 
-    /// Waits till Viz was told of it, or never will be: a frame that shows it is sent
-    /// after.
+    /// Waits till Viz was told of it, or never will be: what has it there is sent after.
     pub(crate) fn wait_until_sent(&self) {
         let (on_sent, sent) = mpsc::channel();
         if self.when_sent(move || on_sent.send(()).unwrap_or_default()) {
@@ -601,7 +628,7 @@ impl ClientSharedImage {
 
     /// Whether `images` made it.
     pub(crate) fn is_of(&self, images: &Arc<SharedImages>) -> bool {
-        Arc::ptr_eq(&self.0.images, images)
+        matches!(&self.0.maker, Maker::Compositor(its) if Arc::ptr_eq(its, images))
     }
 }
 
@@ -620,12 +647,15 @@ impl std::fmt::Debug for ClientSharedImage {
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        // A buffer Viz never said it gave back isn't kept past its image.
-        self.images.pool().lent.remove(&self.mailbox);
-        self.images
-            .send(CompositorFrameSinkMsg::DestroySharedImage {
-                mailbox: self.mailbox,
-            });
+        let mailbox = self.mailbox;
+        match &self.maker {
+            Maker::Compositor(images) => {
+                // A buffer Viz never said it gave back isn't kept past its image.
+                images.pool().lent.remove(&mailbox);
+                images.send(CompositorFrameSinkMsg::DestroySharedImage { mailbox });
+            }
+            Maker::Canvases(canvases) => canvases.destroy(mailbox),
+        }
     }
 }
 
@@ -634,7 +664,6 @@ mod tests {
     use protocol::viz::{YuvMatrix, YuvRange};
 
     use super::*;
-    use crate::fake_gpu::FakeGpu;
 
     type Sent = Arc<Mutex<Vec<CompositorFrameSinkMsg>>>;
 
@@ -1092,42 +1121,5 @@ mod tests {
         let images = SharedImages::new(sender(&sent, Some(SendError::Refused)));
         let buffer = images.take_buffer(8).unwrap();
         drop(images.create(Size::new(2, 1), buffer));
-    }
-
-    /// An image that another thread has made is waited for till that did, or never will;
-    /// one made here never is.
-    #[test]
-    fn an_image_to_come_is_waited_for() {
-        let gpu = FakeGpu::default();
-        let (tell, told) = std::sync::mpsc::channel();
-        let tells = |image: &ClientSharedImage| {
-            let tell = tell.clone();
-            image.when_sent(move || tell.send(()).unwrap())
-        };
-        let told = || told.try_iter().count();
-        let held = Arc::new(());
-        let (image, to_come) = gpu.images.to_come(held.clone());
-        assert!(tells(&image) && tells(&image.clone()));
-        assert_eq!(told(), 0);
-        std::thread::scope(|scope| {
-            let waits = scope.spawn(|| image.wait_until_sent());
-            // The two above, and that thread's.
-            while image.waiting() < 3 {
-                std::thread::yield_now();
-            }
-            assert!(!waits.is_finished());
-            drop(to_come);
-        });
-        assert_eq!(told(), 2);
-        assert!(!tells(&image));
-        image.wait_until_sent();
-        assert_eq!(told(), 0);
-
-        // Viz is told it is gone, as of any other, and what it held goes.
-        assert!(gpu.take_sent().is_empty() && Arc::strong_count(&held) == 2);
-        let mailbox = image.mailbox();
-        drop(image);
-        assert_eq!(gpu.destroyed(), [mailbox]);
-        assert_eq!(Arc::strong_count(&held), 1);
     }
 }

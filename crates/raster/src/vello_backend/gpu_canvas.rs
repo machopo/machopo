@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use compositor_paint::{BlendMode, DisplayItemList, PaintFlags, PaintOp, PaintStyle};
-use gfx::{Color, Size};
+use gfx::{Color, ImageData, Size};
 use vello_cpu::kurbo::{Affine, Rect};
 use vello_cpu::{FillDraw, PaintRef};
 use vello_gpu::{Scene, TextureId};
@@ -35,6 +35,10 @@ pub struct CanvasDrawing<'a> {
     pub opaque: bool,
     /// Whether the canvas has a picture, which stays where nothing is drawn.
     pub has_picture: bool,
+    /// Those of the images that `ops` draw that the GPU process has already, each
+    /// once: it isn't sent them. What it is to have them as comes with the
+    /// batch ([`ImageChanges::lent`](crate::ImageChanges::lent)).
+    pub on_gpu: &'a [ImageData],
 }
 
 impl CanvasDrawing<'_> {

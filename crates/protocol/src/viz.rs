@@ -552,11 +552,24 @@ pub struct Mailbox(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct SharedImage {
     pub mailbox: Mailbox,
+    pub of: SharedImageOf,
+}
+
+/// Whose a shared image is, each with numbers of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
+pub enum SharedImageOf {
+    /// The sink's whose frame shows it.
+    Sink,
+    /// The 2D canvases' of that sink's process
+    /// ([`TileBatch::sink`](crate::gpu_raster::TileBatch::sink)).
+    Canvases,
 }
 
 impl SharedImage {
+    /// The one that the sink has as `mailbox`.
     pub fn from_mailbox(mailbox: Mailbox) -> Self {
-        Self { mailbox }
+        let of = SharedImageOf::Sink;
+        Self { mailbox, of }
     }
 }
 
@@ -1101,10 +1114,8 @@ pub const CANVAS_MEMORY_PER_CLIENT: u64 = 1 << 30;
 /// past what Viz takes: one that there is no room for is drawn on the CPU.
 pub const CANVAS_PICTURES: usize = 4;
 
-/// The most canvases that a renderer process has the GPU draw, however small.
-pub const CANVASES_PER_PROCESS: usize = CANVAS_IMAGES_PER_PROCESS / CANVAS_PICTURES;
-
-const CANVAS_IMAGES_PER_PROCESS: usize = SHARED_IMAGES_PER_CLIENT / 8;
+/// The most pictures that a renderer process has of those canvases, however small.
+pub const CANVAS_IMAGES_PER_PROCESS: usize = SHARED_IMAGES_PER_CLIENT / 8;
 
 const _: () = assert!(
     TILE_IMAGES_PER_PROCESS

@@ -230,6 +230,17 @@ pub(crate) fn build_image_bitmap(
             ..
         } => {
             let shown = gfx::Size::new(size.0, size.1);
+            let is_as_asked = options.crop.is_none()
+                && options.resize_width.is_none()
+                && options.resize_height.is_none()
+                && options.image_orientation != ImageOrientation::FlipY
+                && premultiplied == want_premultiplied
+                && color_space == options.color_space;
+            // What the GPU process has stays there, if nothing is to be done to it.
+            if is_as_asked && data.is_on_gpu() && data.decoded == Some(shown) {
+                let image = ImageBitmapData::new(size, data, want_premultiplied, origin_clean);
+                return canvas::is_valid_bitmap_size(size).then_some(image);
+            }
             let mut pixels = data.pixels()?;
             // A video's may not be square, and are fewer then than it is shown with.
             if let Some(own) = data.decoded.filter(|own| *own != shown) {
@@ -241,13 +252,7 @@ pub(crate) fn build_image_bitmap(
                     premultiplied,
                 )?);
             }
-            if options.crop.is_none()
-                && options.resize_width.is_none()
-                && options.resize_height.is_none()
-                && options.image_orientation != ImageOrientation::FlipY
-                && premultiplied == want_premultiplied
-                && color_space == options.color_space
-            {
+            if is_as_asked {
                 if !canvas::is_valid_bitmap_size(size)
                     || pixels.len() != canvas::pixels::pixel_bytes(size.0, size.1)?
                 {
@@ -461,6 +466,41 @@ mod tests {
         assert_eq!(pixels, [0, 255]);
         assert_eq!(image.pixels().unwrap().len(), 8);
         assert_eq!(*two.0.lock().unwrap(), 1);
+    }
+
+    /// What the GPU process has is read only if something is to be done to it.
+    #[test]
+    fn a_bitmap_of_what_the_gpu_has_stays_there() {
+        struct Kept(Arc<Mutex<u32>>);
+        impl gfx::TextureBacking for Kept {
+            fn read(&self) -> Option<Vec<u8>> {
+                *self.0.lock().unwrap() += 1;
+                Some(vec![0, 0, 0, 255, 255, 255, 255, 255])
+            }
+        }
+        let reads = Arc::new(Mutex::new(0));
+        let data = ImageData::on_gpu(Size::new(2, 1), Kept(reads.clone()));
+        let of = |size| ImageBitmapSourceData::Pixels {
+            data: data.clone(),
+            size,
+            premultiplied: true,
+            color_space: PredefinedColorSpace::Srgb,
+            origin_clean: false,
+        };
+        let same = build_image_bitmap(of((2, 1)), ImageBitmapOptions::default()).unwrap();
+        assert_eq!((same.image.id, same.size), (data.id, (2, 1)));
+        assert!(same.premultiplied && !same.origin_clean);
+        assert_eq!(*reads.lock().unwrap(), 0);
+
+        let second = ImageBitmapOptions {
+            crop: Some([1, 0, 1, 1]),
+            ..Default::default()
+        };
+        let second = build_image_bitmap(of((2, 1)), second).unwrap();
+        assert!(!second.image.is_on_gpu());
+        assert_eq!(second.image.as_bytes(), [255; 4]);
+        let wider = build_image_bitmap(of((4, 1)), ImageBitmapOptions::default()).unwrap();
+        assert_eq!((wider.size, wider.image.as_bytes().len()), ((4, 1), 16));
     }
 
     /// They stand for the colors that are asked for, whatever else is done to them.

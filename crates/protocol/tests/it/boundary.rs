@@ -15,8 +15,8 @@ use protocol::broadcast_channel::{BroadcastChannelEvent, BroadcastChannelHostReq
 use protocol::gpu_channel::{GpuInit, ToClient, ToGpu, VSyncTick};
 use protocol::gpu_raster::{
     BatchImage, BatchTile, CanvasRead, CanvasRows, DrawnOver, GpuRasterClientMsg, GpuRasterMsg,
-    MAX_BATCH_IMAGES, MAX_BATCH_TILES, MAX_IMAGES, MAX_READ_BYTES, PictureUnder, RasterRecorder,
-    TileBatch, TilePart, ToGpuRaster,
+    LentPicture, MAX_BATCH_IMAGES, MAX_BATCH_LENT, MAX_BATCH_TILES, MAX_IMAGES, MAX_READ_BYTES,
+    RasterRecorder, TileBatch, TilePart, ToGpuRaster,
 };
 use protocol::indexed_db::{
     BoundedIdbDatabases, BoundedIdbMetadata, BoundedIdbName, BoundedIdbOp, BoundedIdbOpResult,
@@ -462,10 +462,10 @@ fn what_a_webgl_context_is_sent_and_says_round_trips() {
 #[test]
 fn what_a_renderers_tiles_are_drawn_with_round_trips() {
     let batch = TileBatch {
-        sink: FrameSinkId {
+        sink: Some(FrameSinkId {
             client_id: 4,
             sink_id: 2,
-        },
+        }),
         tiles: BoundedVec::try_new(vec![
             BatchTile {
                 mailbox: Mailbox(7),
@@ -483,8 +483,8 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
             BatchTile {
                 mailbox: Mailbox(1),
                 size: gfx::Size::new(8192, 5),
-                over: DrawnOver::Picture(PictureUnder {
-                    of: Mailbox(8),
+                over: DrawnOver::Picture(LentPicture {
+                    picture: Mailbox(8),
                     image: u64::MAX,
                 }),
             },
@@ -494,6 +494,11 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
             image: u64::MAX,
             size: gfx::Size::new(5, 9),
             after: 1,
+        }])
+        .unwrap(),
+        lent: BoundedVec::try_new(vec![LentPicture {
+            picture: Mailbox(6),
+            image: u64::MAX - 1,
         }])
         .unwrap(),
         words: 7,
@@ -506,6 +511,7 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
     assert_eq!((came.sink, came.words), (batch.sink, batch.words));
     assert_eq!(came.tiles, batch.tiles);
     assert_eq!(came.images, batch.images);
+    assert_eq!(came.lent, batch.lent);
     let gone = BoundedVec::try_new(vec![3, u64::MAX]).unwrap();
     let GpuRasterMsg::LetGoOfImages(came) = round_trip(&GpuRasterMsg::LetGoOfImages(gone.clone()))
     else {
@@ -519,6 +525,12 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
         ),
         (GpuRasterMsg::LetGo, |msg| {
             matches!(msg, GpuRasterMsg::LetGo)
+        }),
+        (GpuRasterMsg::DestroyPicture(Mailbox(u64::MAX)), |msg| {
+            matches!(msg, GpuRasterMsg::DestroyPicture(Mailbox(u64::MAX)))
+        }),
+        (GpuRasterMsg::DestroyPictures, |msg| {
+            matches!(msg, GpuRasterMsg::DestroyPictures)
         }),
     ] {
         assert!(is_it(round_trip(&msg)), "{msg:?}");
@@ -537,7 +549,6 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
         assert_eq!(round_trip(&told), told);
     }
     let read = CanvasRead {
-        sink: batch.sink,
         picture: Mailbox(9),
         from: 11,
     };
@@ -570,22 +581,31 @@ fn what_a_renderers_tiles_are_drawn_with_round_trips() {
         LetGoOfImages(Vec<u64>),
         #[expect(dead_code, reason = "so that the next has its number")]
         Images,
-        Draw(
-            (
-                FrameSinkId,
-                Vec<BatchTile>,
-                Vec<BatchImage>,
-                u32,
-                Vec<Vec<u8>>,
-            ),
-        ),
+        Draw {
+            sink: Option<FrameSinkId>,
+            tiles: Vec<BatchTile>,
+            images: Vec<BatchImage>,
+            lent: Vec<LentPicture>,
+            words: u32,
+            commands: Vec<Vec<u8>>,
+        },
     }
     for (extra, is_taken) in [(0, true), (1, false)] {
         let tiles = vec![batch.tiles[0]; MAX_BATCH_TILES + extra];
         let images = vec![batch.images[0]; MAX_BATCH_IMAGES + extra];
+        let lent = vec![batch.lent[0]; MAX_BATCH_LENT + extra];
+        let draw = |tiles, images, lent| Unchecked::Draw {
+            sink: batch.sink,
+            tiles,
+            images,
+            lent,
+            words: 0,
+            commands: Vec::new(),
+        };
         for msg in [
-            Unchecked::Draw((batch.sink, tiles, Vec::new(), 0, Vec::new())),
-            Unchecked::Draw((batch.sink, Vec::new(), images, 0, Vec::new())),
+            draw(tiles, Vec::new(), Vec::new()),
+            draw(Vec::new(), images, Vec::new()),
+            draw(Vec::new(), Vec::new(), lent),
             Unchecked::LetGoOfImages(vec![7; MAX_IMAGES + extra]),
         ] {
             let taken = decode::<GpuRasterMsg>(&encode(&msg));
