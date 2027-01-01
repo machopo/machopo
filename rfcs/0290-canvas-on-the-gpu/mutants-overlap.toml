@@ -1,0 +1,132 @@
+# Overlapping draws by the modes that have to read what is under them: `raster`.
+test = ["cargo", "test", "-q", "-p", "raster", "--lib", "playback_tests"]
+timeout = 120
+
+[[mutant]]
+name = "multiplying takes a layer"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        | BlendMode::Multiply
+        | BlendMode::Exclusion => How::Blended,'''
+to = '''        | BlendMode::Exclusion => How::Blended,
+        BlendMode::Multiply => How::OnLayer,'''
+
+[[mutant]]
+name = "excluding takes a layer"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        | BlendMode::Multiply
+        | BlendMode::Exclusion => How::Blended,'''
+to = '''        | BlendMode::Multiply => How::Blended,
+        BlendMode::Exclusion => How::OnLayer,'''
+
+[[mutant]]
+name = "all share a layer"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''let under = met.map(|draw| draw.under.saturating_add(1)).max();'''
+to = '''let under = met.map(|_| 0).max();'''
+
+[[mutant]]
+name = "one above the lowest it meets"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''met.map(|draw| draw.under.saturating_add(1)).max();'''
+to = '''met.map(|draw| draw.under.saturating_add(1)).min();'''
+
+[[mutant]]
+name = "on the layer of those it meets"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''met.map(|draw| draw.under.saturating_add(1)).max();'''
+to = '''met.map(|draw| draw.under).max();'''
+
+[[mutant]]
+name = "none shares a layer"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''let met = self.draws.iter().filter(|draw| meets(&draw.at));'''
+to = '''let met = self.draws.iter();'''
+
+[[mutant]]
+name = "they may share a pixel"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''let at = seen.inflate(1.0, 1.0);'''
+to = '''let at = seen;'''
+
+[[mutant]]
+name = "bounds without the matrix"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''transform.transform_rect_bbox(super::rect(bounds))'''
+to = '''super::rect(bounds)'''
+
+[[mutant]]
+name = "one group for all modes"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''group.mode == mode && has_room(group)'''
+to = '''has_room(group)'''
+
+[[mutant]]
+name = "each has a group"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''group.mode == mode && has_room(group)'''
+to = '''false'''
+
+[[mutant]]
+name = "drawn as they came"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        draws.sort_by_key(|draw| draw.under);
+'''
+to = ''''''
+
+[[mutant]]
+name = "all on one layer in the end"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''draws.chunk_by(|one, next| one.under == next.under)'''
+to = '''draws.chunk_by(|_, _| true)'''
+
+[[mutant]]
+name = "the matrix of the last for all"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''                self.player.transform = draw.transform;
+'''
+to = ''''''
+
+[[mutant]]
+name = "by its mode on the layer too"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''self.player.draw(&by_mode(draw.op, BlendMode::SrcOver));'''
+to = '''self.player.draw(draw.op);'''
+
+[[mutant]]
+name = "the last group isn't drawn"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''    canvas.end_group();
+    canvas.player.finish();'''
+to = '''    canvas.player.finish();'''
+
+[[mutant]]
+name = "drawn after what follows"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''        self.end_group();
+        let op = match how {'''
+to = '''        let op = match how {'''
+
+[[mutant]]
+name = "a save ends a group"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''PaintOp::SetMatrix { .. } | PaintOp::Save => return self.player.draw(op),'''
+to = '''PaintOp::SetMatrix { .. } => return self.player.draw(op),'''
+
+[[mutant]]
+name = "no restore ends a group"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''PaintOp::Restore if self.player.top().pushed.is_empty() => {'''
+to = '''PaintOp::Restore => {'''
+
+[[mutant]]
+name = "every restore ends a group"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''PaintOp::Restore if self.player.top().pushed.is_empty() => {'''
+to = '''PaintOp::Restore if false => {'''
+
+[[mutant]]
+name = "nothing was drawn yet"
+file = "crates/raster/src/vello_backend/gpu_canvas.rs"
+from = '''            self.is_blank = false;
+            let transform = self.player.transform;'''
+to = '''            let transform = self.player.transform;'''

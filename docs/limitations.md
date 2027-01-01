@@ -8,6 +8,7 @@
 - V8 的 prebuilt 只有 rusty_v8 fork 的 CI 編的平台：Windows x86-64（只有 release）、macOS arm64、Linux x86-64。其他平台要先 `python3 scripts/ci.py fork rusty_v8` 拉下完整的 fork（幾 GB），用 `python3 scripts/ci.py v8` 自己編，再設 `RUSTY_V8_ARCHIVE`。
 - FFmpeg 的 prebuilt（`media_ffmpeg`）也只有這三個平台。其他平台要用 https://github.com/machopo/grempreg 的 `machopo/build.py` 自己編，再設 `GREMPREG_DIR`。現在連結的 `machopo-v9.1-5` 只有 VP9 和 Opus，machopo 的測試在三個平台上都跑過，只差 Windows 上用顯示卡解碼的：那裡用顯示卡解 H.264 的程式有一部分搬去和 Linux 共用之後，只查過編得過。下次在 Windows 上時跑 `docs/testing.md` 裡用顯示卡解碼的那幾項。
 - ANGLE 的 prebuilt（`gl_angle`）也一樣，其他平台用 https://github.com/machopo/mangle 的 `machopo/build.py` 自己編，再設 `MANGLE_DIR`。`gl_angle` 的測試在 Linux（AMD 的 Mesa 和 lavapipe）、macOS（M4）和 Windows（RX 7900 XTX）上過。
+- Linux 上用 AMD 的顯示卡（Radeon 890M、Mesa 26.3.2；別張沒有試過）時，別的程式同時也在用 GPU，網頁和 canvas 偶爾有一兩個像素畫錯，取到隔壁的顏色。看起來是 Mesa 的 bug：它的一個加速（單色的地方一次算 2×2 個像素）漏到下一筆。`raster` 的測試因此偶爾失敗，設 `RADV_DEBUG=novrsflatshading` 就不會。
 - Linux 上，H.264 的畫面拆成兩半（單數行和雙數行）分開送、前面又連續少了幾個一半時，`media_ffmpeg` 交出去的畫面可能有一半之後變成新的內容：系統裝的 FFmpeg 的 bug，等上游修（`crates/media_ffmpeg/soundness.md` 的「已知的例外」）。
 - 下載的 V8 沒有雜湊驗證：rusty_v8 的 `RUSTY_V8_ARCHIVE_SHA256` 只能釘一個檔案。
 - `python3 scripts/ci.py guests`（編 repo 裡的 wasm guest）現在編的 DOM 的 guest（WASI 0.3，`wasm32-wasip3`）在 macOS（Apple Silicon，2026-11-10）和 Linux（x86_64，2026-12-04）上跑過，repo 裡的 `.wasm` 是 macOS 上編的，Linux 上編出來的和它們逐 byte 相同；Windows 上沒有跑過（WASI 0.2 時的在 Linux 上編過，更早的其他 guest 在 macOS 和 Windows 11 上也跑過）。更早的 Rust 的 guest 在不同平台上編出的 `.wasm` 不逐 byte 相同：它們 帶著 std 和 crate 的原始碼路徑（panic 的訊息用），Windows 上是 `\` 分隔。

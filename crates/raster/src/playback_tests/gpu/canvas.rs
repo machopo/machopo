@@ -686,15 +686,20 @@ fn a_canvas_is_cut_between_its_draws() {
 }
 
 /// Draws by a mode that takes a layer share one, as far as they don't meet: each
-/// is a pass more for the GPU.
+/// is a pass more for the GPU. What is drawn is the same as one after the other.
 #[test]
 fn draws_that_dont_meet_share_a_layer() {
     let gpu = gpu();
-    let color = Color::rgba(200, 220, 90, 200);
+    // By these, and by this mode, what is drawn first matters.
+    let color = |n: usize| {
+        let of = |by: usize| u8::try_from(n * by % 256).unwrap();
+        Color::rgba(of(90), of(151), of(37), 200)
+    };
+    let sharing = BlendMode::HardLight;
     let many = |step: f32, mode: &dyn Fn(usize) -> BlendMode| {
         let at = |n: usize| ((n % 8) as f32 * step, (n / 8) as f32 * step);
         (0..64)
-            .map(|n| filled(at(n).0, at(n).1, 5.0, color, mode(n)))
+            .map(|n| filled(at(n).0, at(n).1, 5.0, color(n), mode(n)))
             .collect::<Vec<_>>()
     };
     let commands = |ops: &[PaintOp]| {
@@ -715,17 +720,16 @@ fn draws_that_dont_meet_share_a_layer() {
         recorder.record_canvas(0, &drawing, cache).unwrap();
         recorder.commands()
     };
-    let multiply = |_| BlendMode::Multiply;
-    let apart = commands(&many(8.0, &multiply));
-    assert!(apart <= commands(&many(8.0, &multiply)[..1]) + 2, "{apart}");
-    // They share a pixel's edge, or more, or are by two modes by turns.
-    let touching = commands(&many(5.5, &multiply));
-    let meeting = commands(&many(4.0, &multiply));
-    let by_turns = commands(&many(8.0, &|n| {
-        [BlendMode::Multiply, BlendMode::Darken][n % 2]
-    }));
-    for more in [touching, meeting, by_turns] {
-        assert!(more > 4 * apart, "{more} for {apart}");
+    let one = commands(&many(8.0, &|_| sharing)[..1]);
+    let apart = commands(&many(8.0, &|_| sharing));
+    assert!(apart <= one + 2, "{apart}");
+    // By two modes by turns, each has one.
+    let by_turns = commands(&many(8.0, &|n| [sharing, BlendMode::Darken][n % 2]));
+    // They share a pixel's edge, or more: as many as lie on one another.
+    let touching = commands(&many(5.5, &|_| sharing));
+    let meeting = commands(&many(4.0, &|_| sharing));
+    for deep in [touching, meeting] {
+        assert!(4 * apart < deep && 2 * deep < by_turns, "{deep}");
     }
 
     // A layer is taken only where it has to be.
@@ -736,22 +740,56 @@ fn draws_that_dont_meet_share_a_layer() {
         BlendMode::SrcATop,
         BlendMode::Xor,
         BlendMode::Screen,
+        BlendMode::Exclusion,
     ] {
         let blended = commands(&many(5.0, &|_| mode));
         assert!(blended <= apart, "{blended} by {mode:?}");
     }
 
-    // Under the matrix each has.
+    // Multiplying takes two draws, but no layer.
+    let multiplied = commands(&many(8.0, &|_| BlendMode::Multiply)[..1]);
+    assert!(multiplied < one, "{multiplied}");
+
+    // Under the matrix each has, with one more after that has the last.
     let turned = |x: f32| {
-        [
+        vec![
             PaintOp::SetMatrix {
                 transform: gfx::Affine([3.0, 0.0, 0.0, 3.0, x, 4.0]),
             },
-            filled(0.0, 0.0, 6.0, color, BlendMode::Multiply),
+            filled(0.0, 0.0, 6.0, color(5), sharing),
         ]
     };
-    let one = commands(&turned(0.0));
-    let apart = commands(&[turned(0.0), turned(22.0)].concat());
-    let meeting = commands(&[turned(0.0), turned(12.0)].concat());
+    let after = || vec![filled(1.0, 7.0, 5.0, color(9), BlendMode::SrcOver)];
+    let one = commands(&[turned(0.0), after()].concat());
+    let apart = commands(&[turned(0.0), turned(22.0), after()].concat());
+    let meeting = commands(&[turned(0.0), turned(12.0), after()].concat());
     assert!(one <= apart && apart < meeting, "{one}, {apart}, {meeting}");
+
+    // As pages do it, each within a `save()` and a `restore()`: only a clip is
+    // in the way.
+    let clip = PaintOp::ClipRect {
+        rect: RectF::new(1.0, 1.0, 4.0, 4.0),
+        anti_alias: true,
+    };
+    let within = |x: f32, clip: Option<&PaintOp>| {
+        let mut ops = turned(x);
+        ops.splice(1..1, clip.cloned());
+        ops.insert(0, PaintOp::Save);
+        ops.push(PaintOp::Restore);
+        ops
+    };
+    let saved = commands(&[within(0.0, None), within(22.0, None), after()].concat());
+    assert!(saved <= apart, "{saved}");
+    let clipped = [within(0.0, Some(&clip)), within(22.0, Some(&clip)), after()];
+    assert!(commands(&clipped.concat()) > saved);
+
+    // On a canvas that had nothing, there is something to clear now.
+    let mut blank = Canvas::new(&gpu, &LIMITS, false);
+    let rect = RectF::new(6.0, 6.0, 20.0, 20.0);
+    let ops = [
+        filled(0.0, 0.0, 16.0, color(5), sharing),
+        PaintOp::ClearRect { rect },
+    ];
+    blank.draw(&gpu, &ops).unwrap();
+    assert!(blank.off(&gpu) <= 4);
 }
