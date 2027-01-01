@@ -11,10 +11,10 @@
 static GLOBAL: allocator::Allocator = allocator::Allocator;
 ```
 
-只有 `shell` 的 `machopo` 這樣寫。它在 `main` 的第一行另外登記「握著」的數字（見下面）：
+只有 `shell` 的 `machopo` 這樣寫。每個 process 另外登記一次「握著」的數字（見下面）。在 Linux 上它會打開一個檔案，所以子 process 在進 sandbox 之前登記，browser 在拿走 `--remote-debugging-pipe` 的 3 和 4 號 descriptor 之後：
 
 ```rust
-let _allocator = allocator::register_memory_dump_provider(); // 在 process 的 sandbox 之前
+let _allocator = allocator::register_memory_dump_provider();
 ```
 
 其他 crate 的測試用平台的 allocator，總帳永遠是關的。

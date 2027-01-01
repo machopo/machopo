@@ -1024,6 +1024,8 @@ fn sandbox_warning(no_sandbox: bool, process_per_tab: bool) -> Option<&'static s
 /// renderer process's is), in its sandbox where there is one, then Viz
 /// until its browser goes.
 fn gpu_process() -> ExitCode {
+    // Before its sandbox, which may not let it look then.
+    let _allocator = allocator::register_memory_dump_provider();
     let file = std::env::var_os("MACHOPO_TRACE").map(|file| {
         let mut file = file;
         file.push(format!(".{}", std::process::id()));
@@ -1068,6 +1070,8 @@ fn gpu_process() -> ExitCode {
 /// process's, and two writing one file would spoil it. The two are on one
 /// clock, the machine's.
 fn renderer_process() -> ExitCode {
+    // Before its sandbox, which may not let it look then.
+    let _allocator = allocator::register_memory_dump_provider();
     // What it writes is opened first, while it has the file system:
     // its census's file, a file of its own as its trace is, and its
     // trace's. On Windows it is in its sandbox already, and takes the
@@ -1122,9 +1126,6 @@ fn renderer_process() -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    // Every kind of process says what its allocator has, when it is asked:
-    // from before any enters its sandbox, which may not let it look then.
-    let _allocator = allocator::register_memory_dump_provider();
     // A child process, of the kind its first argument says (Chromium's
     // `--type=`, which `ContentMainRunnerImpl` dispatches on): it knows
     // what it is before it reads anything else, and nothing of the
@@ -1178,9 +1179,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Before anything is opened (the trace's file, the profile's): with 3
-    // and 4 closed as machopo started, what it opened next would be given
-    // those numbers, and taken for the pipe.
+    // Before anything is opened (the system's file of this process's memory,
+    // the trace's, the profile's): with 3 and 4 closed as machopo started,
+    // what it opened next would be given those numbers, and taken for the
+    // pipe.
     let pipe = match args.pipe.as_ref().map(take_pipe).transpose() {
         Ok(pipe) => pipe,
         Err(e) => {
@@ -1188,6 +1190,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The browser says what its allocator has when it is asked, as the
+    // processes it starts do.
+    let _allocator = allocator::register_memory_dump_provider();
     // Before the files and the renderers the browser opens, which take it.
     shell::fd_limit::increase_fd_limit();
 
