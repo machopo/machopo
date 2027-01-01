@@ -2665,15 +2665,22 @@ impl WgpuRenderer {
             .collect();
     }
 
+    /// The pixels of a target of `size` that `clip` has any of (cc's
+    /// `ToEnclosingClipRect`): how much of those at its edges is drawn, the
+    /// quad's own edges and its rounded clip say. One it has too little of for
+    /// any color to change isn't among them, as an `f32` is off by as much a few
+    /// thousand pixels away.
     fn scissor(size: Size, clip: Option<RectF>) -> Option<(u32, u32, u32, u32)> {
+        const UNSEEN: f32 = 1.0 / 256.0;
         let c = clip?.intersect(&RectF::new(0.0, 0.0, size.width as f32, size.height as f32));
-        let x = saturated_cast(c.x.max(0.0));
-        let y = saturated_cast(c.y.max(0.0));
+        let first = |edge: f32| saturated_cast::<u32, _>((edge + UNSEEN).floor());
+        let end = |edge: f32| saturated_cast::<u32, _>((edge - UNSEEN).ceil());
+        let (x, y) = (first(c.x), first(c.y));
         Some((
             x,
             y,
-            saturated_cast(c.width.max(0.0)),
-            saturated_cast(c.height.max(0.0)),
+            end(c.right()).saturating_sub(x),
+            end(c.bottom()).saturating_sub(y),
         ))
     }
 }
@@ -5174,6 +5181,57 @@ pub(crate) mod drawing_tests {
         assert_eq!(px(&copy, 38, 38), [255, 255, 255, 255]);
         assert_eq!(px(&copy, 20, 20), [0, 128, 0, 255]);
         assert_eq!(px(&copy, 20, 1), [0, 128, 0, 255]);
+    }
+
+    /// One between pixels covers a part of those at its edges, on all sides.
+    #[test]
+    fn a_rounded_clip_between_pixels_covers_a_part_of_them() {
+        let _gpu = gpu();
+        let size = Size::new(20, 20);
+        let clip = RectF::new(2.75, 3.75, 13.5, 12.5);
+        let sqs = SharedQuadState {
+            clip_rect: Some(clip),
+            rounded_clip: Some(RRectF::uniform(clip, 2.0)),
+            ..SharedQuadState::default()
+        };
+        let mut display = display(size);
+        display.submit_compositor_frame(
+            SINK,
+            LocalSurfaceId::default(),
+            frame(
+                size,
+                sqs,
+                vec![solid(Color::BLACK, RectF::new(0.0, 0.0, 20.0, 20.0))],
+            ),
+        );
+        let copy = draw(&mut display);
+        let [white, quarter, black] = [255, 191, 0].map(|v| [v, v, v, 255]);
+        let row = [1, 2, 3, 15, 16, 17].map(|x| px(&copy, x, 10));
+        let column = [2, 3, 4, 15, 16, 17].map(|y| px(&copy, 10, y));
+        for line in [row, column] {
+            let wanted = [white, quarter, black, black, quarter, white];
+            for (is, wanted) in line.into_iter().zip(wanted) {
+                assert_within_1(is, wanted);
+            }
+        }
+    }
+
+    #[test]
+    fn a_scissor_has_every_pixel_its_clip_has_any_of() {
+        let of = |x, y, width, height| {
+            WgpuRenderer::scissor(Size::new(100, 50), Some(RectF::new(x, y, width, height)))
+        };
+        assert_eq!(WgpuRenderer::scissor(Size::new(100, 50), None), None);
+        assert_eq!(of(10.0, 20.0, 30.0, 10.0), Some((10, 20, 30, 10)));
+        // To 40.4 and to 30.8: both parts of a pixel more, on each side.
+        assert_eq!(of(10.6, 20.9, 29.8, 9.9), Some((10, 20, 31, 11)));
+        // Off by what an `f32` is, either way.
+        assert_eq!(of(9.9995, 20.0005, 30.001, 9.999), Some((10, 20, 30, 10)));
+        // No more than the target's, and none of what isn't on it.
+        assert_eq!(of(-5.5, -5.5, 200.0, 200.0), Some((0, 0, 100, 50)));
+        assert_eq!(of(99.5, 49.5, 9.0, 9.0), Some((99, 49, 1, 1)));
+        assert_eq!(of(120.5, 10.0, 9.0, 9.0), Some((0, 0, 0, 0)));
+        assert_eq!(of(10.5, 10.5, 0.0, 9.0), Some((0, 0, 0, 0)));
     }
 
     #[test]
