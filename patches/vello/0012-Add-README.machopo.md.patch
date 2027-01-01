@@ -1,19 +1,19 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Wu <yuweiwu@pm.me>
-Date: Wed, 30 Dec 2026 06:53:53 +0900
+Date: Fri, 1 Jan 2027 06:57:52 +0900
 Subject: [PATCH] Add README.machopo.md
 
 ---
- README.machopo.md | 82 +++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 82 insertions(+)
+ README.machopo.md | 83 +++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 83 insertions(+)
  create mode 100644 README.machopo.md
 
 diff --git a/README.machopo.md b/README.machopo.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..8b8c2ffec44c9e4344ddc4c5b95c4714e8336baf
+index 0000000000000000000000000000000000000000..9e0dcf7fd5fda0681a98ad35e34c52489e350b08
 --- /dev/null
 +++ b/README.machopo.md
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,83 @@
 +# vello (machopo's fork)
 +
 +| | |
@@ -52,6 +52,7 @@ index 0000000000000000000000000000000000000000..8b8c2ffec44c9e4344ddc4c5b95c4714
 +| glifo: Make room in the glyph atlas when it is full | A page with more glyphs than the atlas has room for (long Chinese and Japanese ones) drew the others as paths each time. | To be sent |
 +| glifo: Place cached COLR glyphs at whole pixels | At half a pixel, which of two texels is drawn depended on the GPU; and the atlas had the glyph up to half a pixel off. 26 reference images made again. | To be sent |
 +| glifo: Place cached glyphs a hair below a whole pixel at it | 99.99999, which a transform makes of 100, was drawn a pixel too high. Two reference images made again. | To be sent |
++| vello_gpu: Blend draws with fixed-function blending where it can | A draw with a blend mode of its own waited for the one before it, in a layer and a pass each: on a canvas there are hundreds. Eight modes are now drawn in the draw's own pass, `Multiply` as two draws. Two reference images are new. | To be sent |
 +| Add README.machopo.md | This file. Always the last commit, and the only one that changes it, so that the others can go upstream as they are. | Fork only |
 +
 +A commit taken from a pull request keeps its author. When upstream merges
