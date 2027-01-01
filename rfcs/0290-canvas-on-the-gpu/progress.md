@@ -278,3 +278,12 @@
 - Stripe 改視窗大小的數字有兩種，約 60 和約 250 ms：改回原本的大小之後，頁面停在兩個位置之一（`scrollY` 約 11971 或 11045），後者露出一個每格都在動的畫布。兩種大小的 `LAYER_GRID` 都是 9 輪裡 6 輪停在後者，和這次的改動無關；為什麼會停在兩個地方沒有查。
 - mutation test 5 個都抓到（`mutants-grid.toml`）。
 - 受影響的 reftest（`canvas`、`effects`、`images`、`scroll`、`position`、`transforms`、`frames`）71 個都過。WPT 的 `css-position`、`css-scroll-anchoring`、`css-overflow`、`css-transforms`、`filter-effects` 和 canvas 的三個目錄，2,946 個測試裡失敗 3 個，都是 `filter-effects` 的，以前就這樣（RFC 0012、0181 記過）。
+
+**4d，macOS 和 Windows 要看的**（整份一次做完，不用每段都跑）：
+
+1. 測試：`cargo test -p gfx -p canvas -p protocol -p webgl -p compositor -p raster -p renderer -p viz -p browser -p dom -p dom_js -p shell`。
+2. 速度，和 Chrome 比：`python3 scripts/bench.py canvas --kinds chart,shapes,sprites,fills,lighter,multiply,canvas,webgl,texture,worker,bitmap`。標準和原型的一樣（「已決定的事項」第 4 條）：由 GPU 畫的每格 CPU 時間在現在的一半以下，不掉格。影片另外用 `--kinds video --video <檔案>`；Windows 上要加 `--disable-accelerated-video-decode` 才穩定，這個工具沒有加，所以 Windows 不量影片。
+3. 畫得對不對，用 `--gpu-canvas` 開真的視窗：在分頁之間切換、縮放、改視窗大小、捲動一頁有很多畫布的網頁，畫布沒有變空白、沒有閃。
+4. 看不到的分頁：8 個 3840×2160 的畫布畫好，切到別的分頁 10 秒，GPU process 的記憶體掉到約每個畫布一張（32 MiB）；切回來馬上看得到。
+5. macOS 用電池：`chart` 由 CPU 畫和由 GPU 畫各兩次，交錯，看瓦數。
+6. Windows，獨立顯示卡：電腦記憶體的四分之一可能比顯示卡的記憶體多。先算會不會：上限（記憶體的四分之一，每個畫布照四張圖算）加上正在用的比顯示卡的記憶體少的話，一個網頁用不完，記下數字就好。會用完的話，先把工作存檔再試：一頁開到上限那麼多個 3840×2160 的畫布，每格都畫。要看的是網頁還能動、畫布不見之後會重新畫、不會一直閃，別的程式沒事。
