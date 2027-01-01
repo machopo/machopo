@@ -1095,16 +1095,6 @@ mod tests {
 
     /// A layer that was there last time keeps its id and says what changed
     /// in it; a new one gets a new id and is rastered whole.
-    /// Layers' bounds snap to whole tiles, so content changing size in one
-    /// keeps its tiles.
-    #[test]
-    fn layers_snap_to_the_compositors_tiles() {
-        assert_eq!(
-            paint::LAYER_GRID,
-            compositor::LayerTreeSettings::default().default_tile_size as f32
-        );
-    }
-
     #[test]
     fn a_layer_keeps_its_id_and_says_what_to_raster_again() {
         let page = |first: &str, scroller: &str| {
@@ -1160,7 +1150,9 @@ mod tests {
     /// nothing to raster again. The first box in that one hidden too, it
     /// starts with another and takes the one in its place, rastering again
     /// only what that box painted: the next box's items, and the rest (the
-    /// box clipped after them), are found as they were.
+    /// box clipped after them), are found as they were. (The next box starts
+    /// before the next line of the grid layers snap to, or the layer would
+    /// begin there, and be rastered whole.)
     #[test]
     fn a_layer_is_known_by_what_it_starts_with() {
         let page = |between: &str, first: &str| {
@@ -1168,7 +1160,8 @@ mod tests {
                 "<style>html, body {{ margin: 0 }} div {{ width: 100px; height: 50px }} \
                  .s {{ height: 100px; overflow: auto }} \
                  .s > div {{ height: 300px; background-color: green }}</style>\
-                 <div style='background-color: green'></div><div class=s><div></div></div>\
+                 <div style='height: 70px; background-color: green'></div>\
+                 <div class=s><div></div></div>\
                  <div style='background-color: blue; visibility: {between}'></div>\
                  <div class=s><div></div></div>\
                  <div style='background-color: yellow; visibility: {first}'></div>\
@@ -1198,7 +1191,7 @@ mod tests {
         let at = |y: f32| gfx::RectF::new(-origin.x, y - origin.y, 100.0, 50.0);
         assert_eq!(
             first_hidden[3].invalidation.as_deref(),
-            Some(&[at(300.0)][..]),
+            Some(&[at(320.0)][..]),
             "the yellow box then, not the red one"
         );
     }

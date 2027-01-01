@@ -26,8 +26,8 @@
 //!
 //! A layer is as big as what it has: a container's, what scrolls in it;
 //! the document's own (the first), the whole document, as its background
-//! is the page's; the others, the union of their chunks, out to whole
-//! tiles (Blink's `PendingLayer` bounds are the exact union).
+//! is the page's; the others, the union of their chunks, out to
+//! `LAYER_GRID` (Blink's `PendingLayer` bounds are the exact union).
 
 use std::ops::Range;
 
@@ -35,11 +35,13 @@ use compositor_paint::DisplayItemList;
 use gfx::{NodeId, RectF, SizeF, Transform};
 
 /// The grid, in device pixels, that the bounds of a layer of what is
-/// painted after a container snap out to: the compositor's tile size
-/// (`LayerTreeSettings::default_tile_size`). Content that grows or shrinks
+/// painted after a container snap out to. Content that grows or shrinks
 /// in it without crossing a line keeps the layer's origin, and so its
-/// tiles.
-pub const LAYER_GRID: f32 = 256.0;
+/// tiles. What is drawn around it for that is memory for nothing, of each
+/// layer: no more than Chromium's, whose layers begin where their content
+/// does, and round the tile of a small one up to as much
+/// (`TileSizeCalculator`'s `kTileRoundUp`).
+const LAYER_GRID: f32 = 64.0;
 
 use crate::{
     ClipNodeId, DisplayItemKind, EffectNodeId, LayerSpace, PaintArtifact, PropertyTreeState,
@@ -373,7 +375,7 @@ pub(crate) fn enclosing_snap(rect: RectF, dsf: f32) -> RectF {
 /// the opaque layer everything else is over, as big as the `document`. A
 /// container's is its padding box, as big as what scrolls in it; another
 /// is the union of what its chunks paint, in the document and out to
-/// [`LAYER_GRID`].
+/// `LAYER_GRID`.
 pub fn layerize(
     artifact: &PaintArtifact,
     trees: &PropertyTrees,
