@@ -9,7 +9,7 @@
 //! first's handle is an entry with read permission alone: the kernel
 //! refuses to map it writable.
 
-use base::memory_dump::SharedMemoryMapping;
+use base::memory_dump::{Counted, Kind};
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::port::MACH_PORT_NULL;
 use mach2::traps::mach_task_self;
@@ -31,7 +31,7 @@ const MAP_MEM_NAMED_CREATE: vm_prot_t = 0x02_0000;
 pub struct Mapping {
     address: u64,
     len: usize,
-    _counted: SharedMemoryMapping,
+    counted: Counted,
 }
 
 // SAFETY: an address range of this task's, the same from every thread;
@@ -51,6 +51,10 @@ unsafe impl Memory for Mapping {
 
     fn len(&self) -> usize {
         self.len
+    }
+
+    fn is_now(&self, kind: Kind) {
+        self.counted.is_now(kind);
     }
 }
 
@@ -100,8 +104,8 @@ fn entry(len: usize, from: Option<u64>, permission: vm_prot_t) -> Option<SendRig
 /// Maps the first `len` bytes of the region `handle` is, to write when
 /// `writable`. `None` when the kernel refuses: the handle isn't a region,
 /// is shorter, or is one that may only be read and `writable` asks for
-/// more.
-pub fn map(handle: &SendRight, len: usize, writable: bool) -> Option<Mapping> {
+/// more. It is counted as `kind`.
+pub fn map(handle: &SendRight, len: usize, writable: bool, kind: Kind) -> Option<Mapping> {
     let size = u64::try_from(len).ok()?;
     let protection = if writable {
         VM_PROT_READ | VM_PROT_WRITE
@@ -132,7 +136,7 @@ pub fn map(handle: &SendRight, len: usize, writable: bool) -> Option<Mapping> {
     (result == KERN_SUCCESS).then(|| Mapping {
         address,
         len,
-        _counted: SharedMemoryMapping::new(len),
+        counted: Counted::new(kind, len as u64),
     })
 }
 
@@ -140,13 +144,13 @@ pub fn map(handle: &SendRight, len: usize, writable: bool) -> Option<Mapping> {
 /// it, and the handle that gives a peer its own. With `peer_writes` the
 /// peer may write it and this task's mapping is to read; without, this
 /// task's mapping is to write and the peer's handle lets it only read.
-pub fn create(len: usize, peer_writes: bool) -> Option<(Mapping, SendRight)> {
+pub fn create(len: usize, peer_writes: bool, kind: Kind) -> Option<(Mapping, SendRight)> {
     let whole = entry(len, None, VM_PROT_READ | VM_PROT_WRITE)?;
     if peer_writes {
-        let mapping = map(&whole, len, false)?;
+        let mapping = map(&whole, len, false, kind)?;
         return Some((mapping, whole));
     }
-    let mapping = map(&whole, len, true)?;
+    let mapping = map(&whole, len, true, kind)?;
     // An entry for the same memory with read permission alone (as
     // Chromium's `ConvertToReadOnly`); the one that may be written is let
     // go here, so no right to write it leaves this function.
@@ -160,10 +164,10 @@ pub fn create(len: usize, peer_writes: bool) -> Option<(Mapping, SendRight)> {
 /// entry's permission is its own, not the memory's: the reader's may only
 /// read from its making, whoever has the other, and whether or not that
 /// peer mapped it yet.
-pub fn create_lane(len: usize) -> Option<(Mapping, SendRight, SendRight)> {
+pub fn create_lane(len: usize, kind: Kind) -> Option<(Mapping, SendRight, SendRight)> {
     let whole = entry(len, None, VM_PROT_READ | VM_PROT_WRITE)?;
     // To read, and never more: this task copies out of it alone.
-    let mapping = map(&whole, len, false)?;
+    let mapping = map(&whole, len, false, kind)?;
     let reader = entry(len, Some(mapping.address), VM_PROT_READ)?;
     Some((mapping, whole, reader))
 }
@@ -176,6 +180,19 @@ mod tests {
     use super::*;
 
     const LEN: usize = 64 << 10;
+
+    // What a region is for is nothing to these.
+    fn map(handle: &SendRight, len: usize, writable: bool) -> Option<Mapping> {
+        super::map(handle, len, writable, Kind::Messages)
+    }
+
+    fn create(len: usize, peer_writes: bool) -> Option<(Mapping, SendRight)> {
+        super::create(len, peer_writes, Kind::Messages)
+    }
+
+    fn create_lane(len: usize) -> Option<(Mapping, SendRight, SendRight)> {
+        super::create_lane(len, Kind::Messages)
+    }
 
     fn write(mapping: &Mapping, at: usize, byte: u8) {
         assert!(at < mapping.len());
@@ -309,7 +326,7 @@ mod tests {
         (result == KERN_SUCCESS).then(|| Mapping {
             address,
             len: mapping.len,
-            _counted: SharedMemoryMapping::new(mapping.len),
+            counted: Counted::new(Kind::Messages, mapping.len as u64),
         })
     }
 

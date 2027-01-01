@@ -2,6 +2,11 @@
 //! picture is in the decoder's textures, and nothing of what is around it;
 //! and when the decoder has the textures again.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "textures of the tests' own, which nothing counts"
+)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
@@ -561,6 +566,22 @@ fn a_decoder_has_its_textures_again_once_the_gpu_has_read_them() {
             }
             assert_eq!(given_back.take(), [number], "read");
         }
+    }
+}
+
+/// However many textures a picture is in, and however little of them is to be
+/// seen, it is counted once, as all its samples.
+#[test]
+fn a_decoders_picture_is_counted_as_its_samples() {
+    let _gpu = gpu();
+    let size = Size::new(8, 6);
+    let display = display(size);
+    let device = device(&display);
+    let picture = Picture::solid(size, HD, [63, 102, 240]);
+    for textures in Textures::each(&device, &picture) {
+        let visible = Rect::new(2, 2, 4, 4);
+        let picture = device.picture(textures.planes(), visible, ()).unwrap();
+        assert_eq!(picture.counted(), Some((Kind::Video, 8 * 6 + 2 * 4 * 3)));
     }
 }
 

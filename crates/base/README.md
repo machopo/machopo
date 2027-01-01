@@ -16,7 +16,7 @@ memory_dump::collect_on_thread(limit, |dump| …)?;
 - **一筆是一個 `Source`（V8、Rust、顯示卡……）的 `Amount`**：`in_use` 是要了還沒放的，`held` 是它實際佔著系統多少。說不出來的寫 `None`，不寫 0；別人說得出來時會合起來。
 - **`on_memory_dump` 在收集的 thread 上叫**。要在自己的 thread 上才看得到的，把 `Answer` 交過去就回來，不要等。thread 不在了就把 `Answer` 丟掉：不算沒回答。
 - **`unanswered` 是時間到了還沒說的有幾個**：少了什麼要讓人知道，不當成 0。
-- **共用記憶體不用登記**：誰 map 了一塊，就留一個 `SharedMemoryMapping` 在旁邊。
+- **顯示卡的記憶體和共用記憶體要說是哪一種**（`Kind`）：誰建了一塊，就留一個 `Counted::new(kind, bytes)` 在旁邊，放掉時一起放。用途變了叫 `is_now`（tile 放回池子）。共用記憶體的在用就是各種類的和，不用另外登記；顯示卡的在用是驅動說的，各種類是它的一部分。
 - 加新的 `Source` 時，`browser` 的 `memory_instrumentation::is_in_total` 要說它在不在 process 的總量裡。
 
 ## 整數運算寫明溢位時怎麼辦

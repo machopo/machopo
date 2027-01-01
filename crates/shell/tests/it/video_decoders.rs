@@ -182,6 +182,10 @@ struct Fake {
 }
 
 impl PictureDecoderFactory for Driver {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test's decoder's, which nothing counts"
+    )]
     fn create(
         &self,
         device: DecodingDevice,

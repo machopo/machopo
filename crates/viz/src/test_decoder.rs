@@ -161,6 +161,10 @@ fn area(size: Size) -> Option<usize> {
         .checked_mul(usize::try_from(size.height).ok()?)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test's decoder's, which nothing counts"
+)]
 fn apart(device: &DecodingDevice, size: Size) -> Textures {
     let (device, queue) = (device.device().clone(), device.queue().clone());
     let texture = |size: Size, format| {

@@ -15,6 +15,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use base::memory_dump::{self, Kind};
 use bytes::Bytes;
 use ipc::core::channel::{Gone, MAX_QUEUED_BYTES, Transport};
 use ipc::core::frame::{BadMessage, Encoder};
@@ -88,6 +89,22 @@ fn gone_code(gone: Gone) -> i32 {
     }
 }
 
+/// How much shared memory this process has mapped of each of `kinds`. A test's
+/// own process has the other tests' too.
+fn mapped_of<const N: usize>(kinds: [Kind; N]) -> [u64; N] {
+    let (done, dump) = mpsc::channel();
+    memory_dump::collect_on_thread(SOON, move |dump| done.send(dump).unwrap()).unwrap();
+    let dump = dump.recv().unwrap();
+    kinds.map(|kind| dump.of_kind(kind))
+}
+
+/// For a child to say.
+pub(crate) fn mapped() -> String {
+    let [messages, direct, pipes] =
+        mapped_of([Kind::Messages, Kind::DirectMessages, Kind::DataPipes]);
+    format!("messages {messages}, direct {direct}, pipes {pipes}")
+}
+
 /// A child of ours: answers what it is sent. Its channel over, it stops
 /// its IO thread's loop and says why.
 struct Echo {
@@ -104,6 +121,7 @@ impl Handler<Channel> for Echo {
                 self.link.close();
                 return Ok(());
             }
+            Msg::Text(text) if text == "mapped" => Msg::Text(mapped()),
             Msg::Text(text) => Msg::Text(format!("echo {text}")),
             Msg::Body(body) => Msg::Body(body),
             Msg::Stream { pipe } => {
@@ -175,9 +193,11 @@ impl<'a> Alone<'a> {
     /// if `map` says to: whether it could be.
     pub(crate) fn next(&mut self, map: Option<usize>) -> (Event, Option<bool>) {
         let (event, handle) = self.next_with_handle();
-        let mapped = handle
-            .zip(map)
-            .map(|(handle, len)| self.channel.map(handle, len, true).is_some());
+        let mapped = handle.zip(map).map(|(handle, len)| {
+            self.channel
+                .map(handle, len, true, Kind::Messages)
+                .is_some()
+        });
         (event, mapped)
     }
 
@@ -277,7 +297,7 @@ fn rogue(role: &str, channel: &Channel) -> i32 {
         }
         // A good message with a handle attached, which a child may not.
         "handle" => {
-            let Some((_mapping, handle)) = channel.create(64 * KIB, false) else {
+            let Some((_mapping, handle)) = channel.create(64 * KIB, false, Kind::Messages) else {
                 return SETUP;
             };
             let alone = Alone::new(channel);
@@ -305,7 +325,7 @@ fn rogue(role: &str, channel: &Channel) -> i32 {
         "lane_writer" => {
             let mut alone = Alone::new(channel);
             let mapping = match alone.handle() {
-                Ok(handle) => channel.map(handle, LANE_LEN, true),
+                Ok(handle) => channel.map(handle, LANE_LEN, true, Kind::Messages),
                 Err(code) => return code,
             };
             let mut pool = Pool::new(LANE_LEN);
@@ -324,7 +344,7 @@ fn rogue(role: &str, channel: &Channel) -> i32 {
         "lane_reader" => {
             let mut alone = Alone::new(channel);
             let mapping = match alone.handle() {
-                Ok(handle) => channel.map(handle, LANE_LEN, false),
+                Ok(handle) => channel.map(handle, LANE_LEN, false, Kind::Messages),
                 Err(code) => return code,
             };
             let mut table = Table::new();
@@ -539,6 +559,16 @@ fn a_host_and_a_child_talk() {
         "its ring, free for the next pipe"
     );
 
+    // What the child has mapped: the region it reads, the one it asked for
+    // with its first answer, the one it was given, and the ring.
+    host.link.send(0, &text("mapped")).unwrap();
+    let mapped = format!("messages {}, direct 0, pipes {}", 3 * 512 * KIB, 128 * KIB);
+    assert_eq!(host.next(), (0, Msg::Text(mapped)));
+    // This end has them as well, whatever other tests have.
+    let [messages, pipes] = mapped_of([Kind::Messages, Kind::DataPipes]);
+    assert!(messages >= 3 * 512 * KIB as u64, "{messages}");
+    assert!(pipes >= 128 * KIB as u64, "{pipes}");
+
     // The child closes its end: the host hears.
     host.link.send(0, &text("quit")).unwrap();
     assert_eq!(host.end(), (Gone::PeerClosed, CLOSED));
@@ -649,7 +679,7 @@ fn a_lanes_region_is_one_childs_to_write_and_anothers_only_to_read() {
         let start = |role: &str| platform::spawn(&mut command("process_channel::child", role));
         let (mut writer_child, writer) = start("lane_writer").unwrap();
         let (mut reader_child, reader) = start(reader_role).unwrap();
-        let Some((mine, writers, lane)) = writer.create_lane(LANE_LEN) else {
+        let Some((mine, writers, lane)) = writer.create_lane(LANE_LEN, Kind::Messages) else {
             for mut child in [writer_child, reader_child] {
                 let _ = child.kill();
                 let _ = child.wait();

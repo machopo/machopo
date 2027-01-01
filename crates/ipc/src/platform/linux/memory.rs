@@ -21,7 +21,7 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
-use base::memory_dump::SharedMemoryMapping;
+use base::memory_dump::{Counted, Kind};
 use memmap2::{MmapOptions, MmapRaw};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, fcntl_get_seals, fstat, ftruncate};
 use rustix::io::Errno;
@@ -32,7 +32,7 @@ use crate::core::region::Memory;
 #[derive(Debug)]
 pub struct Mapping {
     map: MmapRaw,
-    _counted: SharedMemoryMapping,
+    counted: Counted,
 }
 
 // SAFETY: the range is mapped from `map` to `drop` and never moves; it is
@@ -48,13 +48,18 @@ unsafe impl Memory for Mapping {
     fn len(&self) -> usize {
         self.map.len()
     }
+
+    fn is_now(&self, kind: Kind) {
+        self.counted.is_now(kind);
+    }
 }
 
 /// Maps the first `len` bytes of the region `handle` is, to write when
 /// `writable`. `None` when it isn't a region that long (a file that could
 /// still be made shorter is no region: its mapping could be left past the
-/// end), or is one that may only be read and `writable` asks for more.
-pub fn map(handle: BorrowedFd<'_>, len: usize, writable: bool) -> Option<Mapping> {
+/// end), or is one that may only be read and `writable` asks for more. It
+/// is counted as `kind`.
+pub fn map(handle: BorrowedFd<'_>, len: usize, writable: bool, kind: Kind) -> Option<Mapping> {
     if len == 0 {
         return None;
     }
@@ -76,7 +81,7 @@ pub fn map(handle: BorrowedFd<'_>, len: usize, writable: bool) -> Option<Mapping
     };
     mapped.ok().map(|map| Mapping {
         map,
-        _counted: SharedMemoryMapping::new(len),
+        counted: Counted::new(kind, len as u64),
     })
 }
 
@@ -97,13 +102,13 @@ fn memfd(make: impl Fn(MemfdFlags) -> io::Result<OwnedFd>) -> io::Result<OwnedFd
 /// write it and this process's mapping is to read; without, this
 /// process's mapping is to write and the handle, from here on, lets
 /// nobody map it to write.
-pub fn create(len: usize, peer_writes: bool) -> Option<(Mapping, OwnedFd)> {
+pub fn create(len: usize, peer_writes: bool, kind: Kind) -> Option<(Mapping, OwnedFd)> {
     let fd = memfd(|flags| Ok(rustix::fs::memfd_create("machopo-region", flags)?)).ok()?;
     ftruncate(&fd, u64::try_from(len).ok()?).ok()?;
     fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW).ok()?;
     // This process's mapping before the seal against writing: the seal
     // leaves the mappings there are, and refuses new ones.
-    let mapping = map(fd.as_fd(), len, !peer_writes)?;
+    let mapping = map(fd.as_fd(), len, !peer_writes, kind)?;
     let last = if peer_writes {
         SealFlags::SEAL
     } else {
@@ -117,11 +122,11 @@ pub fn create(len: usize, peer_writes: bool) -> Option<(Mapping, OwnedFd)> {
 /// this process's mapping of it (to read), the descriptor the peer that
 /// writes it maps it by, and the one its reader is handed once that peer
 /// has mapped it ([`seal_for_reader`]).
-pub fn create_lane(len: usize) -> Option<(Mapping, OwnedFd, OwnedFd)> {
+pub fn create_lane(len: usize, kind: Kind) -> Option<(Mapping, OwnedFd, OwnedFd)> {
     let fd = memfd(|flags| Ok(rustix::fs::memfd_create("machopo-lane", flags)?)).ok()?;
     ftruncate(&fd, u64::try_from(len).ok()?).ok()?;
     fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW).ok()?;
-    let mapping = map(fd.as_fd(), len, false)?;
+    let mapping = map(fd.as_fd(), len, false, kind)?;
     let writer = fd.try_clone().ok()?;
     Some((mapping, writer, fd))
 }
@@ -145,6 +150,19 @@ mod tests {
     use super::*;
 
     const LEN: usize = 64 << 10;
+
+    // What a region is for is nothing to these.
+    fn map(handle: BorrowedFd<'_>, len: usize, writable: bool) -> Option<Mapping> {
+        super::map(handle, len, writable, Kind::Messages)
+    }
+
+    fn create(len: usize, peer_writes: bool) -> Option<(Mapping, OwnedFd)> {
+        super::create(len, peer_writes, Kind::Messages)
+    }
+
+    fn create_lane(len: usize) -> Option<(Mapping, OwnedFd, OwnedFd)> {
+        super::create_lane(len, Kind::Messages)
+    }
 
     fn write(mapping: &Mapping, at: usize, byte: u8) {
         assert!(at < mapping.len());

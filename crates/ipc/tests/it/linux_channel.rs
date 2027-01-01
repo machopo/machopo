@@ -9,6 +9,7 @@ use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 
+use base::memory_dump::Kind;
 use ipc::core::channel::Gone;
 use ipc::platform::linux::channel::Channel;
 use ipc::platform::linux::memory;
@@ -107,7 +108,7 @@ fn a_child_has_its_end_and_nothing_else_of_its_hosts() {
     // What a host has open when it starts a child: other children's
     // ends, regions.
     let _other = Channel::pair().unwrap();
-    let _region = memory::create(64 << 10, true).unwrap();
+    let _region = memory::create(64 << 10, true, Kind::Messages).unwrap();
     let (mut child, _channel) =
         platform::spawn(&mut command("linux_channel::child", "fds")).unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(0));
@@ -157,7 +158,7 @@ fn a_process_told_of_no_end_or_of_what_isnt_one_has_none() {
         assert_eq!(child_told_of(None, Some(named)), Some(HAS_NONE), "{named}");
     }
     // Open in the child, and not a Unix stream socket.
-    let (_mapping, region) = memory::create(64 << 10, true).unwrap();
+    let (_mapping, region) = memory::create(64 << 10, true, Kind::Messages).unwrap();
     assert_eq!(child_told_of(Some(&region), None), Some(HAS_NONE));
     let (datagram, _other) = UnixDatagram::pair().unwrap();
     assert_eq!(child_told_of(Some(&datagram.into()), None), Some(HAS_NONE));
@@ -186,7 +187,7 @@ fn an_end_that_crosses_is_one_unix_stream_socket() {
         assert!(close_on_exec(end.as_raw_fd()), "kept from what it starts");
     }
     // What isn't one end, or isn't a stream socket, is none.
-    let (_mapping, region) = memory::create(64 << 10, true).unwrap();
+    let (_mapping, region) = memory::create(64 << 10, true, Kind::Messages).unwrap();
     let (datagram, _other) = UnixDatagram::pair().unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let (stream, _other) = UnixStream::pair().unwrap();

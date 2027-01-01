@@ -19,6 +19,8 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use base::memory_dump::Kind;
+
 pub use super::fit::{MAX_REGION_LEN, MIN_REGION_LEN, class_len};
 use super::fit::{Slot, admits, best_fit};
 use super::frame::BadMessage;
@@ -36,6 +38,9 @@ use super::ring;
 pub unsafe trait Memory {
     fn ptr(&self) -> *mut u8;
     fn len(&self) -> usize;
+
+    /// It is for `kind` from now on, wherever it is counted.
+    fn is_now(&self, kind: Kind);
 }
 
 // SAFETY: the `Arc` keeps the memory it shares alive and unmoved; the
@@ -47,6 +52,10 @@ unsafe impl<M: Memory> Memory for Arc<M> {
 
     fn len(&self) -> usize {
         (**self).len()
+    }
+
+    fn is_now(&self, kind: Kind) {
+        (**self).is_now(kind);
     }
 }
 
@@ -90,6 +99,9 @@ unsafe impl Memory for HeapMemory {
     fn len(&self) -> usize {
         self.ptr.len()
     }
+
+    // The heap's, which shares none.
+    fn is_now(&self, _kind: Kind) {}
 }
 
 /// Why a region didn't join a [`Pool`].

@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use base::memory_dump::Kind;
 use mach2::notify::{MACH_NOTIFY_DEAD_NAME, MACH_NOTIFY_NO_SENDERS, MACH_NOTIFY_SEND_POSSIBLE};
 use mach2::port::MACH_PORT_NULL;
 
@@ -300,15 +301,15 @@ impl Platform for Channel {
     const CHILD_ATTACHES_PLATFORM_HANDLES: bool = false;
 
     // A region is a memory entry: a port is none.
-    fn map(&self, handle: Right, len: usize, writable: bool) -> Option<Mapping> {
+    fn map(&self, handle: Right, len: usize, writable: bool, kind: Kind) -> Option<Mapping> {
         let Right::Send(handle) = handle else {
             return None;
         };
-        memory::map(&handle, len, writable)
+        memory::map(&handle, len, writable, kind)
     }
 
-    fn create_lane(&self, len: usize) -> Option<(Mapping, Right, SendRight)> {
-        let (mapping, writer, reader) = memory::create_lane(len)?;
+    fn create_lane(&self, len: usize, kind: Kind) -> Option<(Mapping, Right, SendRight)> {
+        let (mapping, writer, reader) = memory::create_lane(len, kind)?;
         Some((mapping, Right::Send(writer), reader))
     }
 
@@ -316,8 +317,8 @@ impl Platform for Channel {
         Some(Right::Send(lane))
     }
 
-    fn create(&self, len: usize, peer_writes: bool) -> Option<(Mapping, Right)> {
-        let (mapping, handle) = memory::create(len, peer_writes)?;
+    fn create(&self, len: usize, peer_writes: bool, kind: Kind) -> Option<(Mapping, Right)> {
+        let (mapping, handle) = memory::create(len, peer_writes, kind)?;
         Some((mapping, Right::Send(handle)))
     }
 
@@ -650,7 +651,7 @@ mod tests {
     fn handles_go_with_their_message_and_leave_the_writers_hands() {
         within(|| {
             let (host, mut child) = ends();
-            let (mapping, handle) = memory::create(INLINE_MAX, false).unwrap();
+            let (mapping, handle) = memory::create(INLINE_MAX, false, Kind::Messages).unwrap();
             let mut handles = vec![Right::Send(handle)];
             assert_eq!(host.channel.write(b"with a region", &mut handles), Ok(13));
             assert!(handles.is_empty());
@@ -669,7 +670,7 @@ mod tests {
                     (event, bytes, handles.len()),
                     (Event::Read, &b"with a region"[..], 1)
                 );
-                channel.map(handles.pop().unwrap(), INLINE_MAX, false)
+                channel.map(handles.pop().unwrap(), INLINE_MAX, false, Kind::Messages)
             });
             // The region the handle is: what the maker writes is read
             // there.
@@ -799,7 +800,7 @@ mod tests {
             assert_eq!(refused, WriteError::WouldBlock);
             assert_eq!(written, 1024, "a port made as long as one can be");
             // A handle refused with its message is still the writer's.
-            let (_mapping, handle) = memory::create(INLINE_MAX, false).unwrap();
+            let (_mapping, handle) = memory::create(INLINE_MAX, false, Kind::Messages).unwrap();
             let mut handles = vec![Right::Send(handle)];
             assert_eq!(
                 host.channel.write(b"refused", &mut handles),
@@ -867,7 +868,7 @@ mod tests {
             let (end, _peers, to_ours) = end_by_hand();
             let carried = ReceiveRight::new().unwrap();
             let to_carried = carried.make_send().unwrap();
-            let region = memory::create(INLINE_MAX, false).unwrap().1;
+            let region = memory::create(INLINE_MAX, false, Kind::Messages).unwrap().1;
             let mut buffer = Buffer::for_body(64);
             let rights = vec![Right::Send(region), Right::Receive(carried)];
             message::send(
@@ -901,7 +902,11 @@ mod tests {
             assert!(!to_carried.tell_when_dead(&ReceiveRight::new().unwrap()));
             // What only a send right is, a port isn't.
             let port = || Right::Receive(ReceiveRight::new().unwrap());
-            assert!(channel.map(port(), INLINE_MAX, false).is_none());
+            assert!(
+                channel
+                    .map(port(), INLINE_MAX, false, Kind::Messages)
+                    .is_none()
+            );
             assert!(channel.file(port()).is_none());
         });
     }

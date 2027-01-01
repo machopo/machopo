@@ -436,6 +436,11 @@ impl PlatformPresenter for DmabufPresenter {
         self.readback
     }
 
+    fn buffers(&self) -> u32 {
+        // No more than `MAX_BUFFERS`.
+        u32::try_from(self.buffers.len()).unwrap_or(u32::MAX)
+    }
+
     fn acquire_target(
         &mut self,
         _device: &wgpu::Device,

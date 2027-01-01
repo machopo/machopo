@@ -15,7 +15,8 @@ use super::surface_host::WindowSurfaces;
 use crate::presenter::{
     FrameTarget, PlatformPresenter, PresentError, SurfaceAcquireOutcome,
     acquire_surface_with_retry, apply_surface_resize, build_surface_config, clear_color_for_format,
-    sanitize_scale, select_present_mode, swap_chain_alpha_mode, swap_chain_format,
+    sanitize_scale, select_present_mode, swap_chain_alpha_mode, swap_chain_buffers,
+    swap_chain_format,
 };
 
 /// What makes a swap chain on `surface` as it is configured.
@@ -289,6 +290,10 @@ impl PlatformPresenter for WindowsDCompPresenter {
 
     fn supports_readback(&self) -> bool {
         self.effective_readback
+    }
+
+    fn buffers(&self) -> u32 {
+        swap_chain_buffers(self.content_config.as_ref())
     }
 
     fn acquire_target(

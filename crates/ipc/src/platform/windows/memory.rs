@@ -19,7 +19,7 @@
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
-use base::memory_dump::SharedMemoryMapping;
+use base::memory_dump::{Counted, Kind};
 use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::{
     ACL, AddAccessDeniedAce, InitializeAcl, InitializeSecurityDescriptor, SECURITY_ATTRIBUTES,
@@ -45,7 +45,7 @@ const WRITE_DAC: u32 = 0x4_0000;
 pub struct Mapping {
     address: usize,
     len: usize,
-    _counted: SharedMemoryMapping,
+    counted: Counted,
 }
 
 // SAFETY: an address range of this process's, the same from every
@@ -66,6 +66,10 @@ unsafe impl Memory for Mapping {
 
     fn len(&self) -> usize {
         self.len
+    }
+
+    fn is_now(&self, kind: Kind) {
+        self.counted.is_now(kind);
     }
 }
 
@@ -184,8 +188,8 @@ fn with_rights(handle: &OwnedHandle, rights: u32) -> Option<OwnedHandle> {
 /// Maps the first `len` bytes of the region `handle` is, to write when
 /// `writable`. `None` when the kernel refuses: the handle isn't a region,
 /// is shorter, or is one that may only be read and `writable` asks for
-/// more.
-pub fn map(handle: &OwnedHandle, len: usize, writable: bool) -> Option<Mapping> {
+/// more. It is counted as `kind`.
+pub fn map(handle: &OwnedHandle, len: usize, writable: bool, kind: Kind) -> Option<Mapping> {
     // A length of zero asks the kernel for all the section has.
     if len == 0 {
         return None;
@@ -201,7 +205,7 @@ pub fn map(handle: &OwnedHandle, len: usize, writable: bool) -> Option<Mapping> 
     (!view.Value.is_null()).then(|| Mapping {
         address: view.Value.expose_provenance(),
         len,
-        _counted: SharedMemoryMapping::new(len),
+        counted: Counted::new(kind, len as u64),
     })
 }
 
@@ -220,19 +224,19 @@ fn region(len: usize) -> Option<OwnedHandle> {
 /// it, and the handle that gives a peer its own. With `peer_writes` the
 /// peer may write it and this process's mapping is to read; without, this
 /// process's mapping is to write and the peer's handle lets it only read.
-pub fn create(len: usize, peer_writes: bool) -> Option<(Mapping, OwnedHandle)> {
+pub fn create(len: usize, peer_writes: bool, kind: Kind) -> Option<(Mapping, OwnedHandle)> {
     let whole = region(len)?;
     // The handle the kernel gave has every right to the section; the one
     // that leaves this function has the rights to map it and no other,
     // and the first is let go here.
     if peer_writes {
-        let mapping = map(&whole, len, false)?;
+        let mapping = map(&whole, len, false, kind)?;
         return Some((
             mapping,
             with_rights(&whole, FILE_MAP_READ | FILE_MAP_WRITE)?,
         ));
     }
-    let mapping = map(&whole, len, true)?;
+    let mapping = map(&whole, len, true, kind)?;
     Some((mapping, with_rights(&whole, FILE_MAP_READ)?))
 }
 
@@ -243,10 +247,10 @@ pub fn create(len: usize, peer_writes: bool) -> Option<(Mapping, OwnedHandle)> {
 /// reader's may only map to read, whoever has the other, and whether or
 /// not that peer mapped it yet. Each is made here, so the handle with
 /// every right is let go before this returns, as `create`'s is.
-pub fn create_lane(len: usize) -> Option<(Mapping, OwnedHandle, OwnedHandle)> {
+pub fn create_lane(len: usize, kind: Kind) -> Option<(Mapping, OwnedHandle, OwnedHandle)> {
     let whole = region(len)?;
     // To read, and never more: this process copies out of it alone.
-    let mapping = map(&whole, len, false)?;
+    let mapping = map(&whole, len, false, kind)?;
     let writer = with_rights(&whole, FILE_MAP_READ | FILE_MAP_WRITE)?;
     let reader = with_rights(&whole, FILE_MAP_READ)?;
     Some((mapping, writer, reader))
@@ -264,6 +268,19 @@ mod tests {
     use super::*;
 
     const LEN: usize = 64 << 10;
+
+    // What a region is for is nothing to these.
+    fn map(handle: &OwnedHandle, len: usize, writable: bool) -> Option<Mapping> {
+        super::map(handle, len, writable, Kind::Messages)
+    }
+
+    fn create(len: usize, peer_writes: bool) -> Option<(Mapping, OwnedHandle)> {
+        super::create(len, peer_writes, Kind::Messages)
+    }
+
+    fn create_lane(len: usize) -> Option<(Mapping, OwnedHandle, OwnedHandle)> {
+        super::create_lane(len, Kind::Messages)
+    }
 
     fn write(mapping: &Mapping, at: usize, byte: u8) {
         assert!(at < mapping.len());
@@ -385,7 +402,7 @@ mod tests {
         (!view.Value.is_null()).then(|| Mapping {
             address: view.Value.expose_provenance(),
             len: LEN,
-            _counted: SharedMemoryMapping::new(LEN),
+            counted: Counted::new(Kind::Messages, LEN as u64),
         })
     }
 

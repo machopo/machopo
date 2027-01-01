@@ -33,6 +33,7 @@ use crate::display::{
     TilesNotDrawn, VideoToLend,
 };
 use crate::gpu_context::{DRAWN_ON, GpuContext, GpuError, ImageRows, RENDER_PASS_FORMAT};
+use crate::gpu_texture::Texture;
 use crate::webgl_converter::as_canvas;
 use crate::wgpu_renderer::{
     UploadedResource, shared_image_of_canvas, shared_image_of_tile, uploaded,
@@ -86,7 +87,7 @@ struct Drawn {
     /// Its images, by what it calls them.
     images: TextureBindings,
     /// The image whose rows are coming, and how many have.
-    coming: Option<(wgpu::Texture, u32)>,
+    coming: Option<(Texture, u32)>,
     /// Has the images' pixels copied to them before the next batch, and how
     /// many bytes.
     copies: Option<(wgpu::CommandEncoder, usize)>,

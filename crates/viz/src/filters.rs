@@ -438,7 +438,7 @@ impl FilterTextures {
     /// the frame draws next may be into it, as the GPU does one after the
     /// other.
     pub(crate) fn drawn_from(&mut self, texture: &UploadedResource) {
-        if let Some(last) = self.taken.pop_if(|last| last.texture == texture.texture) {
+        if let Some(last) = self.taken.pop_if(|last| *last.texture == *texture.texture) {
             self.again.push(last);
         }
     }

@@ -135,6 +135,43 @@
 - mimalloc 預設的標籤（100）和顯示卡驅動的（`VM_MEMORY_IOACCELERATOR`）是同一個號碼，GPU process 的兩種會混在一起；要先換成自己的（`mi_option_os_tag`）。
 - 讀 mimalloc 的程式，Linux 的正式組態也一樣不減少，Windows 會減少。Windows 在裝置上看過，真的會（`progress.md` 的 1c）；Linux 也看過，不減少；`/proc/<pid>/smaps` 裡區段的名字要核心開了 `CONFIG_ANON_VMA_NAME` 才有，所以改問 mimalloc 哪些區段是它的（`README.md` 第 10 項決定）。
 
+### 錄好的七頁
+
+2027-01-02，macOS 26.7，Apple M4，`perf` profile，headless，打開總帳，開頁面 10 秒後問一次（Hacker News 8 秒），每頁一次。單位 MB，兩個數字的是「握著／在用」，每個 process 加起來。
+
+| | Hacker News | GitHub | MDN | Wikipedia | YouTube | Stripe | CNN |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| process 有幾個 | 3 | 3 | 4 | 3 | 4 | 4 | 28 |
+| 總量 | 113 | 269 | 309 | 321 | 560 | 601 | 1,246 |
+| Rust | 30／15 | 115／66 | 146／71 | 67／41 | 218／84 | 148／69 | 358／195 |
+| V8 | 5／3 | 44／23 | 36／22 | 17／14 | 135／58 | 90／63 | 328／174 |
+| 顯示卡 | 31／23 | 36／31 | 46／40 | 170／44 | 49／41 | 226／72 | 150／80 |
+| C 的 `malloc` | 20／10 | 41／21 | 41／22 | 37／17 | 115／31 | 68／26 | 172／70 |
+| 程式自己的 | 17 | 17 | 23 | 17 | 23 | 23 | 151 |
+| `ArrayBuffer` | 0 | 1／0 | 1／0 | 1／0 | 1／0 | 25／13 | 6／0 |
+| DOM 的 heap | 4／0 | 7／2 | 14／6 | 6／3 | 13／3 | 11／2 | 98／5 |
+
+顯示卡在用的，各種類：
+
+| | Hacker News | GitHub | MDN | Wikipedia | YouTube | Stripe | CNN |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| tile | 4.6 | 6.7 | 11.1 | 11.4 | 11.5 | 19.3 | 10.9 |
+| 留著再用的 texture | 5.7 | 5.3 | 11.6 | 19.5 | 12.4 | 10.3 | 13.3 |
+| render pass | 0 | 1.9 | 0 | 0 | 0 | 7.9 | 0 |
+| 視窗（headless 只有一張） | 1.8 | 1.8 | 1.8 | 1.8 | 1.8 | 1.8 | 1.8 |
+| 影片 | 0 | 0 | 0 | 0 | 0 | 0 | 39.2 |
+| WebGL | 0 | 0 | 0 | 0 | 0 | 14.3 | 1.9 |
+| 其他 | 10.7 | 15.2 | 15.0 | 11.2 | 15.4 | 18.2 | 12.6 |
+| 　其中 Vello 的（關掉在顯示卡上畫 tile 時少掉的） | 6.6 | 11.4 | 11.5 | 7.6 | 10.4 | 12.3 | 沒有量 |
+| 其他佔在用的 | 47% | 49% | 38% | 25% | 38% | 25% | 16% |
+| 說出 Vello 的之後（估計） | 18% | 12% | 9% | 8% | 12% | 8% | 不到 16% |
+
+「圖片」每一頁都不到 0.1：畫進 tile 之後就放掉。
+
+共用記憶體 map 的大多沒有碰過：CNN 各 process 加起來 map 了 238 MB，只佔 15 MB。最大的是直接通道，每個 renderer 一開始就各 map 4 MB，GPU process 再 map 同一塊，所以 CNN 的 26 個 renderer 是 208 MB。
+
+Metal 怎麼算 `IOSurface`（小程式，10 張 2048 × 2048 的 NV12，各 6 MB）：每張先做 Y 的 texture，`currentAllocatedSize` 多 60.5 MB；再做 UV 的，又多 60.2 MB。process 的總量從頭到尾是 64 MB。同一個平面開兩次也一樣：4 張 2048 × 2048 的 BGRA（共 64 MB），第一次多 64 MB，第二次再多 64 MB。WebGL 給頁面看的圖不會這樣：ANGLE 和 wgpu 用的是同一個 `MTLTexture`。`CAMetalLayer` 的每一張也算在 `currentAllocatedSize` 裡。
+
 ## 已經看到的
 
 沒有這份 RFC 也查出來的，記著給之後省記憶體的工作，不在這份做：
@@ -142,7 +179,9 @@
 - 同時送給 GPU 的批次太多。
 - mimalloc 空著的頁沒有歸還：YouTube 的 renderer 握著 138 MB，在用 74 MB；browser process 握著 49 MB，在用 6.5 MB（上面的「瀏覽器裡的原型」）。
 - brotli 的解壓縮一次用到兩塊 16 MB 的緩衝區（`net` 的 `content_encoding`）。
-- texture 的池子沒有閒置逾時（`docs/limitations.md` 的「Viz、GPU 和記憶體」）。
+- CNN 首頁的影片：解碼器在顯示卡上留著 39 MB 的畫面（1080p 一張 3 MB）。
+- Vello 替每個在顯示卡上畫的 renderer 各留 7 到 12 MB（字的圖集一頁就是 4 MB），不會縮小。
+- texture 的池子沒有閒置逾時，七頁各留 5 到 20 MB（`docs/limitations.md` 的「Viz、GPU 和記憶體」）。
 - V8 的 heap 在 YouTube 上要的是用的兩倍多。
 - `ipc` 送訊息用的緩衝區（`endpoint.rs` 的 `scratch`）留在送過的最大那一則的大小，直到通道結束：`localStorage` 存 3 MB 之後，兩邊的 process 各多留著約 4 MB。
 - Linux 上 mimalloc 要 huge page（`MADV_HUGEPAGE`），碰到一個 byte 就佔 2 MB：空白頁的三個 process 各握著 20 到 30 MB，在用的不到 2 MB。關掉時（`MIMALLOC_ALLOW_THP=0`）三個 process 的總量從 113.7 降到 53.8 MB（2027-01-01，Fedora 45，`perf` profile，各量一次）。速度的影響還沒量。

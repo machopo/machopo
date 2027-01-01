@@ -6,9 +6,11 @@
 //! as such, not taken for none.
 //!
 //! What Rust's are for is the ledger's ([`memory`](crate::memory)), and the
-//! process's total the system's, which another process reads.
+//! process's total the system's, which another process reads. The GPU's memory
+//! and shared memory are of a [`Kind`] each, which whoever makes some says with
+//! a [`Counted`] beside it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -67,6 +69,85 @@ impl Source {
 
 const SOURCES: usize = Source::ALL.len();
 
+/// What memory of the GPU's, or shared memory, is for: whoever makes some says
+/// so (Chromium's `debug_label` of a shared image, and the names its `gpu/` and
+/// `cc/` dumps give theirs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Kind {
+    /// The GPU's: what the pages' and the window's tiles are drawn on.
+    Tiles,
+    /// The GPU's: textures nothing is on any more, kept for the next tile or
+    /// picture of their size.
+    SpareTextures,
+    /// The GPU's: images, canvases too, that tiles are drawn with.
+    Images,
+    /// The GPU's: what a part of a frame is drawn on first, to be filtered,
+    /// masked or blended.
+    RenderPasses,
+    /// The GPU's: what the whole frame is drawn on.
+    Window,
+    /// The GPU's: videos' pictures.
+    Video,
+    /// The GPU's: what the pages' WebGL contexts have, their canvases too.
+    WebGl,
+    /// Shared: large messages between the browser and another process.
+    Messages,
+    /// Shared: large messages between two that aren't the browser, as a
+    /// renderer's tiles, pictures and WebGL to the GPU process.
+    DirectMessages,
+    /// Shared: bytes that come a piece at a time, as the bodies of responses.
+    DataPipes,
+}
+
+impl Kind {
+    /// Every kind, each at its own number.
+    pub const ALL: [Kind; 10] = [
+        Kind::Tiles,
+        Kind::SpareTextures,
+        Kind::Images,
+        Kind::RenderPasses,
+        Kind::Window,
+        Kind::Video,
+        Kind::WebGl,
+        Kind::Messages,
+        Kind::DirectMessages,
+        Kind::DataPipes,
+    ];
+
+    /// For a person to read.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Tiles => "Tiles",
+            Kind::SpareTextures => "Spare textures",
+            Kind::Images => "Images",
+            Kind::RenderPasses => "Render passes",
+            Kind::Window => "Window",
+            Kind::Video => "Video",
+            Kind::WebGl => "WebGL",
+            Kind::Messages => "Messages",
+            Kind::DirectMessages => "Direct messages",
+            Kind::DataPipes => "Data pipes",
+        }
+    }
+
+    /// Whose memory is of this kind.
+    pub fn source(self) -> Source {
+        match self {
+            Kind::Tiles
+            | Kind::SpareTextures
+            | Kind::Images
+            | Kind::RenderPasses
+            | Kind::Window
+            | Kind::Video
+            | Kind::WebGl => Source::Gpu,
+            Kind::Messages | Kind::DirectMessages | Kind::DataPipes => Source::SharedMemory,
+        }
+    }
+}
+
+const KINDS: usize = Kind::ALL.len();
+
 /// How much a source has, in bytes, as far as it can say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Amount {
@@ -103,6 +184,7 @@ impl Amount {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProcessMemoryDump {
     amounts: [Amount; SOURCES],
+    kinds: [u64; KINDS],
     /// What Rust's allocations are for, where a ledger is kept.
     pub parts: Option<Usage>,
     /// How many providers didn't say in time: what they have is missing.
@@ -122,6 +204,49 @@ impl ProcessMemoryDump {
         if let Some(sum) = self.amounts.get_mut(usize::from(source as u8)) {
             *sum = sum.and(amount);
         }
+    }
+
+    /// How many bytes of its source are of `kind`, as they were asked for.
+    pub fn of_kind(&self, kind: Kind) -> u64 {
+        self.kinds
+            .get(usize::from(kind as u8))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// There are `bytes` more of `kind`. What its source has in all isn't
+    /// changed by it.
+    pub fn add_kind(&mut self, kind: Kind, bytes: u64) {
+        if let Some(sum) = self.kinds.get_mut(usize::from(kind as u8)) {
+            *sum = sum.saturating_add(bytes);
+        }
+    }
+
+    /// How many bytes of `source` are of some kind.
+    pub fn of_kinds(&self, source: Source) -> u64 {
+        Kind::ALL
+            .into_iter()
+            .filter(|kind| kind.source() == source)
+            .map(|kind| self.of_kind(kind))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// How many bytes `source` has in use of each kind, for a person to read,
+    /// those of no kind last: what a driver has for itself, or adds to what it
+    /// was asked for. Nothing of what there is none of.
+    pub fn kinds_by_name(&self, source: Source) -> Vec<(&'static str, u64)> {
+        let mut kinds: Vec<_> = Kind::ALL
+            .into_iter()
+            .filter(|kind| kind.source() == source)
+            .map(|kind| (kind.name(), self.of_kind(kind)))
+            .collect();
+        if !kinds.is_empty()
+            && let Some(in_use) = self.of(source).in_use
+        {
+            kinds.push(("Other", in_use.saturating_sub(self.of_kinds(source))));
+        }
+        kinds.retain(|(_, bytes)| *bytes > 0);
+        kinds
     }
 }
 
@@ -259,9 +384,12 @@ impl MemoryDumpManager {
             .map(|(_, provider)| provider.clone())
             .collect();
         let mut dump = ask(&all, limit);
-        let shared = SHARED_MEMORY.load(Ordering::Relaxed);
+        for (kind, bytes) in Kind::ALL.into_iter().zip(&COUNTED) {
+            dump.add_kind(kind, bytes.load(Ordering::Relaxed));
+        }
+        // All of it is of a kind: no one else knows how much is mapped.
         let mapped = Amount {
-            in_use: Some(shared),
+            in_use: Some(dump.of_kinds(Source::SharedMemory)),
             held: None,
         };
         dump.add(Source::SharedMemory, mapped);
@@ -275,30 +403,88 @@ impl MemoryDumpManager {
     }
 }
 
-/// The bytes of shared memory the process has mapped.
-static SHARED_MEMORY: AtomicU64 = AtomicU64::new(0);
+/// How many bytes of each kind the process has now, each at its number.
+static COUNTED: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
-/// A mapping of shared memory, counted from its making until it is dropped:
-/// whoever maps some has one beside it.
+/// The counter of the kind whose number is `kind`.
+fn counter(kind: u8) -> Option<&'static AtomicU64> {
+    COUNTED.get(usize::from(kind))
+}
+
+/// Memory of a kind, counted from its making until this is dropped: whoever
+/// makes some has one beside it.
 #[derive(Debug)]
-pub struct SharedMemoryMapping(u64);
+pub struct Counted {
+    /// Its number. Atomic, as what a texture is for changes while others have
+    /// it, too.
+    kind: AtomicU8,
+    bytes: u64,
+}
 
-impl SharedMemoryMapping {
-    /// One of `len` bytes.
+impl Counted {
+    /// `bytes` for `kind`.
+    pub fn new(kind: Kind, bytes: u64) -> Self {
+        let counted = Self {
+            kind: AtomicU8::new(kind as u8),
+            bytes,
+        };
+        counted.more(kind as u8);
+        counted
+    }
+
+    /// How many bytes it is.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// What it is for.
+    pub fn kind(&self) -> Kind {
+        let number = usize::from(self.kind.load(Ordering::Relaxed));
+        // Only a kind's own number is ever there.
+        Kind::ALL.get(number).copied().unwrap_or(Kind::Tiles)
+    }
+
+    /// It is for `kind` from now on.
+    pub fn is_now(&self, kind: Kind) {
+        let kind = kind as u8;
+        let was = self.kind.swap(kind, Ordering::Relaxed);
+        if was != kind {
+            self.more(kind);
+            self.fewer(was);
+        }
+    }
+
+    /// There are as many as `bytes` of it now.
+    pub fn resize(&mut self, bytes: u64) {
+        let kind = *self.kind.get_mut();
+        self.fewer(kind);
+        self.bytes = bytes;
+        self.more(kind);
+    }
+
     #[expect(
         clippy::disallowed_methods,
-        reason = "a process's mappings together are shorter than its addresses are many"
+        reason = "bytes a process has asked for, which there are fewer of than a u64 counts; what \
+                  a GPU is asked for is checked against its limits first"
     )]
-    pub fn new(len: usize) -> Self {
-        let len = len as u64;
-        SHARED_MEMORY.fetch_add(len, Ordering::Relaxed);
-        Self(len)
+    fn more(&self, kind: u8) {
+        if let Some(counter) = counter(kind) {
+            counter.fetch_add(self.bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// As many as [`more`](Self::more) added.
+    fn fewer(&self, kind: u8) {
+        if let Some(counter) = counter(kind) {
+            counter.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
     }
 }
 
-impl Drop for SharedMemoryMapping {
+impl Drop for Counted {
     fn drop(&mut self) {
-        SHARED_MEMORY.fetch_sub(self.0, Ordering::Relaxed);
+        let kind = *self.kind.get_mut();
+        self.fewer(kind);
     }
 }
 
@@ -452,21 +638,98 @@ mod tests {
         assert_eq!((dump.of(Source::V8), dump.unanswered), (amount(1, 2), 0));
     }
 
-    /// The process's own, on its thread: shared memory is counted without a
-    /// provider, and no other test of this crate maps any.
     #[test]
-    fn shared_memory_is_counted_while_it_is_mapped() {
-        fn mapped() -> Option<u64> {
+    fn each_kind_is_at_its_number() {
+        for (number, kind) in Kind::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(kind as u8), number, "{kind:?}");
+        }
+    }
+
+    /// The process's own, on its thread: no other test of this crate counts
+    /// any.
+    #[test]
+    fn what_is_counted_is_its_kinds_until_it_goes() {
+        fn now() -> ProcessMemoryDump {
             let (done, dump) = mpsc::channel();
             collect_on_thread(LONG, move |dump| done.send(dump).unwrap()).unwrap();
-            dump.recv().unwrap().of(Source::SharedMemory).in_use
+            dump.recv().unwrap()
         }
-        let one = SharedMemoryMapping::new(4096);
-        let other = SharedMemoryMapping::new(100);
-        assert_eq!(mapped(), Some(4196));
-        drop(one);
-        assert_eq!(mapped(), Some(100));
-        drop(other);
-        assert_eq!(mapped(), Some(0));
+        fn kinds(all: &[(Kind, u64)]) -> ProcessMemoryDump {
+            let mut dump = ProcessMemoryDump::default();
+            for (kind, bytes) in all {
+                dump.add_kind(*kind, *bytes);
+            }
+            dump
+        }
+        let pipe = Counted::new(Kind::DataPipes, 4096);
+        let message = Counted::new(Kind::Messages, 100);
+        let mut tile = Counted::new(Kind::Tiles, 7);
+        let dump = now();
+        let all = [
+            (Kind::DataPipes, 4096),
+            (Kind::Messages, 100),
+            (Kind::Tiles, 7),
+        ];
+        assert_eq!(dump.kinds, kinds(&all).kinds);
+        // All that is mapped is of a kind, and no one said how much the GPU has.
+        assert_eq!(dump.of(Source::SharedMemory).in_use, Some(4196));
+        assert_eq!(dump.of(Source::Gpu), Amount::default());
+
+        drop(pipe);
+        tile.is_now(Kind::SpareTextures);
+        let dump = now();
+        let all = [(Kind::Messages, 100), (Kind::SpareTextures, 7)];
+        assert_eq!(dump.kinds, kinds(&all).kinds);
+        assert_eq!(dump.of(Source::SharedMemory).in_use, Some(100));
+
+        // To what it is already, and of another size, as what it is now.
+        tile.is_now(Kind::SpareTextures);
+        tile.resize(50);
+        let all = [(Kind::Messages, 100), (Kind::SpareTextures, 50)];
+        assert_eq!(now().kinds, kinds(&all).kinds);
+
+        drop((message, tile));
+        assert_eq!(now().kinds, [0; KINDS]);
+        assert_eq!(now().of(Source::SharedMemory).in_use, Some(0));
+    }
+
+    #[test]
+    fn a_sources_kinds_are_added_up() {
+        let mut dump = ProcessMemoryDump::default();
+        for (bytes, kind) in (1..).zip(Kind::ALL) {
+            dump.add_kind(kind, bytes);
+            dump.add_kind(kind, bytes);
+        }
+        assert_eq!(dump.of_kind(Kind::SpareTextures), 4);
+        let (gpu, shared) = (
+            dump.of_kinds(Source::Gpu),
+            dump.of_kinds(Source::SharedMemory),
+        );
+        assert_eq!((gpu, shared), (2 * 28, 2 * (8 + 9 + 10)));
+        assert_eq!(dump.of_kinds(Source::Rust), 0);
+        assert_eq!(dump.kinds_by_name(Source::Rust), []);
+        dump.add_kind(Kind::Tiles, u64::MAX);
+        assert_eq!(dump.of_kinds(Source::Gpu), u64::MAX);
+    }
+
+    /// What is in use past what is of a kind is said as well, once someone says
+    /// how much that is.
+    #[test]
+    fn what_is_of_no_kind_is_said_last() {
+        let mut dump = ProcessMemoryDump::default();
+        dump.add_kind(Kind::Video, 5);
+        dump.add_kind(Kind::Tiles, 3);
+        dump.add_kind(Kind::DataPipes, 9);
+        let kinds = [("Tiles", 3), ("Video", 5)];
+        assert_eq!(dump.kinds_by_name(Source::Gpu), kinds);
+        dump.add(Source::Gpu, amount(8, 20));
+        assert_eq!(dump.kinds_by_name(Source::Gpu), kinds);
+        dump.add(Source::Gpu, amount(2, 0));
+        assert_eq!(
+            dump.kinds_by_name(Source::Gpu),
+            [("Tiles", 3), ("Video", 5), ("Other", 2)]
+        );
+        dump.add(Source::V8, amount(2, 0));
+        assert_eq!(dump.kinds_by_name(Source::V8), []);
     }
 }

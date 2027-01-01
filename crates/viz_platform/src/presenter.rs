@@ -348,6 +348,11 @@ pub trait PlatformPresenter: Send {
     /// Whether acquired targets support `COPY_SRC` readback.
     fn supports_readback(&self) -> bool;
 
+    /// How many textures as large as the one a frame is drawn into it has, for
+    /// the window to show one as the next is drawn: what they take is counted
+    /// by who draws.
+    fn buffers(&self) -> u32;
+
     /// Acquires the next drawable target, applying any deferred reconfigure
     /// and retrying once on `Outdated`.
     fn acquire_target(
@@ -376,6 +381,15 @@ pub fn apply_surface_resize(
         config.height = size.height;
         *needs_reconfigure = true;
     }
+}
+
+/// How many textures the swap chain `config` is of has: one the window shows,
+/// and as many as there may be frames on their way to it, which is what wgpu
+/// asks of every system.
+pub(crate) fn swap_chain_buffers(config: Option<&wgpu::SurfaceConfiguration>) -> u32 {
+    config.map_or(0, |config| {
+        config.desired_maximum_frame_latency.saturating_add(1)
+    })
 }
 
 /// Safe `wgpu::Surface`-backed [`PlatformPresenter`] used as the cross-platform
@@ -553,6 +567,10 @@ impl PlatformPresenter for SurfacePresenter {
         self.effective_readback
     }
 
+    fn buffers(&self) -> u32 {
+        swap_chain_buffers(self.config.as_ref())
+    }
+
     fn acquire_target(
         &mut self,
         device: &wgpu::Device,
@@ -615,6 +633,24 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
+
+    /// As wgpu makes it on every system: none until it is configured.
+    #[test]
+    fn a_swap_chain_has_one_more_than_frames_wait_for_it() {
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: 8,
+            height: 8,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: Vec::new(),
+        };
+        assert_eq!(swap_chain_buffers(Some(&config)), 3);
+        assert_eq!(swap_chain_buffers(None), 0);
+    }
 
     #[test]
     fn outdated_reconfigures_and_retries_once_successfully() {

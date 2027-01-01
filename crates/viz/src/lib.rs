@@ -58,6 +58,7 @@ mod filters;
 pub mod gpu_context;
 pub mod gpu_driver_bug_list;
 mod gpu_raster;
+mod gpu_texture;
 mod gpu_watchdog;
 #[cfg(any(windows, target_os = "linux"))]
 mod h264_pictures;

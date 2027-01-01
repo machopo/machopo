@@ -42,7 +42,7 @@ use super::{
 };
 use crate::presenter::{
     FrameTarget, NativeWindowHandles, PlatformPresenter, PresentError, apply_surface_resize,
-    build_surface_config, sanitize_scale,
+    build_surface_config, sanitize_scale, swap_chain_buffers,
 };
 
 /// Returns the Core Animation `contentsGravity` constant that anchors stale
@@ -502,6 +502,10 @@ impl PlatformPresenter for MacOSCoreAnimationPresenter {
 
     fn supports_readback(&self) -> bool {
         self.effective_readback
+    }
+
+    fn buffers(&self) -> u32 {
+        swap_chain_buffers(self.config.as_ref())
     }
 
     fn acquire_target(

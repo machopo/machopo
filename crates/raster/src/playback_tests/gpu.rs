@@ -2,6 +2,11 @@
 //! draws. On a GPU where there is one; `MACHOPO_GPU_ADAPTER=cpu` takes the
 //! CPU adapter.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "textures of the tests' own, which nothing counts"
+)]
+
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 

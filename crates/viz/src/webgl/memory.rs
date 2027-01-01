@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use base::memory_dump::{Counted, Kind};
 use gl_angle::{Current, WebGl, gl};
 use protocol::webgl::{BLOCK_FORMATS, Block};
 
@@ -22,7 +23,6 @@ const SIDES: std::ops::RangeInclusive<u32> =
     gl::GL_TEXTURE_CUBE_MAP_POSITIVE_X..=gl::GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
 
 /// All that a context has, by ANGLE's names for it.
-#[derive(Default)]
 pub(super) struct Memory {
     /// As much as it may have.
     pub(super) room: u64,
@@ -33,7 +33,21 @@ pub(super) struct Memory {
     renderbuffers: HashMap<u32, u64>,
     textures: HashMap<u32, Texture>,
     /// That of them all.
-    sum: u64,
+    sum: Counted,
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Self {
+            room: 0,
+            canvas: 0,
+            sources: 0,
+            buffers: HashMap::new(),
+            renderbuffers: HashMap::new(),
+            textures: HashMap::new(),
+            sum: Counted::new(Kind::WebGl, 0),
+        }
+    }
 }
 
 /// What there is of one thing once a command is done.
@@ -81,12 +95,12 @@ pub(super) enum Texels {
 impl Memory {
     /// How many bytes it is all in all.
     pub(super) fn bytes(&self) -> u64 {
-        self.sum
+        self.sum.bytes()
     }
 
     /// How many the canvas may have beside the others.
     pub(super) fn room_for_canvas(&self) -> u64 {
-        let others = self.sum.saturating_sub(self.canvas);
+        let others = self.sum.bytes().saturating_sub(self.canvas);
         self.room.saturating_sub(others)
     }
 
@@ -107,12 +121,12 @@ impl Memory {
                 (had, texture.bytes())
             }
         };
-        self.sum.saturating_sub(had).saturating_add(has)
+        self.sum.bytes().saturating_sub(had).saturating_add(has)
     }
 
     /// There is `change` now.
     pub(super) fn changed(&mut self, change: Change) {
-        self.sum = self.after(&change);
+        self.sum.resize(self.after(&change));
         match change {
             Change::Canvas(bytes) => self.canvas = bytes,
             Change::Sources(bytes) => self.sources = bytes,
@@ -126,18 +140,18 @@ impl Memory {
 
     pub(super) fn buffer_deleted(&mut self, name: u32) {
         let had = self.buffers.remove(&name).unwrap_or(0);
-        self.sum = self.sum.saturating_sub(had);
+        self.sum.resize(self.sum.bytes().saturating_sub(had));
     }
 
     pub(super) fn renderbuffer_deleted(&mut self, name: u32) {
         let had = self.renderbuffers.remove(&name).unwrap_or(0);
-        self.sum = self.sum.saturating_sub(had);
+        self.sum.resize(self.sum.bytes().saturating_sub(had));
     }
 
     pub(super) fn texture_deleted(&mut self, name: u32) {
         let had = self.textures.remove(&name);
         let had = had.map_or(0, |texture| texture.bytes());
-        self.sum = self.sum.saturating_sub(had);
+        self.sum.resize(self.sum.bytes().saturating_sub(had));
     }
 
     /// The texture that is bound to `target` has another level, or that level anew.

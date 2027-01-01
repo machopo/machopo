@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
+use base::memory_dump::Kind;
 use gfx::{PredefinedColorSpace, Rect, Size};
 use protocol::BoundedBigBuffer;
 use protocol::gpu_raster::{CanvasRead, CanvasRows, GpuRasterClient, MAX_READ_BYTES};
@@ -21,6 +22,7 @@ use protocol::viz::{YuvColorSpace, chroma_size};
 use crate::decoded_pictures::DecodingDevice;
 use crate::display::SharedImageHandle;
 use crate::gpu_context::GpuContext;
+use crate::gpu_texture::Texture;
 use crate::video::{PictureArea, PlaneConfig, VideoPicture};
 use crate::wgpu_renderer::{AlphaType, SurfaceOrigin, VideoImageBacking, uploaded};
 
@@ -206,20 +208,14 @@ impl<'a> Copying<'a> {
         pipeline: &wgpu::RenderPipeline,
         [picture, corner]: [&wgpu::BindGroup; 2],
     ) {
-        let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("viz picture plane"),
-            size: wgpu::Extent3d {
-                width: rows.size.width,
-                height: rows.size.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+        let texture = Texture::new(
+            &self.gpu.device,
+            Kind::Video,
+            "viz picture plane",
+            rows.size,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let described = wgpu::RenderPassDescriptor {
             label: Some("viz picture plane"),

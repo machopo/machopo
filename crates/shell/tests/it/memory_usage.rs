@@ -1,6 +1,7 @@
-//! What each process says its Rust memory is for (`Machopo.getMemory`, with
-//! `MACHOPO_MEMORY_PARTS=1`): what something of a known size is charged to, and
-//! how little is left that nobody says anything of.
+//! What each process says its memory is for (`Machopo.getMemory`): Rust's (with
+//! `MACHOPO_MEMORY_PARTS=1`), what something of a known size is charged to, and
+//! how little is left that nobody says anything of; and of what kinds the GPU's
+//! and shared memory are.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -247,6 +248,101 @@ fn little_is_nobodys() {
     for (process, parts) in &read {
         let all: i64 = parts.values().sum();
         assert!(parts["Other"] * 100 < all, "{process}:\n{}", said(&read));
+    }
+    assert!(browser.end().success());
+}
+
+/// What `process` has in use of `source`, and of it of each kind.
+fn kinds(process: &Value, source: &str) -> (Option<u64>, BTreeMap<String, u64>) {
+    let sources = process["sources"].as_array().unwrap();
+    let Some(source) = sources.iter().find(|of| of["name"] == source) else {
+        return (None, BTreeMap::new());
+    };
+    let kinds = source["kinds"].as_array().into_iter().flatten();
+    let kinds = kinds.map(|kind| {
+        let name = kind["name"].as_str().unwrap().to_owned();
+        (name, kind["inUse"].as_u64().unwrap())
+    });
+    (source["inUse"].as_u64(), kinds.collect())
+}
+
+/// What the GPU has for a page, and what the processes share, is of the kinds
+/// that the page has something of, each as large as that is at least. All of
+/// them are in what there is: none is there twice. Without a ledger too.
+#[test]
+fn the_gpus_and_shared_memory_are_of_kinds() {
+    let page = "<!DOCTYPE html><style>#blurs { backdrop-filter: blur(3px); position: fixed; \
+        left: 0; top: 0; width: 300px; height: 200px }</style><div id=blurs></div>\
+        <canvas width=400 height=300></canvas>\
+        <video preload=auto src=/video.mp4></video><script>\
+        const gl = document.querySelector('canvas').getContext('webgl', { antialias: false });\
+        gl.clearColor(1, 0, 0, 1);\
+        gl.clear(gl.COLOR_BUFFER_BIT);\
+        </script>";
+    let server = server(&[
+        ("/", Route::ok("text/html", page)),
+        ("/video.mp4", Route::ok("video/mp4", VIDEO)),
+    ]);
+    let mut browser = Browser::start_with_args_and_env(
+        &[
+            "--process-per-tab",
+            GPU_PROCESS,
+            "--gpu-raster=any",
+            "--webgl=any",
+        ],
+        &[],
+    );
+    let session = browser.attach();
+    browser.navigate(&session, &server.url("/"));
+    browser.drawn(&session);
+    let size = "return innerWidth * innerHeight * 4";
+    let size = script(&mut browser, &session, size, json!([])).unwrap();
+    let window = size.as_u64().unwrap_or_else(|| panic!("{size}"));
+    let gpus = [
+        ("Window", window),
+        // Most of the page is white, which takes none.
+        ("Tiles", window / 4),
+        ("Render passes", 300 * 200 * 4),
+        ("Video", 1),
+        // The picture that is shown, and the one that is drawn on.
+        ("WebGL", 400 * 300 * 4 * 2),
+    ];
+    let start = Instant::now();
+    loop {
+        let read = browser.call(None, "Machopo.getMemory", json!({})).unwrap();
+        let processes = read["processes"].as_array().unwrap();
+        let of = |is: &dyn Fn(&Value) -> bool| {
+            let process = processes.iter().find(|process| is(process));
+            process.unwrap_or_else(|| panic!("one is missing: {read}"))
+        };
+        let browsers = of(&|process| process["type"] == "browser");
+        let gpu = of(&|process| process["type"] == "GPU");
+        let renderer = of(&|process| process["site"] == "http://127.0.0.1");
+        let has = |kinds: &BTreeMap<_, _>, name: &str, least: u64| {
+            kinds.get(name).is_some_and(|bytes| *bytes >= least)
+        };
+        let (in_use, of_gpu) = kinds(gpu, "GPU");
+        let mut is = gpus.iter().all(|(name, least)| has(&of_gpu, name, *least));
+        // Not every system says what is in use. What is of no kind is a part
+        // like the others.
+        if let Some(in_use) = in_use {
+            is &= of_gpu.values().sum::<u64>() == in_use;
+        }
+        for (process, names) in [
+            (browsers, ["Messages", "Data pipes"]),
+            (gpu, ["Messages", "Direct messages"]),
+            (renderer, ["Direct messages", "Data pipes"]),
+        ] {
+            let (in_use, kinds) = kinds(process, "Shared memory");
+            assert_eq!(Some(kinds.values().sum()), in_use, "{read}");
+            is &= names.iter().all(|name| has(&kinds, name, 1));
+        }
+        if is {
+            break;
+        }
+        let waited = start.elapsed() > Duration::from_secs(20);
+        assert!(!waited, "{gpus:?}: {read}");
+        std::thread::sleep(Duration::from_millis(50));
     }
     assert!(browser.end().success());
 }

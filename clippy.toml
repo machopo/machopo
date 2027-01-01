@@ -9,6 +9,7 @@ disallowed-methods = [
     { path = "v8::String::to_rust_cow_lossy", reason = "reads V8's characters twice, which another thread may write (V8's sandbox): to_rust_string_lossy, or bindings::StringText" },
     { path = "v8::String::write_utf8_into", reason = "reads V8's characters twice, which another thread may write (V8's sandbox): to_rust_string_lossy, or bindings::StringText" },
     { path = "v8::ValueView::new", reason = "reads V8's characters twice, which another thread may write (V8's sandbox): to_rust_string_lossy, or bindings::StringText" },
+    { path = "wgpu::Device::create_texture", reason = "what its memory is for has to be said: viz's gpu_texture::Texture::new, or #[expect] who counts it" },
     { path = "std::sync::atomic::Atomic::fetch_add", reason = "wraps silently: base::AtomicSequenceNumber, or #[expect] why wrapping is fine" },
 ]
 

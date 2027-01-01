@@ -49,6 +49,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use sunaba::windows::{Child, Policy as Sandbox};
 
 use base::AtomicSequenceNumber;
+use base::memory_dump::Kind;
 use windows_sys::Win32::Foundation::{
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_IO_PENDING,
     ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
@@ -706,20 +707,20 @@ impl Platform for Channel {
     // child's bytes carry none, and its host makes no handle of one.
     const CHILD_ATTACHES_PLATFORM_HANDLES: bool = false;
 
-    fn map(&self, handle: OwnedHandle, len: usize, writable: bool) -> Option<Mapping> {
-        memory::map(&handle, len, writable)
+    fn map(&self, handle: OwnedHandle, len: usize, writable: bool, kind: Kind) -> Option<Mapping> {
+        memory::map(&handle, len, writable, kind)
     }
 
-    fn create_lane(&self, len: usize) -> Option<(Mapping, OwnedHandle, OwnedHandle)> {
-        memory::create_lane(len)
+    fn create_lane(&self, len: usize, kind: Kind) -> Option<(Mapping, OwnedHandle, OwnedHandle)> {
+        memory::create_lane(len, kind)
     }
 
     fn lane_reader(&self, lane: OwnedHandle) -> Option<OwnedHandle> {
         Some(lane)
     }
 
-    fn create(&self, len: usize, peer_writes: bool) -> Option<(Mapping, OwnedHandle)> {
-        memory::create(len, peer_writes)
+    fn create(&self, len: usize, peer_writes: bool, kind: Kind) -> Option<(Mapping, OwnedHandle)> {
+        memory::create(len, peer_writes, kind)
     }
 
     fn send_file(&self, file: File) -> Option<OwnedHandle> {
@@ -1682,8 +1683,8 @@ mod tests {
     fn handles_go_with_their_message_and_leave_the_writers_hands() {
         within(|| {
             let (host, mut child) = ends();
-            let (mapping, handle) = memory::create(RECORD_MAX, false).unwrap();
-            let (_other, second) = memory::create(RECORD_MAX, true).unwrap();
+            let (mapping, handle) = memory::create(RECORD_MAX, false, Kind::Messages).unwrap();
+            let (_other, second) = memory::create(RECORD_MAX, true, Kind::Messages).unwrap();
             let mut handles = vec![handle, second];
             assert_eq!(host.channel.write(b"with regions", &mut handles), Ok(12));
             assert!(handles.is_empty());
@@ -1716,10 +1717,12 @@ mod tests {
                     assert!(asked);
                     assert_eq!(flags & HANDLE_FLAG_INHERIT, 0, "a child would inherit it");
                 }
-                assert!(memory::map(&first, RECORD_MAX, true).is_none());
+                assert!(memory::map(&first, RECORD_MAX, true, Kind::Messages).is_none());
                 (
-                    channel.map(first, RECORD_MAX, false),
-                    channel.map(second, RECORD_MAX, true).is_some(),
+                    channel.map(first, RECORD_MAX, false, Kind::Messages),
+                    channel
+                        .map(second, RECORD_MAX, true, Kind::Messages)
+                        .is_some(),
                 )
             });
             assert!(writable);
@@ -1745,7 +1748,7 @@ mod tests {
             let (mut host, mut child) = ends();
             let before = handle_count();
             for _ in 0..2000 {
-                let (_mapping, handle) = memory::create(4096, false).unwrap();
+                let (_mapping, handle) = memory::create(4096, false, Kind::Messages).unwrap();
                 let mut handles = vec![handle];
                 loop {
                     match host.channel.write(b"a region", &mut handles) {
@@ -1777,7 +1780,7 @@ mod tests {
             // one more here.
             let mut kept = Vec::new();
             for _ in 0..2000 {
-                let (_mapping, handle) = memory::create(4096, false).unwrap();
+                let (_mapping, handle) = memory::create(4096, false, Kind::Messages).unwrap();
                 let mut handles = vec![handle];
                 assert_eq!(
                     host.channel.write(b"to nobody", &mut handles),
@@ -1803,7 +1806,7 @@ mod tests {
             let (mut host, mut child) = ends();
             // A child handed one lets go of it: there is nowhere to put
             // it.
-            let (_mapping, handle) = memory::create(RECORD_MAX, false).unwrap();
+            let (_mapping, handle) = memory::create(RECORD_MAX, false, Kind::Messages).unwrap();
             let mut handles = vec![handle];
             assert_eq!(child.channel.write(b"mine", &mut handles), Ok(4));
             assert!(handles.is_empty());
@@ -1850,7 +1853,7 @@ mod tests {
                 .write_all(b"file")
                 .unwrap();
             let file = || OwnedHandle::from(std::fs::File::open(&path).unwrap());
-            let (_mapping, region) = memory::create(RECORD_MAX, true).unwrap();
+            let (_mapping, region) = memory::create(RECORD_MAX, true, Kind::Messages).unwrap();
             let process = || to_duplicate_into(this_process()).unwrap();
             assert!(child.end(vec![region]).is_none());
             let one_of = || pipe().unwrap().0;
@@ -1921,7 +1924,7 @@ mod tests {
                 assert_eq!(crossed[1 - way].next(), read(&forged, 0));
                 // Nor does one it writes have any: a handle given with it
                 // goes nowhere.
-                let (_mapping, region) = memory::create(RECORD_MAX, true).unwrap();
+                let (_mapping, region) = memory::create(RECORD_MAX, true, Kind::Messages).unwrap();
                 let mut handles = vec![region];
                 assert_eq!(
                     crossed[way].channel.write(b"bare", &mut handles),
@@ -1936,7 +1939,7 @@ mod tests {
 
             // What isn't such an end is none: no pipe, or more than one
             // handle, as the end that attaches is.
-            let (_mapping, region) = memory::create(RECORD_MAX, true).unwrap();
+            let (_mapping, region) = memory::create(RECORD_MAX, true, Kind::Messages).unwrap();
             let process = || to_duplicate_into(this_process()).unwrap();
             for handles in [
                 vec![],

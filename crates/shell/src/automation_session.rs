@@ -200,6 +200,13 @@ fn memory_of(process: &ProcessMemory) -> Value {
             }
             said.insert("name".to_owned(), json!(source.name()));
             said.insert("inTotal".to_owned(), json!(is_in_total(source)));
+            let kinds = dump.kinds_by_name(source);
+            if !kinds.is_empty() {
+                let kinds = kinds
+                    .into_iter()
+                    .map(|(name, bytes)| json!({ "name": name, "inUse": bytes }));
+                said.insert("kinds".to_owned(), kinds.collect());
+            }
             Some(Value::Object(said))
         });
         entry.insert("sources".to_owned(), sources.collect());

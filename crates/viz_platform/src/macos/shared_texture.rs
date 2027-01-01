@@ -24,7 +24,7 @@ use objc2_metal::{
 };
 use wgpu::hal::api::Metal;
 
-use super::io_surface::SurfaceTexture;
+use super::io_surface::{SurfaceTexture, said_again};
 
 /// `kCVPixelFormatType_32BGRA`: what the system shows on every GPU, and WebGL's 8 bits
 /// each of red, green, blue and alpha in another order, which nobody has to know of.
@@ -51,11 +51,13 @@ pub fn gpu_memory(adapter: &wgpu::Adapter) -> Option<u64> {
 
 /// How many bytes `adapter`'s driver has for this process now, whichever of its devices they
 /// are for, as the system has it: an `MTLDevice` is the process's, and another made for the same
-/// GPU is the same one. None if it isn't one of Metal's.
+/// GPU is the same one. What it says twice, of a decoder's pictures, is taken as it is. None if
+/// it isn't one of Metal's.
 pub fn gpu_memory_in_use(adapter: &wgpu::Adapter) -> Option<u64> {
     // SAFETY: nothing is destroyed through it.
     let hal = unsafe { adapter.as_hal::<Metal>() }?;
-    u64::try_from(hal.raw_device().currentAllocatedSize()).ok()
+    let said = u64::try_from(hal.raw_device().currentAllocatedSize()).ok()?;
+    Some(said.saturating_sub(said_again()))
 }
 
 /// Makes them, all on one device.
@@ -132,7 +134,8 @@ impl SharedTextures {
         // SAFETY: it was made for this device, of that format, and is clear.
         let used = unsafe {
             let format = wgpu::TextureFormat::Bgra8Unorm;
-            texture.to_use(&self.device, format, "viz shared texture", usage, initially)
+            let used_as = (usage, initially);
+            texture.to_use(&self.device, format, "viz shared texture", used_as, None)
         };
         Ok(Shared {
             queue: self.queue.clone(),
@@ -447,7 +450,7 @@ mod tests {
         );
     }
 
-    /// What is made on a device is in use, and is asked of the adapter, which is the same
+    /// What is made on a device is in use, once, and is asked of the adapter, which is the same
     /// device to Metal. Other tests make things at the same time, smaller ones.
     #[test]
     fn what_is_made_is_in_use_till_it_is_dropped() {
@@ -458,18 +461,48 @@ mod tests {
         let adapter = pollster::block_on(adapter).unwrap();
         let in_use = || gpu_memory_in_use(&adapter).unwrap();
         let before = in_use();
-        let made = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: 128 << 20,
-            usage: wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let make = || {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 128 << 20,
+                usage: wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let made = make();
         let with_it = in_use();
         assert!(with_it >= before + (64 << 20), "{before} to {with_it}");
         drop(made);
         assert!(gpu.is_done_within(TIMEOUT));
         let without = in_use();
         assert!(without <= with_it - (64 << 20), "{with_it} to {without}");
+
+        // A decoder's picture is there once, in two textures: 90 MiB, which Metal says are
+        // 180.
+        let size = Size::new(4096, 2560);
+        // So that there is enough for less to be told from it after them.
+        let _kept = make();
+        let kind = objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        let images: Vec<_> = (0..6)
+            .map(|_| crate::macos::test_decoder::of_kind(kind, size).unwrap())
+            .collect();
+        let before = in_use();
+        let textures: Vec<_> = images
+            .iter()
+            .map(|image| image.textures(&gpu.device).unwrap())
+            .collect();
+        let with_them = in_use();
+        let all = before + (90 << 20);
+        let about = all - (30 << 20)..all + (30 << 20);
+        assert!(about.contains(&with_them), "{before} to {with_them}");
+        drop(textures);
+        assert!(gpu.is_done_within(TIMEOUT));
+        let without = in_use();
+        let about = before.saturating_sub(30 << 20)..before + (30 << 20);
+        assert!(
+            about.contains(&without),
+            "{before}, {with_them} to {without}"
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use base::memory_dump::Kind;
 use rustix::event::epoll::{self, EventData, EventFlags};
 use rustix::event::{EventfdFlags, eventfd};
 use rustix::io::{Errno, FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
@@ -304,17 +305,17 @@ impl Platform for Channel {
     // the host's end takes no number the child wrote.
     const CHILD_ATTACHES_PLATFORM_HANDLES: bool = true;
 
-    fn map(&self, handle: OwnedFd, len: usize, writable: bool) -> Option<Mapping> {
+    fn map(&self, handle: OwnedFd, len: usize, writable: bool, kind: Kind) -> Option<Mapping> {
         // The mapping keeps the memory; the descriptor is closed here.
-        memory::map(handle.as_fd(), len, writable)
+        memory::map(handle.as_fd(), len, writable, kind)
     }
 
-    fn create(&self, len: usize, peer_writes: bool) -> Option<(Mapping, OwnedFd)> {
-        memory::create(len, peer_writes)
+    fn create(&self, len: usize, peer_writes: bool, kind: Kind) -> Option<(Mapping, OwnedFd)> {
+        memory::create(len, peer_writes, kind)
     }
 
-    fn create_lane(&self, len: usize) -> Option<(Mapping, OwnedFd, OwnedFd)> {
-        memory::create_lane(len)
+    fn create_lane(&self, len: usize, kind: Kind) -> Option<(Mapping, OwnedFd, OwnedFd)> {
+        memory::create_lane(len, kind)
     }
 
     fn lane_reader(&self, lane: OwnedFd) -> Option<OwnedFd> {
@@ -684,7 +685,7 @@ mod tests {
     #[test]
     fn nothing_written_is_nothing_taken() {
         let (host, _child) = Channel::pair().unwrap();
-        let (_mapping, handle) = memory::create(64 << 10, false).unwrap();
+        let (_mapping, handle) = memory::create(64 << 10, false, Kind::Messages).unwrap();
         let mut handles = vec![handle];
         assert_eq!(host.write(&[], &mut handles), Ok(0));
         assert_eq!(handles.len(), 1, "a handle goes with a byte");
@@ -695,7 +696,7 @@ mod tests {
         within(|| {
             let (host, child) = Channel::pair().unwrap();
             let mut childs = serving(&[&child]);
-            let (mapping, handle) = memory::create(64 << 10, false).unwrap();
+            let (mapping, handle) = memory::create(64 << 10, false, Kind::Messages).unwrap();
             let stat = rustix::fs::fstat(&handle).unwrap();
             let file = (stat.st_dev, stat.st_ino);
             assert_eq!(descriptors_of(file), 1);
@@ -715,7 +716,7 @@ mod tests {
                     let handle = handles.pop().unwrap();
                     // Not left to whatever this process starts.
                     assert_eq!(fcntl_getfd(&handle), Ok(FdFlags::CLOEXEC));
-                    child.map(handle, 64 << 10, false)
+                    child.map(handle, 64 << 10, false, Kind::Messages)
                 }
                 _ => panic!("not a read"),
             });
@@ -774,7 +775,7 @@ mod tests {
             let mut childs = serving(&[&child]);
             let mut handles = Vec::new();
             for len in 1..=HANDLES {
-                handles.push(memory::create(len * 4096, true).unwrap().1);
+                handles.push(memory::create(len * 4096, true, Kind::Messages).unwrap().1);
             }
             assert_eq!(host.write(b"x", &mut handles), Ok(1));
             childs.wait(|waited| match waited {
@@ -796,7 +797,7 @@ mod tests {
         let (host, _child) = Channel::pair().unwrap();
         let mut handles = Vec::new();
         for _ in 0..=HANDLES {
-            handles.push(memory::create(4096, true).unwrap().1);
+            handles.push(memory::create(4096, true, Kind::Messages).unwrap().1);
         }
         assert_eq!(host.write(b"x", &mut handles), Err(WriteError::Closed));
     }
@@ -811,7 +812,7 @@ mod tests {
                 let mut hosts = serving(&[&host]);
                 // By hand: the channel's own write sends no such message.
                 let fds: Vec<OwnedFd> = (0..count)
-                    .map(|_| memory::create(4096, true).unwrap().1)
+                    .map(|_| memory::create(4096, true, Kind::Messages).unwrap().1)
                     .collect();
                 let borrowed: Vec<BorrowedFd<'_>> = fds.iter().map(AsFd::as_fd).collect();
                 let mut space =

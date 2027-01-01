@@ -9,6 +9,7 @@
 
 use std::thread;
 
+use base::memory_dump::Kind;
 use ipc::core::channel::{Gone, MAX_QUEUED_BYTES, Transport};
 use ipc::core::frame::{BadMessage, Encoder};
 use ipc::core::region::MIN_REGION_LEN;
@@ -21,7 +22,7 @@ use ipc::shared_buffer::SharedBuffer;
 use serde::{Deserialize, Serialize};
 
 use super::process_channel::{
-    Alone, Host, KIB, Msg, OTHER, ROLE, SETUP, SOON, WRITABLE, command, config, frame, text,
+    Alone, Host, KIB, Msg, OTHER, ROLE, SETUP, SOON, WRITABLE, command, config, frame, mapped, text,
 };
 
 /// What a host says to a child here.
@@ -139,7 +140,7 @@ fn maps_to_write(channel: &Channel) -> i32 {
             (Event::Read, handles) if end.is_empty() => end = handles,
             (Event::Read, mut handles) => {
                 if let Some(region) = handles.pop() {
-                    let mapped = channel.map(region, MIN_REGION_LEN, true);
+                    let mapped = channel.map(region, MIN_REGION_LEN, true, Kind::Messages);
                     return if mapped.is_some() { WRITABLE } else { 0 };
                 }
             }
@@ -190,6 +191,9 @@ impl Handler<Channel> for FromHost {
                 if let Some(peer) = self.peer.take() {
                     peer.close();
                 }
+            }
+            ToChild::Text(text) if text == "mapped" => {
+                let _ = self.link.send(0, &Msg::Text(mapped()));
             }
             ToChild::Text(text) => {
                 let _ = self.link.send(0, &Msg::Text(format!("echo {text}")));
@@ -266,7 +270,7 @@ impl Handler<Channel> for FromPeer {
 /// A child that isn't ours on the channel between them: a good message
 /// with a handle attached. What it is told once the other's end goes.
 fn sends_a_handle(channel: &Channel) -> i32 {
-    let Some((_mapping, handle)) = channel.create(64 * KIB, false) else {
+    let Some((_mapping, handle)) = channel.create(64 * KIB, false, Kind::Messages) else {
         return SETUP;
     };
     let alone = Alone::new(channel);
@@ -323,6 +327,18 @@ fn one_child_writes_what_the_other_reads_in_regions_their_host_made() {
     let (writer, reader) = (start("writer"), start("reader"));
     connect(&writer, &reader);
     assert_eq!(writer.next(), (0, text(&format!("got {SENT}"))));
+    // Each has the regions between them mapped, and no other.
+    for host in [&writer, &reader] {
+        host.link.send(0, &ToChild::Text("mapped".into())).unwrap();
+        let (_, Msg::Text(mapped)) = host.next() else {
+            panic!("what it has mapped");
+        };
+        let direct = mapped
+            .strip_prefix("messages 0, direct ")
+            .and_then(|rest| rest.strip_suffix(", pipes 0"))
+            .unwrap_or_else(|| panic!("{mapped}"));
+        assert!(direct.parse::<usize>().unwrap() >= TILE, "{mapped}");
+    }
     // One leaves the channel between them: the other hears it, and nothing
     // was wrong before that.
     writer.link.send(0, &ToChild::Text("leave".into())).unwrap();

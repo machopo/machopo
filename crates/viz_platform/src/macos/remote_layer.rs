@@ -37,7 +37,7 @@ use super::{
 };
 use crate::presenter::{
     FrameTarget, NativeWindowHandles, PlatformPresenter, PresentError, apply_surface_resize,
-    build_surface_config, sanitize_scale,
+    build_surface_config, sanitize_scale, swap_chain_buffers,
 };
 
 /// macOS's `CGSConnectionID CGSMainConnectionID(void)`: the process's
@@ -413,6 +413,10 @@ impl PlatformPresenter for RemoteLayerPresenter {
 
     fn supports_readback(&self) -> bool {
         self.effective_readback
+    }
+
+    fn buffers(&self) -> u32 {
+        swap_chain_buffers(self.config.as_ref())
     }
 
     fn acquire_target(

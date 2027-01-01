@@ -31,6 +31,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use base::AtomicSequenceNumber;
 use base::memory::{self, Part};
+use base::memory_dump::Kind;
 use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -110,8 +111,15 @@ pub trait Platform: Transport<Handle: Send> + Send + Sync + Sized + 'static {
     const CHILD_ATTACHES_PLATFORM_HANDLES: bool;
 
     /// Maps `len` bytes of the region a handle from the peer is, to write
-    /// when `writable`. `None` when the handle isn't such a region.
-    fn map(&self, handle: Self::Handle, len: usize, writable: bool) -> Option<Self::Memory>;
+    /// when `writable`, counted as `kind`. `None` when the handle isn't such
+    /// a region.
+    fn map(
+        &self,
+        handle: Self::Handle,
+        len: usize,
+        writable: bool,
+        kind: Kind,
+    ) -> Option<Self::Memory>;
 
     /// The channel is over at this end: the transport is shut, so the
     /// peer's platform says this end is gone. Called once, by the IO
@@ -120,16 +128,25 @@ pub trait Platform: Transport<Handle: Send> + Send + Sync + Sized + 'static {
 
     /// Makes a region of `len` bytes: this end's mapping of it, and the
     /// handle that gives the peer its own, to write when `peer_writes` and
-    /// only to read otherwise.
-    fn create(&self, len: usize, peer_writes: bool) -> Option<(Self::Memory, Self::Handle)>;
+    /// only to read otherwise. This end's is counted as `kind`.
+    fn create(
+        &self,
+        len: usize,
+        peer_writes: bool,
+        kind: Kind,
+    ) -> Option<(Self::Memory, Self::Handle)>;
 
     /// Makes a region of `len` bytes for the peer to write and the peer
     /// of another channel to read: this end's mapping of it (to read),
     /// the handle that gives the peer its own to write, and what the
     /// reader's handle is made of once the peer has mapped it. `None`
     /// when the platform has no such regions: what would go in one is
-    /// copied by this end instead.
-    fn create_lane(&self, len: usize) -> Option<(Self::Memory, Self::Handle, Self::Lane)>;
+    /// copied by this end instead. This end's mapping is counted as `kind`.
+    fn create_lane(
+        &self,
+        len: usize,
+        kind: Kind,
+    ) -> Option<(Self::Memory, Self::Handle, Self::Lane)>;
 
     /// The handle that gives this channel's peer its own mapping of a
     /// lane's region, only to read, however the peer holds it. Called
@@ -681,7 +698,7 @@ fn make_ring<P: Platform>(
     let granted_len = u32::try_from(len).map_err(|_| SendError::Refused)?;
     let (memory, handle) = inner
         .platform()
-        .create(len, pulled)
+        .create(len, pulled, Kind::DataPipes)
         .ok_or(SendError::Refused)?;
     let _made = crate::trace::copy_span!("ipc::NewRing", len);
     let granted = if pulled {
@@ -735,7 +752,7 @@ impl<P: Platform> Placing<'_, P> {
         }
         let number = *self.next_region;
         let after = number.checked_add(1)?;
-        let (memory, handle) = self.inner.platform().create(class, false)?;
+        let (memory, handle) = self.inner.platform().create(class, false, Kind::Messages)?;
         self.pool.add(number, Arc::new(memory)).ok()?;
         *self.next_region = after;
         let granted = Control::Granted {
@@ -2146,7 +2163,7 @@ impl<P: Platform> Endpoint<P> {
         let mut out = self.inner.out();
         let number = out.next_region;
         let after = number.checked_add(1)?;
-        let (memory, handle) = self.inner.platform().create(class, true)?;
+        let (memory, handle) = self.inner.platform().create(class, true, Kind::Messages)?;
         if !self.table.insert(number, Arc::new(memory)) {
             return None;
         }
@@ -2238,7 +2255,7 @@ impl<P: Platform> Endpoint<P> {
         let mut out = self.inner.out();
         let number = out.next_region;
         let after = number.checked_add(1)?;
-        let (memory, handle, pending) = self.inner.platform().create_lane(class)?;
+        let (memory, handle, pending) = self.inner.platform().create_lane(class, Kind::Messages)?;
         if !self.table.insert(number, Arc::new(memory)) {
             return None;
         }
@@ -2606,7 +2623,7 @@ fn control<P: Platform>(
             let len = usize::try_from(len).map_err(|_| BadMessage::Rejected)?;
             let memory = inner
                 .platform()
-                .map(handle, len, true)
+                .map(handle, len, true, Kind::Messages)
                 .ok_or(BadMessage::Rejected)?;
             let mut out = inner.out();
             let limit = inner.config.region_limit;
@@ -2766,7 +2783,7 @@ fn control<P: Platform>(
             let len = usize::try_from(len).map_err(|_| BadMessage::Rejected)?;
             let memory = inner
                 .platform()
-                .map(handle, len, writable)
+                .map(handle, len, writable, Kind::Messages)
                 .ok_or(BadMessage::Rejected)?;
             let memory = Arc::new(memory);
             let kept = if writable {
@@ -2797,6 +2814,9 @@ fn control<P: Platform>(
                 return Err(BadMessage::Rejected);
             }
             let memory = table.named(ring, 0)?.clone();
+            // It came as any region this end reads does, and is a ring for as
+            // long as it is there.
+            memory.is_now(Kind::DataPipes);
             // A ring is a pipe's till this end closes it: one an open pipe
             // has is the peer's mistake, unless that pipe's reader let it
             // go (the close is what let the peer use the ring again).
@@ -2907,7 +2927,7 @@ fn control<P: Platform>(
             let len = usize::try_from(len).map_err(|_| BadMessage::Rejected)?;
             let memory = inner
                 .platform()
-                .map(handle, len, true)
+                .map(handle, len, true, Kind::DataPipes)
                 .ok_or(BadMessage::Rejected)?;
             inner
                 .out()

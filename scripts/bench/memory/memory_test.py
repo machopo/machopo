@@ -104,8 +104,8 @@ class MemoryTests(unittest.TestCase):
         renderers = kinds["renderer"]
         self.assertEqual((renderers["count"], renderers["total"], renderers["unaccounted"], renderers["unanswered"]),
                          (2, 50 * MB, 36 * MB, 2))
-        self.assertEqual(renderers["sources"], {"Rust": {"held": 14 * MB, "inUse": 8 * MB, "inTotal": True}})
-        self.assertEqual(renderers["parts"], {"Style": 7 * MB, "Other": MB})
+        self.assertEqual(renderers["sources"], {"Rust": {"held": 14 * MB, "inUse": 8 * MB, "inTotal": True,
+                                                         "within": {"Style": 7 * MB, "Other": MB}}})
         self.assertIsNone(kinds["browser"]["sources"]["Rust"]["inUse"])
         self.assertEqual(memory.whole(kinds), 60 * MB)
 
@@ -127,6 +127,21 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(values(lines, "**Renderers**"), [["–", "20.0"]])
         self.assertEqual(values(lines, "Rust"), [["4.0", "4.0"], ["–", "6.0"]])
         self.assertEqual(values(lines, "– Layout"), [["–", "2.0"]])
+
+    def test_what_the_gpus_memory_is_for_is_under_it(self):
+        def gpu(**kinds: int) -> dict:
+            said = process("GPU", 10, 4, 3, {"Viz": 3})
+            said["sources"].append({"name": "GPU", "inUse": 9 * MB, "held": 9 * MB, "inTotal": True,
+                                    "kinds": [{"name": name, "inUse": size * MB} for name, size in kinds.items()]})
+            return said
+
+        both = memory.by_kind([gpu(Tiles=2, Other=7), gpu(Tiles=3, Video=6)])
+        self.assertEqual(both["GPU"]["sources"]["GPU"]["within"], {"Tiles": 5 * MB, "Other": 7 * MB, "Video": 6 * MB})
+        lines = memory.rows([both, memory.by_kind([gpu(Tiles=9)])])
+        self.assertEqual([name for name, _ in lines][2:],
+                         ["Rust", "– in use", "– Viz", "GPU", "– in use", "– Tiles", "– Other", "– Video",
+                          "Unaccounted"])
+        self.assertEqual(values(lines, "– Video"), [["6.0", "–"]])
 
     def test_what_is_next_to_nothing_has_no_line(self):
         nothing = process("browser", 10, 10)

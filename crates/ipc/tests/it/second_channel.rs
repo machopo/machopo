@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base::memory_dump::Kind;
 use bytes::Bytes;
 use ipc::channel_end::ChannelEnd;
 use ipc::core::channel::{Gone, Transport};
@@ -118,7 +119,7 @@ impl Handler<Channel> for FromHost {
 /// The child as one that isn't ours: a good message with a handle attached.
 /// What it is told once the host's end goes.
 fn sends_a_handle(channel: &Channel) -> i32 {
-    let Some((_mapping, handle)) = channel.create(64 * KIB, false) else {
+    let Some((_mapping, handle)) = channel.create(64 * KIB, false, Kind::Messages) else {
         return SETUP;
     };
     let alone = Alone::new(channel);

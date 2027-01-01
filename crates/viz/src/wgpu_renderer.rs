@@ -19,6 +19,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use base::memory_dump::{Counted, Kind};
 use base::numerics::{f32_from_f64, saturated_cast};
 use crossbeam_channel::Receiver;
 use gfx::{PointF, PredefinedColorSpace, RRectF, RectF, Size, Transform};
@@ -49,6 +50,7 @@ use crate::gpu_context::{
     GpuContext, GpuError, QUAD_UNIFORM_SIZE, RENDER_PASS_FORMAT, UPLOADED, needs_backdrop,
 };
 use crate::gpu_raster::GpuRaster;
+use crate::gpu_texture::{self, Texture};
 use crate::picture_reader::CanvasReading;
 use crate::surface_aggregator::AggregatedFrame;
 use crate::video::{PlaneConfig, UploadedVideo, VideoPicture};
@@ -998,7 +1000,7 @@ pub(crate) struct UploadedResource {
     pub(crate) linear_bind_group: Arc<OnceLock<wgpu::BindGroup>>,
     pub(crate) view: wgpu::TextureView,
     /// Kept for the bind groups, and written over when it is used again.
-    pub(crate) texture: wgpu::Texture,
+    pub(crate) texture: Texture,
 }
 
 /// What a shared image holds: its texture, and the device it is on.
@@ -2341,9 +2343,11 @@ enum Output {
     /// A window's presentation backend (`viz_platform::PlatformPresenter`).
     Surface {
         presenter: Box<dyn PlatformPresenter>,
+        /// The textures the window shows, one after another.
+        counted: Counted,
     },
     /// A texture of its own, which copies are always read back from.
-    Offscreen { texture: wgpu::Texture },
+    Offscreen { texture: Texture },
 }
 
 /// The format an offscreen output is drawn in, and read back as.
@@ -2352,26 +2356,20 @@ const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 impl Output {
     fn offscreen(context: &GpuContext, size: Size) -> Self {
         Output::Offscreen {
-            texture: context.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("viz offscreen output"),
-                size: wgpu::Extent3d {
-                    width: size.width.max(1),
-                    height: size.height.max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: OFFSCREEN_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            }),
+            texture: Texture::new(
+                &context.device,
+                Kind::Window,
+                "viz offscreen output",
+                Size::new(size.width.max(1), size.height.max(1)),
+                OFFSCREEN_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            ),
         }
     }
 
     fn size(&self) -> Size {
         match self {
-            Output::Surface { presenter } => presenter.size(),
+            Output::Surface { presenter, .. } => presenter.size(),
             Output::Offscreen { texture } => Size::new(texture.width(), texture.height()),
         }
     }
@@ -2379,7 +2377,7 @@ impl Output {
     /// Frames can be read back from it.
     fn readback(&self) -> bool {
         match self {
-            Output::Surface { presenter } => presenter.supports_readback(),
+            Output::Surface { presenter, .. } => presenter.supports_readback(),
             Output::Offscreen { .. } => true,
         }
     }
@@ -2439,7 +2437,10 @@ impl WgpuRenderer {
             &context.submit_lock,
         )?;
         Ok(Self::with_output(
-            Output::Surface { presenter },
+            Output::Surface {
+                presenter,
+                counted: Counted::new(Kind::Window, 0),
+            },
             context,
             shared_images,
         ))
@@ -2579,14 +2580,14 @@ impl WgpuRenderer {
         // and prepares fresh surfaces before the next device is created.
         // Vulkan's and Metal's surfaces take a new device directly.
         if self.context.adapter.get_info().backend == wgpu::Backend::Dx12
-            && let Some(Output::Surface { presenter }) = &mut self.output
+            && let Some(Output::Surface { presenter, .. }) = &mut self.output
         {
             presenter.prepare_for_device_lost(&crate::gpu_context::instance())?;
         }
         for (attempt, wait) in RECREATE_WAITS.into_iter().enumerate() {
             std::thread::sleep(wait);
             let (surface, needs) = match self.output() {
-                Output::Surface { presenter } => {
+                Output::Surface { presenter, .. } => {
                     (presenter.compatible_surface(), presenter.device_needs())
                 }
                 Output::Offscreen { .. } => (None, DeviceNeeds::default()),
@@ -2603,7 +2604,7 @@ impl WgpuRenderer {
             // takes no other while it is.
             self.context = context;
             let configured = match &mut self.output {
-                Some(Output::Surface { presenter }) => presenter.configure_for_device(
+                Some(Output::Surface { presenter, .. }) => presenter.configure_for_device(
                     &self.context.adapter,
                     &self.context.device,
                     &self.context.queue,
@@ -2696,7 +2697,7 @@ impl DirectRenderer for WgpuRenderer {
         )]
         let output = self.output.as_mut().expect("an output");
         match output {
-            Output::Surface { presenter } => presenter.resize(size, scale),
+            Output::Surface { presenter, .. } => presenter.resize(size, scale),
             Output::Offscreen { texture } => {
                 if Size::new(texture.width(), texture.height()) != size {
                     self.output = Some(Output::offscreen(&self.context, size));
@@ -2709,7 +2710,7 @@ impl DirectRenderer for WgpuRenderer {
         if self.failed {
             return;
         }
-        if let Some(Output::Surface { presenter }) = &mut self.output {
+        if let Some(Output::Surface { presenter, .. }) = &mut self.output {
             presenter.set_background_color(color);
             if !self.context.is_lost() {
                 let context = self.context.clone();
@@ -2872,14 +2873,21 @@ impl WgpuRenderer {
     /// timeout...
     fn target(&mut self) -> Result<FrameTarget, CopyFailure> {
         match &mut self.output {
-            Some(Output::Surface { presenter }) => presenter
-                .acquire_target(
-                    &self.context.device,
-                    &self.context.queue,
-                    &self.context.submit_lock,
-                )
-                .map_err(|_| CopyFailure::NotDrawn),
-            Some(Output::Offscreen { texture }) => Ok(FrameTarget::Texture(texture.clone())),
+            Some(Output::Surface { presenter, counted }) => {
+                let target = presenter
+                    .acquire_target(
+                        &self.context.device,
+                        &self.context.queue,
+                        &self.context.submit_lock,
+                    )
+                    .map_err(|_| CopyFailure::NotDrawn)?;
+                let buffers = u64::from(presenter.buffers());
+                counted.resize(gpu_texture::bytes(target.texture()).saturating_mul(buffers));
+                Ok(target)
+            }
+            Some(Output::Offscreen { texture }) => {
+                Ok(FrameTarget::Texture(wgpu::Texture::clone(texture)))
+            }
             None => Err(CopyFailure::NotDrawn),
         }
     }
@@ -2916,7 +2924,7 @@ impl WgpuRenderer {
         if error.is_some() {
             return Ok(None);
         }
-        if let Some(Output::Surface { presenter }) = &mut self.output {
+        if let Some(Output::Surface { presenter, .. }) = &mut self.output {
             presenter.present(&self.context.queue, target, &self.context.submit_lock);
         }
         // wgpu lets go of a texture only once it has seen that the GPU is
@@ -3168,7 +3176,7 @@ impl WgpuRenderer {
                         continue;
                     };
                     (
-                        &pass_tex.texture,
+                        &*pass_tex.texture,
                         &pass_tex.view,
                         RENDER_PASS_FORMAT,
                         wgpu::Color::TRANSPARENT,
@@ -3182,7 +3190,7 @@ impl WgpuRenderer {
                         a: bg[3] as f64,
                     };
                     match &root_offscreen {
-                        Some(off) => (&off.texture, &off.view, RENDER_PASS_FORMAT, clear),
+                        Some(off) => (&*off.texture, &off.view, RENDER_PASS_FORMAT, clear),
                         None => (texture, &root_view, texture.format(), clear),
                     }
                 }
@@ -4509,59 +4517,112 @@ pub(crate) mod drawing_tests {
         }
     }
 
+    /// A window's, which keeps what it is told, and has one picture to draw on
+    /// at most.
+    #[derive(Default)]
+    struct Told {
+        sizes: Arc<Mutex<Vec<(Size, f32)>>>,
+        picture: Option<wgpu::Texture>,
+        buffers: u32,
+    }
+
+    impl PlatformPresenter for Told {
+        fn compatible_surface(&self) -> Option<&wgpu::Surface<'static>> {
+            None
+        }
+        fn configure_for_device(
+            &mut self,
+            _: &wgpu::Adapter,
+            _: &wgpu::Device,
+            _: &wgpu::Queue,
+            _: &Mutex<()>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn resize(&mut self, size: Size, scale: f32) {
+            self.sizes.lock().unwrap().push((size, scale));
+        }
+        fn set_background_color(&mut self, _: Color) {}
+        fn size(&self) -> Size {
+            Size::new(1, 1)
+        }
+        fn scale(&self) -> f32 {
+            1.0
+        }
+        fn format(&self) -> wgpu::TextureFormat {
+            wgpu::TextureFormat::Bgra8Unorm
+        }
+        fn supports_readback(&self) -> bool {
+            false
+        }
+        fn buffers(&self) -> u32 {
+            self.buffers
+        }
+        fn acquire_target(
+            &mut self,
+            _: &wgpu::Device,
+            _: &wgpu::Queue,
+            _: &Mutex<()>,
+        ) -> Result<FrameTarget, viz_platform::PresentError> {
+            let picture = self.picture.clone().map(FrameTarget::Texture);
+            picture.ok_or(viz_platform::PresentError::SkipFrame)
+        }
+        fn present(&mut self, _: &wgpu::Queue, _: FrameTarget, _: &Mutex<()>) {}
+    }
+
     /// A window's presenter is told the window's scale with its size: a
     /// layer drawn into in another process is sized by it.
     #[test]
     fn a_presenter_is_told_the_windows_scale_with_its_size() {
-        struct Told(Arc<Mutex<Vec<(Size, f32)>>>);
-        impl PlatformPresenter for Told {
-            fn compatible_surface(&self) -> Option<&wgpu::Surface<'static>> {
-                None
-            }
-            fn configure_for_device(
-                &mut self,
-                _: &wgpu::Adapter,
-                _: &wgpu::Device,
-                _: &wgpu::Queue,
-                _: &Mutex<()>,
-            ) -> Result<(), String> {
-                Ok(())
-            }
-            fn resize(&mut self, size: Size, scale: f32) {
-                self.0.lock().unwrap().push((size, scale));
-            }
-            fn set_background_color(&mut self, _: Color) {}
-            fn size(&self) -> Size {
-                Size::new(1, 1)
-            }
-            fn scale(&self) -> f32 {
-                1.0
-            }
-            fn format(&self) -> wgpu::TextureFormat {
-                wgpu::TextureFormat::Bgra8Unorm
-            }
-            fn supports_readback(&self) -> bool {
-                false
-            }
-            fn acquire_target(
-                &mut self,
-                _: &wgpu::Device,
-                _: &wgpu::Queue,
-                _: &Mutex<()>,
-            ) -> Result<FrameTarget, viz_platform::PresentError> {
-                Err(viz_platform::PresentError::SkipFrame)
-            }
-            fn present(&mut self, _: &wgpu::Queue, _: FrameTarget, _: &Mutex<()>) {}
-        }
         let _gpu = gpu();
-        let told = Arc::new(Mutex::new(Vec::new()));
-        let mut renderer =
-            WgpuRenderer::with_presenter(Box::new(Told(Arc::clone(&told))), GpuSharedImages::new())
-                .expect("an adapter");
+        let window = Told::default();
+        let told = Arc::clone(&window.sizes);
+        let mut renderer = WgpuRenderer::with_presenter(Box::new(window), GpuSharedImages::new())
+            .expect("an adapter");
         renderer.resize(Size::new(800, 600), 2.0);
         // Minimized: nothing changes.
         renderer.resize(Size::new(0, 0), 3.0);
         assert_eq!(*told.lock().unwrap(), [(Size::new(800, 600), 2.0)]);
+    }
+
+    /// What a window shows is the presenter's, which makes as many as it says:
+    /// known once there is one to draw on. Without a window it is the one there
+    /// is.
+    #[test]
+    fn a_windows_pictures_are_counted() {
+        let _gpu = gpu();
+        let context = GpuContext::shared(None, &DeviceNeeds::default()).expect("an adapter");
+        let size = Size::new(40, 30);
+        let picture = Texture::new(
+            &context.device,
+            Kind::Window,
+            "a window's",
+            size,
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let window = Told {
+            picture: Some(wgpu::Texture::clone(&picture)),
+            buffers: 3,
+            ..Told::default()
+        };
+        let mut renderer = WgpuRenderer::with_presenter(Box::new(window), GpuSharedImages::new())
+            .expect("an adapter");
+        let counted = |renderer: &WgpuRenderer| match &renderer.output {
+            Some(Output::Surface { counted, .. }) => (counted.kind(), counted.bytes()),
+            _ => panic!("no window's"),
+        };
+        assert_eq!(counted(&renderer), (Kind::Window, 0));
+        for _ in 0..2 {
+            assert!(renderer.target().is_ok());
+            assert_eq!(counted(&renderer), (Kind::Window, 40 * 30 * 4 * 3));
+        }
+
+        let renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
+        let Some(Output::Offscreen { texture }) = &renderer.output else {
+            panic!("a window's");
+        };
+        assert_eq!(texture.counted(), Some((Kind::Window, 40 * 30 * 4)));
     }
 
     fn display(size: Size) -> Display<WgpuRenderer> {
@@ -7946,23 +8007,14 @@ pub(crate) mod drawing_tests {
 
         let _gpu = gpu();
         let mut renderer = WgpuRenderer::offscreen(size, GpuSharedImages::new()).unwrap();
-        let bgra = renderer
-            .context
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("bgra test output"),
-                size: wgpu::Extent3d {
-                    width: size.width,
-                    height: size.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Bgra8Unorm,
-                usage: rw,
-                view_formats: &[],
-            });
+        let bgra = Texture::new(
+            &renderer.context.device,
+            Kind::Window,
+            "bgra test output",
+            size,
+            wgpu::TextureFormat::Bgra8Unorm,
+            rw,
+        );
         renderer.output = Some(Output::Offscreen { texture: bgra });
         let full = RectF::new(0.0, 0.0, 16.0, 16.0);
         let box_rect = RectF::new(4.0, 4.0, 8.0, 8.0);

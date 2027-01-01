@@ -17,13 +17,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use base::memory_dump::{self, Amount, Answer, MemoryDumpProvider, Source};
+use base::memory_dump::{self, Amount, Answer, Kind, MemoryDumpProvider, Source};
 use gfx::{PredefinedColorSpace, Size};
 use protocol::SharedBuffer;
 use protocol::viz::{BlendMode, I420Layout, MAX_TEXTURE_SIZE, chroma_size};
 use viz_platform::DeviceNeeds;
 
 use crate::display::{PixelBytes, Pixels};
+use crate::gpu_texture::Texture;
 use crate::picture_reader::PlanePipelines;
 use crate::video::{PICTURE_WGSL, UploadedVideo, VIDEO_WGSL};
 use crate::video_converter::{CONVERTED_FORMAT, ConverterPipelines};
@@ -455,6 +456,8 @@ trait Pooled {
     fn bytes(&self) -> usize;
     /// What its textures were made for: one is no other's.
     fn usage(&self) -> wgpu::TextureUsages;
+    /// Its memory is for `kind` from now on.
+    fn is_now(&self, kind: Kind);
 }
 
 impl Pooled for UploadedResource {
@@ -469,6 +472,10 @@ impl Pooled for UploadedResource {
     fn usage(&self) -> wgpu::TextureUsages {
         self.texture.usage()
     }
+
+    fn is_now(&self, kind: Kind) {
+        self.texture.is_now(kind);
+    }
 }
 
 impl Pooled for FreeCanvas {
@@ -482,6 +489,10 @@ impl Pooled for FreeCanvas {
 
     fn usage(&self) -> wgpu::TextureUsages {
         self.texture.usage()
+    }
+
+    fn is_now(&self, kind: Kind) {
+        self.texture.is_now(kind);
     }
 }
 
@@ -504,14 +515,22 @@ impl Pooled for UploadedVideo {
     fn usage(&self) -> wgpu::TextureUsages {
         UPLOADED
     }
+
+    fn is_now(&self, kind: Kind) {
+        for plane in &self.planes {
+            plane.is_now(kind);
+        }
+    }
 }
 
 impl<T: Pooled> FreeTextures<T> {
-    fn take(&mut self, size: Size, usage: wgpu::TextureUsages) -> Option<T> {
+    /// One of `size` made for `usage`, for `kind` from now on.
+    fn take(&mut self, size: Size, usage: wgpu::TextureUsages, kind: Kind) -> Option<T> {
         let is_it = |texture: &T| texture.size() == size && texture.usage() == usage;
         let at = self.textures.iter().rposition(is_it)?;
         let texture = self.textures.remove(at)?;
         self.bytes = self.bytes.saturating_sub(texture.bytes());
+        texture.is_now(kind);
         Some(texture)
     }
 
@@ -521,6 +540,7 @@ impl<T: Pooled> FreeTextures<T> {
         // Not one that would push everything else out.
         if bytes <= most {
             self.bytes = self.bytes.saturating_add(bytes);
+            texture.is_now(Kind::SpareTextures);
             self.textures.push_back(texture);
         }
         while self.bytes > most || self.textures.len() > POOL_TEXTURES {
@@ -607,7 +627,12 @@ impl TexturePool {
 
     /// A texture of `size` made for `usage` to write over, the one put last.
     pub(crate) fn take(&self, size: Size, usage: wgpu::TextureUsages) -> Option<UploadedResource> {
-        self.free().take(size, usage)
+        self.free().take(size, usage, Kind::Tiles)
+    }
+
+    /// As [`Self::take`], for a video's picture to be made RGB on.
+    fn take_converted(&self, size: Size) -> Option<UploadedResource> {
+        self.free().take(size, CONVERTED, Kind::Video)
     }
 
     /// Keeps `texture`, which nothing draws any more, letting the oldest
@@ -618,12 +643,18 @@ impl TexturePool {
 
     /// As [`Self::take`], a video's picture's planes'.
     pub(crate) fn take_video(&self, size: Size) -> Option<UploadedVideo> {
-        self.videos().take(size, UPLOADED)
+        self.videos().take(size, UPLOADED, Kind::Video)
     }
 
     /// As [`Self::put`], a video's picture's planes'.
     pub(crate) fn put_video(&self, video: UploadedVideo) {
         self.videos().put(video, POOL_BYTES);
+    }
+
+    /// As [`Self::take`], for a canvas's picture to be drawn on.
+    fn take_canvas(&self, size: Size) -> Option<UploadedResource> {
+        let free = self.canvases().free.take(size, DRAWN_ON, Kind::Images)?;
+        Some(free.texture)
     }
 
     /// `texture` is a canvas's picture from now on, till it is
@@ -1268,8 +1299,10 @@ impl GpuContext {
     /// yet.
     pub(crate) fn video(&self, size: Size) -> UploadedVideo {
         let chroma = chroma_size(size);
-        let planes = [size, chroma, chroma]
-            .map(|size| texture(&self.device, size, wgpu::TextureFormat::R8Unorm, UPLOADED));
+        let planes = [size, chroma, chroma].map(|size| {
+            let format = wgpu::TextureFormat::R8Unorm;
+            texture(&self.device, Kind::Video, size, format, UPLOADED)
+        });
         let views = planes
             .each_ref()
             .map(|plane| plane.create_view(&wgpu::TextureViewDescriptor::default()));
@@ -1326,7 +1359,7 @@ impl GpuContext {
     /// `pixels` (premultiplied RGBA, `size`) as a texture to draw.
     pub(crate) fn upload<'a>(&self, size: Size, pixels: impl Into<Pixels<'a>>) -> UploadedResource {
         let format = wgpu::TextureFormat::Rgba8Unorm;
-        let texture = texture(&self.device, size, format, UPLOADED);
+        let texture = texture(&self.device, Kind::Tiles, size, format, UPLOADED);
         self.stage(&[PlaneCopy::packed(&texture, size)], pixels.into());
         self.sampled(size, texture)
     }
@@ -1335,36 +1368,38 @@ impl GpuContext {
     /// has may be another's.
     pub(crate) fn tile(&self, size: Size) -> UploadedResource {
         let free = self.pool.take(size, DRAWN_ON);
-        free.unwrap_or_else(|| self.drawn_on(size))
+        free.unwrap_or_else(|| self.drawn_on(Kind::Tiles, size))
     }
 
     /// As [`Self::tile`], a canvas's picture.
     pub(crate) fn canvas(&self, size: Size) -> UploadedResource {
-        let free = self.pool.canvases().free.take(size, DRAWN_ON);
-        free.map_or_else(|| self.drawn_on(size), |free| free.texture)
+        let free = self.pool.take_canvas(size);
+        free.unwrap_or_else(|| self.drawn_on(Kind::Images, size))
     }
 
-    fn drawn_on(&self, size: Size) -> UploadedResource {
-        let texture = texture(&self.device, size, RENDER_PASS_FORMAT, DRAWN_ON);
+    fn drawn_on(&self, kind: Kind, size: Size) -> UploadedResource {
+        let texture = texture(&self.device, kind, size, RENDER_PASS_FORMAT, DRAWN_ON);
         self.sampled(size, texture)
     }
 
     /// A texture that a video's picture of `size` is made RGB on, of the pool's.
     pub(crate) fn converted(&self, size: Size) -> UploadedResource {
-        self.pool.take(size, CONVERTED).unwrap_or_else(|| {
-            let texture = texture(&self.device, size, CONVERTED_FORMAT, CONVERTED);
+        let free = self.pool.take_converted(size);
+        free.unwrap_or_else(|| {
+            let texture = texture(&self.device, Kind::Video, size, CONVERTED_FORMAT, CONVERTED);
             self.sampled(size, texture)
         })
     }
 
     /// A texture that an image of a client's is drawn on, for its tiles to be
     /// drawn with. Not one of the pool's: it stays for long, and is of any size.
-    pub(crate) fn drawn_image(&self, size: Size) -> wgpu::Texture {
-        texture(&self.device, size, RENDER_PASS_FORMAT, DRAWN_IMAGE)
+    pub(crate) fn drawn_image(&self, size: Size) -> Texture {
+        let format = RENDER_PASS_FORMAT;
+        texture(&self.device, Kind::Images, size, format, DRAWN_IMAGE)
     }
 
     /// `texture`, of `size`, to draw.
-    pub(crate) fn sampled(&self, size: Size, texture: wgpu::Texture) -> UploadedResource {
+    pub(crate) fn sampled(&self, size: Size, texture: Texture) -> UploadedResource {
         resource(
             &self.device,
             &self.bind_group_layout,
@@ -1379,23 +1414,17 @@ impl GpuContext {
     /// drawn in the format an offscreen output is, so one pipeline draws
     /// both.
     pub(crate) fn render_target(&self, size: Size) -> UploadedResource {
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("viz render pass"),
-            size: wgpu::Extent3d {
-                width: size.width,
-                height: size.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: RENDER_PASS_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+        let texture = Texture::new(
+            &self.device,
+            Kind::RenderPasses,
+            "viz render pass",
+            size,
+            RENDER_PASS_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        );
         self.sampled(size, texture)
     }
 
@@ -1434,13 +1463,9 @@ impl GpuContext {
 
     /// The texture of an image that a client's tiles are drawn with, with nothing
     /// in it yet. Not one of the pool's, whose sizes are the tiles'.
-    pub(crate) fn raster_image(&self, size: Size) -> wgpu::Texture {
-        texture(
-            &self.device,
-            size,
-            wgpu::TextureFormat::Rgba8Unorm,
-            UPLOADED,
-        )
+    pub(crate) fn raster_image(&self, size: Size) -> Texture {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        texture(&self.device, Kind::Images, size, format, UPLOADED)
     }
 
     /// `rows` of images, which are in `pixels` one after another, on their way
@@ -1575,7 +1600,7 @@ fn copy_from(encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, planes: 
 /// Some rows of an image that a client's tiles are drawn with, of its texture's
 /// width.
 pub(crate) struct ImageRows {
-    pub(crate) texture: wgpu::Texture,
+    pub(crate) texture: Texture,
     /// The first of them.
     pub(crate) y: u32,
     pub(crate) size: Size,
@@ -1683,28 +1708,16 @@ fn copy_out(pixels: &SharedBuffer, offset: usize, into: wgpu::WriteOnly<'_, [u8]
     Some(())
 }
 
-/// A texture of `size`, with nothing in it yet.
+/// A texture of `size` for `kind`, with nothing in it yet.
 fn texture(
     device: &wgpu::Device,
+    kind: Kind,
     size: Size,
     format: wgpu::TextureFormat,
     usage: wgpu::TextureUsages,
-) -> wgpu::Texture {
+) -> Texture {
     let _create = trace_event::trace_event!("SharedImage::CreateTexture");
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("viz resource"),
-        size: wgpu::Extent3d {
-            width: size.width,
-            height: size.height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage,
-        view_formats: &[],
-    })
+    Texture::new(device, kind, "viz resource", size, format, usage)
 }
 
 fn upload(
@@ -1715,7 +1728,8 @@ fn upload(
     size: Size,
     pixels: &[u8],
 ) -> UploadedResource {
-    let texture = texture(device, size, wgpu::TextureFormat::Rgba8Unorm, UPLOADED);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let texture = texture(device, Kind::Images, size, format, UPLOADED);
     write(queue, &texture, size, pixels);
     resource(device, layout, nearest, size, texture)
 }
@@ -1726,7 +1740,7 @@ fn resource(
     layout: &wgpu::BindGroupLayout,
     nearest: &wgpu::Sampler,
     size: Size,
-    texture: wgpu::Texture,
+    texture: Texture,
 ) -> UploadedResource {
     let _bind = trace_event::trace_event!("SharedImage::BindGroups");
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1961,25 +1975,55 @@ mod tests {
         }
     }
 
+    /// Whoever makes a texture says what it is for; the pool's are for nothing
+    /// until they are taken again.
+    #[test]
+    fn each_texture_is_counted_as_what_it_is_for() {
+        let _gpu = crate::wgpu_renderer::drawing_tests::gpu();
+        let gpu = GpuContext::shared(None, &DeviceNeeds::default()).unwrap();
+        let size = Size::new(30, 20);
+        let four = 30 * 20 * 4;
+        let planes = |video: &UploadedVideo| video.planes.each_ref().map(Texture::counted);
+        let all = |kind, [y, chroma]: [u64; 2]| [y, chroma, chroma].map(|n| Some((kind, n)));
+
+        let pixels = vec![0; 30 * 20 * 4];
+        let of = |texture: &UploadedResource| texture.texture.counted();
+        let uploaded = gpu.upload(size, &pixels);
+        assert_eq!(of(&uploaded), Some((Kind::Tiles, four)));
+        assert_eq!(of(&gpu.tile(size)), Some((Kind::Tiles, four)));
+        assert_eq!(
+            of(&gpu.render_target(size)),
+            Some((Kind::RenderPasses, four))
+        );
+        assert_eq!(gpu.drawn_image(size).counted(), Some((Kind::Images, four)));
+        assert_eq!(gpu.raster_image(size).counted(), Some((Kind::Images, four)));
+        let video = gpu.video(size);
+        assert_eq!(planes(&video), all(Kind::Video, [30 * 20, 15 * 10]));
+
+        let pool = TexturePool::default();
+        let others = Texture::of_another(wgpu::Texture::clone(&uploaded.texture));
+        assert_eq!(others.counted(), None, "whoever made it counts it");
+        // The same one, still: how it is in the pool.
+        let (texture, in_video) = (uploaded.texture.clone(), video.planes.clone());
+        pool.put(uploaded);
+        pool.put_video(video);
+        assert_eq!(texture.counted(), Some((Kind::SpareTextures, four)));
+        let spare = all(Kind::SpareTextures, [30 * 20, 15 * 10]);
+        assert_eq!(in_video.each_ref().map(Texture::counted), spare);
+        let uploaded = pool.take(size, UPLOADED).unwrap();
+        let video = pool.take_video(size).unwrap();
+        assert!(*uploaded.texture == *texture && *video.planes[0] == *in_video[0]);
+        assert_eq!(texture.counted(), Some((Kind::Tiles, four)));
+        assert_eq!(planes(&video), all(Kind::Video, [30 * 20, 15 * 10]));
+    }
+
     /// What the driver is asked for beside what is in it is the whole
     /// machine's: a device with next to nothing takes little.
     #[test]
     fn a_device_takes_no_more_of_the_drivers_memory_than_it_may_soon_use() {
         let gpu = own_gpu();
-        let _texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 256,
-                height: 256,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let (size, format) = (Size::new(256, 256), wgpu::TextureFormat::Rgba8Unorm);
+        let _texture = texture(&gpu.device, Kind::Tiles, size, format, UPLOADED);
         // Metal has none: it takes no blocks of its own.
         if let Some(report) = gpu.device.generate_allocator_report() {
             let reserved = report.total_reserved_bytes;

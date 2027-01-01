@@ -2,6 +2,8 @@
 //! with: they are the same memory, an `IOSurface`, which any device of the
 //! machine reads (Chromium's `gpu::IOSurfaceImageBacking`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use gfx::Size;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
@@ -13,10 +15,40 @@ use objc2_core_video::{
 };
 use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
-    MTLDevice as _, MTLPixelFormat, MTLTexture, MTLTextureDescriptor, MTLTextureType,
-    MTLTextureUsage,
+    MTLDevice as _, MTLPixelFormat, MTLResource as _, MTLTexture, MTLTextureDescriptor,
+    MTLTextureType, MTLTextureUsage,
 };
+use wgpu::hal::DropCallback;
 use wgpu::hal::api::Metal;
+
+/// How many bytes Metal says there are that it has said already: to it, each texture of an
+/// `IOSurface` is as large as all of that, and a picture is two of the same one.
+static SAID_AGAIN: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn said_again() -> u64 {
+    SAID_AGAIN.load(Ordering::Relaxed)
+}
+
+/// A texture that is one of those, as long as it is there.
+struct SaidAgain(u64);
+
+impl SaidAgain {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the sum of what there is, which has an address each"
+    )]
+    fn new(texture: &ProtocolObject<dyn MTLTexture>) -> Self {
+        let bytes = u64::try_from(texture.allocatedSize()).unwrap_or(0);
+        SAID_AGAIN.fetch_add(bytes, Ordering::Relaxed);
+        Self(bytes)
+    }
+}
+
+impl Drop for SaidAgain {
+    fn drop(&mut self) {
+        SAID_AGAIN.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
 
 /// A picture whose samples are all there, in memory that the system writes again
 /// only once this is dropped.
@@ -90,9 +122,12 @@ impl DecodedImage {
         } else {
             wgpu::TextureFormat::Rg8Unorm
         };
+        // The first has all of the surface to it.
+        let said_again = (plane > 0).then(|| SaidAgain::new(&texture.raw));
+        let gone = said_again.map(|said| -> DropCallback { Box::new(move || drop(said)) });
         // SAFETY: it was made for `device`, which `format` is one of the names of, and has
         // its samples: the system says that a picture is there once it wrote it.
-        Ok(unsafe { texture.to_sample(device, format, "a decoder's picture") })
+        Ok(unsafe { texture.to_sample(device, format, "a decoder's picture", gone) })
     }
 }
 
@@ -141,7 +176,8 @@ impl SurfaceTexture {
         Ok(Self { raw, size })
     }
 
-    /// As one of `device`'s, for wgpu to sample.
+    /// As one of `device`'s, for wgpu to sample. `gone` is called once it, and all that
+    /// was submitted with it, is done with.
     ///
     /// # Safety
     ///
@@ -152,16 +188,18 @@ impl SurfaceTexture {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         label: &str,
+        gone: Option<DropCallback>,
     ) -> wgpu::Texture {
         let (usage, used) = (
             wgpu::TextureUsages::TEXTURE_BINDING,
             wgpu::TextureUses::RESOURCE,
         );
         // SAFETY: the caller's.
-        unsafe { self.to_use(device, format, label, usage, used) }
+        unsafe { self.to_use(device, format, label, (usage, used), gone) }
     }
 
-    /// As one of `device`'s, for wgpu to use as `usage` says, `initially` as it says.
+    /// As one of `device`'s, for wgpu to use as `usage` says, `initially` as it says; `gone`
+    /// as of [`to_sample`](Self::to_sample).
     ///
     /// # Safety
     ///
@@ -171,8 +209,8 @@ impl SurfaceTexture {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         label: &str,
-        usage: wgpu::TextureUsages,
-        initially: wgpu::TextureUses,
+        (usage, initially): (wgpu::TextureUsages, wgpu::TextureUses),
+        gone: Option<DropCallback>,
     ) -> wgpu::Texture {
         let descriptor = wgpu::TextureDescriptor {
             label: Some(label),
@@ -198,7 +236,7 @@ impl SurfaceTexture {
                 1,
                 1,
                 descriptor.size.into(),
-                None,
+                gone,
             )
         };
         // SAFETY: it is of this device, as `descriptor` says, and there is something in

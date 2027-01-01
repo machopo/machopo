@@ -1555,7 +1555,7 @@ fn a_canvas_is_drawn_with_a_videos_picture() {
     let made_on = || {
         let made_on = gpu.converted(Size::new(24, 16));
         gpu.pool.put(made_on.clone());
-        made_on.texture
+        wgpu::Texture::clone(&made_on.texture)
     };
     let picture = Picture::solid(Size::new(24, 16), HD, [126, 128, 128]);
     let textures = &Textures::each(&device, &picture)[0];

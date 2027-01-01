@@ -34,6 +34,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use base::memory_dump::Kind;
 use serde::de::{self, Deserialize, Deserializer};
 use serde::ser::{self, Serialize, Serializer};
 
@@ -475,7 +476,9 @@ impl<P: Platform> Directs<P> {
         let next = direct.ledger.next(len)?;
         let len = u32::try_from(next.len).ok()?;
         // This end reads none of it: its mapping goes at once.
-        let (_, handle, lane) = inner.platform().create_lane(next.len)?;
+        let (_, handle, lane) = inner
+            .platform()
+            .create_lane(next.len, Kind::DirectMessages)?;
         let granted = Control::DirectGranted {
             number: next.number,
             len,
@@ -585,7 +588,7 @@ pub(super) fn granted<P: Platform>(
     let len = usize::try_from(len).map_err(|_| BadMessage::Rejected)?;
     let memory = inner
         .platform()
-        .map(handle, len, writable)
+        .map(handle, len, writable, Kind::DirectMessages)
         .ok_or(BadMessage::Rejected)?;
     coming.push(number, Arc::new(memory));
     Ok(())

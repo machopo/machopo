@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use base::memory::{Part, Usage};
-use base::memory_dump::{self, Amount, ProcessMemoryDump, Source};
+use base::memory_dump::{self, Amount, Kind, ProcessMemoryDump, Source};
 use serde::{Deserialize, Serialize};
 
 use crate::MaxWireLen;
@@ -40,12 +40,13 @@ impl MemoryDumpRequest {
 type WireAmount = (Option<u64>, Option<u64>);
 
 /// A renderer or the GPU process -> browser: a [`ProcessMemoryDump`], each
-/// source's amount and each part's at its number, so there is one of each. What
+/// source's amount, each kind's and each part's at its number, so there is one of each. What
 /// it says is the process's word: the browser adds it up with care, and reads
 /// how much the process has in all itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, MaxWireLen)]
 pub struct MemoryDumpAnswer {
     amounts: [WireAmount; Source::ALL.len()],
+    kinds: [u64; Kind::ALL.len()],
     parts: Option<[i64; Part::ALL.len()]>,
     unanswered: u32,
 }
@@ -57,6 +58,7 @@ impl From<&ProcessMemoryDump> for MemoryDumpAnswer {
                 let Amount { in_use, held } = dump.of(source);
                 (in_use, held)
             }),
+            kinds: Kind::ALL.map(|kind| dump.of_kind(kind)),
             parts: dump.parts.map(|parts| {
                 // As wide, wherever machopo runs.
                 Part::ALL.map(|part| i64::try_from(parts.of(part)).unwrap_or(i64::MAX))
@@ -76,6 +78,9 @@ impl From<MemoryDumpAnswer> for ProcessMemoryDump {
         for (source, (in_use, held)) in Source::ALL.into_iter().zip(answer.amounts) {
             dump.add(source, Amount { in_use, held });
         }
+        for (kind, bytes) in Kind::ALL.into_iter().zip(answer.kinds) {
+            dump.add_kind(kind, bytes);
+        }
         dump
     }
 }
@@ -93,6 +98,9 @@ mod tests {
         for (number, source) in (1..).zip(Source::ALL) {
             dump.add(source, Amount::new(number, number << 40));
         }
+        for (number, kind) in (1..).zip(Kind::ALL) {
+            dump.add_kind(kind, number << 40);
+        }
         let mut parts = [0; Part::ALL.len()];
         for (number, part) in (-3..).zip(&mut parts) {
             *part = number << 33;
@@ -107,7 +115,7 @@ mod tests {
 
     #[test]
     fn a_process_asked_says_what_it_has() {
-        let _mapped = memory_dump::SharedMemoryMapping::new(12_345);
+        let _mapped = memory_dump::Counted::new(Kind::Messages, 12_345);
         let (send, answer) = std::sync::mpsc::channel();
         let request = MemoryDumpRequest {
             limit: Duration::from_secs(60),
@@ -116,5 +124,6 @@ mod tests {
         let dump = ProcessMemoryDump::from(answer.recv().unwrap());
         let shared = dump.of(Source::SharedMemory).in_use.unwrap();
         assert!(shared >= 12_345, "{shared}");
+        assert!(dump.of_kind(Kind::Messages) >= 12_345);
     }
 }

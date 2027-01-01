@@ -41,6 +41,7 @@ use super::vsync::WaylandVSyncSource;
 use crate::presenter::{
     FrameTarget, NativeWindowHandles, PlatformPresenter, PresentError, SurfaceAcquireOutcome,
     acquire_surface_with_retry, apply_surface_resize, build_surface_config, sanitize_scale,
+    swap_chain_buffers,
 };
 
 /// What the queue's events leave for the VSync worker, which dispatches it.
@@ -525,6 +526,10 @@ impl PlatformPresenter for WaylandSubsurfacePresenter {
 
     fn supports_readback(&self) -> bool {
         self.effective_readback
+    }
+
+    fn buffers(&self) -> u32 {
+        swap_chain_buffers(self.config.as_ref())
     }
 
     fn acquire_target(

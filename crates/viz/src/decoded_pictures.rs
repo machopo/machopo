@@ -14,6 +14,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use base::memory_dump::{Counted, Kind};
 use gfx::{Rect, Size};
 use protocol::viz::{ChildProcessId, DecodedPictureId, YuvColorSpace, chroma_size, is_video_size};
 
@@ -51,6 +52,12 @@ fn size_as(texture: &wgpu::Texture, format: wgpu::TextureFormat) -> Option<Size>
         && texture.mip_level_count() == 1
         && texture.sample_count() == 1;
     is_one.then(|| Size::new(texture.width(), texture.height()))
+}
+
+/// How many samples a picture of `size` has in all its planes: a byte each.
+fn samples(size: Size) -> u64 {
+    let of = |size: Size| u64::from(size.width).saturating_mul(u64::from(size.height));
+    of(size).saturating_add(of(chroma_size(size)).saturating_mul(2))
 }
 
 impl DecodedPlanes<'_> {
@@ -148,17 +155,21 @@ impl DecodingDevice {
         if !is_video_size(Size::new(visible_rect.width, visible_rect.height)) {
             return None;
         }
-        let area = PictureArea::within(planes.coded_size()?, visible_rect)?;
+        let coded_size = planes.coded_size()?;
+        let area = PictureArea::within(coded_size, visible_rect)?;
         let (bind_group, error) = gpu.scoped("a decoded picture's planes", || {
             let [y, uv] = planes.views();
             gpu.video_bind_group([&y, &uv, &uv])
         });
+        // As long as the decoder doesn't have them back: what it has beside is its
+        // own matter.
+        let counted = Counted::new(Kind::Video, samples(coded_size));
         error.is_none().then(|| DecodedPicture {
             gpu: Arc::downgrade(gpu),
             generation: gpu.generation,
             bind_group,
             area,
-            held: Arc::new(held),
+            held: Arc::new((held, counted)),
             held_till_image: None,
         })
     }
@@ -192,6 +203,15 @@ impl DecodedPicture {
             held_till_image: Some(Box::new(held)),
             ..self
         }
+    }
+
+    /// What its textures are counted as, which goes with what it holds: of one
+    /// made with nothing to hold.
+    #[cfg(test)]
+    pub(crate) fn counted(&self) -> Option<(Kind, u64)> {
+        let ((), counted) = self.held.downcast_ref()?;
+        let counted: &Counted = counted;
+        Some((counted.kind(), counted.bytes()))
     }
 
     /// As a shared image, its samples standing for what `color_space` says; and

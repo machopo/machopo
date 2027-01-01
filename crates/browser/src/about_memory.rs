@@ -75,6 +75,8 @@ fn write_how_to_read(page: &mut String, processes: &[ProcessMemory]) -> std::fmt
          \u{2013} means that nobody can say.\
          <li><b>Unaccounted</b> is what nobody can say the use of: the nearer to zero, the \
          better. It can be a little below, as the counts are taken one after another.\
+         <li>What is under <b>GPU</b> and <b>Shared memory</b> is what they are used for. The \
+         GPU's Other is the driver's own, and what it draws text and shapes with.\
          <li>The numbers are of when the page was opened: reload it for new ones."
     )?;
     let has_parts = |process: &ProcessMemory| {
@@ -166,23 +168,12 @@ fn write_dump(
             said(amount.in_use),
             said(amount.held)
         )?;
-        if source == Source::Rust
-            && let Some(parts) = &dump.parts
-        {
-            let mut parts = Part::ALL.map(|part| (parts.of(part), part.name()));
-            parts.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
-            for (bytes, name) in parts {
-                // A part that only frees what others asked for is below zero for
-                // a moment; one with nothing tells nobody anything.
-                let Some(bytes) = u64::try_from(bytes).ok().filter(|bytes| *bytes > 0) else {
-                    continue;
-                };
-                write!(
-                    page,
-                    "<tr class=\"part\"><td>{name}<td>{}<td>",
-                    megabytes(bytes)
-                )?;
-            }
+        for (name, bytes) in within(dump, source) {
+            write!(
+                page,
+                "<tr class=\"part\"><td>{name}<td>{}<td>",
+                megabytes(bytes)
+            )?;
         }
     }
     if let Some(unaccounted) = process.unaccounted() {
@@ -205,6 +196,23 @@ fn write_dump(
     Ok(())
 }
 
+/// What `source`'s memory in use is made of, the largest first: Rust's parts,
+/// where a ledger is kept, or the kinds of the GPU's and of shared memory.
+fn within(dump: &ProcessMemoryDump, source: Source) -> Vec<(&'static str, u64)> {
+    let mut all = match &dump.parts {
+        Some(parts) if source == Source::Rust => Part::ALL
+            .into_iter()
+            // A part that only frees what others asked for is below zero for a
+            // moment; one with nothing tells nobody anything.
+            .map(|part| (part.name(), u64::try_from(parts.of(part)).unwrap_or(0)))
+            .filter(|(_, bytes)| *bytes > 0)
+            .collect(),
+        _ => dump.kinds_by_name(source),
+    };
+    all.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    all
+}
+
 /// Of a megabyte: what isn't half as much reads as nothing.
 const TENTH: u64 = (1 << 20) / 10;
 
@@ -222,7 +230,7 @@ fn escaped(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use base::memory::Usage;
-    use base::memory_dump::Amount;
+    use base::memory_dump::{Amount, Kind};
 
     use super::*;
 
@@ -275,6 +283,30 @@ mod tests {
         }
     }
 
+    /// The largest first, and what the driver has past them.
+    #[test]
+    fn the_kinds_are_under_the_gpus_and_shared_memory() {
+        let mut dump = dump();
+        dump.add(Source::Gpu, Amount::new(10 * MIB, 12 * MIB));
+        dump.add(Source::SharedMemory, Amount::new(2 * MIB, MIB));
+        dump.add_kind(Kind::Tiles, MIB);
+        dump.add_kind(Kind::Images, 6 * MIB);
+        dump.add_kind(Kind::DataPipes, 2 * MIB);
+        let page = markup(Some(&[renderer(Some(dump))]));
+        let at = |said: &str| page.find(said).unwrap_or_else(|| panic!("{said}: {page}"));
+        let rows = [
+            "<td>GPU<small>",
+            "<td>Images<td>6.0 MB",
+            "<td>Other<td>3.0 MB",
+            "<td>Tiles<td>1.0 MB",
+            "<td>Shared memory",
+            "<td>Data pipes<td>2.0 MB",
+            "<td>Unaccounted",
+        ];
+        assert!(rows.map(at).is_sorted(), "{page}");
+        assert_eq!(page.matches("class=\"part\"").count(), 4, "{page}");
+    }
+
     /// Before the first number of a process: how to read them.
     #[test]
     fn how_to_read_it_comes_first() {
@@ -284,6 +316,7 @@ mod tests {
             "<b>Held</b>",
             "<b>In use</b>",
             "<b>Unaccounted</b>",
+            "The GPU's Other is",
             "reload it",
             LEDGER_VARIABLE,
         ] {

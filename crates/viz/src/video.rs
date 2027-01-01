@@ -9,6 +9,8 @@ use bytemuck::{Pod, Zeroable};
 use gfx::{Rect, RectF, Size};
 use protocol::viz::{YuvColorSpace, chroma_size};
 
+use crate::gpu_texture::Texture;
+
 /// What a video's picture is at a place in it, for the shaders that draw one: a function
 /// for each way its planes are laid out ([`PlaneConfig`]).
 pub(crate) const PICTURE_WGSL: &str = r#"
@@ -290,7 +292,7 @@ fn to_f32(v: f64) -> f32 {
 pub(crate) struct UploadedVideo {
     pub(crate) size: Size,
     /// Y, U and V: kept to be written over when it is used again.
-    pub(crate) planes: [wgpu::Texture; 3],
+    pub(crate) planes: [Texture; 3],
     pub(crate) bind_group: wgpu::BindGroup,
 }
 

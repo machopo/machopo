@@ -22,6 +22,7 @@ pub(super) use platform::{LentTexture, Maker, draw};
 
 use crate::display::SharedImageHandle;
 use crate::gpu_context::GpuContext;
+use crate::gpu_texture::Texture;
 use crate::wgpu_renderer::{
     AlphaType, GpuSharedImages, SurfaceOrigin, UploadedResource, shared_image_of_another,
 };
@@ -156,7 +157,10 @@ impl Pictures {
         let drawn_by = picture.drawn_by.unwrap_or_else(|| UploadedResource {
             origin: SurfaceOrigin::BottomLeft,
             alpha_type: self.alpha_type,
-            ..gpu.sampled(picture.size, acquired.texture().clone())
+            ..gpu.sampled(
+                picture.size,
+                Texture::of_another(acquired.texture().clone()),
+            )
         });
         let drawn_by = UploadedResource {
             color_space,

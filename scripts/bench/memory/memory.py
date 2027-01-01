@@ -6,7 +6,7 @@ machopo goes from a blank page to another and back to a blank one, headless
 and with a profile of its own, and is asked once a second. The report
 (`target/bench/memory/memory.md`) has what there was at the end of each of the
 three: the system's count of each process, where its memory came from, what
-Rust's was for, and what nobody can say of. `memory.json` has every second.
+Rust's, the GPU's and shared memory were for, and what nobody can say of. `memory.json` has every second.
 The renderers are added up: what a page leaves in one that stays, and what goes
 with one that ends, is in the third column.
 
@@ -73,23 +73,25 @@ def added(one: int | None, other: int | None) -> int | None:
 def by_kind(processes: list[dict]) -> dict:
     """`processes` (`Machopo.getMemory`'s), those of a kind added up:
     `{kind: {count, total, unaccounted, unanswered, sources: {name: {inUse,
-    held, inTotal}}, parts: {name: bytes}}}`. A process that said nothing in
+    held, inTotal, within: {name: bytes}}}}}`, `within` being what the source's
+    is for: Rust's parts, or the GPU's and shared memory's kinds. A process that said nothing in
     time is in the count and the total alone."""
     kinds: dict = {}
     for process in processes:
         kind = kinds.setdefault(process["type"], {"count": 0, "total": None, "unaccounted": None, "unanswered": 0,
-                                                  "sources": {}, "parts": {}})
+                                                  "sources": {}})
         kind["count"] += 1
         kind["total"] = added(kind["total"], process.get("total"))
         kind["unaccounted"] = added(kind["unaccounted"], process.get("unaccounted"))
         kind["unanswered"] += process.get("unanswered", 1)
         for source in process.get("sources", []):
             sum = kind["sources"].setdefault(source["name"], {"inUse": None, "held": None,
-                                                              "inTotal": source["inTotal"]})
+                                                              "inTotal": source["inTotal"], "within": {}})
             for what in ("inUse", "held"):
                 sum[what] = added(sum[what], source.get(what))
-        for part in process.get("parts", []):
-            kind["parts"][part["name"]] = kind["parts"].get(part["name"], 0) + part["inUse"]
+            within = process.get("parts", []) if source["name"] == "Rust" else source.get("kinds", [])
+            for part in within:
+                sum["within"][part["name"]] = sum["within"].get(part["name"], 0) + part["inUse"]
     return kinds
 
 
@@ -110,7 +112,7 @@ def rows(kinds: list[dict]) -> list[tuple[str, list]]:
             lines.append((name, values))
 
     for key, title in KINDS.items():
-        columns = [each.get(key, {"sources": {}, "parts": {}}) for each in kinds]
+        columns = [each.get(key, {"sources": {}}) for each in kinds]
         line(f"**{title}**", [column.get("total") for column in columns])
         for source in dict.fromkeys(name for column in columns for name in column["sources"]):
             of = [column["sources"].get(source, {}) for column in columns]
@@ -118,11 +120,10 @@ def rows(kinds: list[dict]) -> list[tuple[str, list]]:
             in_use = [each.get("inUse") for each in of]
             line(f"{source}{apart}", [each.get("held") for each in of], in_use)
             line("– in use", in_use)
-            if source == "Rust":
-                parts = {name for column in columns for name in column["parts"]}
-                most = {name: max(column["parts"].get(name, 0) for column in columns) for name in parts}
-                for name in sorted(parts, key=lambda name: (-most[name], name)):
-                    line(f"– {name}", [column["parts"].get(name) for column in columns])
+            within = [each.get("within", {}) for each in of]
+            most = {name: max(each.get(name, 0) for each in within) for each in within for name in each}
+            for name in sorted(most, key=lambda name: (-most[name], name)):
+                line(f"– {name}", [each.get(name) for each in within])
         line("Unaccounted", [column.get("unaccounted") for column in columns])
     return lines
 

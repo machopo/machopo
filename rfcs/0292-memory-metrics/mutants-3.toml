@@ -1,0 +1,224 @@
+# What each kind of memory of the GPU's, or shared memory, is counted as, and
+# how much (`base::memory_dump::Kind`).
+test = ["cargo", "test", "-q", "--offline", "-p", "base", "--lib", "memory_dump"]
+timeout = 900
+
+[[mutant]]
+name = "a kind's bytes stay as it goes"
+file = "crates/base/src/memory_dump.rs"
+from = '''impl Drop for Counted {
+    fn drop(&mut self) {
+        let kind = *self.kind.get_mut();
+        self.fewer(kind);'''
+to = '''impl Drop for Counted {
+    fn drop(&mut self) {
+        let _kind = *self.kind.get_mut();'''
+
+[[mutant]]
+name = "what was for one kind is for both"
+file = "crates/base/src/memory_dump.rs"
+from = '''            self.more(kind);
+            self.fewer(was);'''
+to = '''            self.more(kind);'''
+
+[[mutant]]
+name = "a new size is added to the old"
+file = "crates/base/src/memory_dump.rs"
+from = '''        self.fewer(kind);
+        self.bytes = bytes;'''
+to = '''        self.bytes = bytes;'''
+
+[[mutant]]
+name = "the dump has no kinds"
+file = "crates/base/src/memory_dump.rs"
+from = '''            dump.add_kind(kind, bytes.load(Ordering::Relaxed));'''
+to = '''            let _ = (kind, bytes);'''
+
+[[mutant]]
+name = "shared memory isn't the sum of its kinds"
+file = "crates/base/src/memory_dump.rs"
+from = '''            in_use: Some(dump.of_kinds(Source::SharedMemory)),'''
+to = '''            in_use: Some(dump.of_kinds(Source::Gpu)),'''
+
+[[mutant]]
+name = "what is of no kind isn't said"
+file = "crates/base/src/memory_dump.rs"
+from = '''            kinds.push(("Other", in_use.saturating_sub(self.of_kinds(source))));'''
+to = '''            let _ = in_use;'''
+
+[[mutant]]
+name = "kinds of nothing are said"
+file = "crates/base/src/memory_dump.rs"
+from = '''        kinds.retain(|(_, bytes)| *bytes > 0);'''
+to = ''''''
+
+[[mutant]]
+name = "an answer's kinds are lost"
+file = "crates/protocol/src/memory_instrumentation.rs"
+from = '''            kinds: Kind::ALL.map(|kind| dump.of_kind(kind)),'''
+to = '''            kinds: [0; Kind::ALL.len()],'''
+test = ["cargo", "test", "-q", "--offline", "-p", "protocol", "--lib", "memory_instr"]
+
+[[mutant]]
+name = "the page doesn't show the kinds"
+file = "crates/browser/src/about_memory.rs"
+from = '''        _ => dump.kinds_by_name(source),'''
+to = '''        _ => Vec::new(),'''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "about_memory"]
+
+[[mutant]]
+name = "the page has them in their own order"
+file = "crates/browser/src/about_memory.rs"
+from = '''    all.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));'''
+to = ''''''
+test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "about_memory"]
+
+[[mutant]]
+name = "CDP doesn't say the kinds"
+file = "crates/shell/src/automation_session.rs"
+from = '''            let kinds = dump.kinds_by_name(source);'''
+to = '''            let kinds = Vec::<(&str, u64)>::new();'''
+test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "--", "the_gpus_and_shared"]
+
+[[mutant]]
+name = "a ring stays a message"
+file = "crates/ipc/src/endpoint.rs"
+from = '''            memory.is_now(Kind::DataPipes);'''
+to = ''''''
+test = ["cargo", "test", "-q", "--offline", "-p", "ipc", "--test", "it", "--", "a_host_and_a_child_talk", "direct_between"]
+
+[[mutant]]
+name = "the host's rings are messages"
+file = "crates/ipc/src/endpoint.rs"
+from = '''        .create(len, pulled, Kind::DataPipes)'''
+to = '''        .create(len, pulled, Kind::Messages)'''
+test = ["cargo", "test", "-q", "--offline", "-p", "ipc", "--test", "it", "--", "a_host_and_a_child_talk", "direct_between"]
+
+[[mutant]]
+name = "those that are read are messages"
+file = "crates/ipc/src/endpoint/direct.rs"
+from = '''        .map(handle, len, writable, Kind::DirectMessages)'''
+to = '''        .map(handle, len, writable, Kind::Messages)'''
+test = ["cargo", "test", "-q", "--offline", "-p", "ipc", "--test", "it", "--", "a_host_and_a_child_talk", "direct_between"]
+
+[[mutant]]
+name = "a tile's kept texture is a tile"
+file = "crates/viz/src/gpu_context.rs"
+from = '''        texture.is_now(Kind::SpareTextures);'''
+to = ''''''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "--lib", "--", "counted", "windows_pictures", "webgl::memory"]
+
+[[mutant]]
+name = "one taken again is a spare one"
+file = "crates/viz/src/gpu_context.rs"
+from = '''        texture.is_now(kind);
+        Some(texture)'''
+to = '''        let _ = kind;
+        Some(texture)'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "--lib", "--", "counted", "windows_pictures", "webgl::memory"]
+
+[[mutant]]
+name = "a video's planes but the first are never anything else"
+file = "crates/viz/src/gpu_context.rs"
+from = '''        for plane in &self.planes {
+            plane.is_now(kind);'''
+to = '''        for plane in self.planes.iter().take(1) {
+            plane.is_now(kind);'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "--lib", "--", "counted", "windows_pictures", "webgl::memory"]
+
+[[mutant]]
+name = "a render pass is a tile"
+file = "crates/viz/src/gpu_context.rs"
+from = '''            Kind::RenderPasses,
+            "viz render pass",'''
+to = '''            Kind::Tiles,
+            "viz render pass",'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "--lib", "--", "counted", "windows_pictures", "webgl::memory"]
+
+[[mutant]]
+name = "a client's image is a tile"
+file = "crates/viz/src/gpu_context.rs"
+from = '''        texture(&self.device, Kind::Images, size, format, DRAWN_IMAGE)'''
+to = '''        texture(&self.device, Kind::Tiles, size, format, DRAWN_IMAGE)'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "--lib", "--", "counted", "windows_pictures", "webgl::memory"]
+
+[[mutant]]
+name = "a window has one picture"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                let buffers = u64::from(presenter.buffers());'''
+to = '''                let buffers = u64::from(presenter.buffers().min(1));'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "--lib", "--", "counted", "windows_pictures", "webgl::memory"]
+
+[[mutant]]
+name = "each frame has pictures of its own"
+file = "crates/viz/src/wgpu_renderer.rs"
+from = '''                counted.resize(gpu_texture::bytes(target.texture()).saturating_mul(buffers));'''
+to = '''                let more = gpu_texture::bytes(target.texture()).saturating_mul(buffers);
+                counted.resize(counted.bytes().saturating_add(more));'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "--lib", "--", "counted", "windows_pictures", "webgl::memory"]
+
+[[mutant]]
+name = "a texture is a byte a pixel"
+file = "crates/viz/src/gpu_texture.rs"
+from = '''        .theoretical_memory_footprint(size)'''
+to = '''        .theoretical_memory_footprint(wgpu::Extent3d { width: size.width.div_ceil(4), ..size })'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "--lib", "--", "counted", "windows_pictures", "webgl::memory"]
+
+[[mutant]]
+name = "another's texture is counted here"
+file = "crates/viz/src/gpu_texture.rs"
+from = '''        Self {
+            texture,
+            counted: None,
+        }'''
+to = '''        let counted = Counted::new(Kind::Tiles, bytes(&texture));
+        Self {
+            texture,
+            counted: Some(Arc::new(counted)),
+        }'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "--lib", "--", "counted", "windows_pictures", "webgl::memory"]
+
+[[mutant]]
+name = "a decoder's picture is as large as what is seen of it"
+file = "crates/viz/src/decoded_pictures.rs"
+from = '''        let counted = Counted::new(Kind::Video, samples(coded_size));'''
+to = '''        let visible = Size::new(visible_rect.width, visible_rect.height);
+        let counted = Counted::new(Kind::Video, samples(visible));'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz", "--lib", "--", "counted", "windows_pictures", "webgl::memory"]
+
+[[mutant]]
+name = "WebGL's count isn't WebGL's"
+file = "crates/viz/src/webgl/memory.rs"
+from = '''            sum: Counted::new(Kind::WebGl, 0),'''
+to = '''            sum: Counted::new(Kind::Images, 0),'''
+test = ["cargo", "test", "-q", "--offline", "-p", "shell", "--test", "it", "--", "the_gpus_and_shared"]
+
+[[mutant]]
+name = "what Metal says twice is left"
+file = "crates/viz_platform/src/macos/shared_texture.rs"
+from = '''    Some(said.saturating_sub(said_again()))'''
+to = '''    let _ = said_again();
+    Some(said)'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz_platform", "--lib", "--", "what_is_made", "a_swap_chain"]
+
+[[mutant]]
+name = "what was said twice is never said once"
+file = "crates/viz_platform/src/macos/io_surface.rs"
+from = '''        SAID_AGAIN.fetch_sub(self.0, Ordering::Relaxed);'''
+to = ''''''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz_platform", "--lib", "--", "what_is_made", "a_swap_chain"]
+
+[[mutant]]
+name = "what was said twice goes at once"
+file = "crates/viz_platform/src/macos/io_surface.rs"
+from = '''        let gone = said_again.map(|said| -> DropCallback { Box::new(move || drop(said)) });'''
+to = '''        drop(said_again);
+        let gone = None::<DropCallback>;'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz_platform", "--lib", "--", "what_is_made", "a_swap_chain"]
+
+[[mutant]]
+name = "a swap chain has one less"
+file = "crates/viz_platform/src/presenter.rs"
+from = '''        config.desired_maximum_frame_latency.saturating_add(1)'''
+to = '''        config.desired_maximum_frame_latency'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz_platform", "--lib", "--", "what_is_made", "a_swap_chain"]

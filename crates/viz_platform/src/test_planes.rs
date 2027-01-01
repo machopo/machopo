@@ -74,6 +74,7 @@ pub(crate) fn draw_plane(
         height: size.height,
         depth_or_array_layers: 1,
     };
+    #[expect(clippy::disallowed_methods, reason = "a test's, which nothing counts")]
     let drawn = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: extent,

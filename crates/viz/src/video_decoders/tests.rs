@@ -283,6 +283,10 @@ impl PictureDecoder for Fake {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test's decoder's, which nothing counts"
+    )]
     fn receive(&mut self) -> Result<Option<Box<dyn UnfinishedPicture>>, CantDecode> {
         self.driver.called();
         let Some(time) = self.pictures.pop_front() else {

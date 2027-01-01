@@ -55,6 +55,8 @@ pub fn make_file(port: &SendRight) -> Option<File> {
 mod tests {
     use std::io::{Read, Seek, Write};
 
+    use base::memory_dump::Kind;
+
     use super::*;
     use crate::platform::macos::memory;
 
@@ -97,9 +99,9 @@ mod tests {
 
     #[test]
     fn a_regions_handle_is_no_file_and_a_files_port_no_region() {
-        let (_, region) = memory::create(16 << 10, false).unwrap();
+        let (_, region) = memory::create(16 << 10, false, Kind::Messages).unwrap();
         assert!(make_file(&region).is_none());
         let port = make_port(&scratch(b"not memory")).unwrap();
-        assert!(memory::map(&port, 16 << 10, false).is_none());
+        assert!(memory::map(&port, 16 << 10, false, Kind::Messages).is_none());
     }
 }

@@ -9,6 +9,8 @@ use std::fs::File;
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+use base::memory_dump::Kind;
+
 use crate::core::channel::{MAX_QUEUED_BYTES, Transport, WriteError};
 use crate::core::frame::BadMessage;
 use crate::core::region::{HeapMemory, Memory, Pool, class_len};
@@ -214,14 +216,14 @@ impl Platform for Local {
     // What crosses is the value itself, moved.
     const CHILD_ATTACHES_PLATFORM_HANDLES: bool = true;
 
-    fn map(&self, handle: Handle, len: usize, _writable: bool) -> Option<Region> {
+    fn map(&self, handle: Handle, len: usize, _writable: bool, _kind: Kind) -> Option<Region> {
         match handle {
             Handle::Region(region) => (region.len() == len).then_some(region),
             Handle::File(_) | Handle::End(_) => None,
         }
     }
 
-    fn create(&self, len: usize, _peer_writes: bool) -> Option<(Region, Handle)> {
+    fn create(&self, len: usize, _peer_writes: bool, _kind: Kind) -> Option<(Region, Handle)> {
         let mut sides = self.0.sides();
         let mine = self.0.split(&mut sides).0;
         mine.created = mine.created.saturating_add(1);
@@ -230,8 +232,8 @@ impl Platform for Local {
         Some((region.clone(), Handle::Region(region)))
     }
 
-    fn create_lane(&self, len: usize) -> Option<(Region, Handle, Region)> {
-        let (region, handle) = self.create(len, true)?;
+    fn create_lane(&self, len: usize, kind: Kind) -> Option<(Region, Handle, Region)> {
+        let (region, handle) = self.create(len, true, kind)?;
         Some((region.clone(), handle, region))
     }
 
