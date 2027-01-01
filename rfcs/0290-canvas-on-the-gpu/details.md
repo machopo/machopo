@@ -473,6 +473,9 @@ WebGL 在 GPU process 的另一條 thread 上畫，renderer 送出指令就走�
 2026-12-31 讀 `main`：
 
 - **worker 的 `OffscreenCanvas`**：三家都用 GPU 畫。Chromium 的 `OffscreenCanvas::ShouldAccelerate2dContext` 只看 GPU 能不能用，沒有面積的下限；Firefox 是 `gfx.canvas.remote.allow-offscreen`，預設打開；WebKit 和頁面的畫布共用 `CanvasBase::shouldAccelerate`。
+- **worker 畫好的怎麼到畫面上**（2027-01-01 讀 `main`）：三家都直接交給合成器，不經過頁面的 main thread。Chromium 是那個畫布自己的 frame sink（`CanvasResourceDispatcher::DispatchFrame`），Firefox 是 `ImageBridgeChild`（`OffscreenCanvasDisplayHelper::CommitFrameToCompositor`），WebKit 是 `PlaceholderLayerContents::copyFrame`。用 Chrome 160 試過：main thread 卡住 2 秒，worker 的 2D 畫布照樣每秒換 60 張。這裡的 WebGL 已經是這樣，2D 的還要等 main thread。
+- **形狀在哪裡算**：三家的 worker 都只記下畫了什麼，在 GPU process 裡才算。Chromium 是 GPU process 的 main thread，Firefox 是 `CanvasRenderThread`，都是大家共用一條；WebKit 是每個 `RemoteRenderingBackend` 一條，每個 worker 有自己的。這裡在 renderer 算，頁面的畫布有 `CanvasRaster` 這條 thread；worker 現在是自己算、自己畫。
+- **算形狀比 script 久**：2560×1452、由 GPU 畫，每格 script 和算形狀各花 chart 0.8 / 1.9 ms、shapes 2.3 / 4.3 ms、fills 0.4 / 1.3 ms、multiply 1.2 / 3.5 ms。
 - **影片畫進畫布**：三家都有留在 GPU 上的路。Chromium 是 `HTMLVideoElement::CreateStaticBitmapImage` 的 `CreateAcceleratedImageFromVideoFrame`；Firefox 把解碼的 process 裡那張畫面的編號直接交給 `CanvasTranslator`（`MaybeGetSurfaceDescriptorForRemoteCanvas`）；WebKit 是 `GraphicsContext::drawVideoFrame`。
 
 ## 參考資料

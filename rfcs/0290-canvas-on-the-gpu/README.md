@@ -236,6 +236,10 @@ GPU process 的檢查和 RFC 0282 的一樣：先複製再檢查、每個編號�
    - 代價，照設定算的：畫布上有字時多 4 到 16 MiB；同一張圖片在頁面和畫布上都有時放兩份，一張 4K 的照片是 32 MiB。
    - 不選只共用圖片：要保證圖片比用到它的兩種批次都先送到，丟掉前兩邊都用完，沒有查到誰這樣做。圖片重複真的成為問題時再加，不用改這份的設計。
    - 不選全部共用（Mac 和 iPhone 的 WebKit）：兩條 thread 要輪流做，邊捲動邊更新畫布時，一格的時間是兩邊加起來。
+7. **worker 的畫布，形狀在 worker 自己的一條 thread 上算**（2027-01-01），在 renderer 裡，worker 第一次由 GPU 畫時才開。理由：算形狀比 script 久，分開才能同時進行；頁面的畫布已經是這樣（`CanvasRaster`），worker 照用。WebKit 也是每個 worker 一條，不過在 GPU process 裡（`details.md` 的「worker 和影片」）。
+   - 代價：每個這種 worker 多一條 thread。一個 renderer 同時還是只有一條在算（記錄的狀態大家共用），所以和頁面同時畫時會輪流，好處是不會被別人的讀取和排隊卡住。
+   - 不選 worker 自己算：一格的時間是 script 加算形狀，沒有查到誰這樣做。
+   - 不選大家共用一條（Chromium、Firefox 是 GPU process 裡共用）：一個 worker 讀像素時，頁面和別的 worker 的畫布都要等。
 
 ## 待決定
 
