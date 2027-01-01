@@ -15,7 +15,7 @@
 | 1c　`protocol` 和 `viz`：送過去、檢查、畫在畫布上、算記憶體 | ✅ | 2027-01-01 |
 | 1d　`renderer` 和 `compositor`：哪些用 GPU、自己的 layer、太大的一格分段 | ✅ | 2027-01-01 |
 | 1e　讀回，兩邊搬來搬去 | ✅ | 2027-01-01 |
-| 1f　GPU process 換掉：清空、`contextlost` 和 `contextrestored` | | |
+| 1f　GPU process 換掉：清空、`contextlost` 和 `contextrestored` | ✅ | 2027-01-01 |
 | 1g　很多重疊的 `multiply` 這類 | | |
 | 1h　收尾：reftest、重新量、文件 | | |
 | 2 來源：圖片、另一個畫布、影片、WebGL | | |
@@ -28,6 +28,7 @@
 | --- | --- |
 | 頁面裡的畫布用 GPU 畫，和用 CPU 畫的一樣：漸層、文字、圖片、混色、沒有 alpha 的、放大的、一次畫幾萬筆的、每格重來的 | `cargo test -p shell --test it gpu_raster::the_gpu_process_draws_canvases_as_the_cpu_does` |
 | 讀回來的和 CPU 畫的一樣：`getImageData()` 一次和很多次、比一塊大的、`toDataURL()`、`toBlob()`、`createImageBitmap()`、畫到別的畫布（大的、小的、當圖案）、頁面一載入就畫的 | `cargo test -p shell --test it gpu_raster::pages_read_the_canvases_that_the_gpu_process_draws` |
+| GPU process 當掉時，它畫的畫布清空，網頁聽到 `contextlost` 和 `contextrestored`，重畫後和原來一樣；CPU 畫的還在 | `cargo test -p shell --test it gpu_raster::canvases_are_lost_with_the_gpu_process` |
 
 ## 做過的檢查
 
@@ -85,7 +86,6 @@
 **1d，`renderer` 和 `compositor`**（2027-01-01）。第一次接到頁面上，用暫時的開關 `--gpu-canvas` 打開（第 4 段拿掉），沒有它時和以前一樣：
 
 - 哪些用 GPU、圖怎麼送、commit 怎麼等，寫在 `docs/architecture.md` 的「2D 的 canvas 也可以由 GPU process 上色」。頁面怎麼等，和 README 原本寫的不同，理由在 `details.md` 的「頁面怎麼等畫布」。
-- **還沒做的**：內容不見時沒有事件，只是從空的開始（1f）。
 - 一個 canvas 照四張圖算記憶體，這個數字夠：Viz 收到 `DestroySharedImage` 就把帳還回來，同時活著的最多是畫面上的、等著換上的 commit 的、最後畫好的和正在畫的各一張，而有 commit 在等時不會開始下一個 main frame。
 - 2560×1452、放大 2 倍，每一格的 CPU 時間和原型差不多，都是 60 fps：空白的 1.5 ms、折線和字 3.8、圓 8.0、小圖 2.2、漸層 4.0、`lighter` 5.9（原型是 1.5、3.6、7.7、1.9、4.3、5.5）。這是各量 4 秒的一次，正式的在 1h 量。
 - 和 CPU 畫的比：上面六種加上 `multiply`，各在同一格停下來比整個畫面。大部分最多差 2%；超過的，`lighter` 有 203 個像素，最多 8%（1b 說的邊緣）；漸層有 3 個，最多 17%，在矩形的角上，座標不是整數，那個像素只蓋到一點點。
@@ -103,3 +103,11 @@
 - `test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗。第一次跑時 `gpu_to_renderer` 卡住：讀回和其他照順序送的東西一樣，要等 GPU process 說收到前面的 grant 才送出去，而 fuzzer 有時候不說。這是 fuzzer 漏掉的，已經補上，也加了重現它的測試。真的 GPU process 不說的話，讀的人會一直等，和它不回答時一樣。
 - mutation test 48 個都抓到（`mutants-readback.toml`），其中 6 個是停不下來的等待，靠逾時發現。第一輪漏掉 7 個，都補了測試：別的 process 的畫布也能讀、失敗過的 process 一再聽到失敗、沒有人聽到 GPU process 不在了、沒有 alpha 的新畫布、CPU 畫過的又畫一次、每一段像素都寫在最上面、搬過去時沒帶像素。
 - 有兩個測試在七個測試程式同時跑時失敗過一次，單獨跑都過，和這一步無關：`browser` 的 `render_process_host::tests::a_sync_loads_body_…` 和 `video_element::a_flash_is_seen_as_its_beep_is_heard_after_a_break`（差 53 ms，量的是時間）。
+
+**1f**（2027-01-01）：
+
+- GPU process 換了一個或 context 沒了時，它畫的畫布清空，網頁聽到 `contextlost`，再聽到 `contextrestored`；`isContextLost()` 說得出來。怎麼做在 `docs/architecture.md` 的「2D 的 canvas 也可以由 GPU process 上色」。
+- **和 Chromium 不一樣的**：不等新的 GPU process 就當場恢復，因為還沒有它時由 CPU 畫；網頁在 `contextlost` 裡設的狀態留著，照規範，Chromium 恢復時再清一次；看不到的頁面也馬上聽到，Chromium 等它看得到才說。
+- `compositor` 352、`renderer` 539、`dom_js` 11 + 1,321 + 1、`dom_api` 91 + 332、`dom` 46 + 566、`canvas` 33、`viz` 527、`raster` 187、`protocol` 157 + 28、`browser` 425 + 605 個測試都過，`shell` 名字有 `canvas` 的也過；`viz`、`raster` 和 `shell` 的 `gpu_raster` 在 lavapipe 上也過。格式、clippy、八項 `sanity.py` 都過。
+- 沒有打開開關時，reftest 和 WPT 的結果和 1e 一樣。
+- mutation test 24 個，第一輪都抓到（`mutants-lost.toml`）。

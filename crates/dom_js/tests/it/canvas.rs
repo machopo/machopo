@@ -4,9 +4,10 @@
 //! draws the ops (`shell`'s tests check the pixels).
 
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
-use canvas::CanvasData;
+use canvas::{CanvasData, CanvasResource};
 use dom::PlaceholderFlush;
 use dom_api::{ClassicScript, EngineSettings, ScriptEngine};
 
@@ -2654,4 +2655,114 @@ fn has_dirty_offscreen_placeholders_tracks_live_and_drops_detached() {
             .read(|cx| cx.has_dirty_offscreen_placeholders()),
         "transfer-detached placeholder must not leave sender requesting BeginFrame"
     );
+}
+
+impl Page {
+    fn canvas(&mut self) -> dom::NodeId {
+        let document = &self.document;
+        self.engine.dom_mut().read(|cx| {
+            let canvas = cx.element_by_id(document.get(cx.gc), "c");
+            cx.node_id(canvas.expect("the canvas"))
+        })
+    }
+
+    /// The bitmap that the context of `canvas` has somewhere else now.
+    fn has_bitmap(&mut self, canvas: dom::NodeId) -> Arc<CanvasResource> {
+        let bitmap = Arc::new(CanvasResource::new(3));
+        self.engine.dom_mut().read(|cx| {
+            let context = cx.canvas_context(cx.node_by_id(canvas).unwrap());
+            let its = Some(bitmap.clone());
+            cx.with_canvas_data(context.unwrap(), |data| data.resource = its);
+        });
+        bitmap
+    }
+
+    /// `bitmap` is gone, and what `canvas` had, if it was that.
+    fn loses(&mut self, canvas: dom::NodeId, bitmap: &Arc<CanvasResource>) {
+        self.engine.dom_mut().mutate(|cx| {
+            let canvas = cx.node_by_id(canvas).unwrap();
+            cx.lose_canvas_context(canvas, bitmap);
+        });
+    }
+
+    fn run_tasks(&mut self) {
+        while self.engine.run_tasks_due_by(Instant::now()) {}
+    }
+}
+
+/// A page hears that its context is lost, which is as new then, with nothing on it; and that
+/// it has another bitmap. What was drawn in between is gone, what state was set isn't.
+#[test]
+fn a_context_that_is_lost_is_there_again() {
+    let mut page = Page::new();
+    page.run(
+        "for (const what of ['contextlost', 'contextrestored'])
+             c.addEventListener(what, event => {
+                 log.push([what, ctx.isContextLost(), event.cancelable, event.bubbles,
+                     event.isTrusted, event.constructor.name, ctx.globalAlpha].join());
+                 ctx.globalAlpha = 0.25;
+                 ctx.fillRect(0, 0, 1, 1);
+             });
+         ctx.fillStyle = ctx.createLinearGradient(0, 0, 1, 1);
+         ctx.globalAlpha = 0.5;
+         ctx.save();
+         ctx.fillRect(0, 0, 9, 9);
+         log.push(ctx.isContextLost());",
+    );
+    let canvas = page.canvas();
+    let bitmap = page.has_bitmap(canvas);
+    page.draws();
+    // Not its.
+    page.loses(canvas, &Arc::new(CanvasResource::new(bitmap.id())));
+    page.run("log.push(ctx.isContextLost(), ctx.globalAlpha)");
+    assert_eq!(page.draws(), [""; 0]);
+    page.loses(canvas, &bitmap);
+    page.loses(canvas, &bitmap);
+    assert!(page.data(|data| data.ops.is_empty() && data.resource.is_none()));
+    assert_eq!(page.draws(), ["c"]);
+    page.run(
+        "log.push(ctx.isContextLost(), ctx.globalAlpha, ctx.fillStyle);
+         ctx.fillRect(0, 0, 5, 5);",
+    );
+    page.run_tasks();
+    assert_eq!(
+        page.log(),
+        "false / false / 0.5 / true / 1 / #000000 \
+         / contextlost,true,true,false,true,Event,1 \
+         / contextrestored,false,false,false,true,Event,0.25"
+    );
+    // What was drawn since it is there again.
+    assert_eq!(
+        page.data(|data| (data.ops.len(), data.states.len())),
+        (2, 1)
+    );
+}
+
+/// One whose page prevents it is lost for good, also once it is another size; and one that
+/// no window's page has is there again at once.
+#[test]
+fn a_context_stays_lost_if_its_page_says_so() {
+    let mut page = Page::new();
+    page.run(
+        "c.oncontextlost = event => { log.push('lost'); event.preventDefault(); };
+         c.oncontextrestored = () => log.push('restored');",
+    );
+    let canvas = page.canvas();
+    let bitmap = page.has_bitmap(canvas);
+    page.loses(canvas, &bitmap);
+    page.run_tasks();
+    page.run("c.width = 20; ctx.reset(); log.push(ctx.isContextLost());");
+    assert_eq!(page.log(), "lost / true");
+
+    let mut page = Page::new();
+    let canvas = page.canvas();
+    page.run(
+        "c.oncontextlost = () => log.push('lost');
+         document.implementation.createHTMLDocument().body.append(c);",
+    );
+    let bitmap = page.has_bitmap(canvas);
+    page.loses(canvas, &bitmap);
+    page.run("log.push(ctx.isContextLost());");
+    page.run_tasks();
+    assert_eq!(page.log(), "false");
 }

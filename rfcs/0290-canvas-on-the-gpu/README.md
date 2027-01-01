@@ -59,7 +59,7 @@
 
 作者碰得到的不同：
 
-- **GPU process 當掉時畫布會清空**，並發出規範的 `contextlost` 和 `contextrestored`，和 Chrome、Firefox 一樣（「已決定的事項」第 3 條）。
+- **GPU process 當掉時畫布會清空**，並發出規範的 `contextlost` 和 `contextrestored`，和 Chrome、Firefox 一樣（「已決定的事項」第 3 條）。不等新的 GPU process：還沒有它時由 CPU 畫。
 - **第一次 `getImageData()` 會等 GPU**。讀第二次起搬回 CPU 畫，和現在、和 Chrome 一樣；設了 `willReadFrequently` 的從頭到尾都在 CPU。
 
 ## 詳細設計

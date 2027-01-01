@@ -179,10 +179,10 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 - **每次 flush 是一張新的圖**，畫在上一張上面（`BatchTile::over`）；一開始就整張蓋掉的，不看上一張。一批放不下時切成幾段，一段畫在另一段上面。
 - 和 WebGL 的 canvas 一樣自己是一層，換一張圖不用重新 paint。
 - **頁面的 commit 等它的圖送出去才換上**（`ProxyImpl::unless_canvases_are_to_come`），和等圖片解碼是同一個位置：等的時候照樣捲得動，畫的是前一個 frame。送出去就好，不等 GPU 畫完：GPU process 照收到的順序做，所以 frame 用到時已經在了。看不到的頁面不等。
-- **讀像素**（`getImageData()`、`toDataURL()`、當成別的 canvas 的來源）：`CanvasRaster` thread 向 GPU process 要（`GpuRasterMsg::Read`），排在之前畫的後面，一次最多 8 MiB，一個 process 同時只有一個在讀。每次一定有回答，讀不到的是空的；回答由 IO thread 直接交給等的那條 thread（`renderer` 的 `CanvasReadback`），不經過 compositor thread，因為它可能正在等 `CanvasRaster` 的圖。GPU process 這一側每次讀用一條臨時的 thread 等 GPU，不擋別的頁面。
+- **讀像素**（`getImageData()`、`toDataURL()`、當成別的 canvas 的來源）：`CanvasRaster` thread 向 GPU process 要（`GpuRasterMsg::Read`），排在之前畫的後面，一次最多 8 MiB，一個 process 同時只有一個在讀。每次一定有回答，不見了的沒有像素，`getImageData()` 讀到的是空的；回答由 IO thread 直接交給等的那條 thread（`renderer` 的 `CanvasReadback`），不經過 compositor thread，因為它可能正在等 `CanvasRaster` 的圖。GPU process 這一側每次讀用一條臨時的 thread 等 GPU，不擋別的頁面。
 - **兩邊搬**：`getImageData()` 第二次起搬回 main thread 畫，和 CPU 的 canvas 一樣。反過來，GPU process 說可以畫之前就有的 canvas，下一次畫時把像素當成第一張送過去。
 - 一批放不下的一筆，或比 GPU process 留的還大的圖片：把 canvas 讀回來，這次剩下的由 CPU 畫完，再把像素送過去。canvas 還是 GPU process 的。
-- GPU process 換了一個、或 context 沒了，上面的圖就不見了，下一次畫時從空的開始。
+- **GPU process 換了一個、或 context 沒了，上面的圖就不見了**，照 HTML 的「context lost steps」做：`GpuCanvases` 叫 main thread 來看，每個 local root 的 `Frame::lose_canvases` 找出不見的，把 context 重設；接著在一個 task 裡發 `contextlost`，網頁沒有攔下來，就當場給一張空的，發 `contextrestored`。從不見到這時候畫的都不算。不等新的 GPU process（Chromium 等，每 500 ms 試一次）：在它說可以畫之前，新的這張由 CPU 畫，之後再搬過去。CPU 畫的 canvas 不會不見。
 
 **大的訊息內容不經過 Browser 的記憶體**（Chromium 的 renderer 之間直接有 pipe；這裡 Browser 在中間，所以靠共用記憶體）：訊息的內容是 `protocol::RelayBuffer`，Browser 解碼時拿到的是 renderer 寫的那塊共用記憶體本身，不複製出來。兩個 renderer 之間有一條「通道」（`ipc` 的 lane：Browser 建的共用記憶體，一個 renderer 可寫、另一個唯讀，從建立起就只屬於這一對）時，Browser 轉送只換編號；沒有時（port 的另一端在路上、內容寫在給別的 renderer 的通道裡、window 的 `postMessage`、renderer 是 Browser 的 process 裡的 thread）Browser 從一塊共用記憶體複製到另一塊，一次（收的一方的沒有空的時見下一段）。
 

@@ -39,6 +39,7 @@ const MAX_WRITTEN_BYTES: usize = 8 << 20;
 pub struct GpuCanvases {
     link: GpuRasterLink,
     read: Box<dyn Fn(CanvasRead, Size) -> Option<Vec<u8>> + Send + Sync>,
+    on_lost: Box<dyn Fn() + Send + Sync>,
     state: Mutex<State>,
     /// What they are recorded with. None: the next batch begins anew there.
     recording: Mutex<Option<Recorded>>,
@@ -66,14 +67,17 @@ struct Recorded {
 impl GpuCanvases {
     /// None is drawn there till the GPU process that `link` goes to says so. `read` gives
     /// the pixels of a picture so large there, the rows from that on, in order with what
-    /// `link` sends: it waits for them.
+    /// `link` sends: it waits for them. `on_lost` is called each time some are lost
+    /// ([`GpuCanvas::is_lost`]), by the thread that tells: it is not to wait.
     pub fn new(
         link: GpuRasterLink,
         read: impl Fn(CanvasRead, Size) -> Option<Vec<u8>> + Send + Sync + 'static,
+        on_lost: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             link,
             read: Box::new(read),
+            on_lost: Box::new(on_lost),
             state: Mutex::default(),
             recording: Mutex::default(),
         })
@@ -104,17 +108,22 @@ impl GpuCanvases {
             }
             GpuRasterClientMsg::Off => (0, 0),
         };
-        state.lost = state.lost.saturating_add(1);
-        drop(state);
-        self.let_go_if_unused();
+        self.lose_all(state);
     }
 
     /// What the process had on the GPU is lost, its canvases' pictures with it.
     pub(crate) fn lost_context(&self) {
-        let mut state = self.state();
+        self.lose_all(self.state());
+    }
+
+    fn lose_all(&self, mut state: MutexGuard<'_, State>) {
         state.lost = state.lost.saturating_add(1);
+        let are_any_lost = state.canvases > 0;
         drop(state);
         self.let_go_if_unused();
+        if are_any_lost {
+            (self.on_lost)();
+        }
     }
 
     /// What they are recorded with goes, here and in the GPU process, if there is no

@@ -1616,13 +1616,23 @@ pub(crate) fn reset<'gc>(
     Ok(())
 }
 
-/// `isContextLost()`: machopo's contexts aren't lost (their bitmaps are in
-/// memory, not on a GPU that can go).
+/// `isContextLost()`.
 pub(crate) fn is_context_lost<'gc>(
-    _: &ApiCx<'_, 'gc>,
-    _: impl CanvasContext<'gc>,
+    cx: &ApiCx<'_, 'gc>,
+    this: impl CanvasContext<'gc>,
 ) -> Result<bool, ApiError> {
-    Ok(false)
+    Ok(with_data(cx, this, |data| data.is_lost))
+}
+
+/// `canvas` hears that its context is lost, and that it has another bitmap then, unless
+/// script prevents that (the rest of HTML's "context lost steps"). There always can be one:
+/// where the GPU process draws none, the renderer does.
+pub(crate) fn run_lost<H: ScriptHost>(host: &mut H, canvas: &NodeRoot) {
+    let target = TargetRoot::Node(canvas.clone());
+    if crate::fire_event(host, &target, names::event::CONTEXTLOST, false, true) {
+        host.mutate(|cx| cx.restore_canvas_context(canvas.get(cx.gc)));
+        crate::fire_event(host, &target, names::event::CONTEXTRESTORED, false, false);
+    }
 }
 
 // CanvasTransform

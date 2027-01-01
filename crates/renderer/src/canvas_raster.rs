@@ -20,6 +20,7 @@ use base::SequenceNumber;
 use canvas::CanvasResource;
 use compositor::{CanvasSink, CanvasToDraw, ClientSharedImage, GpuCanvas, Texture};
 use compositor_paint::{DisplayItemList, PaintOp};
+use dom::NodeId;
 use gfx::{ImageData, PixelsFiller, Size};
 use raster::RasterCache;
 
@@ -57,8 +58,8 @@ pub(crate) enum Item {
     /// The bitmap's pixels as they are now, shared until it is drawn on
     /// again: a snapshot's filled in with them.
     Snapshot { id: u64, filler: PixelsFiller },
-    /// As `Snapshot`, of what the GPU process drew last as a canvas: none, and
-    /// nothing was. Each pixel is `background` (premultiplied) then, and if it is lost.
+    /// As `Snapshot`, of what the GPU process drew last as a canvas, if it has that still:
+    /// none, and nothing was. Each pixel is `background` (premultiplied) then.
     SnapshotOfGpu {
         picture: Option<ClientSharedImage>,
         size: Size,
@@ -208,6 +209,8 @@ struct Resource {
 }
 
 struct OnGpu {
+    /// The element that shows it.
+    element: NodeId,
     canvas: GpuCanvas,
     size: Size,
     /// What it was last drawn as, if it was.
@@ -215,8 +218,9 @@ struct OnGpu {
 }
 
 impl OnGpu {
-    fn new(sink: Option<&CanvasSink>, size: Size) -> Option<Self> {
+    fn new(sink: Option<&CanvasSink>, element: NodeId, size: Size) -> Option<Self> {
         Some(Self {
+            element,
             canvas: sink?.canvas(size)?,
             size,
             picture: None,
@@ -263,9 +267,13 @@ impl CanvasRaster {
     }
 
     /// As [`Self::new_resource`], but the GPU process has it, transparent, and there is
-    /// nothing to send. `None` if it isn't to draw one of `size`.
-    pub(crate) fn new_resource_on_gpu(&mut self, size: Size) -> Option<Arc<CanvasResource>> {
-        let on_gpu = OnGpu::new(self.sink.as_ref(), size)?;
+    /// nothing to send. `None` if it isn't to draw one of `size`, for `element` to show.
+    pub(crate) fn new_resource_on_gpu(
+        &mut self,
+        element: NodeId,
+        size: Size,
+    ) -> Option<Arc<CanvasResource>> {
+        let on_gpu = OnGpu::new(self.sink.as_ref(), element, size)?;
         Some(self.add(Some(on_gpu)))
     }
 
@@ -283,48 +291,42 @@ impl CanvasRaster {
         its.is_some_and(|its| std::ptr::eq(its.held.as_ptr(), Arc::as_ptr(resource)))
     }
 
+    /// Those that the GPU process had and lost, each with the element that shows it.
+    pub(crate) fn lost(&self) -> Vec<(NodeId, Arc<CanvasResource>)> {
+        let lost = |resource: &Resource| {
+            let on_gpu = resource.on_gpu.as_ref().filter(|it| it.canvas.is_lost())?;
+            Some((on_gpu.element, resource.held.upgrade()?))
+        };
+        self.resources.values().filter_map(lost).collect()
+    }
+
     /// Has `ops` drawn, by `items`, on the bitmap `id`, which is as `info` says: over the
-    /// last picture of one that the GPU process has. If that lost it, this is all there is
-    /// on it, wherever it is now to be drawn. One that the thread has goes there, if it is
-    /// `shown`, once the GPU process draws such: it may have begun to since.
+    /// last picture of one that the GPU process has. Not if that lost it ([`Self::lost`]):
+    /// its page is to hear of it first. One that the thread has goes there, if an element
+    /// shows it, once the GPU process draws such: it may have begun to since.
     pub(crate) fn draw(
         &mut self,
         id: u64,
         ops: Vec<PaintOp>,
         info: BitmapInfo,
-        is_shown: bool,
+        shown_by: Option<NodeId>,
         items: &mut Vec<Item>,
     ) {
         let Some(Resource { on_gpu, .. }) = self.resources.get_mut(&id) else {
             return;
         };
-        let BitmapInfo {
-            size,
-            opaque,
-            background,
-        } = info;
-        let mut is_moved = false;
-        if on_gpu.as_ref().is_some_and(|it| it.canvas.is_lost()) {
-            // What it took is given back first.
-            *on_gpu = None;
-            *on_gpu = OnGpu::new(self.sink.as_ref(), size);
-            if on_gpu.is_none() {
-                items.push(Item::Create {
-                    id,
-                    size,
-                    opaque,
-                    background,
-                    pixels: None,
-                });
-            }
-        } else if on_gpu.is_none() && is_shown {
-            *on_gpu = OnGpu::new(self.sink.as_ref(), size);
-            is_moved = on_gpu.is_some();
+        let BitmapInfo { size, opaque, .. } = info;
+        let is_moved = on_gpu.is_none();
+        if let Some(element) = shown_by.filter(|_| is_moved) {
+            *on_gpu = OnGpu::new(self.sink.as_ref(), element, size);
         }
         let Some(on_gpu) = on_gpu else {
             items.push(Item::Draw { id, ops });
             return;
         };
+        if on_gpu.canvas.is_lost() {
+            return;
+        }
         let (image, picture) = on_gpu.canvas.next_picture();
         let canvas = CanvasToDraw {
             picture,
@@ -615,9 +617,11 @@ fn run_item(
             background,
             filler,
         } => {
-            let picture = picture.as_ref().zip(sink);
-            let pixels = picture.and_then(|(picture, sink)| sink.read(picture, size));
-            if let Some(pixels) = pixels.or_else(|| filled(size, background)) {
+            let pixels = match &picture {
+                Some(picture) => sink.and_then(|sink| sink.read(picture, size)),
+                None => filled(size, background),
+            };
+            if let Some(pixels) = pixels {
                 filler.fill(Arc::new(pixels));
             }
         }
@@ -874,7 +878,7 @@ pub(crate) mod tests {
             },
             |_| Err(NoRegion::Gone),
         );
-        let canvases = GpuCanvases::new(link, read);
+        let canvases = GpuCanvases::new(link, read, || ());
         canvases.told(ON);
         let images = SharedImages::new(|_| Ok(()));
         let sink = CanvasSink::new(canvases.clone(), images, SINK);
@@ -885,6 +889,9 @@ pub(crate) mod tests {
         client_id: 1,
         sink_id: 1,
     };
+
+    /// What shows a canvas.
+    pub(crate) const ELEMENT: NodeId = NodeId::from_raw(7);
 
     /// The least size that the GPU process draws.
     const ON_GPU: Size = Size::new(128, 128);
@@ -905,16 +912,16 @@ pub(crate) mod tests {
             image_bytes: 0,
             canvas_bytes: 128 * 128 * 4 * CANVAS_PICTURES as u64,
         });
-        let resource = raster.new_resource_on_gpu(ON_GPU).unwrap();
-        assert!(raster.new_resource_on_gpu(ON_GPU).is_none());
+        let resource = raster.new_resource_on_gpu(ELEMENT, ON_GPU).unwrap();
+        assert!(raster.new_resource_on_gpu(ELEMENT, ON_GPU).is_none());
         assert!(raster.releases().is_empty());
-        assert!(raster.new_resource_on_gpu(ON_GPU).is_none());
+        assert!(raster.new_resource_on_gpu(ELEMENT, ON_GPU).is_none());
         drop(resource);
         assert!(raster.releases().is_empty());
-        assert!(raster.new_resource_on_gpu(ON_GPU).is_some());
+        assert!(raster.new_resource_on_gpu(ELEMENT, ON_GPU).is_some());
         assert!(
             CanvasRaster::default()
-                .new_resource_on_gpu(ON_GPU)
+                .new_resource_on_gpu(ELEMENT, ON_GPU)
                 .is_none()
         );
     }
@@ -925,10 +932,10 @@ pub(crate) mod tests {
     fn what_the_gpu_draws_is_sent_there_in_order() {
         let (mut raster, _, sent) = on_gpu();
         let (_resource, on_thread) = bitmap(&mut raster);
-        let there = raster.new_resource_on_gpu(ON_GPU).unwrap();
+        let there = raster.new_resource_on_gpu(ELEMENT, ON_GPU).unwrap();
         let mut items = Vec::new();
         let draw = |raster: &mut CanvasRaster, items: &mut _| {
-            raster.draw(there.id(), fill(Color::BLACK), INFO, true, items);
+            raster.draw(there.id(), fill(Color::BLACK), INFO, Some(ELEMENT), items);
         };
         let pause = |items: &mut Vec<Item>| {
             let (resume, paused) = mpsc::channel();
@@ -956,8 +963,8 @@ pub(crate) mod tests {
     }
 
     /// What the GPU process has of a bitmap is read there, after it was sent what that is
-    /// drawn by: of the last picture, or of nothing if it was never drawn on. Where there
-    /// is none to read, it is its background.
+    /// drawn by: of the last picture, which doesn't come if that is lost. One that was never
+    /// drawn on is its background.
     #[test]
     fn a_bitmap_the_gpu_has_is_read_there() {
         let (told, reads) = mpsc::channel();
@@ -971,23 +978,23 @@ pub(crate) mod tests {
             is_first.then(|| vec![7; size.checked_byte_size().unwrap()])
         });
         *sent.lock().unwrap() = Some(count.clone());
-        let there = raster.new_resource_on_gpu(ON_GPU).unwrap();
+        let there = raster.new_resource_on_gpu(ELEMENT, ON_GPU).unwrap();
         let id = there.id();
         let read = |raster: &mut CanvasRaster, mut items: Vec<Item>| {
             let snapshot = raster.snapshot(id, INFO, &mut items);
             raster.send(items, false);
-            read(&snapshot)
+            snapshot.wait_ready().then(|| snapshot.as_bytes().to_vec())
         };
         let all = |pixel: [u8; 4]| pixel.repeat(128 * 128);
-        assert!(read(&mut raster, Vec::new()) == all(INFO.background));
+        assert!(read(&mut raster, Vec::new()) == Some(all(INFO.background)));
         assert!(reads.try_recv().is_err());
-        for (is, had) in [(1, [7; 4]), (2, INFO.background)] {
+        for (is, had) in [(1, Some(all([7; 4]))), (2, None)] {
             let mut items = Vec::new();
-            raster.draw(id, fill(Color::BLACK), INFO, true, &mut items);
+            raster.draw(id, fill(Color::BLACK), INFO, Some(ELEMENT), &mut items);
             let Some(Texture::Image { image, .. }) = raster.texture(id) else {
                 panic!("it is drawn");
             };
-            assert!(read(&mut raster, items) == all(had));
+            assert!(read(&mut raster, items) == had);
             let (of, size, sent) = reads.try_recv().unwrap();
             let first = CanvasRead {
                 sink: SINK,
@@ -1016,24 +1023,27 @@ pub(crate) mod tests {
             pixels: None,
         };
         raster.send(vec![create], false);
-        let draw = |raster: &mut CanvasRaster, is_shown| {
+        let draw = |raster: &mut CanvasRaster, shown_by| {
             let mut items = Vec::new();
-            raster.draw(id, fill(Color::BLACK), INFO, is_shown, &mut items);
+            raster.draw(id, fill(Color::BLACK), INFO, shown_by, &mut items);
             assert_eq!(items.len(), 1);
             items.remove(0)
         };
-        assert!(matches!(draw(&mut raster, true), Item::Draw { .. }));
+        assert!(matches!(
+            draw(&mut raster, Some(ELEMENT)),
+            Item::Draw { .. }
+        ));
         canvases.told(ON);
-        assert!(matches!(draw(&mut raster, false), Item::Draw { .. }));
+        assert!(matches!(draw(&mut raster, None), Item::Draw { .. }));
         assert!(raster.texture(id).is_none());
-        let moves = draw(&mut raster, true);
+        let moves = draw(&mut raster, Some(ELEMENT));
         let Item::MoveToGpu { id: moved, canvas } = &moves else {
             panic!("it stays");
         };
         assert!(*moved == id && canvas.over.is_none());
         assert!(raster.texture(id).is_some());
         raster.send(vec![moves], false);
-        let draws = draw(&mut raster, true);
+        let draws = draw(&mut raster, Some(ELEMENT));
         assert!(matches!(&draws, Item::DrawOnGpu(canvas) if canvas.over.is_some()));
         assert!(!snapshot(&mut raster, id).wait_ready(), "the thread has it");
         let mut items = Vec::new();
@@ -1047,9 +1057,15 @@ pub(crate) mod tests {
     #[test]
     fn a_bitmap_that_is_moved_keeps_its_pixels() {
         let (mut raster, _, _) = on_gpu();
-        let there = raster.new_resource_on_gpu(ON_GPU).unwrap();
+        let there = raster.new_resource_on_gpu(ELEMENT, ON_GPU).unwrap();
         let mut items = Vec::new();
-        raster.draw(there.id(), fill(Color::BLACK), INFO, true, &mut items);
+        raster.draw(
+            there.id(),
+            fill(Color::BLACK),
+            INFO,
+            Some(ELEMENT),
+            &mut items,
+        );
         let Some(Item::DrawOnGpu(canvas)) = items.pop() else {
             panic!("the GPU has it");
         };
@@ -1078,10 +1094,16 @@ pub(crate) mod tests {
     #[test]
     fn what_the_gpu_is_to_draw_is_in_the_backlog() {
         let (mut raster, _, _) = on_gpu();
-        let there = raster.new_resource_on_gpu(ON_GPU).unwrap();
+        let there = raster.new_resource_on_gpu(ELEMENT, ON_GPU).unwrap();
         let resume = pause(&mut raster);
         let mut items = Vec::new();
-        raster.draw(there.id(), fill(Color::BLACK), INFO, true, &mut items);
+        raster.draw(
+            there.id(),
+            fill(Color::BLACK),
+            INFO,
+            Some(ELEMENT),
+            &mut items,
+        );
         raster.send(items, false);
         assert_eq!(raster.backlog_for_testing(), (2, 0));
         drop(resume);

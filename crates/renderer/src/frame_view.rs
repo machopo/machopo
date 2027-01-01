@@ -4660,7 +4660,7 @@ impl Frame {
             let settings = cx.canvas_context_settings(context);
             let raster = &mut self.canvas_raster;
             cx.with_canvas_data(context, |data| {
-                crate::canvas::flush_data(data, settings, flush, true, raster, items);
+                crate::canvas::flush_data(data, settings, flush, Some(canvas), raster, items);
             });
         }
     }
@@ -4684,6 +4684,18 @@ impl Frame {
         }
         self.flush_canvas(cx, canvas, canvas::CanvasFlush::Read, items);
         ShownCanvas::InTiles(self.canvas_snapshot(cx, canvas))
+    }
+
+    /// The contexts are lost of the canvases that the GPU process had and lost.
+    pub(crate) fn lose_canvases(&self, dom: &mut Dom) {
+        let lost = self.canvas_raster.lost();
+        dom.mutate(|cx| {
+            for (canvas, bitmap) in &lost {
+                if let Some(canvas) = cx.node_by_id(*canvas) {
+                    cx.lose_canvas_context(canvas, bitmap);
+                }
+            }
+        });
     }
 
     /// What `canvas` shows now that all of it is drawn, or on its way to be: `None` for
@@ -5540,7 +5552,7 @@ impl dom_api::FrameLayout for Frame {
     ) {
         let mut items = self.canvas_raster.releases();
         let raster = &mut self.canvas_raster;
-        crate::canvas::flush_data(data, settings, flush, false, raster, &mut items);
+        crate::canvas::flush_data(data, settings, flush, None, raster, &mut items);
         self.canvas_raster.send(items, false);
     }
 
@@ -8402,7 +8414,7 @@ mod tests {
                         data,
                         settings,
                         canvas::CanvasFlush::Read,
-                        true,
+                        Some(canvas),
                         &mut raster,
                         &mut items,
                     );
