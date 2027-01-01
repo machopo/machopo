@@ -2088,6 +2088,10 @@ impl RenderThread {
                 }
                 true
             }
+            MainThreadTask::CanvasesLost => {
+                self.for_each_root(|active| active.lose_canvases());
+                true
+            }
             MainThreadTask::DomTask { number } => {
                 self.run_dom_task(number);
                 true
@@ -2393,9 +2397,16 @@ impl RenderThread {
                 )
             };
             let readback = self.thread.scheduler.canvas_readback().cloned();
-            let canvases = compositor::GpuCanvases::new(link(), move |first, size| {
-                readback.as_ref()?.read(first, size)
-            });
+            let scheduler = Arc::downgrade(&self.thread.scheduler);
+            let canvases = compositor::GpuCanvases::new(
+                link(),
+                move |first, size| readback.as_ref()?.read(first, size),
+                move || {
+                    if let Some(scheduler) = scheduler.upgrade() {
+                        scheduler.canvases_lost();
+                    }
+                },
+            );
             let compositor = compositor
                 .draw_tiles_by(link())
                 .draw_canvases_by(canvases.clone());

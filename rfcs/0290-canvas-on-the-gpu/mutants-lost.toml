@@ -1,0 +1,180 @@
+# Canvases whose bitmaps go with the GPU process: who finds them, what is drawn meanwhile, and
+# what their pages hear: `compositor`, `renderer`, `canvas`, `dom`, `dom_api`.
+timeout = 240
+
+[[mutant]]
+name = "no one hears that canvases are lost"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''        if are_any_lost {'''
+to = '''        if false && are_any_lost {'''
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "canvases"]
+
+[[mutant]]
+name = "one hears that there are none lost"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''        if are_any_lost {'''
+to = '''        if true || are_any_lost {'''
+test = ["cargo", "test", "-q", "-p", "compositor", "--lib", "canvases"]
+
+[[mutant]]
+name = "all that the GPU process has are lost"
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''.filter(|it| it.canvas.is_lost())?;'''
+to = '''.filter(|_| true)?;'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "one that is lost is drawn on"
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''        if on_gpu.canvas.is_lost() {'''
+to = '''        if false {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "one that is lost is read as if nothing was on it"
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''sink.and_then(|sink| sink.read(picture, size)),'''
+to = '''sink.and_then(|sink| sink.read(picture, size)).or_else(|| filled(size, background)),'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "another element has it"
+file = "crates/renderer/src/canvas_raster.rs"
+from = '''Some((on_gpu.element, resource.held.upgrade()?))'''
+to = '''Some((NodeId::from_raw(on_gpu.element.get().wrapping_add(1)), resource.held.upgrade()?))'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "one without a bitmap is given one"
+file = "crates/renderer/src/canvas.rs"
+from = '''    if data.is_lost {'''
+to = '''    if false {'''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "what is drawn while it is lost waits"
+file = "crates/renderer/src/canvas.rs"
+from = '''        data.drop_drawn();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
+
+[[mutant]]
+name = "the main thread isn't told"
+file = "crates/renderer/src/render_thread.rs"
+from = '''                        scheduler.canvases_lost();'''
+to = '''                        drop(scheduler);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "gpu_raster::canvases_are_lost"]
+
+[[mutant]]
+name = "no canvas's context is lost"
+file = "crates/renderer/src/render_thread/documents.rs"
+from = '''            frame.lose_canvases(dom);'''
+to = '''            let _ = (dom, frame);'''
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "gpu_raster::canvases_are_lost"]
+
+[[mutant]]
+name = "one that has another bitmap is lost"
+file = "crates/dom/src/canvas.rs"
+from = '''            its.is_some_and(|its| Arc::ptr_eq(its, bitmap))'''
+to = '''            its.is_some_and(|_| true)'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "one whose bitmap has the same number is lost"
+file = "crates/dom/src/canvas.rs"
+from = '''Arc::ptr_eq(its, bitmap)'''
+to = '''its == bitmap'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "its state stays as it was"
+file = "crates/dom/src/canvas.rs"
+from = '''        self.reset_canvas_context(context, size);
+        let is_to_hear'''
+to = '''        let _ = size;
+        let is_to_hear'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "one that no one hears of is lost for good"
+file = "crates/dom/src/canvas.rs"
+from = '''data.is_lost = is_to_hear'''
+to = '''data.is_lost = is_to_hear || true'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "it isn't lost as its page hears of it"
+file = "crates/dom/src/canvas.rs"
+from = '''data.is_lost = is_to_hear'''
+to = '''data.is_lost = is_to_hear && false'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "what it showed stays"
+file = "crates/dom/src/canvas.rs"
+from = '''        // There is nothing on it.
+        self.record_canvas_draw(canvas);
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "what was drawn while it was lost is there"
+file = "crates/dom/src/canvas.rs"
+from = '''                data.drop_drawn();
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "it stays lost"
+file = "crates/dom/src/canvas.rs"
+from = '''                data.is_lost = false;
+'''
+to = ''''''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "a reset has one that is lost back"
+file = "crates/canvas/src/lib.rs"
+from = '''            is_lost,
+            ..Self::new(size)'''
+to = '''            is_lost: is_lost && false,
+            ..Self::new(size)'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "no page can prevent that it is there again"
+file = "crates/dom_api/src/canvas.rs"
+from = '''names::event::CONTEXTLOST, false, true) {'''
+to = '''names::event::CONTEXTLOST, false, true) || true {'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "the event can't be canceled"
+file = "crates/dom_api/src/canvas.rs"
+from = '''names::event::CONTEXTLOST, false, true) {'''
+to = '''names::event::CONTEXTLOST, false, false) {'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "the other can be"
+file = "crates/dom_api/src/canvas.rs"
+from = '''names::event::CONTEXTRESTORED, false, false);'''
+to = '''names::event::CONTEXTRESTORED, false, true);'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "the event bubbles"
+file = "crates/dom_api/src/canvas.rs"
+from = '''names::event::CONTEXTLOST, false, true) {'''
+to = '''names::event::CONTEXTLOST, true, true) {'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]
+
+[[mutant]]
+name = "no context says that it is lost"
+file = "crates/dom_api/src/canvas.rs"
+from = '''    Ok(with_data(cx, this, |data| data.is_lost))'''
+to = '''    Ok(with_data(cx, this, |data| data.is_lost && false))'''
+test = ["cargo", "test", "-q", "-p", "dom_js", "--test", "it", "canvas::"]

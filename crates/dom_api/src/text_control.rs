@@ -319,6 +319,7 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                     crate::webgl::run_lost(host, &canvas);
                 }
             }
+            (ElementTaskKind::CanvasLost, Some(canvas)) => crate::canvas::run_lost(host, &canvas),
             (ElementTaskKind::CanvasBlob(id), _) => crate::canvas::run_blob_task(host, id),
             (ElementTaskKind::ImageBitmap(id), _) => crate::canvas::run_image_bitmap_task(host, id),
             (ElementTaskKind::Script, Some(element)) => {
@@ -485,7 +486,8 @@ pub(crate) fn run_element_task<H: ScriptHost>(
                 | ElementTaskKind::Toggle(_)
                 | ElementTaskKind::FullscreenSteps
                 | ElementTaskKind::FullscreenRequest(_)
-                | ElementTaskKind::FullscreenExit(_),
+                | ElementTaskKind::FullscreenExit(_)
+                | ElementTaskKind::CanvasLost,
                 None,
             ) => {}
         }

@@ -183,6 +183,7 @@ pub(crate) const RESOURCE_TIMING_BUFFER_FULL: u8 = 36;
 pub(crate) const NOTIFICATION_PERMISSION: u8 = 37;
 const WEBGL_LOST: u8 = 38;
 pub(crate) const STYLE_LOADS: u8 = 39;
+const CANVAS_LOST: u8 = 40;
 
 /// What an element task does (`Cx::take_element_task_numbered`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +202,8 @@ pub enum ElementTaskKind {
     TextTrack(NameId),
     /// A canvas hears that its WebGL context is lost.
     WebGlLost,
+    /// One hears that its 2D context is.
+    CanvasLost,
     /// A canvas's `toBlob` callback called (`Cx::take_canvas_blob`), of the
     /// call the number names.
     CanvasBlob(u64),
@@ -713,6 +716,17 @@ impl<'gc> Cx<'_, 'gc> {
         true
     }
 
+    /// A task in which `canvas` hears that its 2D context is lost: whether it was queued
+    /// (its document has a window).
+    pub(crate) fn queue_canvas_lost_task(&self, canvas: NodeRef<'gc>) -> bool {
+        let Some(window) = self.window_of(self.document_of(canvas)) else {
+            return false;
+        };
+        let event = crate::names::event::CONTEXTLOST;
+        self.push_element_task(window, canvas, event, CANVAS_LOST, 0);
+        true
+    }
+
     /// A task in which `canvas` hears that its WebGL context is lost.
     pub(crate) fn queue_webgl_lost_task(&self, canvas: CanvasHost<'gc>) {
         match canvas {
@@ -1083,6 +1097,7 @@ impl<'gc> Cx<'_, 'gc> {
             TEXT_TRACK => ElementTaskKind::TextTrack(task.event_type.get()),
             CANVAS_BLOB => ElementTaskKind::CanvasBlob(data),
             WEBGL_LOST => ElementTaskKind::WebGlLost,
+            CANVAS_LOST => ElementTaskKind::CanvasLost,
             IMAGE_BITMAP => ElementTaskKind::ImageBitmap(data),
             SCRIPT => ElementTaskKind::Script,
             FILE_READ => ElementTaskKind::FileRead(

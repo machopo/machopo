@@ -197,15 +197,15 @@ test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
 [[mutant]]
 name = "a bitmap that isn't shown goes to the GPU process"
 file = "crates/renderer/src/canvas_raster.rs"
-from = '''} else if on_gpu.is_none() && is_shown {'''
-to = '''} else if on_gpu.is_none() {'''
+from = '''shown_by.filter(|_| is_moved)'''
+to = '''shown_by.or(Some(NodeId::from_raw(1))).filter(|_| is_moved)'''
 test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
 
 [[mutant]]
 name = "a bitmap stays on the thread"
 file = "crates/renderer/src/canvas_raster.rs"
-from = '''            is_moved = on_gpu.is_some();'''
-to = '''            *on_gpu = None;'''
+from = '''            *on_gpu = OnGpu::new(self.sink.as_ref(), element, size);'''
+to = '''            let _ = element;'''
 test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
 
 [[mutant]]
@@ -220,15 +220,6 @@ name = "the pixels are written over what is drawn"
 file = "crates/renderer/src/canvas_raster.rs"
 from = '''            .insert(0, PaintOp::WritePixels { x, y, size, pixels });'''
 to = '''            .push(PaintOp::WritePixels { x, y, size, pixels });'''
-test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
-
-[[mutant]]
-name = "a canvas that is lost has no pixels"
-file = "crates/renderer/src/canvas_raster.rs"
-from = '''            if let Some(pixels) = pixels.or_else(|| filled(size, background)) {
-                filler.fill(Arc::new(pixels));'''
-to = '''            if let Some(pixels) = pixels {
-                filler.fill(Arc::new(pixels));'''
 test = ["cargo", "test", "-q", "-p", "renderer", "--lib", "canvas"]
 
 [[mutant]]

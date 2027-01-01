@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use canvas::bitmap::{ImageBitmapData, ImageBitmapOptions, ImageBitmapSourceData};
 use canvas::export::{ExportBitmap, ImageEncoding};
 use canvas::{
-    CanvasColorStop, CanvasData, CanvasGradientKind, CanvasPatternData, CanvasSettings,
-    CanvasStyle, CanvasStyleTarget, DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH,
+    CanvasColorStop, CanvasData, CanvasGradientKind, CanvasPatternData, CanvasResource,
+    CanvasSettings, CanvasStyle, CanvasStyleTarget, DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH,
     PredefinedColorSpace, TextMetricsValues, parse_non_negative_integer,
 };
 use elise::{External, Gc, GcObject, HeapVector, JsEdge, Member, Persistent};
@@ -1297,6 +1297,39 @@ impl<'gc> Cx<'_, 'gc> {
             levels
         });
         self.clear_canvas_2d_styles(context, 0..levels);
+    }
+
+    /// The context of `canvas` is lost, if `bitmap` is its: that is gone (HTML's "context
+    /// lost steps"). Its page hears of it in a task of its own, and it has another after that
+    /// if script lets it ([`Self::restore_canvas_context`]); at once if there is no one to
+    /// hear it.
+    pub fn lose_canvas_context(&self, canvas: NodeRef<'gc>, bitmap: &Arc<CanvasResource>) {
+        let Some(context) = self.canvas_context(canvas) else {
+            return;
+        };
+        let size = self.with_canvas_data(context, |data| {
+            let its = data.resource.as_ref();
+            its.is_some_and(|its| Arc::ptr_eq(its, bitmap))
+                .then_some(data.size)
+        });
+        let Some(size) = size else {
+            return;
+        };
+        self.reset_canvas_context(context, size);
+        let is_to_hear = self.queue_canvas_lost_task(canvas);
+        self.with_canvas_data(context, |data| data.is_lost = is_to_hear);
+        // There is nothing on it.
+        self.record_canvas_draw(canvas);
+    }
+
+    /// The context of `canvas`, which is lost, has another bitmap, with nothing on it.
+    pub fn restore_canvas_context(&self, canvas: NodeRef<'gc>) {
+        if let Some(context) = self.canvas_context(canvas) {
+            self.with_canvas_data(context, |data| {
+                data.drop_drawn();
+                data.is_lost = false;
+            });
+        }
     }
 
     /// Resets an HTML `<canvas>` 2D context.

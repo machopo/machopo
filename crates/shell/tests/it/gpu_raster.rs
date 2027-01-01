@@ -79,6 +79,21 @@ impl Machopo {
         assert!(done.unwrap().get("exceptionDetails").is_none());
     }
 
+    /// The GPU process ends, and there is another in its place.
+    fn lose_gpu_process(&mut self) {
+        let process = gpu_pid(&mut self.browser);
+        let crash = json!({ "url": "about:gpucrash" });
+        let from_the_address_bar = "Machopo.navigateFromAddressBar";
+        self.browser
+            .call(None, from_the_address_bar, crash)
+            .unwrap();
+        let start = Instant::now();
+        while gpu_pid(&mut self.browser) == process {
+            assert!(start.elapsed() < LONG, "no other in place of {process}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// The window, once tiles were given the GPU process more than `before` times.
     fn capture_after(&mut self, before: usize) -> Vec<u8> {
         let start = Instant::now();
@@ -159,15 +174,8 @@ fn the_gpu_process_draws_pages_as_their_own_do() {
         assert_eq!(gpu.logged("parts="), before + 1, "{change}");
     }
 
-    let (process, before) = (gpu_pid(&mut gpu.browser), gpu.drawn_by_gpu());
-    let crash = json!({ "url": "about:gpucrash" });
-    let from_the_address_bar = "Machopo.navigateFromAddressBar";
-    gpu.browser.call(None, from_the_address_bar, crash).unwrap();
-    let start = Instant::now();
-    while gpu_pid(&mut gpu.browser) == process {
-        assert!(start.elapsed() < LONG, "no other in place of {process}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let before = gpu.drawn_by_gpu();
+    gpu.lose_gpu_process();
     let again = gpu.capture_after(before);
     let off = farthest(&again, by_cpu.last().unwrap());
     assert!(off <= 4, "{off}");
@@ -334,4 +342,70 @@ fn the_gpu_process_draws_canvases_as_the_cpu_does() {
 fn pages_read_the_canvases_that_the_gpu_process_draws() {
     let gpu = draws_canvases_as_the_cpu_does("canvas-read", READS);
     assert!(gpu.browser.end().success());
+}
+
+/// Canvases that hear in `log` that they are lost, and are drawn again as they are there
+/// again: one that is shown, one that isn't, for it wants to be lost, and one that the CPU
+/// draws, as it is small.
+const LOST: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
+    body { margin: 8px; background: #eef; }\
+    #gone { visibility: hidden; }\
+    </style><p>Sphinx of black quartz<p>\
+    <canvas id=back width=160 height=140></canvas>\
+    <canvas id=small width=90 height=90></canvas>\
+    <canvas id=gone width=160 height=140></canvas>\
+    <script>\
+    const log = [];\
+    const all = ['back', 'small', 'gone'].map(id => document.getElementById(id).getContext('2d'));\
+    function draw(context) {\
+        context.fillStyle = '#07c8'; context.fillRect(10, 10, 60, 60);\
+        context.beginPath(); context.arc(60, 60, 25, 0, 7);\
+        context.fillStyle = '#c37a'; context.fill();\
+    }\
+    const has = context => context.getImageData(20, 20, 1, 1).data[3] > 0;\
+    for (const context of all) {\
+        const { canvas } = context;\
+        canvas.oncontextlost = event => {\
+            log.push(`${canvas.id} is lost: ${context.isContextLost()}, ${has(context)}`);\
+            if (canvas.id == 'gone') event.preventDefault();\
+        };\
+        canvas.oncontextrestored = () => {\
+            log.push(`${canvas.id} is back: ${!context.isContextLost()}, ${has(context)}`);\
+            draw(context);\
+        };\
+    }\
+    async function hear() {\
+        while (log.length < 3) await new Promise(done => setTimeout(done, 5));\
+        draw(all[2]);\
+        const are = all.map(context => [context.isContextLost(), has(context)].join());\
+        const expected = [\
+            ...['back is lost: true, false', 'back is back: true, false'],\
+            'gone is lost: true, false',\
+        ];\
+        const told = [...log].sort().join() == [...expected].sort().join();\
+        if (!told || are.join(' ') != 'false,true false,true true,false')\
+            throw new Error(JSON.stringify([log, are]));\
+    }\
+    </script>";
+
+/// Canvases go with the GPU process that has them: their pages hear of it, and draw them
+/// again. What the CPU drew stays.
+#[test]
+fn canvases_are_lost_with_the_gpu_process() {
+    let server = server(&[("/", Route::ok("text/html", LOST))]);
+    let mut machopo = Machopo::start("canvas-lost", &["--gpu-raster=any", "--gpu-canvas"]);
+    let session = machopo.browser.attach();
+    machopo.browser.navigate(&session, &server.url("/"));
+    machopo.capture_after(0);
+    machopo.change(&session, "all.forEach(draw)");
+    let before = machopo.browser.capture().1;
+    assert!(machopo.logged("canvases_on_gpu=") > 0);
+    machopo.change(&session, "if (log.length) throw 0");
+
+    machopo.lose_gpu_process();
+    machopo.change(&session, "hear()");
+    let after = machopo.browser.capture().1;
+    let off = farthest(&after, &before);
+    assert!(off <= 8, "{off}");
+    assert!(machopo.browser.end().success());
 }

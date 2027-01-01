@@ -16,7 +16,7 @@ impl NodeId {
     /// written (a WebDriver element reference), or a DOM's own number for
     /// a node. Safe whatever `raw` is: ids are never reused, and one never
     /// given, or whose node was collected, finds nothing.
-    pub fn from_raw(raw: u32) -> Self {
+    pub const fn from_raw(raw: u32) -> Self {
         Self(raw)
     }
 }

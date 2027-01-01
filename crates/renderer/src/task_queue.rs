@@ -132,6 +132,9 @@ pub(crate) enum MainThreadTask {
     /// From the IO thread, or whoever draws WebGL: a context is lost, or there may be room for
     /// one (`Cx::webgl_news`).
     WebGlNews,
+    /// From the compositor thread: canvases that the GPU process had are lost
+    /// (`Frame::lose_canvases`).
+    CanvasesLost,
     /// The DOM's task numbered `number` (`dom::TaskWaker`): queued as the
     /// DOM numbered it, or as it came due (a timer's).
     DomTask { number: u64 },
@@ -649,6 +652,11 @@ impl MainThreadScheduler {
                 scheduler.post_best_effort(TaskQueue::Internal, MainThreadTask::WebGlNews);
             }
         })
+    }
+
+    /// Has the main thread look for the canvases that the GPU process lost.
+    pub(crate) fn canvases_lost(&self) {
+        self.post_best_effort(TaskQueue::Internal, MainThreadTask::CanvasesLost);
     }
 
     /// What the main thread's DOM tells of its tasks (`dom::TaskWaker`):
@@ -2566,6 +2574,7 @@ mod tests {
             }
             MainThreadTask::PlaceholderFrames => "placeholder frames".to_owned(),
             MainThreadTask::WebGlNews => "webgl news".into(),
+            MainThreadTask::CanvasesLost => "canvases lost".into(),
             MainThreadTask::DomTask { number } => format!("dom {number}"),
             MainThreadTask::Internal(task) => format!("internal {task:?}"),
             MainThreadTask::NavigationBody { navigation_id, .. } => {

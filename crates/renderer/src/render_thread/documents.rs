@@ -5368,6 +5368,13 @@ impl ActiveRoot<'_> {
         }
     }
 
+    /// The contexts are lost of the canvases that the GPU process had and lost.
+    pub(super) fn lose_canvases(&mut self) {
+        if let Some((dom, frame)) = engine_frame(self.engine, self.root.root_frame) {
+            frame.lose_canvases(dom);
+        }
+    }
+
     /// An image the DOM's list of available images fetched.
     pub(super) fn image_loaded(&mut self, key: &dom::ImageCacheKey, result: &LoadResult) -> bool {
         if self.engine.is_none() {

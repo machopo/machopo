@@ -50,7 +50,7 @@ impl Page {
         read: impl Fn(CanvasRead, Size) -> Option<Vec<u8>> + Send + Sync + 'static,
     ) -> Self {
         let (sent, viz) = (Gpu::of(RasterRecorder::Canvases), FakeGpu::default());
-        let canvases = GpuCanvases::new(sent.link(), read);
+        let canvases = GpuCanvases::new(sent.link(), read, || ());
         canvases.told(msg);
         Self {
             sink: CanvasSink::new(canvases.clone(), viz.images.clone(), SINK),
@@ -349,7 +349,7 @@ fn a_new_canvas_that_is_drawn_here_isnt_read() {
 #[test]
 fn canvases_are_the_gpu_processs_while_it_draws_them() {
     let (sent, viz) = (Gpu::of(RasterRecorder::Canvases), FakeGpu::default());
-    let canvases = GpuCanvases::new(sent.link(), |_, _| None);
+    let canvases = GpuCanvases::new(sent.link(), |_, _| None, || ());
     let sink = CanvasSink::new(canvases.clone(), viz.images.clone(), SINK);
     assert!(sink.canvas(LEAST).is_none());
     canvases.told(ON);
@@ -861,4 +861,28 @@ fn an_image_is_sent_once_for_all_canvases() {
     );
     page.draw(vec![one.drawn(draw()), other.drawn(draw())]);
     assert_eq!(page.batches().len(), 1);
+}
+
+/// Whoever is to hear that canvases are lost does as some are: not if there are none, or
+/// only what is shown of them yet.
+#[test]
+fn it_is_told_that_canvases_are_lost() {
+    let (sent, viz) = (Gpu::of(RasterRecorder::Canvases), FakeGpu::default());
+    let (lost, losses) = crossbeam_channel::unbounded();
+    let canvases = GpuCanvases::new(sent.link(), |_, _| None, move || lost.send(()).unwrap());
+    let sink = CanvasSink::new(canvases.clone(), viz.images.clone(), SINK);
+    let times = || losses.try_iter().count();
+    canvases.told(ON);
+    assert_eq!(times(), 0);
+    let canvas = sink.canvas(LEAST).unwrap();
+    assert!(!canvas.is_lost());
+    for lose in [|| GpuRasterClientMsg::Off, || ON] {
+        canvases.told(lose());
+        assert_eq!((canvas.is_lost(), times()), (true, 1));
+    }
+    canvases.lost_context();
+    assert_eq!(times(), 1);
+    drop(canvas);
+    canvases.lost_context();
+    assert_eq!(times(), 0);
 }

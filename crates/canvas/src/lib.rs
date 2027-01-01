@@ -269,6 +269,9 @@ pub struct CanvasData {
     /// `reset()` keeps it, as Blink does; a new width or height makes it
     /// clean again (`dom_api`'s).
     pub origin_clean: bool,
+    /// HTML's "context lost": the GPU process that had the bitmap went, and its page hasn't
+    /// heard of that yet, or wants no other. Nothing is drawn till there is one.
+    pub is_lost: bool,
 }
 
 impl CanvasData {
@@ -287,6 +290,7 @@ impl CanvasData {
             readbacks: 0,
             drawn_here: false,
             origin_clean: true,
+            is_lost: false,
         }
     }
 
@@ -331,18 +335,20 @@ impl CanvasData {
     /// HTML's "reset the rendering context to its default state", for a
     /// bitmap of `size`: the default state, nothing recorded, the bitmap
     /// cleared (here again: another thread's lets go of it). Where it is
-    /// drawn stays.
+    /// drawn stays, and so does whether it is lost.
     pub fn reset(&mut self, size: (u32, u32)) {
         let Self {
             origin_clean,
             readbacks,
             drawn_here,
+            is_lost,
             ..
         } = *self;
         *self = Self {
             origin_clean,
             readbacks,
             drawn_here,
+            is_lost,
             ..Self::new(size)
         };
     }
@@ -358,6 +364,15 @@ impl CanvasData {
         self.resource = None;
         self.snapshot = None;
         self.origin_clean = true;
+    }
+
+    /// Drops what was drawn while the context is lost: it has no bitmap. The drawing
+    /// state stays as script made it since.
+    pub fn drop_drawn(&mut self) {
+        self.ops.clear();
+        self.matrix = None;
+        self.pixels = None;
+        self.snapshot = None;
     }
 
     /// Whether the bitmap can have pixels (`is_valid_bitmap_size`). A
