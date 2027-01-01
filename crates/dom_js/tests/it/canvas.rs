@@ -2916,7 +2916,7 @@ fn what_the_gpu_draws_offscreen_is_on_the_element() {
             let canvas = cx.element_by_id(document.get(cx.gc), "shown").unwrap();
             cx.apply_placeholder_frames().then(|| {
                 let on = cx.canvas_presented(canvas).map(|by| match by {
-                    dom::PresentedBy::Context2d { canvas, opaque } => (canvas.id(), opaque),
+                    dom::PresentedBy::Canvas { canvas, opaque } => (canvas.id(), opaque),
                     by => panic!("{by:?}"),
                 });
                 (cx.canvas_size(canvas), on)

@@ -63,7 +63,8 @@ pub use begin_frame_observers::{BeginFrameNotify, BeginFrameRegistrar, BeginFram
 pub use frame_sink::LayerTreeFrameSink;
 pub use gpu_raster::GpuRasterLink;
 pub use gpu_raster::canvases::{
-    CanvasToDraw, GpuCanvas, GpuCanvases, PictureToCome, PresentedCanvas, VideoOnGpu,
+    CanvasToDraw, CanvasesOfWebGl, GpuCanvas, GpuCanvases, PictureToCome, PresentedCanvas,
+    VideoOnGpu, texture_of,
 };
 pub use image_decode_pool::{
     DecodeCancelToken, DecodePriority, ImageDecodePool, ImageDecodeScheduler,

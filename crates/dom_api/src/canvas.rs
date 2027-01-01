@@ -248,7 +248,7 @@ fn placeholder_snapshot<'gc>(
             });
             frame.image = image.map(|image| (image, false));
         }
-        Some(PresentedBy::Context2d { canvas, opaque }) => {
+        Some(PresentedBy::Canvas { canvas, opaque }) => {
             frame.image = canvas.image().map(|image| (image, opaque));
         }
         None => {}
@@ -1447,7 +1447,7 @@ pub fn flush_dirty_placeholders(cx: &ApiCx<'_, '_>, time: PlaceholderFlush) {
                         size: placeholder_size,
                         image: None,
                         origin_clean: with_data(cx, context, |data| data.origin_clean),
-                        presented: Some(PresentedBy::Context2d {
+                        presented: Some(PresentedBy::Canvas {
                             canvas: presented,
                             opaque: !settings.alpha,
                         }),
@@ -1478,11 +1478,16 @@ pub fn flush_dirty_placeholders(cx: &ApiCx<'_, '_>, time: PlaceholderFlush) {
                 if let Some((img, origin_clean)) = cx.with_bitmap_renderer_bitmap(renderer, |bmp| {
                     (bmp.premultiplied_for_draw(), bmp.origin_clean)
                 }) {
+                    let presented = img.as_ref().and_then(|img| present_image(cx, img, canvas));
+                    let presented = presented.map(|canvas| PresentedBy::Canvas {
+                        canvas,
+                        opaque: false,
+                    });
                     PlaceholderFrame {
                         size: placeholder_size,
-                        image: img.map(|img| (img, false)),
+                        image: img.filter(|_| presented.is_none()).map(|img| (img, false)),
                         origin_clean,
-                        presented: None,
+                        presented,
                     }
                 } else {
                     PlaceholderFrame {
@@ -1513,14 +1518,39 @@ fn present<'gc>(
 ) -> Option<Arc<dyn canvas::PresentedCanvas>> {
     let this = CanvasContext2dRef::Offscreen(context);
     let settings = cx.canvas_2d_settings(this);
+    cx.with_canvas_2d_data(this, |data| {
+        present_by(cx, canvas, |layout, on| {
+            layout.present_canvas_data(data, settings, on)
+        })
+    })
+}
+
+/// Has `image`, which is on `canvas` now, be shown past the page, if the GPU process has it.
+fn present_image<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    image: &gfx::ImageData,
+    canvas: Gc<'gc, EventTargetImpl>,
+) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+    if !image.is_on_gpu() {
+        return None;
+    }
+    present_by(cx, canvas, |layout, on| layout.present_image(image, on))
+}
+
+/// What `present` has the layout of `canvas`'s document show past the page, where it showed
+/// what was on `canvas` before, if it did.
+fn present_by<'gc>(
+    cx: &ApiCx<'_, 'gc>,
+    canvas: Gc<'gc, EventTargetImpl>,
+    present: impl FnOnce(
+        &mut dyn crate::layout::FrameLayout,
+        Option<&dyn canvas::PresentedCanvas>,
+    ) -> Option<Arc<dyn canvas::PresentedCanvas>>,
+) -> Option<Arc<dyn canvas::PresentedCanvas>> {
     let on = cx.offscreen_presented(canvas);
     let execution_context = cx.offscreen_canvas_execution_context(canvas);
     let document = execution_context.and_then(|it| cx.context_document_id(it));
-    cx.with_canvas_2d_data(this, |data| {
-        cx.lend_frame_layout(document, |layout| {
-            layout.present_canvas_data(data, settings, on.as_deref())
-        })
-    })?
+    cx.lend_frame_layout(document, |layout| present(layout, on.as_deref()))?
 }
 
 fn opaque_blank_frame(size: (u32, u32), alpha: bool) -> Option<(gfx::ImageData, bool)> {

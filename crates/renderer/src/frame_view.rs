@@ -448,7 +448,7 @@ pub(crate) enum ShownCanvas {
 fn presented_texture(presented: PresentedBy) -> Texture {
     let (by, held): (_, Arc<dyn Any + Send + Sync>) = match presented {
         PresentedBy::WebGl(context) => (Presenter::WebGl(context.context()), context),
-        PresentedBy::Context2d { canvas, .. } => {
+        PresentedBy::Canvas { canvas, .. } => {
             (Presenter::Canvas(PresentedCanvasId(canvas.id())), canvas)
         }
     };
@@ -4699,7 +4699,12 @@ impl Frame {
             }
         }
         self.flush_canvas(cx, canvas, canvas::CanvasFlush::Read, items);
-        ShownCanvas::InTiles(self.canvas_snapshot(cx, canvas))
+        let snapshot = self.canvas_snapshot(cx, canvas);
+        match snapshot.as_ref().and_then(compositor::texture_of) {
+            // An `ImageBitmap`'s, that would be read back for the tiles.
+            Some(texture) => ShownCanvas::OnLayer(texture),
+            None => ShownCanvas::InTiles(snapshot),
+        }
     }
 
     /// The contexts are lost of the canvases that the GPU process had and lost.
@@ -5588,6 +5593,14 @@ impl dom_api::FrameLayout for Frame {
     ) -> Option<Arc<dyn canvas::PresentedCanvas>> {
         self.flush_canvas_data(data, settings, canvas::CanvasFlush::Draw);
         self.canvas_raster.present(data.resource.as_ref()?.id(), on)
+    }
+
+    fn present_image(
+        &mut self,
+        image: &gfx::ImageData,
+        on: Option<&dyn canvas::PresentedCanvas>,
+    ) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+        self.canvas_raster.present_image(image, on)
     }
 
     fn shape_canvas_text(
@@ -8876,7 +8889,7 @@ mod tests {
                 size: (20, 10),
                 image: None,
                 origin_clean: true,
-                presented: Some(PresentedBy::Context2d {
+                presented: Some(PresentedBy::Canvas {
                     canvas: presents.clone(),
                     opaque: false,
                 }),

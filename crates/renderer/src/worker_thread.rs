@@ -201,6 +201,16 @@ impl dom_api::FrameLayout for WorkerCanvasLayout {
         self.canvas_raster.present(data.resource.as_ref()?.id(), on)
     }
 
+    fn present_image(
+        &mut self,
+        image: &gfx::ImageData,
+        on: Option<&dyn canvas::PresentedCanvas>,
+    ) -> Option<Arc<dyn canvas::PresentedCanvas>> {
+        let raster = &mut self.canvas_raster;
+        raster.draw_by(|| self.scheduler.gpu_canvases());
+        raster.present_image(image, on)
+    }
+
     fn lost_canvases(&self) -> Vec<Arc<canvas::CanvasResource>> {
         let lost = self.canvas_raster.lost().into_iter();
         lost.map(|(_, bitmap)| bitmap).collect()
@@ -250,6 +260,7 @@ impl dom_api::FrameLayout for WorkerCanvasLayout {
         let webgl = self.webgl.as_ref();
         let webgl = webgl.ok_or(webgl::NoContext::NoGpu)?;
         let (context, created) = webgl.create(wanted, self.local_root)?;
+        let context = context.with_canvases(self.scheduler.gpu_canvases());
         Ok((Box::new(context), created))
     }
 
@@ -4662,6 +4673,24 @@ mod tests {
             assert_eq!(frames(&layout), count);
         }
         drop(resume);
+    }
+
+    /// A worker that draws nothing itself presents an image that it was given.
+    #[test]
+    fn a_worker_presents_an_image_that_it_was_given() {
+        use dom_api::FrameLayout;
+
+        let (_, canvases, _) = crate::canvas_raster::tests::on_gpu();
+        let scheduler = Arc::new(MainThreadScheduler::default());
+        scheduler.set_gpu_canvases(&canvases);
+        let (to_browser, _from_renderer) = crossbeam_channel::unbounded();
+        let fonts = WorkerFonts::new(true, Arc::new(SystemFontSource::None), Default::default());
+        let mut layout = WorkerCanvasLayout::new(fonts, to_browser.into(), scheduler, None, None);
+        let canvas = canvases.canvas(gfx::Size::new(200, 100)).unwrap();
+        let (picture, _) = canvas.next_picture();
+        let image = canvas.snapshot(&picture).unwrap();
+        let on = layout.present_image(&image, None).unwrap();
+        assert_eq!(on.image(), Some(image));
     }
 
     /// The GPU process draws a worker's canvas, which the worker hears is lost as a task. It

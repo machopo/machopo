@@ -179,6 +179,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 - **每次 flush 是一張新的圖**，畫在上一張上面（`BatchTile::over`）；一開始就整張蓋掉的，不看上一張。一批放不下時切成幾段，一段畫在另一段上面。
 - 和 WebGL 的 canvas 一樣自己是一層，換一張圖不用重新 paint。
 - **`transferControlToOffscreen()` 拿來的，畫好的直接給 Viz**，不經過頁面的 main thread，和上面 WebGL 的走同一條路。算形狀的那條 thread 送出一張之後接著送 `GpuRasterMsg::Present`（`GpuCanvas::present`），說那個 canvas（`PresentedCanvasId`）從現在起是這張；上一張等這時候才放掉。頁面拿著它的把手（`PresentedCanvas`），`drawImage`、`toDataURL` 用的是最新的那張；worker 結束了，最後一張就留在畫面上。頁面的 frame 裡已經沒有它、Viz 也收到那個 frame 之後才放掉把手，所以搬回 CPU 畫時不會閃一下空的。
+- **`bitmaprenderer` 顯示的是 `ImageBitmap` 的那張圖**，在 GPU process 裡的不讀回來：頁面的 canvas 自己一層（`compositor::texture_of`），`transferControlToOffscreen()` 拿來的直接給 Viz（`GpuCanvases::present`），都不用複製。多小都是，因為畫進 tile 就要讀。由 CPU 畫的照舊畫進 tile。
 - **畫好還沒上畫面的圖擋著下一個 `BeginFrame`**（`DisplayCore::is_behind`）：這種 canvas 換圖沒有 frame 跟著，沒有它的話，GPU 畫不完的 worker 會一直往前排。算形狀的 thread 那邊照舊最多落後兩格，交出去一張算一格。
 - **頁面的 commit 等它的圖送出去才換上**（`ProxyImpl::unless_canvases_are_to_come`），和等圖片解碼是同一個位置：等的時候照樣捲得動，畫的是前一個 frame。送出去就好，不等 GPU 畫完：GPU process 照收到的順序做，所以 frame 用到時已經在了。看不到的頁面不等。
 - **畫到另一個 canvas 不讀像素**：快照是 `gfx::ImageData::on_gpu`，只有編號，錄的時候借給那一批（`TileBatch::lent`），GPU process 直接拿那張圖來畫。要畫別條 thread 還沒送出去的圖時，先等它送出去。
@@ -186,7 +187,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 - **WebGL 畫的也不讀回來**（`webgl::Context::snapshot`）：renderer 送兩則訊息，不等回答。一則給 WebGL（`WebGlMsg::Copy`）：把現在的圖交出去，自己留一份接著畫。一則給 Viz（`GpuRasterMsg::WebGl`）：那張圖是 canvas 的圖了，編號是這個。之後和另一個 canvas 的快照一樣。Viz 把它翻正、換成 sRGB、乘上 alpha（`webgl_converter`），所以後面的程式不用知道它是 WebGL 畫的。沒有再對 WebGL 下指令之前，同一張快照一直用。
 - **WebGL 還沒畫好時，只有這個 process 的 canvas 等**（`viz` 的 `CanvasCommands`，Chromium 的 `gpu::Scheduler` 的 sequence）：那一則和之後的指令留在 Viz 的 thread 上，圖畫好了照順序放行。用到那些 canvas 的 frame 也等；同一個 process 的 tile 和別的頁面不等，`CrGpuMain` 從來不停下來等 WebGL。
 - **反過來，當 WebGL 的 texture 時也不讀**（`webgl::Context::tex_image_of_canvas`，用法的條件和影片一樣；快照、`ImageBitmap` 和別的 WebGL canvas 都是同一種圖）：renderer 也送兩則。一則給 WebGL（`WebGlMsg::Canvas`）：接下來的 texture 用編號是這個的圖。一則給 Viz（`GpuRasterMsg::ForWebGl`）：把這張圖給等著它的 context；由畫那張圖的 thread 在圖之後送，main thread 不等。Viz 的 thread 照 canvas 的順序交出去，`WebGL` thread 轉成 texture 要的樣子（上下顛倒、除掉 alpha），之後和影片走同一條路（`viz` 的 `webgl/sources.rs`）。
-- **圖還沒畫好時，只有那個 WebGL 的 context 等**（`viz` 的 `webgl/contexts.rs` 和 `canvases_for_webgl.rs`）：它排到那一則時不再輪到，圖交出來了再排進去，`WebGL` thread 照樣做別的 context 的。兩邊不會互相等：renderer 的 main thread 先等 canvas 的圖送出去，才叫 context 等它（`GpuCanvases::for_webgl`）。context 拿著的圖另外算在 process 的記憶體裡，最多和它的 canvas 可以用的一樣多，超過的就當作沒有。
+- **圖還沒畫好時，只有那個 WebGL 的 context 等**（`viz` 的 `webgl/contexts.rs` 和 `canvases_for_webgl.rs`）：它排到那一則時不再輪到，圖交出來了再排進去，`WebGL` thread 照樣做別的 context 的。兩邊不會互相等：一個 context 等著的 canvas 都送出去之後，才拿它畫的去畫別的 canvas（`CanvasesOfWebGl`）；每個 context 只等自己的，頁面不會等 worker 的。context 拿著的圖另外算在 process 的記憶體裡，最多和它的 canvas 可以用的一樣多，超過的就當作沒有。
 - **讀像素**（`getImageData()`、`toDataURL()`、畫到由 CPU 畫的 canvas）：`CanvasRaster` thread 向 GPU process 要（`GpuRasterMsg::Read`），排在之前畫的後面，一次最多 8 MiB，一個 process 同時只有一個在讀。每次一定有回答，不見了的沒有像素，`getImageData()` 讀到的是空的；回答由 IO thread 直接交給等的那條 thread（`renderer` 的 `CanvasReadback`），不經過 compositor thread，因為它可能正在等 `CanvasRaster` 的圖。GPU process 這一側每次讀用一條臨時的 thread 等 GPU，不擋別的頁面。
 - **兩邊搬**：`getImageData()` 第二次起搬回 main thread 畫，和 CPU 的 canvas 一樣。反過來，GPU process 說可以畫之前就有的 canvas，下一次畫時把像素當成第一張送過去。
 - 一批放不下的一筆，或比 GPU process 留的還大的圖片：把 canvas 讀回來，這次剩下的由 CPU 畫完，再把像素送過去。canvas 還是 GPU process 的。
