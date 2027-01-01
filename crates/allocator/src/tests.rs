@@ -18,13 +18,13 @@ const IN_CHILD: &str = "ALLOCATOR_TEST_CHILD";
 /// kept is settled by a process's first allocation, and a test that reads the
 /// sums can't have another's allocations in them. `name` is the test's.
 fn with_ledger(name: &str, test: impl FnOnce()) {
-    if memory::usage().is_some() {
+    // Miri starts no processes, and runs the tests one at a time. A ledger
+    // kept for the tests themselves isn't enough elsewhere: they share it.
+    if cfg!(miri) || std::env::var_os(IN_CHILD).is_some() {
+        let kept = memory::usage().is_some();
+        assert!(kept, "asked for a ledger, and none is kept");
         return test();
     }
-    assert!(
-        std::env::var_os(IN_CHILD).is_none(),
-        "asked for a ledger, and none is kept"
-    );
     let child = Command::new(std::env::current_exe().expect("this test's executable"))
         .args(["--exact", &format!("tests::{name}"), "--nocapture"])
         .env("MACHOPO_MEMORY_PARTS", "1")
