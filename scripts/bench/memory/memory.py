@@ -118,9 +118,10 @@ def rows(kinds: list[dict]) -> list[tuple[str, list]]:
             of = [column["sources"].get(source, {}) for column in columns]
             apart = "" if any(each.get("inTotal") for each in of) else " (not in the total)"
             in_use = [each.get("inUse") for each in of]
-            line(f"{source}{apart}", [each.get("held") for each in of], in_use)
-            line("– in use", in_use)
             within = [each.get("within", {}) for each in of]
+            under = [*in_use, *(size for each in within for size in each.values())]
+            line(f"{source}{apart}", [each.get("held") for each in of], under)
+            line("– in use", in_use)
             most = {name: max(each.get(name, 0) for each in within) for each in within for name in each}
             for name in sorted(most, key=lambda name: (-most[name], name)):
                 line(f"– {name}", [each.get(name) for each in within])

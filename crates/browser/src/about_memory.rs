@@ -150,8 +150,10 @@ fn write_dump(
     let said = |bytes: Option<u64>| bytes.map_or_else(|| "–".to_owned(), megabytes);
     for source in Source::ALL {
         let amount = dump.of(source);
-        // Every process has a little of some that aren't for it.
+        // Every process has a little of some that aren't for it. What it is for may be
+        // known where how much there is isn't.
         let most = amount.in_use.max(amount.held).unwrap_or(0);
+        let most = most.max(dump.of_kinds(source));
         if most < TENTH / 2 {
             continue;
         }
@@ -306,6 +308,21 @@ mod tests {
         ];
         assert!(rows.map(at).is_sorted(), "{page}");
         assert_eq!(page.matches("class=\"part\"").count(), 4, "{page}");
+    }
+
+    /// Of a driver that doesn't say how much it has: nor is there an Other then.
+    #[test]
+    fn the_kinds_are_said_where_how_much_there_is_isnt() {
+        let mut dump = dump();
+        dump.add_kind(Kind::Tiles, 3 * MIB);
+        let page = markup(Some(&[renderer(Some(dump))]));
+        let gpu = page.find("<td>GPU").unwrap();
+        let (head, kinds) = page[gpu..].split_once("<tr class=\"part\">").unwrap();
+        assert!(head.ends_with("</small><td>–<td>–"), "{page}");
+        assert!(
+            kinds.starts_with("<td>Tiles<td>3.0 MB<td><tr class=\"sum\">"),
+            "{page}"
+        );
     }
 
     /// Before the first number of a process: how to read them.

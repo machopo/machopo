@@ -160,6 +160,13 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual([name for name, _ in lines][3:5], ["Shared memory (not in the total)", "– in use"])
         self.assertEqual(values(lines, "Shared memory (not in the total)"), [["–"]])
 
+    def test_the_kinds_of_what_nobody_says_how_much_there_is_of_are_under_it(self):
+        only = process("GPU", 10, 4)
+        only["sources"].append({"name": "GPU", "inTotal": False, "kinds": [{"name": "Tiles", "inUse": MB}]})
+        lines = memory.rows([memory.by_kind([only])])
+        self.assertEqual([name for name, _ in lines][3:5], ["GPU (not in the total)", "– Tiles"])
+        self.assertEqual(values(lines, "GPU (not in the total)"), [["–"]])
+
     def test_a_run_is_blank_the_page_and_blank_once_a_second(self):
         browser = Browser()
         samples = self.run_with(browser, memory.run, Path("machopo"), "https://a.example/", None, 5, True, None)

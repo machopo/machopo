@@ -195,12 +195,13 @@ fn memory_of(process: &ProcessMemory) -> Value {
                     said.insert(key.to_owned(), json!(bytes));
                 }
             }
-            if said.is_empty() {
+            // What it is for may be known where how much there is isn't.
+            let kinds = dump.kinds_by_name(source);
+            if said.is_empty() && kinds.is_empty() {
                 return None;
             }
             said.insert("name".to_owned(), json!(source.name()));
             said.insert("inTotal".to_owned(), json!(is_in_total(source)));
-            let kinds = dump.kinds_by_name(source);
             if !kinds.is_empty() {
                 let kinds = kinds
                     .into_iter()
