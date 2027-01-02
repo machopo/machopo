@@ -1,12 +1,12 @@
 # RFC 0293：Windows 的安裝程式
 
 - 開始日期：2027-01-02
-- 狀態：🚧 已排程：2027-01-02
-- 細節：`details.md`
+- 狀態：✅ 已完成：2027-01-02（Windows 11）
+- 細節：`details.md`；進度和驗收：`progress.md`
 
 ## 摘要
 
-每天的 Windows 下載檔從 zip 換成安裝程式 `machopo-x86_64-pc-windows-msvc-setup.exe`，用 Inno Setup 做，裡面的檔案和原本的 zip 一樣。裝完有開始功能表的捷徑，在「設定」裡移除得掉，裝新的一版直接蓋過舊的。zip 不再發（已決定的事項第 5 條）。沒有簽章，所以第一次打開的警告和現在一樣。
+每天的 Windows 下載檔從 zip 換成安裝程式 `machopo-x86_64-pc-windows-msvc-setup.exe`，用 Inno Setup 做，裡面的檔案和原本的 zip 一樣。裝完有開始功能表的捷徑，在「設定」裡移除得掉，裝新的一版直接蓋過舊的。zip 不再發（已決定的事項第 5 條）。沒有簽章，所以第一次打開的警告和 zip 的時候一樣。
 
 ## 動機
 
@@ -54,8 +54,6 @@ python3 scripts/dist.py package
 
 設定檔是 `resources/windows/installer.iss`。`scripts/dist.py package` 在 Windows 上收集好檔案之後，把整個資料夾交給 Inno Setup 的編譯器 `ISCC.exe`。同一個資料夾另外留一份在旁邊（`target/dist/installed/`，不發佈），試裝時才知道裝進去的應該是什麼。之後有簽章時，先簽好 `machopo.exe` 再做安裝程式。
 
-原本是另一個命令 `installer <zip>`，從 zip 做，兩種下載檔的內容才一定相同；不發 zip 之後就併進 `package`。
-
 Inno Setup 用 7.1.1，`dist.py` 從它的 GitHub Release 下載（13.6 MB），比對 SHA-256 之後才用，用它的 portable 模式解開在 `target/` 底下，不登記到 Windows，也不用管理員的權限。CI 和開發機走同一條路。不用 runner 內建的那一份：現在是 6.7.1，沒有官方的中文，而且會跟著 runner 的映像換版本。
 
 ### 裝了什麼
@@ -99,7 +97,7 @@ renderer 和 GPU process 在 AppContainer 裡。從「下載」資料夾跑沒�
 
 `nightly-release.yml` 的步驟三個平台一樣：`package`，再 `smoke` 做出來的那個檔案，Windows 的就是安裝程式。publish 要等齊的檔案清單和 Release 的說明把 zip 換成它；少了它，那天三個平台都不發佈，和少了別的檔案一樣。函式名稱的 `symbols.zip` 照舊附在 Release 裡，下載頁沒有提。下載頁（`machopo.org` 的 repo，只有英文）的 Windows 按鈕換成安裝程式，也說怎麼用它裝舊的一版。
 
-下載頁要等第一個有安裝程式的 Release 發佈之後才能上線：它的連結指到最新的 Release，先上線就是 404。
+下載頁的連結指到最新的 Release，所以它等第一個有安裝程式的 Release 發佈之後才上線，先上線就是 404。以後再換檔名時也是這個順序。
 
 ### 測試
 
@@ -116,8 +114,9 @@ renderer 和 GPU process 在 AppContainer 裡。從「下載」資料夾跑沒�
 
 ### 分階段
 
-1. **在開發機上裝得起來**：`.iss`、做安裝程式的那一步和 `smoke`。要在這台電腦上下載 Inno Setup，到時候先問。
+1. **在開發機上裝得起來**：`.iss`、做安裝程式的那一步和 `smoke`。
 2. **每天發佈**：workflow、Release 的說明、下載頁。第一次真的發佈之後，從下載頁下載裝一次。
+3. **不再發 zip**：看到第一個有安裝程式的 Release 之後加的（已決定的事項第 5 條）。
 
 ## 缺點
 
@@ -162,7 +161,7 @@ renderer 和 GPU process 在 AppContainer 裡。從「下載」資料夾跑沒�
 
 ## 待決定
 
-無。第 1 段用實測回答了兩件：安裝的位置裡 sandbox 跑得起來；開著時請使用者自己關，不用 Restart Manager（「machopo 還開著的時候」）。
+無。
 
 ## 之後的可能
 
