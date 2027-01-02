@@ -653,7 +653,7 @@ impl TexturePool {
 
     /// As [`Self::take`], for a canvas's picture to be drawn on.
     fn take_canvas(&self, size: Size) -> Option<UploadedResource> {
-        let free = self.canvases().free.take(size, DRAWN_ON, Kind::Images)?;
+        let free = self.canvases().free.take(size, DRAWN_ON, Kind::Canvases)?;
         Some(free.texture)
     }
 
@@ -1374,7 +1374,7 @@ impl GpuContext {
     /// As [`Self::tile`], a canvas's picture.
     pub(crate) fn canvas(&self, size: Size) -> UploadedResource {
         let free = self.pool.take_canvas(size);
-        free.unwrap_or_else(|| self.drawn_on(Kind::Images, size))
+        free.unwrap_or_else(|| self.drawn_on(Kind::Canvases, size))
     }
 
     fn drawn_on(&self, kind: Kind, size: Size) -> UploadedResource {
@@ -1997,6 +1997,10 @@ mod tests {
         );
         assert_eq!(gpu.drawn_image(size).counted(), Some((Kind::Images, four)));
         assert_eq!(gpu.raster_image(size).counted(), Some((Kind::Images, four)));
+        let canvas = gpu.canvas(size);
+        assert_eq!(of(&canvas), Some((Kind::Canvases, four)));
+        let converted = gpu.converted(size);
+        assert_eq!(of(&converted), Some((Kind::Video, four)));
         let video = gpu.video(size);
         assert_eq!(planes(&video), all(Kind::Video, [30 * 20, 15 * 10]));
 
@@ -2015,6 +2019,20 @@ mod tests {
         assert!(*uploaded.texture == *texture && *video.planes[0] == *in_video[0]);
         assert_eq!(texture.counted(), Some((Kind::Tiles, four)));
         assert_eq!(planes(&video), all(Kind::Video, [30 * 20, 15 * 10]));
+
+        // There is another picture beside it, or none would be kept.
+        pool.add_canvas(&canvas);
+        pool.add_canvas(&canvas);
+        let (was, made_on) = (canvas.texture.clone(), converted.texture.clone());
+        pool.put_canvas(canvas);
+        pool.put(converted);
+        assert_eq!(was.counted(), Some((Kind::SpareTextures, four)));
+        assert_eq!(made_on.counted(), Some((Kind::SpareTextures, four)));
+        let canvas = pool.take_canvas(size).unwrap();
+        let converted = pool.take_converted(size).unwrap();
+        assert!(*canvas.texture == *was && *converted.texture == *made_on);
+        assert_eq!(was.counted(), Some((Kind::Canvases, four)));
+        assert_eq!(made_on.counted(), Some((Kind::Video, four)));
     }
 
     /// What the driver is asked for beside what is in it is the whole

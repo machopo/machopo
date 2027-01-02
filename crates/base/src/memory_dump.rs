@@ -77,10 +77,16 @@ const SOURCES: usize = Source::ALL.len();
 pub enum Kind {
     /// The GPU's: what the pages' and the window's tiles are drawn on.
     Tiles,
+    /// The GPU's: what 2D canvases are drawn on, where the GPU draws them.
+    Canvases,
+    /// The GPU's: what tiles and canvases are drawn with that is neither's own:
+    /// glyphs, layers, gradients, the edges of shapes.
+    Raster,
     /// The GPU's: textures nothing is on any more, kept for the next tile or
     /// picture of their size.
     SpareTextures,
-    /// The GPU's: images, canvases too, that tiles are drawn with.
+    /// The GPU's: images that tiles and canvases are drawn with, canvases too
+    /// where the CPU draws them.
     Images,
     /// The GPU's: what a part of a frame is drawn on first, to be filtered,
     /// masked or blended.
@@ -102,8 +108,10 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, each at its own number.
-    pub const ALL: [Kind; 10] = [
+    pub const ALL: [Kind; 12] = [
         Kind::Tiles,
+        Kind::Canvases,
+        Kind::Raster,
         Kind::SpareTextures,
         Kind::Images,
         Kind::RenderPasses,
@@ -119,6 +127,8 @@ impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Kind::Tiles => "Tiles",
+            Kind::Canvases => "Canvases",
+            Kind::Raster => "Raster",
             Kind::SpareTextures => "Spare textures",
             Kind::Images => "Images",
             Kind::RenderPasses => "Render passes",
@@ -135,6 +145,8 @@ impl Kind {
     pub fn source(self) -> Source {
         match self {
             Kind::Tiles
+            | Kind::Canvases
+            | Kind::Raster
             | Kind::SpareTextures
             | Kind::Images
             | Kind::RenderPasses
@@ -700,12 +712,12 @@ mod tests {
             dump.add_kind(kind, bytes);
             dump.add_kind(kind, bytes);
         }
-        assert_eq!(dump.of_kind(Kind::SpareTextures), 4);
+        assert_eq!(dump.of_kind(Kind::SpareTextures), 8);
         let (gpu, shared) = (
             dump.of_kinds(Source::Gpu),
             dump.of_kinds(Source::SharedMemory),
         );
-        assert_eq!((gpu, shared), (2 * 28, 2 * (8 + 9 + 10)));
+        assert_eq!((gpu, shared), (2 * 45, 2 * (10 + 11 + 12)));
         assert_eq!(dump.of_kinds(Source::Rust), 0);
         assert_eq!(dump.kinds_by_name(Source::Rust), []);
         dump.add_kind(Kind::Tiles, u64::MAX);

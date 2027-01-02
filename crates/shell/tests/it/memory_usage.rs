@@ -125,9 +125,10 @@ fn what_is_kept_is_charged_to_what_it_is() {
     let sheet = "globalThis.sheet = new CSSStyleSheet();\
                  sheet.replaceSync('.a { color: red }'.repeat(20000))";
     let image = "const image = new Image; image.src = '/image.png'; document.body.prepend(image)";
+    // One that is often read isn't the GPU's.
     let canvas = "globalThis.canvas = document.createElement('canvas');\
                   canvas.width = canvas.height = 900; document.body.prepend(canvas);\
-                  canvas.getContext('2d').fillRect(0, 0, 800, 800)";
+                  canvas.getContext('2d', { willReadFrequently: true }).fillRect(0, 0, 800, 800)";
     let made = [
         // Latin-1's a byte each, the others' as UTF-8.
         (
@@ -192,13 +193,16 @@ fn little_is_nobodys() {
     });
     let page = "<!DOCTYPE html><link rel=stylesheet href=/sheet.css>\
         <style>@font-face { font-family: Mine; src: url(/font.ttf) } td { font-family: Mine }</style>\
-        <canvas width=600 height=600></canvas><img src=/image.png>\
+        <canvas id=read width=600 height=600></canvas>\
+        <canvas id=flat width=500 height=200 style='position: absolute; left: 0'></canvas>\
+        <img src=/image.png>\
         <video preload=auto src=/video.mp4></video>\
         <table></table><script>\
         for (let i = 0; i < 400; i++)\
             document.querySelector('table').insertAdjacentHTML('beforeend', \
                 `<tr><td>${i}<td>Sphinx of <b>black quartz</b>, judge my vow<td>${i * i}`);\
-        document.querySelector('canvas').getContext('2d').fillRect(10, 10, 500, 500);\
+        read.getContext('2d', { willReadFrequently: true }).fillRect(10, 10, 500, 500);\
+        flat.getContext('2d').fillRect(10, 10, 300, 100);\
         localStorage.a = 'x'.repeat(100000);\
         </script>";
     let server = server(&[
@@ -220,11 +224,14 @@ fn little_is_nobodys() {
         // What it knows its entries by.
         ("browser", "HTTP cache", 1_500),
         ("browser", "IPC", 80_000),
-        ("browser", "Storage", 200_000),
+        // What the page has it keep.
+        ("browser", "Storage", 100_000),
         ("browser", "DevTools", 5_000),
         ("GPU", "IPC", 1_000_000),
         ("GPU", "Raster", 500_000),
         ("GPU", "Viz", 150_000),
+        // What it draws the one of them with that isn't read.
+        ("GPU", "Canvas", 40_000),
         ("renderer", "Layout", 5_000_000),
         ("renderer", "Style", 3_000_000),
         ("renderer", "Style sheets", 1_500_000),
@@ -273,14 +280,17 @@ fn kinds(process: &Value, source: &str) -> (Option<u64>, BTreeMap<String, u64>) 
 fn the_gpus_and_shared_memory_are_of_kinds() {
     let page = "<!DOCTYPE html><style>#blurs { backdrop-filter: blur(3px); position: fixed; \
         left: 0; top: 0; width: 300px; height: 200px }</style><div id=blurs></div>\
-        <canvas width=400 height=300></canvas>\
+        <canvas id=flat width=500 height=200></canvas>\
+        <canvas id=webgl width=400 height=300></canvas><img src=/image.png>\
         <video preload=auto src=/video.mp4></video><script>\
-        const gl = document.querySelector('canvas').getContext('webgl', { antialias: false });\
+        flat.getContext('2d').fillRect(10, 10, 300, 100);\
+        const gl = webgl.getContext('webgl', { antialias: false });\
         gl.clearColor(1, 0, 0, 1);\
         gl.clear(gl.COLOR_BUFFER_BIT);\
         </script>";
     let server = server(&[
         ("/", Route::ok("text/html", page)),
+        ("/image.png", Route::ok("image/png", png(120))),
         ("/video.mp4", Route::ok("video/mp4", VIDEO)),
     ]);
     let mut browser = Browser::start_with_args_and_env(
@@ -302,6 +312,11 @@ fn the_gpus_and_shared_memory_are_of_kinds() {
         ("Window", window),
         // Most of the page is white, which takes none.
         ("Tiles", window / 4),
+        ("Canvases", 500 * 200 * 4),
+        // No fewer than begin with.
+        ("Raster", 200_000),
+        // What the tiles show, to draw the next with.
+        ("Images", 120 * 120 * 4),
         ("Render passes", 300 * 200 * 4),
         ("Video", 1),
         // The picture that is shown, and the one that is drawn on.

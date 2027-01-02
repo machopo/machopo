@@ -15,6 +15,7 @@ use super::context::{Over, lost};
 use super::pictures::{LentTexture, Maker, draw};
 use crate::canvases_for_webgl::AwaitedCanvas;
 use crate::gpu_context::GpuContext;
+use crate::gpu_texture::Texture;
 use crate::picture_reader::PictureToRead;
 use crate::video::{UploadedVideo, VideoPicture};
 use crate::webgl_converter;
@@ -131,8 +132,10 @@ impl Sources {
     pub(super) fn make_planes(&mut self, size: Size) {
         self.planes = None;
         self.planes = self.gpu().and_then(|gpu| {
-            let (planes, error) = gpu.scoped("a video for WebGL", || gpu.video(size));
-            error.is_none().then_some(planes)
+            let (video, error) = gpu.scoped("a video for WebGL", || gpu.video(size));
+            // The context's memory has them (`Self::bytes`).
+            let planes = video.planes.map(Texture::uncounted);
+            error.is_none().then_some(UploadedVideo { planes, ..video })
         });
     }
 
@@ -959,6 +962,9 @@ mod tests {
             let small = Size::new(2, 2);
             videos.make_planes(small);
             assert!(videos.has_planes(small));
+            let planes = &videos.planes.as_ref().unwrap().planes;
+            let counted = planes.each_ref().map(Texture::counted);
+            assert_eq!(counted, [None; 3], "the context's memory has them");
             videos.convert(&mut gl, Left::InPlanes(UPRIGHT));
             assert!(videos.converted.as_ref().unwrap().is_there);
             let has = videos.converted.as_ref().unwrap().texture;

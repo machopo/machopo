@@ -4,16 +4,16 @@ Date: Wed, 30 Dec 2026 06:53:53 +0900
 Subject: [PATCH] Add README.machopo.md
 
 ---
- README.machopo.md | 84 +++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 84 insertions(+)
+ README.machopo.md | 85 +++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 85 insertions(+)
  create mode 100644 README.machopo.md
 
 diff --git a/README.machopo.md b/README.machopo.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..677c563ca9aad6bb86277f0cd371b7bdd238a745
+index 0000000000000000000000000000000000000000..3e1e4b2678266a091b91d328a222ea80b134e1ef
 --- /dev/null
 +++ b/README.machopo.md
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,85 @@
 +# vello (machopo's fork)
 +
 +| | |
@@ -54,6 +54,7 @@ index 0000000000000000000000000000000000000000..677c563ca9aad6bb86277f0cd371b7bd
 +| glifo: Place cached glyphs a hair below a whole pixel at it | 99.99999, which a transform makes of 100, was drawn a pixel too high. Two reference images made again. | To be sent |
 +| vello_gpu: Bound the gradient ramps of a batch by their size | A page whose gradients change every frame had more ramps than a batch takes, and nothing else was drawn. | Fork only, with the `remote` module |
 +| vello_gpu: Blend draws with fixed-function blending where it can | A draw with a blend mode of its own waited for the one before it, in a layer and a pass each: on a canvas there are hundreds. Eight modes are now drawn in the draw's own pass, `Multiply` as two draws. Two reference images are new. | To be sent |
++| vello_gpu: Tell how much of the GPU's memory a player has | `Player::gpu_bytes`: machopo says what each process's memory is for, and a player's atlas, layers, data and uploads are 8 to 13 MB for each process that draws. | Fork only, with the `remote` module |
 +| Add README.machopo.md | This file. Always the last commit, and the only one that changes it, so that the others can go upstream as they are. | Fork only |
 +
 +A commit taken from a pull request keeps its author. When upstream merges

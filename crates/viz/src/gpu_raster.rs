@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use base::memory::{self, Part};
+use base::memory_dump::{Counted, Kind};
 use crossbeam_channel::Receiver;
 use protocol::SharedBuffer;
 use protocol::gpu_channel::GpuRasterDrivers;
@@ -81,11 +82,46 @@ struct Compiling {
     over: Receiver<Infallible>,
 }
 
+/// The images that a recorder's commands draw with, by what it calls them.
+#[derive(Default)]
+struct Images {
+    views: TextureBindings,
+    /// The textures of those that are its own. A view has its texture stay without what
+    /// counts that, which stays with this.
+    own: HashMap<TextureId, Texture>,
+}
+
+impl Images {
+    fn contains(&self, id: TextureId) -> bool {
+        self.views.contains(id)
+    }
+
+    /// `texture` is the recorder's image `id`. Its view.
+    fn insert(&mut self, id: TextureId, texture: Texture) -> wgpu::TextureView {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.views.insert(id, view.clone());
+        self.own.insert(id, texture);
+        view
+    }
+
+    /// `view` is called `id`, of a picture that is another's.
+    fn lend(&mut self, id: TextureId, view: wgpu::TextureView) {
+        self.views.insert(id, view);
+    }
+
+    fn remove(&mut self, id: TextureId) {
+        self.views.remove(id);
+        self.own.remove(&id);
+    }
+}
+
 /// What a recorder's next tiles build on.
 struct Drawn {
     player: Player,
+    /// What the player has of the GPU's memory.
+    counted: Counted,
     /// Its images, by what it calls them.
-    images: TextureBindings,
+    images: Images,
     /// The image whose rows are coming, and how many have.
     coming: Option<(Texture, u32)>,
     /// Has the images' pixels copied to them before the next batch, and how
@@ -186,7 +222,7 @@ impl GpuRaster {
         of: RecorderId,
         what: BeforeTiles,
     ) -> bool {
-        let _part = memory::part(Part::Raster);
+        let _part = memory::part(memory_part(of.recorder));
         // Whoever was refused still is.
         if self.refused.contains(&of.process) {
             return true;
@@ -198,9 +234,11 @@ impl GpuRaster {
         // What builds on something that is gone does nothing.
         match (what, &self.programs, self.clients.get_mut(&of)) {
             (BeforeTiles::Begin, Programs::Compiled(programs), _) => {
+                let player = Player::new(programs, settings(of.recorder), LIMITS);
                 let begun = Drawn {
-                    player: Player::new(programs, settings(of.recorder), LIMITS),
-                    images: TextureBindings::new(),
+                    counted: Counted::new(Kind::Raster, player.gpu_bytes()),
+                    player,
+                    images: Images::default(),
                     coming: None,
                     copies: None,
                 };
@@ -258,8 +296,8 @@ impl GpuRaster {
         gpu: &GpuContext,
         mut tiles: Tiles<'_>,
     ) -> Result<Vec<Option<SharedImageHandle>>, TilesNotDrawn> {
-        let _part = memory::part(Part::Raster);
         let of = tiles.of;
+        let _part = memory::part(memory_part(of.recorder));
         let (Programs::Compiled(programs), Some(client)) =
             (&self.programs, self.clients.get_mut(&of))
         else {
@@ -326,6 +364,14 @@ const LIMITS: BatchLimits = BatchLimits {
     bytes: MAX_BATCH_BYTES,
 };
 
+/// What the memory is for that drawing `recorder`'s batches takes.
+fn memory_part(recorder: RasterRecorder) -> Part {
+    match recorder {
+        RasterRecorder::Tiles => Part::Raster,
+        RasterRecorder::Canvases => Part::Canvas,
+    }
+}
+
 /// What `recorder`'s glyphs and layers are kept in: what it is made with
 /// (`raster::GpuRasterLimits`).
 fn settings(recorder: RasterRecorder) -> RenderSettings {
@@ -379,8 +425,7 @@ impl Drawn {
             if come < part.size.height {
                 self.coming = Some((texture.clone(), come));
             } else {
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                self.images.insert(TextureId(part.image), view);
+                self.images.insert(TextureId(part.image), texture.clone());
             }
             let size = gfx::Size::new(part.size.width, part.rows);
             rows.push(ImageRows { texture, y, size });
@@ -416,9 +461,7 @@ impl Drawn {
         let mut add_until = |views: &mut Vec<_>, tile: u32| {
             while let Some(image) = images.next_if(|image| image.after <= tile) {
                 let texture = gpu.drawn_image(image.size);
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                self.images.insert(TextureId(image.image), view.clone());
-                views.push(view);
+                views.push(self.images.insert(TextureId(image.image), texture));
             }
         };
         for (tile, drawn) in (0..).zip(tiles) {
@@ -451,16 +494,15 @@ impl Drawn {
             if self.images.contains(id) {
                 return false;
             }
-            let view = match picture {
-                Some(picture) => picture.view.clone(),
+            match picture {
+                Some(picture) => self.images.lend(id, picture.view.clone()),
                 // Whoever lost it hears of that. Nothing is empty, as none of it
                 // has been written.
                 None => {
-                    let nothing = gpu.raster_image(gfx::Size::new(1, 1));
-                    nothing.create_view(&wgpu::TextureViewDescriptor::default())
+                    self.images
+                        .insert(id, gpu.raster_image(gfx::Size::new(1, 1)));
                 }
-            };
-            self.images.insert(id, view);
+            }
             added.push(id);
         }
         true
@@ -519,8 +561,9 @@ impl Drawn {
             // this process's tiles that aren't drawn, not everyone's.
             let played = catch_unwind(AssertUnwindSafe(|| {
                 self.player
-                    .play(programs, &mut encoder, words, &views, &self.images)
+                    .play(programs, &mut encoder, words, &views, &self.images.views)
             }));
+            self.counted.resize(self.player.gpu_bytes());
             // Each is another's to draw on again, and called so by this batch alone.
             self.player.forget(&pictures);
             for picture in pictures {

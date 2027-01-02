@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wu Yu Wei <yuweiwu@pm.me>
+Date: Sat, 2 Jan 2027 15:25:40 +0900
+Subject: [PATCH] vello_gpu: Tell how much of the GPU's memory a player has
+
+Who plays the batches of many recorders has a `Player` for each, whose
+atlas, layers, data and uploads stay as large as they have grown: 8 to
+13 MB for a page. Nothing said so, and the driver tells only how much there
+is of everything. `Player::gpu_bytes` adds up what it has.
+
+wgpu's `StagingBelt` doesn't tell how large its buffers are, so those that
+it has given memory of are noted, until another belt takes its place.
+---
+ vello_gpu/src/remote/player.rs                |   7 ++
+ vello_gpu/src/render/wgpu/resources.rs        |  34 ++++--
+ vello_gpu/src/render/wgpu/resources/remote.rs |  32 +++++-
+ vello_tests/tests/wgpu_remote.rs              | 102 ++++++++++++++++++
+ 4 files changed, 164 insertions(+), 11 deletions(-)
+
+diff --git a/vello_gpu/src/remote/player.rs b/vello_gpu/src/remote/player.rs
+index 47fb754d34063ba48fb4453a6d63a525c029d19b..44284bbe268b278ac29094b25b9bc6be8257ebf4 100644
+--- a/vello_gpu/src/remote/player.rs
++++ b/vello_gpu/src/remote/player.rs
+@@ -176,6 +176,13 @@ impl Player {
+         }
+     }
+ 
++    /// How many bytes of the GPU's memory the player has of its own: the glyph atlas, the layers,
++    /// the data of the batches and what uploads them, as large as they have grown. What a driver
++    /// adds to them isn't in it.
++    pub fn gpu_bytes(&self) -> u64 {
++        self.resources.bytes()
++    }
++
+     /// Let go of `textures`, which no later batch draws.
+     pub fn forget(&mut self, textures: &[TextureId]) {
+         self.texture_bind_groups.retain(|bindings, _| {
+diff --git a/vello_gpu/src/render/wgpu/resources.rs b/vello_gpu/src/render/wgpu/resources.rs
+index 73f99cf5f062a7300c0fa224149af0224de88ea4..eea544442c3d53157df8d3324ecd0cee67c9e5d6 100644
+--- a/vello_gpu/src/render/wgpu/resources.rs
++++ b/vello_gpu/src/render/wgpu/resources.rs
+@@ -31,8 +31,9 @@ use vello_common::image_cache::ImageCache;
+ use vello_common::multi_atlas::AtlasConfig;
+ use vello_common::{geometry::SizeU16, tile::Tile};
+ use wgpu::{
+-    BindGroup, BindGroupLayout, Buffer, BufferDescriptor, BufferViewMut, COPY_BUFFER_ALIGNMENT,
+-    CommandEncoder, Device, Extent3d, Sampler, Texture, TextureView, TextureViewDescriptor,
++    BindGroup, BindGroupLayout, Buffer, BufferDescriptor, BufferSlice, BufferViewMut,
++    COPY_BUFFER_ALIGNMENT, CommandEncoder, Device, Extent3d, Sampler, Texture, TextureView,
++    TextureViewDescriptor,
+     util::{DeviceExt, StagingBelt},
+ };
+ 
+@@ -46,6 +47,8 @@ pub(crate) struct StripBufferArena {
+ #[derive(Debug)]
+ pub(crate) struct UploadStagingBelt {
+     pub(crate) belt: StagingBelt,
++    /// machopo: The belt's buffers, each as long as the belt has it: it doesn't tell of them.
++    buffers: Vec<Buffer>,
+     capacity: u64,
+     frame_allocated: u64,
+ }
+@@ -54,6 +57,7 @@ impl UploadStagingBelt {
+     pub(crate) fn new(device: &Device) -> Self {
+         Self {
+             belt: StagingBelt::new(device.clone(), COPY_BUFFER_ALIGNMENT),
++            buffers: Vec::new(),
+             capacity: COPY_BUFFER_ALIGNMENT,
+             frame_allocated: 0,
+         }
+@@ -64,6 +68,7 @@ impl UploadStagingBelt {
+         if self.frame_allocated > self.capacity && self.capacity < max_buffer_size {
+             self.capacity = (self.frame_allocated * 2).min(max_buffer_size);
+             self.belt = StagingBelt::new(device.clone(), self.capacity);
++            self.buffers.clear();
+         }
+         self.frame_allocated = 0;
+     }
+@@ -75,8 +80,26 @@ impl UploadStagingBelt {
+         offset: u64,
+         size: NonZeroU64,
+     ) -> BufferViewMut {
++        let slice = self.allocate(size, NonZeroU64::new(COPY_BUFFER_ALIGNMENT).unwrap());
++        encoder.copy_buffer_to_buffer(slice.buffer(), slice.offset(), target, offset, size.get());
++        slice
++            .get_mapped_range_mut()
++            .expect("staging buffer must be mapped")
++    }
++
++    /// machopo: The belt's memory for an upload, its buffer noted.
++    pub(crate) fn allocate(&mut self, size: NonZeroU64, alignment: NonZeroU64) -> BufferSlice<'_> {
+         self.frame_allocated += size.get();
+-        self.belt.write_buffer(encoder, target, offset, size)
++        let slice = self.belt.allocate(size, alignment);
++        if !self.buffers.contains(slice.buffer()) {
++            self.buffers.push(slice.buffer().clone());
++        }
++        slice
++    }
++
++    /// machopo: How many bytes the belt's buffers have.
++    pub(crate) fn bytes(&self) -> u64 {
++        self.buffers.iter().map(Buffer::size).sum()
+     }
+ 
+     pub(crate) fn upload_texture(
+@@ -104,10 +127,7 @@ impl UploadStagingBelt {
+         let bytes_per_row = texture.width() * bytes_per_texel;
+         let rows = data_len.div_ceil(bytes_per_row as usize) as u32;
+         let size = NonZeroU64::new(u64::from(rows) * u64::from(bytes_per_row)).unwrap();
+-        self.frame_allocated += size.get();
+-        let slice = self
+-            .belt
+-            .allocate(size, NonZeroU64::new(u64::from(bytes_per_texel)).unwrap());
++        let slice = self.allocate(size, NonZeroU64::new(u64::from(bytes_per_texel)).unwrap());
+         {
+             let mut view = slice
+                 .get_mapped_range_mut()
+diff --git a/vello_gpu/src/render/wgpu/resources/remote.rs b/vello_gpu/src/render/wgpu/resources/remote.rs
+index 0da87af0b076db7e90d8c095b02501de99944005..7ea4eec92b0473440c765530178af749e090725e 100644
+--- a/vello_gpu/src/render/wgpu/resources/remote.rs
++++ b/vello_gpu/src/render/wgpu/resources/remote.rs
+@@ -4,11 +4,11 @@
+ //! What a player of recorded batches uploads.
+ 
+ use super::{GpuResources, UploadStagingBelt};
+-use crate::render::common::DataTextureTooLarge;
++use crate::render::common::{DataTextureTooLarge, ScratchTexture};
+ use crate::render::wgpu::passes::Programs;
+ use core::num::NonZeroU64;
+ use vello_common::geometry::RectU16;
+-use wgpu::{CommandEncoder, Device, Extent3d, Texture};
++use wgpu::{CommandEncoder, Device, Extent3d, Texture, TextureView};
+ 
+ impl UploadStagingBelt {
+     /// Write `pixels`, or transparent ones, into `region` of an RGBA8 texture, in the order of the
+@@ -26,8 +26,7 @@ impl UploadStagingBelt {
+         let Some(size) = NonZeroU64::new(size) else {
+             return;
+         };
+-        self.frame_allocated += size.get();
+-        let slice = self.belt.allocate(size, NonZeroU64::new(4).unwrap());
++        let slice = self.allocate(size, NonZeroU64::new(4).unwrap());
+         {
+             let mut view = slice
+                 .get_mapped_range_mut()
+@@ -70,6 +69,31 @@ impl UploadStagingBelt {
+ }
+ 
+ impl GpuResources {
++    /// The bytes of its textures, of the buffer of its strips and of those it uploads by. What a
++    /// driver adds to lay them out isn't in it.
++    pub(crate) fn bytes(&self) -> u64 {
++        let data = [
++            self.alphas_texture.texture(),
++            &self.encoded_paints_texture.texture().texture,
++            &self.gradient_texture.texture().texture,
++            &self.filter_data_texture.texture().texture,
++        ];
++        let layers = self.layer_textures.iter().flatten();
++        let views = layers
++            .chain(self.scratch_texture.as_ref().map(ScratchTexture::get))
++            .chain([&self.placeholder_external_texture_view]);
++        let textures = self.atlas_textures.iter().chain(data);
++        textures
++            .chain(views.map(TextureView::texture))
++            .map(|texture| {
++                texture
++                    .format()
++                    .theoretical_memory_footprint(texture.size())
++            })
++            .chain([self.strips_arena.buffer.size(), self.staging_belt.bytes()])
++            .sum()
++    }
++
+     /// The data part of [`prepare`](Self::prepare) for scenes that were encoded elsewhere, whose
+     /// `gradients` are empty if they haven't changed. Returns whether the coverage has a new
+     /// texture. The staging belt must be prepared already.
+diff --git a/vello_tests/tests/wgpu_remote.rs b/vello_tests/tests/wgpu_remote.rs
+index 42caf20109827a6ff8fe0f2f7775b1059375c59f..aa340e93fb4877bda7d6b09dff546979b713663c 100644
+--- a/vello_tests/tests/wgpu_remote.rs
++++ b/vello_tests/tests/wgpu_remote.rs
+@@ -406,6 +406,108 @@ fn remote_player_draws_on_when_its_textures_grow() {
+     }
+ }
+ 
++/// What a player says it has must be all that it has, as that is how whoever has many players knows
++/// where the GPU's memory is.
++#[test]
++fn remote_player_tells_how_many_bytes_it_has() {
++    /// The side of an atlas page, and that of a layer texture.
++    const PAGE: u16 = 256;
++    const LAYER: u16 = 128;
++    /// A strip's.
++    const STRIP: u64 = 24;
++    let gpu = Gpu::new();
++    let memory_settings = MemorySettings {
++        glyph_atlas_config: AtlasConfig {
++            atlas_size: (PAGE, PAGE),
++            ..AtlasConfig::default()
++        },
++        layers_config: LayersConfig {
++            min_texture_size: SizeU16::new(LAYER),
++            ..LayersConfig::default()
++        },
++    };
++    let settings = RenderSettings::default().with_memory_settings(memory_settings);
++    let rgba = |side: u16| u64::from(side) * u64::from(side) * 4;
++    // The data of a batch are in textures as wide as this, by what a texel of each has.
++    let row = |texel: u64| u64::from(gpu.max_side().min(4096)) * texel;
++    let rows = |bytes: u64, texel| bytes.div_ceil(row(texel)).max(1) * row(texel);
++
++    let filters = |resources: &mut Resources| {
++        let mut scene = scene(2, resources);
++        for _ in 0..1500 {
++            let blur = filter_chain([FilterPrimitive::GaussianBlur {
++                std_deviation_x: 1.0,
++                std_deviation_y: 1.0,
++                edge_mode: EdgeMode::None,
++            }]);
++            scene.push_layer(Layer::default().with_filter(blur), Affine::IDENTITY);
++            scene.fill(FillDraw::new(Rect::new(0.0, 0.0, 9.0, 9.0), GOLD));
++            scene.pop_layer();
++        }
++        scene
++    };
++    // Each has one of what a player has grow: with it, how many pages of glyphs there are, and
++    // how many textures for layers, the scratch texture too, of what size.
++    type Made<'a> = &'a dyn Fn(&mut Resources) -> Scene;
++    let scenes: [(Made<'_>, u64, u64, u16); 7] = [
++        (&|resources| scene(4, resources), 0, 0, LAYER),
++        (&|_| many_edges(), 0, 0, LAYER),
++        (&|_| gradients(0, 3000), 0, 0, LAYER),
++        (&|resources| text("abc", resources), 1, 0, LAYER),
++        (&|_| one_layer(SIZE), 0, 1, LAYER),
++        (&|_| one_layer(LARGE), 0, 1, LARGE),
++        (&filters, 0, 3, LAYER),
++    ];
++    let mut grown = [false; 5];
++    for (index, (make, pages, layers, side)) in scenes.into_iter().enumerate() {
++        let limits = BatchLimits {
++            commands: 1 << 20,
++            bytes: 64 << 20,
++        };
++        let (mut recorder, mut resources) = Recorder::new(settings.clone(), limits, gpu.max_side());
++        let mut player = Player::new(&gpu.programs, settings.clone(), limits);
++        // A texel for the place of a texture that there isn't.
++        let least = 4 + 3 * row(16) + row(4);
++        assert_eq!(player.gpu_bytes(), least, "before the first batch");
++
++        let scene = make(&mut resources);
++        record_scene(&mut recorder, &mut resources, 0, &scene).unwrap();
++        let mut words = Vec::new();
++        recorder.finish(&mut words);
++        let target = texture(&gpu.device, scene.width(), scene.height());
++        gpu.play(&mut player, &words, &[target]).unwrap();
++        // What a batch begins with: how many strips, bytes and words there are.
++        let [strips, alphas, paints, filters, gradients] =
++            [words[0], words[1], words[2] * 4, words[3] * 4, words[4]].map(u64::from);
++        let data = [
++            strips * STRIP,
++            rows(alphas, 16),
++            rows(paints, 16),
++            rows(filters, 16),
++            rows(gradients, 4),
++        ];
++        let grows = [0, row(16), row(16), row(16), row(4)];
++        for ((grown, data), least) in grown.iter_mut().zip(data).zip(grows) {
++            *grown |= data > least;
++        }
++        let expected = 4 + data.iter().sum::<u64>() + pages * rgba(PAGE) + layers * rgba(side);
++        // Each upload of the first batch has a buffer, and those of the next share one that is
++        // twice as large as all of them, which takes the place of the others.
++        let uploads = player.gpu_bytes() - expected;
++        let uploaded: u64 = data.iter().filter(|data| !grows.contains(data)).sum();
++        assert!(uploads >= uploaded, "scene {index}, {uploads}");
++        let again = texture(&gpu.device, scene.width(), scene.height());
++        gpu.play(&mut player, &words, &[again]).unwrap();
++        let uploads = 2 * uploads;
++        assert_eq!(
++            player.gpu_bytes(),
++            expected + uploads,
++            "scene {index}, {data:?}"
++        );
++    }
++    assert_eq!(grown, [true; 5], "what no scene has grow isn't tested");
++}
++
+ #[test]
+ fn remote_player_wants_every_target_drawn() {
+     let gpu = Gpu::new();

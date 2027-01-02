@@ -14,7 +14,7 @@
 | 　1c-1 Linux | ✅ | 2027-01-01 |
 | 　1c-2 Windows | ✅ | 2027-01-01 |
 | 2. 總帳的標，所有 process | ✅ macOS | 2027-01-01 |
-| 3. 顯示卡和共用記憶體的種類 | 🔄 macOS 做完，剩 Vello 的 texture（等 RFC 0290 進 `main`）、Linux 和 Windows | |
+| 3. 顯示卡和共用記憶體的種類 | ✅ macOS | 2027-01-02 |
 
 ## 驗收
 
@@ -41,8 +41,9 @@
 | 錄好的 YouTube 頁上，每個 process 的「沒算到的」不到總量的一成，超過的說得出剩下的是什麼 | `about:memory` 或 `bench.py memory`；macOS 見下面，Linux 和 Windows 在 1c |
 | 每一塊共用記憶體算成它的種類：訊息、直接通道的、ring；兩端各算自己 map 的 | `cargo test -p ipc --test it -- a_host_and_a_child_talk direct_between` |
 | 每一種 texture 算成它的種類，放進池子、再拿出來跟著變；視窗的乘上它有幾張；解碼器的畫面算一次 | `cargo test -p viz --lib -- counted windows_pictures`，`cargo test -p viz_platform --lib what_is_made` |
+| 畫 tile 和 canvas 用的有多大，跟著它長大；圖片從來了算到放掉 | `cargo test -p viz --lib -- counted`；fork 的 `cargo test -p vello_tests --test tests remote_player_tells` |
 | 真的 process 裡，頁面用到的種類都有，加起來不超過在用的 | `cargo test -p shell --test it the_gpus_and_shared` |
-| 錄好的幾頁上，顯示卡在用的裡說不出種類的不到兩成 | `bench.py memory`；macOS 只有 CNN 過，見下面第 3 段的 |
+| 錄好的幾頁上，顯示卡在用的裡說不出種類的不到兩成 | `bench.py memory`；macOS 七頁是 4% 到 13%，見下面第 3 段的 |
 
 ## 做過的檢查
 
@@ -313,26 +314,34 @@
 
 **每一種有多少**：錄好的七頁的表在 `details.md` 的「錄好的七頁」，之後改了什麼就和它比。
 
-**驗收沒有全過**：顯示卡在用的裡說不出種類的，只有 CNN（16%）不到兩成，其他六頁是 25% 到 49%。關掉在顯示卡上畫 tile 再量一次，少掉的 7 到 12 MB 是 Vello 自己的 texture；說出來之後估計七頁都不到兩成。Vello 沒有問得到大小的介面，要改 fork，等 RFC 0290 進 `main` 再加（`README.md` 的第 15 項決定）。
+**驗收**：顯示卡在用的裡說不出種類的，七頁都不到兩成，4% 到 13%。第一次量時只有 CNN 過，其他六頁是 25% 到 49%；接到 RFC 0290 進了的 `main` 之後，補上三樣才過：
+
+- **Vello 自己的**，每頁 8 到 13 MB：fork 的 `Player` 說自己有多大（`gpu_bytes`）。一開始只加了 texture，Hacker News 還有 26%；剩下的一半是它上傳用的緩衝區，也一直留著，一起算。
+- **圖片**，Stripe 一頁 10 MB：見下面的錯誤。
+- **canvas** 自己一種：RFC 0290 之後 2D 的 canvas 也在顯示卡上。
 
 **找到的錯誤和事實**：
 
 - CNN 第一次量時，「其他」佔 77%（96 MB）。用 `vmmap` 看 GPU process 的每一塊，找到是首頁影片的解碼器留著的畫面。有兩個原因：解碼器的畫面沒有算進「影片」；Metal 把一張畫面的兩個平面各算成整塊，說的是實際的兩倍。兩個都改了。第 1 段起 macOS 上有影片的頁面，顯示卡的「在用」因此多報了一倍的影片；「握著」和總量不受影響。
+- **圖片一直顯示不到 0.1 MB，是記錯了**：畫 tile 用的圖片只留下 view，帶著記帳的 `Texture` 當場就放掉，而 view 會讓那塊記憶體繼續在。原本以為是畫進 tile 之後就放掉。逐塊列出 Metal 裡還活著的才看到。
+- 給 WebGL 的影片的平面算了兩次，「影片」和「WebGL」各一次。
+- 設了 `willReadFrequently` 的 canvas 由 main thread 直接畫，它的點陣圖和給頁面看的那一份都沒有標，算在「其他」。原本的測試頁沒有這種 canvas；RFC 0290 之後一般的 canvas 改由顯示卡畫，測試頁要用它才有 renderer 這一側的 canvas，才看到。
 - 視窗的 `CAMetalLayer` 的每一張也在驅動的數字裡，所以視窗算成一張乘上有幾張。
 
 **和設計不同的地方**（`README.md` 已經改了）：
 
 - `viz` 的 buffer 不算：只活一個畫面，放掉之後 GPU 還用幾毫秒，記下來的對不上驅動的。
-- Vello 的字和圖層沒有算成一種，理由同上面的驗收。
 
-**mutation test**：`rfcs/0292-memory-metrics/mutants-3.toml`，29 個，全部抓到。第一次跑漏了四個：
+**mutation test**：`rfcs/0292-memory-metrics/mutants-3.toml`，54 個，全部抓到（後來補的 canvas、圖片和 Vello 的是其中 25 個，有 12 個改的是 fork）。第一次跑漏了四個：
 
 - Browser 那一端的 ring 標成訊息：測試只看了 child 那一端，補上。
 - 影片除了第一個平面都不跟著變：測試只看了第一個平面，補上。
 - Metal 說兩次的，放掉之後還一直扣：測試量的時候顯示卡上沒有別的東西，扣過頭也停在 0，看不出來。先留一塊再量。
 - host 替直接通道建的那一塊標成訊息：等價，從清單拿掉。那一塊在這一端建好就放掉，標成什麼都沒有差。
 
-**整段的檢查**：`cargo test --workspace` 12,690 個過，1 個失敗（`ui` 的 `a_language_adds_a_font_of_its_own_if_any`，這台上本來就失敗）；clippy、`cargo fmt --check`、八項 `sanity.py`、`protocol_overview.py --check` 都過；量測工具的測試只有 `speedometer_test.py` 的 `test_the_probe_posts_what_machopo_lacks` 失敗，也是本來就有的。新的 `the_gpus_and_shared_memory_are_of_kinds` 連跑 12 次都過。
+**整段的檢查**（接到 RFC 0290 進了的 `main` 之前）：`cargo test --workspace` 12,690 個過，1 個失敗（`ui` 的 `a_language_adds_a_font_of_its_own_if_any`，這台上本來就失敗）；clippy、`cargo fmt --check`、八項 `sanity.py`、`protocol_overview.py --check` 都過；量測工具的測試只有 `speedometer_test.py` 的 `test_the_probe_posts_what_machopo_lacks` 失敗，也是本來就有的。新的 `the_gpus_and_shared_memory_are_of_kinds` 連跑 12 次都過。
+
+補完上面三樣之後又跑了一次：`cargo test --workspace` 12,893 個過，只有 `ui` 的同一個失敗（`shell` 以外的是在 RFC 0290 的「一批最多八塊」進來之前跑的；接上之後重跑了 `base`、`protocol`、`compositor`、`viz`、`renderer`、`browser` 和 `shell`，4,450 個全過）；clippy、`cargo fmt --check`、八項 `sanity.py`、`protocol_overview.py --check`、`memory_test.py` 都過；`memory_usage` 的三個測試一邊跑 clippy 一邊連跑 12 次都過。fork 的 `wgpu_remote` 12 個過；它的 630 張圖改動前後一模一樣，直接畫和記錄下來再播放都是。
 
 **沒有驗證的**：
 

@@ -4739,6 +4739,7 @@ impl Frame {
     /// What `canvas` shows now that all of it is drawn, or on its way to be: `None` for
     /// nothing.
     fn canvas_snapshot(&self, cx: &Cx<'_, '_>, canvas: NodeId) -> Option<gfx::ImageData> {
+        let _part = memory::part(Part::Canvas);
         let element = cx.node_by_id(canvas)?;
         if let Some(snapshot) = cx.canvas_placeholder_snapshot(element) {
             return snapshot.image.map(|(image, _)| image);

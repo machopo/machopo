@@ -64,6 +64,14 @@ impl Texture {
         }
     }
 
+    /// The same, which whoever asks for this counts from now on.
+    pub(crate) fn uncounted(self) -> Self {
+        Self {
+            counted: None,
+            ..self
+        }
+    }
+
     /// It is for `kind` from now on.
     pub(crate) fn is_now(&self, kind: Kind) {
         if let Some(counted) = &self.counted {

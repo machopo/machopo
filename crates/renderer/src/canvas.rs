@@ -11,6 +11,7 @@
 //! some size or drawn with what that process has. A worker draws what the GPU process
 //! doesn't itself: nobody waits for it.
 
+use base::memory::{self, Part};
 use canvas::{CanvasData, CanvasFlush};
 use compositor_paint::{DisplayItemList, PaintOp};
 use gfx::Size;
@@ -31,6 +32,7 @@ pub(crate) fn flush_data(
     raster: &mut CanvasRaster,
     items: &mut Vec<Item>,
 ) {
+    let _part = memory::part(Part::Canvas);
     let data = &mut *data;
     if data.is_lost {
         data.drop_drawn();

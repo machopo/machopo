@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
+use base::memory::{self, Part};
 use base::memory_dump::Kind;
 use gfx::{PredefinedColorSpace, Rect, Size};
 use protocol::BoundedBigBuffer;
@@ -385,6 +386,7 @@ impl CanvasReading {
         let (gpu, picture) = (Arc::clone(gpu), Arc::clone(picture));
         let thread = std::thread::Builder::new().name("CanvasReadback".into());
         let spawned = thread.spawn(move || {
+            let _part = memory::part(Part::Canvas);
             let rows = read_rows(&gpu, &picture, self.read.from, MAX_READ_BYTES);
             self.done(rows.map(|rows| rows.bytes));
         });

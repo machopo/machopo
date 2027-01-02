@@ -392,6 +392,111 @@ fn tiles_are_drawn_as_their_process_recorded_them() {
     }
 }
 
+/// A [`GpuRaster`] by itself, whose shaders are compiled, and what it draws on.
+fn raster(images: &Arc<GpuSharedImages>) -> (GpuRaster, Arc<GpuContext>) {
+    let _renderer = renderer(images);
+    let (mut raster, gpu) = (GpuRaster::default(), images.gpu().unwrap());
+    raster.open(&gpu, GpuRasterDrivers::Any);
+    assert!(raster.compiled());
+    (raster, gpu)
+}
+
+/// Has `raster` draw a batch of `process`'s: `page`, 64 pixels wide and high.
+fn draw_page(
+    raster: &mut GpuRaster,
+    gpu: &GpuContext,
+    process: &mut Process,
+    page: &DisplayItemList,
+) -> SharedImageHandle {
+    let (words, images) = process.batch(&[(page, params(0.0, 0.0, 64.0, 64.0))]);
+    let gone = BeforeTiles::LetGoOfImages(images.gone.clone());
+    let new = in_regions(&images.new);
+    let new = new
+        .into_iter()
+        .map(|(parts, pixels)| BeforeTiles::Images { parts, pixels });
+    for before in [gone].into_iter().chain(new) {
+        assert!(raster.before_tiles(gpu, process.id, before));
+    }
+    let tiles = Tiles {
+        of: process.id,
+        tiles: &[whole(Size::new(64, 64))],
+        images: &its_own(&images),
+        lent: &[],
+        videos: Vec::new(),
+        words: words.len().try_into().unwrap(),
+        commands: regions(&words),
+    };
+    raster.draw(gpu, tiles).unwrap().remove(0).unwrap()
+}
+
+/// What a recorder's batches are drawn with is counted, as large as it has grown; what
+/// they draw is apart from it, a canvas's picture as a canvas's.
+#[test]
+fn what_batches_are_drawn_with_is_counted() {
+    let _gpu = drawing_tests::gpu();
+    let (mut raster, gpu) = raster(&GpuSharedImages::new());
+    for (of, kind) in [(ONE, Kind::Tiles), (CANVASES, Kind::Canvases)] {
+        let counted = |raster: &GpuRaster| {
+            let Drawn {
+                player, counted, ..
+            } = &raster.clients[&of];
+            assert_eq!(counted.kind(), Kind::Raster);
+            assert_eq!(counted.bytes(), player.gpu_bytes());
+            counted.bytes()
+        };
+        assert!(raster.before_tiles(&gpu, of, BeforeTiles::Begin));
+        let before = counted(&raster);
+        assert!(before > 0);
+        let process = &mut Process::new(of);
+        let drawn = draw_page(&mut raster, &gpu, process, &page(Color::BLACK));
+        // The first page of glyphs, and a texture for the layer.
+        let glyphs = u64::from(GLYPH_PAGE_SIDE) * u64::from(GLYPH_PAGE_SIDE) * 4;
+        assert!(counted(&raster) > before + glyphs);
+        let drawn = uploaded(&gpu, &drawn).unwrap();
+        assert_eq!(drawn.texture.counted(), Some((kind, 64 * 64 * 4)));
+    }
+}
+
+/// An image is counted for as long as there is one to draw with, whether it was sent or a
+/// batch drew it.
+#[test]
+fn images_are_counted_till_they_are_let_go_of() {
+    let _gpu = drawing_tests::gpu();
+    let (mut raster, gpu) = raster(&GpuSharedImages::new());
+    assert!(raster.before_tiles(&gpu, ONE, BeforeTiles::Begin));
+    let counted = |raster: &GpuRaster| {
+        let own = raster.clients[&ONE].images.own.values();
+        let mut counted: Vec<_> = own
+            .map(|texture| {
+                let (kind, bytes) = texture.counted().unwrap();
+                assert_eq!(
+                    (kind, bytes),
+                    (Kind::Images, crate::gpu_texture::bytes(texture))
+                );
+                bytes
+            })
+            .collect();
+        counted.sort_unstable();
+        counted
+    };
+    let process = &mut Process::new(ONE);
+    let shown = list(vec![shown(&picture(Size::new(50, 40), 1), 2.0, 3.0)]);
+    let repeated = list(vec![pattern(20.0, Color::BLACK)]);
+    draw_page(&mut raster, &gpu, process, &shown);
+    assert_eq!(counted(&raster), [50 * 40 * 4]);
+    draw_page(&mut raster, &gpu, process, &repeated);
+    let both = counted(&raster);
+    assert!(both.len() == 2 && both.contains(&(50 * 40 * 4)), "{both:?}");
+    // Each goes as the next batch is recorded.
+    drop(shown);
+    let plain = page(Color::BLACK);
+    draw_page(&mut raster, &gpu, process, &plain);
+    assert_eq!(counted(&raster).len(), 1);
+    drop(repeated);
+    draw_page(&mut raster, &gpu, process, &plain);
+    assert!(counted(&raster).is_empty());
+}
+
 /// A batch that builds on one that isn't there isn't drawn, nor any after it,
 /// till one that begins anew: with no player yet, one let go of, or one whose
 /// process's channel was over.
