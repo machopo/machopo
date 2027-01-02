@@ -341,6 +341,7 @@ mod tests {
             height: SIDE,
             depth_or_array_layers: 1,
         };
+        #[expect(clippy::disallowed_methods, reason = "a test's, which nothing counts")]
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: extent,
