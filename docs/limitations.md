@@ -531,8 +531,8 @@
 - `about:memory` 和 `bench.py memory` 看不到的：
   - Windows 說不出共用記憶體碰過多少。C 的 `malloc` 只有 process 自己的那一個 heap：顯示卡的驅動另外開的，和它直接向系統要的，都在「沒算到的」裡，所以 GPU process 的超過一成。
   - Windows 上顯示卡的記憶體照 process 裡 write-combined 的頁算，只在一張 AMD 的獨立顯示卡上對過；別的驅動沒有把它放進 process 裡時會少算。
-  - Windows 上顯示卡在用的，有三到五成列在「Other」（量過七頁，一張 AMD 的獨立顯示卡）：大部分是驅動自己的，看不到裡面；其餘是上傳用的緩衝區、bind group 的索引這些我們配了、沒有標的。
-  - Linux 上顯示卡的記憶體不在 process 的總量裡，另外列。驅動沒有 `VK_EXT_memory_budget` 時沒有顯示卡的數字；AMD 的 RADV 有，但 `wgpu-hal` 因為 Mesa 算錯過（匯入的 dmabuf，Mesa 的 issue 15725）把它藏起來，所以在 AMD 上也沒有；沒有顯示卡、在 CPU 上畫的時候也沒有，Mesa 的 llvmpipe 說的是別的東西（整台電腦用了多少，26.3 起是這個 process 的整個 C heap）。
+  - Windows 上顯示卡在用的，有三到五成列在「Other」（量過七頁，一張 AMD 的獨立顯示卡）：大部分是驅動自己的，看不到裡面；其餘是上傳用的緩衝區、bind group 的索引這些我們配了、沒有標的。顯示卡解碼的影片有沒有算對，在 Windows 上沒有驗證過。
+  - Linux 上顯示卡的記憶體不在 process 的總量裡，另外列。驅動沒有 `VK_EXT_memory_budget` 時只有各種類，沒有一共在用多少；AMD 的 RADV 有，但 `wgpu-hal` 因為 Mesa 算錯過（匯入的 dmabuf，Mesa 的 issue 15725）把它藏起來，所以在 AMD 上也沒有；沒有顯示卡、在 CPU 上畫的時候也沒有，Mesa 的 llvmpipe 說的是別的東西（整台電腦用了多少，26.3 起是這個 process 的整個 C heap）。說得出來的（Intel、NVIDIA）沒有量過。
   - Linux 的 kernel 不記匿名記憶體的名字時（`CONFIG_ANON_VMA_NAME`，例如 Fedora 的），認不出 thread 的 stack，在「沒算到的」裡，每個 process 不到 1 MB。
   - wasm 的記憶體（V8 自己向系統要的）沒有人回報，在「沒算到的」裡。
   - 一條 thread 1 秒內沒有回到 script 或工作之間（例如一次很大的排版）時，那一次沒有它的 V8 和 DOM 的 heap，標成沒回答。

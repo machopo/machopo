@@ -75,8 +75,9 @@ fn write_how_to_read(page: &mut String, processes: &[ProcessMemory]) -> std::fmt
          \u{2013} means that nobody can say.\
          <li><b>Unaccounted</b> is what nobody can say the use of: the nearer to zero, the \
          better. It can be a little below, as the counts are taken one after another.\
-         <li>What is under <b>GPU</b> and <b>Shared memory</b> is what they are used for. The \
-         GPU's Other is the driver's own, and what it draws text and shapes with.\
+         <li>What is under <b>GPU</b> and <b>Shared memory</b> is what they are used for. \
+         Raster is what text and shapes are drawn with. Reserved was asked of the driver \
+         ahead, and is empty yet. The GPU's Other is mostly the driver's own.\
          <li>The numbers are of when the page was opened: reload it for new ones."
     )?;
     let has_parts = |process: &ProcessMemory| {
@@ -334,6 +335,7 @@ mod tests {
             "<b>Held</b>",
             "<b>In use</b>",
             "<b>Unaccounted</b>",
+            "Reserved was asked of the driver",
             "The GPU's Other is",
             "reload it",
             LEDGER_VARIABLE,
