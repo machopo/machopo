@@ -498,6 +498,12 @@ impl TileRecorder {
         self.on_gpu.images.end_batch()
     }
 
+    /// Between batches: the GPU process's images that nobody has any more, by what the
+    /// batches called them. It is to let go of them, as the next batch may be long in coming.
+    pub fn take_gone_images(&mut self) -> Vec<u64> {
+        self.on_gpu.images.take_gone()
+    }
+
     /// Lets go of the pixels that `cache` has of the images sent with the
     /// batches finished since the last time. The tiles draw the GPU process's
     /// from then on, and what is seldom needed again is as large as those:

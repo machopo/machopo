@@ -392,6 +392,16 @@ fn images_nobody_has_go() {
     assert_eq!(table.0.bytes, 16 * 16 * 4);
     assert_eq!(table.end_batch(), (vec![], vec![]));
 
+    // And without a batch, as soon as that is asked.
+    let dropped = image(16);
+    assert!(table.tile(&[&dropped]));
+    let (_, ids) = table.end_batch();
+    assert!(table.0.take_gone().is_empty());
+    drop(dropped);
+    assert_eq!(table.0.take_gone(), ids);
+    assert!(table.0.take_gone().is_empty() && table.has(&kept));
+    assert_eq!(table.0.bytes, 16 * 16 * 4);
+
     let dropped = image(16);
     assert!(table.tile(&[&dropped]));
     table.end_batch();
