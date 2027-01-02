@@ -458,7 +458,7 @@ fn draws_canvases_as_the_cpu_does(name: &str, page: &str, others: &[(&str, &str)
     let server = server(&pages);
     let url = server.url("/");
     let cpu = format!("{name}-off");
-    let drawn_by = |name: &str, by: &str| drawn_with(name, &[by, "--gpu-canvas", ANY_WEBGL], &url);
+    let drawn_by = |name: &str, by: &str| drawn_with(name, &[by, ANY_WEBGL], &url);
     let (cpu, by_cpu) = drawn_by(&cpu, "--gpu-raster=off");
     assert!(by_cpu.windows(2).all(|two| two[0] != two[1]));
     assert_eq!(cpu.logged("canvases_on_gpu="), 0);
@@ -553,10 +553,7 @@ fn videos_drawn_by_both(
     let (cpu, by_cpu) = drawn_with(&cpu, &["--gpu-raster=off"], &url);
     assert!(by_cpu.windows(2).all(|two| two[0] != two[1]));
     assert!(cpu.browser.end().success());
-    let mut gpu = start(
-        &format!("{name}-any"),
-        &["--gpu-raster=any", "--gpu-canvas"],
-    );
+    let mut gpu = start(&format!("{name}-any"), &["--gpu-raster=any"]);
     let by_gpu = gpu.draws(true, &url);
     assert!(gpu.logged("canvases_on_gpu=") >= by_gpu.len());
     assert_eq!(gpu.logged("canvases_read="), 0);
@@ -916,7 +913,7 @@ const LOST: &str = "<!DOCTYPE html><meta charset=utf-8><style>\
 #[test]
 fn canvases_are_lost_with_the_gpu_process() {
     let server = server(&[("/", Route::ok("text/html", LOST))]);
-    let mut machopo = Machopo::start("canvas-lost", &["--gpu-raster=any", "--gpu-canvas"]);
+    let mut machopo = Machopo::start("canvas-lost", &["--gpu-raster=any"]);
     let session = machopo.browser.attach();
     machopo.browser.navigate(&session, &server.url("/"));
     machopo.capture_after(0);
@@ -1075,7 +1072,7 @@ fn what_a_worker_draws_is_shown_where_it_is() {
     ]);
     let url = server.url("/");
     let started = |name: &str, by: &str| {
-        let mut machopo = Machopo::start(name, &[by, "--gpu-canvas", ANY_WEBGL]);
+        let mut machopo = Machopo::start(name, &[by, ANY_WEBGL]);
         let session = machopo.browser.attach();
         machopo.browser.navigate(&session, &url);
         (machopo, session)
@@ -1175,7 +1172,7 @@ fn a_workers_canvas_is_shown_past_its_page() {
         ("/", isolated("text/html", BUSY)),
         ("/worker.js", isolated("text/javascript", WORKER)),
     ]);
-    let mut machopo = Machopo::start("canvas-worker", &["--gpu-raster=any", "--gpu-canvas"]);
+    let mut machopo = Machopo::start("canvas-worker", &["--gpu-raster=any"]);
     let session = machopo.browser.attach();
     machopo.browser.navigate(&session, &server.url("/"));
     machopo.capture_after(0);

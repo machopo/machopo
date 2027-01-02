@@ -7,11 +7,13 @@
 
 ## 摘要
 
-`<canvas>` 的 2D 畫布現在由 CPU 畫好，每改一次就把整張送到 GPU。這份 RFC 改成：renderer 只算形狀，GPU process 直接畫在 GPU 上的那塊畫布，畫好的圖留在 GPU 上給 Viz 用。走的是 [RFC 0282](../0282-tiles-on-the-gpu/README.md) 畫網頁內容的那條路，加上 [RFC 0277](../0277-webgl/README.md) 顯示 WebGL 的那條路。小的、常被讀回像素的畫布照舊用 CPU。
+`<canvas>` 的 2D 畫布以前由 CPU 畫好，每改一次就把整張送到 GPU。這份 RFC 改成：renderer 只算形狀，GPU process 直接畫在 GPU 上的那塊畫布，畫好的圖留在 GPU 上給 Viz 用。走的是 [RFC 0282](../0282-tiles-on-the-gpu/README.md) 畫網頁內容的那條路，加上 [RFC 0277](../0277-webgl/README.md) 顯示 WebGL 的那條路。
+
+每一格的 CPU 時間剩一成到三成多，三個平台在 4K 上都到 60 fps，用電池時整台電腦少用四到六成的電。有顯示卡時這是預設；小的、常被讀回像素的畫布，和沒有顯示卡的電腦，照舊用 CPU。
 
 ## 動機
 
-2026-12-31 量的（`4cbb82908`，一台 Linux 筆電，畫布 2560×1452；做法和其他數字在 `details.md` 的「量到的」）：
+開始前（2026-12-31，`4cbb82908`，一台 Linux 筆電，畫布 2560×1452；做法和其他數字在 `details.md` 的「量到的」）：
 
 | 每一格畫什麼 | 我們：CPU | 我們：fps | Chrome 160 用 GPU：CPU |
 | --- | --- | --- | --- |
@@ -23,19 +25,32 @@
 | 500 個 `lighter` 的圓 | 12.4 ms | 60 | 2.7 ms |
 
 - **幾乎沒畫東西也要 11.7 ms**：花在整張的底複製一份、上色、送到 GPU、把它蓋到的 tile 重畫。畫布越大越慢，和畫了多少關係不大。
-- **4K 跟不上**：3840×2178 上，一個小方塊每格要 31.4 ms，只有 47 fps；1,500 個圓是 35 fps。Chrome 都是 60 fps，3 到 4 ms。
+- **那時 4K 跟不上**：3840×2178 上，一個小方塊每格要 31.4 ms，只有 47 fps；1,500 個圓是 35 fps。Chrome 都是 60 fps，3 到 4 ms。
 - 花在畫布那條 thread 上的時間，61% 到 99% 是上色和複製，GPU 可以接手；算形狀最多佔三成。
 
 用得到的是遊戲、地圖、圖表、繪圖工具這類整塊都是 canvas 的網頁。
 
 目標：
 
-1. 上面六種的 CPU 時間，兩個 process 合計少一半以上，沒有一種比現在慢。
+1. 上面六種的 CPU 時間，兩個 process 合計少一半以上，沒有一種變慢。
 2. 4K 上一般的動畫維持 60 fps。
 3. 畫面和 CPU 畫的看不出差別。
 4. renderer 照舊碰不到 GPU；它交過來的資料壞掉時，不能弄壞 GPU process，也讀不到別的網頁的東西。
 
-要解決的 `docs/limitations.md` 裡的限制：
+結果，由 GPU 畫和由 CPU 畫比（`details.md` 的「第 1 段做完量到的」、「macOS 上量到的」、「Windows 上量到的」和「用電池時的耗電」；macOS 的瓦數在 `progress.md`）：
+
+| | Linux（Radeon 890M） | macOS（M4） | Windows（RX 7900 XTX） |
+| --- | --- | --- | --- |
+| 每格的 CPU 時間，各種內容的中位數，2560×1452 | 0.24 | 0.34 | 0.33 |
+| 同上，3840×2178 | 0.12 | 0.23 | 0.16 |
+| 3840×2178 上由 CPU 畫時掉格的 | 每一種 | 13 種裡的 7 種 | 11 種裡至少 10 種 |
+| 由 GPU 畫時掉格的 | 沒有 | 沒有 | 沒有（真的視窗） |
+| 一張圖表，用電池，整台電腦的瓦數 | 16.3 → 10.2 | 6.7 → 2.8 | 桌機，沒有量 |
+
+- 沒有一種比以前慢。和 Chrome 比，中位數差不多（Linux 上 0.24 對 0.26，Windows 上是它的 0.96 到 1.11 倍，macOS 沒有比）；分開看，貼小圖的兩台都比它快，Linux 上要算很多形狀的比它慢，到 2.6 倍。
+- 一頁一張 4K 的畫布、畫圖表這類內容時，GPU process 占約 170 MiB；看不到的分頁，每個畫布只留一張圖。
+
+解決的 `docs/limitations.md` 裡的限制：
 
 - `<canvas>` 那一條：用 CPU 畫、畫進它所在的 layer、快照是一份複本。
 - WebGL 那幾條裡，2D 的 canvas 當 texture 時像素在 CPU 上準備。
@@ -50,17 +65,17 @@
 
 ## 設計概要
 
-網頁的作者看不到新的 API，只是大的畫布順很多，也比較省電。
+網頁的作者看不到新的 API，只是大的畫布順很多，也比較省電。`--gpu-raster=off|gpu|any` 一起管網頁的 tile 和畫布，沒有另外的開關。
 
 ```text
-現在    renderer：算形狀 → 上色 ──整張像素──▶ GPU process：上傳 → 重畫它蓋到的 tile → Viz
-之後    renderer：算形狀 ──形狀的資料──▶ GPU process：畫在畫布上 ─────────────────▶ Viz
+以前    renderer：算形狀 → 上色 ──整張像素──▶ GPU process：上傳 → 重畫它蓋到的 tile → Viz
+現在    renderer：算形狀 ──形狀的資料──▶ GPU process：畫在畫布上 ─────────────────▶ Viz
 ```
 
 作者碰得到的不同：
 
 - **GPU process 當掉時畫布會清空**，並發出規範的 `contextlost` 和 `contextrestored`，和 Chrome、Firefox 一樣（「已決定的事項」第 3 條）。不等新的 GPU process：還沒有它時由 CPU 畫。
-- **第一次 `getImageData()` 會等 GPU**。讀第二次起搬回 CPU 畫，和現在、和 Chrome 一樣；設了 `willReadFrequently` 的從頭到尾都在 CPU。
+- **第一次 `getImageData()` 會等 GPU**。讀第二次起搬回 CPU 畫，和以前、和 Chrome 一樣；設了 `willReadFrequently` 的從頭到尾都在 CPU。
 
 ## 詳細設計
 
@@ -69,7 +84,7 @@
 | | 沿用 | 新做 |
 | --- | --- | --- |
 | 算形狀、送過去、檢查 | RFC 0282 的記錄和執行兩半、`protocol::gpu_raster` 的資料格式和上限 | 目標從 tile 換成一直留著的畫布 |
-| 在哪條 thread 算 | 現在的 `CanvasRaster` thread | 它改成記錄，不上色 |
+| 在哪條 thread 算 | 原本的 `CanvasRaster` thread | 它改成記錄，不上色 |
 | 給 Viz 看 | WebGL 的 layer | 上下不用翻 |
 | 頁面的 frame 等畫布 | commit 等圖片解碼的位置（`details.md` 的「頁面怎麼等畫布」） | 等的是圖送出去，不是畫完 |
 | 讀回像素 | WebGL 的讀回 | 分塊讀，回答直接交給等的 thread（`details.md` 的「怎麼讀回來」） |
@@ -82,9 +97,9 @@
 
 1. 這一格一開始就清掉整張或整張塗滿的，直接從空的一張畫起，不看舊的。動畫幾乎都是這種。
 2. 不然先把舊的那張整張貼上去，再畫新的。在 2560×1452 上 GPU 多花約 1 ms，CPU 不變。
-3. Viz 沒有在用舊的那張、這一格又沒有要看底色的混色時，可以直接畫在上面。
+3. 舊的那張不會再改，所以快照、別的畫布和 WebGL 可以一直拿著它，不用複製。
 
-用過的 texture 輪流用。Chrome 最多留 3 張等著再用。
+用過的 texture 輪流用，留多少見「已決定的事項」第 10 條。
 
 ### 清除和混色
 
@@ -93,16 +108,16 @@
 - **會清掉原本東西的六種模式直接用在形狀上會 panic**（`docs/render-gaps.md`）。
 - **其他不是預設的模式，每一筆開一個圖層**，在 GPU process 約 30 到 50 µs。500 個 `lighter` 的圓要 20 到 25 ms，比現在全部用 CPU 畫還慢。網頁的 `mask` 沒有這個問題：遮罩彼此獨立，Vello 會併在一起（[RFC 0284](../0284-css-masking-and-blending/README.md) 量過，400 個也只要 13 個命令）。畫布的每一筆都要看前一筆畫完的樣子，併不起來，圓完全不重疊、暫存的圖開大都一樣。
 
-| 模式 | 打算怎麼畫 |
+| 模式 | 怎麼畫 |
 | --- | --- |
 | 清掉整張的 `clearRect()` | 換一張空的 |
-| 清掉一塊的 `clearRect()`，和 `lighter`、`destination-out`、`destination-over`、`source-atop`、`xor`、`screen` | 改 fork：用顯示卡內建的混色，不開圖層。Skia 就是這樣畫，Viz 的 `screen` 和 `plus-lighter` 也是（RFC 0284 第 5 條） |
+| 清掉一塊的 `clearRect()`，和 `lighter`、`destination-out`、`destination-over`、`source-atop`、`xor`、`screen` | fork 用顯示卡內建的混色，不開圖層。Skia 就是這樣畫，Viz 的 `screen` 和 `plus-lighter` 也是（RFC 0284 第 5 條） |
 | `source-in`、`source-out`、`destination-in`、`destination-atop`：形狀外面也會清掉 | 錄的時候就已經開了一個圖層，不用改 |
 | `copy` | 先清掉剪裁範圍裡的，再照平常的畫，不開圖層 |
-| `multiply`、`exclusion` | 也改 fork 用內建的混色。`multiply` 一筆畫兩次，Firefox 也是 |
+| `multiply`、`exclusion` | 也用內建的混色。`multiply` 一筆畫兩次，Firefox 也是 |
 | `darken`、`overlay`、`hue` 這類要先讀底色的 12 種 | 連著、同一種模式的幾筆照重疊的深度分層，不重疊的共用一個圖層，在 renderer 做，不用改 fork（`details.md` 的「要先讀底色的模式」） |
 
-改 fork 的那一項原本是這份 RFC 最不確定的地方，原型證實做得到：500 個 `lighter` 的圓，全部的 CPU 時間從 12.2 ms 變成 5.5 ms。
+改 fork 的那一項原本是這份 RFC 最不確定的地方，所以先做原型：500 個 `lighter` 的圓，全部的 CPU 時間從 12.2 ms 變成 5.5 ms。
 
 ### 哪些畫布用 GPU
 
@@ -120,7 +135,7 @@
 ### 搬來搬去
 
 - **CPU → GPU**：shader 編好之前先用 CPU 畫（RFC 0282 第 7 條），可以用 GPU 之後，下一次畫它時把目前的像素當成第一張送過去。沒有再畫的不搬。
-- **GPU → CPU**：讀回第二次時，拿讀回的那份像素接著畫，和現在搬回 main thread 是同一條路。
+- **GPU → CPU**：讀回第二次時，拿讀回的那份像素接著畫，和由 CPU 畫時搬回 main thread 是同一條路。
 - 兩個方向都會改變它是不是自己的 layer，所以那一格要重新 paint。
 - **GPU 放不下的**：一筆就超過一批的上限，或圖片比 GPU process 留的還大（邊長超過 8,192，或像素超過圖片快取的上限）時，把畫布讀回來，這次剩下的由 CPU 畫完，再把像素送過去，畫布還是用 GPU 的。很少見；每一格都這樣的網頁會比全部用 CPU 慢一點，因為多了一次讀回。
 
@@ -151,22 +166,22 @@ GPU process 的檢查和 RFC 0282 的一樣：先複製再檢查、每個編號�
 - **壞的資料**：每一種檢查一個測試，加進 renderer 到 GPU process 的 fuzz。
 - **出錯的路**：GPU process 換掉、記憶體不夠、搬來搬去的時候剛好在讀像素。
 - **效果蓋到畫布**：`opacity`、`filter`、`mask`、混色、裁切、`backdrop-filter` 的元素裡放一個用 GPU 的畫布，和用 CPU 的比。寫成 `shell` 的測試，不是 reftest：一份 reftest 的兩頁由同一種畫法畫，兩頁錯得一樣時看不出來。
-- **reftest 用 GPU 再跑一次**：每天的 CI 已經有 `--gpu-raster`，畫布跟著進去（預設打開之前，`test.py` 多給 `--gpu-canvas`）。WPT 照舊用 CPU 畫：它的 canvas 測試比對確切的像素值。
+- **reftest 用 GPU 再跑一次**：每天的 CI 已經有 `--gpu-raster`，畫布跟著進去。WPT 照舊用 CPU 畫：它的 canvas 測試比對確切的像素值。
 - **量測**：`bench.py canvas`，`details.md` 的六種畫布加上 `multiply` 和 `darken`；MotionMark 的 Canvas Arcs、Canvas Lines、Paths、Images。
 - **只能手動看的**：真的顯示卡上順不順、耗電。
 
 ### 分階段
 
 0. **原型**（2027-01-01 做完，不合併；`details.md` 的「原型量到的」）：fork 的混色、一個畫布從頭到尾走新的路。照「已決定的事項」第 4 條的標準決定要不要繼續。
-1. **頁面裡的畫布**：哪些用 GPU、自己的 layer、搬來搬去、讀回、內容不見的事件。
-2. **來源**：圖片、另一個畫布、影片、WebGL 兩個方向，都不讀回來。
-3. **worker 的 `OffscreenCanvas`**。
-4. **記憶體和三個平台**：看不到的分頁、小的層少占一點（「已決定的事項」第 5 條）、耗電、macOS 和 Windows 上量過，過了才預設打開。
+1. **頁面裡的畫布**（2027-01-01 做完）：哪些用 GPU、自己的 layer、搬來搬去、讀回、內容不見的事件。
+2. **來源**（2027-01-01 做完）：圖片、另一個畫布、影片、WebGL 兩個方向，都不讀回來。
+3. **worker 的 `OffscreenCanvas`**（2027-01-01 做完）。
+4. **記憶體和三個平台**（2027-01-02 做完）：看不到的分頁、小的層少占一點（「已決定的事項」第 5 條）、耗電、macOS 和 Windows 上量過，過了才預設打開。
 
 ### 和其他 RFC
 
-- **RFC 0284**（`mask` 和混色）2026-12-31 做完，已經在 `main`。它和這份會改同樣的檔案，所以這份等它做完才開始；它也補上了效果蓋到畫布時要走的路。
-- **RFC 0278 的 B11**（元素自己的 layer）還沒開始，會改同一段分 layer 的程式，不要和第 1 段同時做。
+- **RFC 0284**（`mask` 和混色）2026-12-31 做完，已經在 `main`。它和這份會改同樣的檔案，所以這份等它做完才開始。它也補上了效果蓋到畫布時要走的路。
+- **RFC 0278 的 B11**（元素自己的 layer）會改同一段分 layer 的程式，那時再把畫布前後的內容合回同一層。
 
 ## 缺點
 
@@ -175,7 +190,7 @@ GPU process 的檢查和 RFC 0282 的一樣：先複製再檢查、每個編號�
 - **畫布多一種畫法要維護**，CPU 的不會拿掉。
 - **要多改 Vello 的 fork**：內建的混色上游沒有。
 - **GPU 的記憶體用得多**：2560×1452 一張 14 MiB，動畫時同時有兩到四張。
-- **內容可能不見**：現在的畫布在 renderer 的記憶體裡，GPU process 當掉也還在。
+- **內容可能不見**：由 CPU 畫的在 renderer 的記憶體裡，GPU process 當掉也還在；由 GPU 畫的會清空。
 - **偶爾讀一次像素的網頁會變慢**：要等 GPU 畫完再讀回來。
 - **網頁更容易認出是哪一種顯示卡**：讀回來的像素跟著顯示卡差 1 或 2。別的瀏覽器也是。
 
@@ -186,7 +201,7 @@ GPU process 的檢查和 RFC 0282 的一樣：先複製再檢查、每個編號�
 - **繼續用 CPU，只省掉不必要的複製**：2560×1452 上，光是上傳和重畫 tile 就要 4 到 7 ms，上色還是最大的一塊，4K 照樣跟不上。
 - **把繪圖指令交給 GPU process**（Chromium、WebKit）：要另外做一套指令和字型的檢查，算形狀的時間擠到所有網頁共用的 process。RFC 0282 已經比較過。
 - **用 WebGL 畫**（Firefox）：等於自己寫一個 2D 的繪圖引擎。
-- **不做**：整塊都是 canvas 的網頁在大螢幕上會一直掉格，而且比別的瀏覽器耗電。
+- **不做**：整塊都是 canvas 的網頁在大螢幕上會一直掉格，也比別的瀏覽器耗電。
 
 ## 先例
 

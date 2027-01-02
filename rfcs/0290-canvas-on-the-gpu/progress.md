@@ -30,12 +30,12 @@
 | 3b　畫好的直接給 Viz，不經過頁面的 main thread | ✅ | 2027-01-01 |
 | 3c　worker 裡的來源也不讀回來：WebGL、`ImageBitmap`；`bitmaprenderer` 直接顯示 | ✅ | 2027-01-01 |
 | 3d　收尾：`bench.py canvas`、整個階段的檢查 | ✅ | 2027-01-01 |
-| 4 記憶體和三個平台 | | |
+| 4 記憶體和三個平台 | ✅ | 2027-01-02 |
 | 4a　一個網頁的上限照電腦的記憶體；所有的合計用完時不會一直重畫 | ✅ | 2027-01-01 |
 | 4b　看不到的分頁放掉備用的 texture；備用的留多少 | ✅ | 2027-01-02 |
 | 4c　畫布周圍的內容自己一層時，範圍對齊到 64 像素 | ✅ | 2027-01-02 |
 | 4d　用電池時的耗電，macOS 和 Windows | ✅ | 2027-01-02 |
-| 4e　預設打開，拿掉 `--gpu-canvas` | | |
+| 4e　預設打開，拿掉 `--gpu-canvas` | ✅ | 2027-01-02 |
 
 ## 驗收
 
@@ -108,7 +108,7 @@
 
 **1d，`renderer` 和 `compositor`**（2027-01-01）。第一次接到頁面上，用暫時的開關 `--gpu-canvas` 打開（第 4 段拿掉），沒有它時和以前一樣：
 
-- 哪些用 GPU、圖怎麼送、commit 怎麼等，寫在 `docs/architecture.md` 的「2D 的 canvas 也可以由 GPU process 上色」。頁面怎麼等，和 README 原本寫的不同，理由在 `details.md` 的「頁面怎麼等畫布」。
+- 哪些用 GPU、圖怎麼送、commit 怎麼等，寫在 `docs/architecture.md` 的「2D 的 canvas 也由 GPU process 上色」。頁面怎麼等，和 README 原本寫的不同，理由在 `details.md` 的「頁面怎麼等畫布」。
 - 一個 canvas 照四張圖算記憶體，這個數字夠：Viz 收到 `DestroySharedImage` 就把帳還回來，同時活著的最多是畫面上的、等著換上的 commit 的、最後畫好的和正在畫的各一張，而有 commit 在等時不會開始下一個 main frame。
 - 2560×1452、放大 2 倍，每一格的 CPU 時間和原型差不多，都是 60 fps：空白的 1.5 ms、折線和字 3.8、圓 8.0、小圖 2.2、漸層 4.0、`lighter` 5.9（原型是 1.5、3.6、7.7、1.9、4.3、5.5）。這是各量 4 秒的一次，正式的是 1h 量的（`details.md` 的「第 1 段做完量到的」）。
 - 和 CPU 畫的比：上面六種加上 `multiply`，各在同一格停下來比整個畫面。大部分最多差 2%；超過的，`lighter` 有 203 個像素，最多 8%（1b 說的邊緣）；漸層有 3 個，最多 17%，在矩形的角上，座標不是整數，那個像素只蓋到一點點。
@@ -118,7 +118,7 @@
 
 **1e，讀回和兩邊搬**（2027-01-01）。一樣要 `--gpu-canvas`：
 
-- 怎麼讀、怎麼搬寫在 `docs/architecture.md` 的「2D 的 canvas 也可以由 GPU process 上色」，理由在 `details.md` 的「怎麼讀回來」。
+- 怎麼讀、怎麼搬寫在 `docs/architecture.md` 的「2D 的 canvas 也由 GPU process 上色」，理由在 `details.md` 的「怎麼讀回來」。
 - GPU 放不下的一筆（1d 是整筆不畫）改成：讀回來，這次剩下的由 CPU 畫完，再把像素送過去。一次 flush 最多讀回一次。
 - **查到一個 `main` 上就有的錯**：畫布搬到另一個同源的視窗時（`window.open()`），會畫到那個視窗裡別的畫布上，讀到的也是別張的。原因是每個 local root 的點陣圖編號都從 1 開始，搬過去就撞號。現在先看是不是自己的，不是就從空的開始。原本的內容還是不會跟過去，寫在 `docs/limitations.md`。
 - `compositor` 351、`renderer` 539、`viz` 527、`protocol` 157 + 28、`browser` 425 + 605、`raster` 187 個測試都過；格式、clippy、八項 `sanity.py` 都過。`viz`、`raster` 和 `shell` 的比較測試在 lavapipe 上也過。
@@ -129,7 +129,7 @@
 
 **1f**（2027-01-01）：
 
-- GPU process 換了一個或 context 沒了時，它畫的畫布清空，網頁聽到 `contextlost`，再聽到 `contextrestored`；`isContextLost()` 說得出來。怎麼做在 `docs/architecture.md` 的「2D 的 canvas 也可以由 GPU process 上色」。
+- GPU process 換了一個或 context 沒了時，它畫的畫布清空，網頁聽到 `contextlost`，再聽到 `contextrestored`；`isContextLost()` 說得出來。怎麼做在 `docs/architecture.md` 的「2D 的 canvas 也由 GPU process 上色」。
 - **和 Chromium 不一樣的**：不等新的 GPU process 就當場恢復，因為還沒有它時由 CPU 畫；網頁在 `contextlost` 裡設的狀態留著，照規範，Chromium 恢復時再清一次；看不到的頁面也馬上聽到，Chromium 等它看得到才說。
 - `compositor` 352、`renderer` 539、`dom_js` 11 + 1,321 + 1、`dom_api` 91 + 332、`dom` 46 + 566、`canvas` 33、`viz` 527、`raster` 187、`protocol` 157 + 28、`browser` 425 + 605 個測試都過，`shell` 名字有 `canvas` 的也過；`viz`、`raster` 和 `shell` 的 `gpu_raster` 在 lavapipe 上也過。格式、clippy、八項 `sanity.py` 都過。
 - 沒有打開開關時，reftest 和 WPT 的結果和 1e 一樣。
@@ -159,7 +159,7 @@
 
 **2a，另一個畫布**（2027-01-01）。一樣要 `--gpu-canvas`：
 
-- 怎麼做在 `docs/architecture.md` 的「2D 的 canvas 也可以由 GPU process 上色」，理由在 `details.md` 的「來源」。
+- 怎麼做在 `docs/architecture.md` 的「2D 的 canvas 也由 GPU process 上色」，理由在 `details.md` 的「來源」。
 - 和 CPU 畫的比，最多差 5/255，一次都沒有讀回來：原樣、一部分、縮得很小、當圖案、畫到自己、不在頁面上的、同源 `<iframe>` 裡的，還有已經關掉的視窗的。
 - `gfx` 52、`canvas` 34、`compositor_paint` 15、`protocol` 157 + 28、`raster` 189、`compositor` 362、`viz` 532 + 1 + 8、`renderer` 541、`dom` 46 + 566、`dom_api` 91 + 333、`dom_js` 11 + 1,332 + 1 個測試都過，`browser` 名字有 `fuzz` 的 23 個和 `shell` 的 `gpu_raster` 6 個也過；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過。
 - mutation test 72 個都抓到（`mutants-sources.toml`），其中 2 個是自己等自己，靠逾時發現。第一輪 71 個漏掉 7 個：5 個補了測試（縮小的圖層從哪一張做、借來的圖片叫什麼、frame 裡寫是誰的圖片、畫布的圖片不是 compositor 的、snapshot 留在 GPU 上）；2 個其實等價，是多餘的程式，拿掉了（另外數畫布有幾個、改由 CPU 畫時清掉借來的清單）。
@@ -342,7 +342,7 @@
   - 改法：`WgpuRenderer::draw` 畫完一個 frame 之後也呼叫 `drop_once_read(())`，三個平台都走這裡。修好之後照樣關 27 次，都還了（84 到 117 MiB）。
   - 代價量不出來：修之前和之後輪流各 5 次，一張每格都畫的圖表，所有 process 的 CPU 時間中位數是每格 4.75 和 4.70 ms，喚醒 CPU 都是每格 1.8 次；網頁不動時每秒 0.4 ms、約 2 次，也一樣。沒有用電池量瓦數。
   - 測試：`viz` 的 `the_gpu_is_looked_at_till_it_has_drawn_a_frame`（讓 GPU 停著，所以不靠時間差）。`a_decoder_has_its_textures_again_once_the_gpu_has_read_them` 裡「畫完之後沒有東西在等」那一句拿掉了，因為現在 frame 本身就在等。mutation test（`mutants-drawn.toml`）4 個都抓到；第一輪漏掉「在畫之前就呼叫」，因為第一次畫之前還有沒送出的上傳，改成測第二次畫的。
-  - 改完再跑：`viz` 574 個、`shell` 1,590 個，都過。`a_signal_ends_machopo_as_closing_it_does` 失敗過一次，是因為放在 shell 的背景工作裡跑（背景工作忽略 SIGINT），在前景跑 25 次都過。Linux 上還沒跑過；Windows 上的見下面。
+  - 改完再跑：`viz` 574 個、`shell` 1,590 個，都過。`a_signal_ends_machopo_as_closing_it_does` 失敗過一次，是因為放在 shell 的背景工作裡跑（背景工作忽略 SIGINT），在前景跑 25 次都過。Windows 和 Linux 上的見下面。
 - 沒有看的：真的視窗（使用者是在這五個修正之前看的）、切分頁時有沒有一格是白的。
 
 **4d，Windows 再驗證一次**（2027-01-02，同一台桌機，branch 在 `d0b03688d`；「舊版」是 macOS 的兩個 `viz` 修正之前、有 Windows 上修好的五個）：通過，沒有找到新的錯。
@@ -354,3 +354,19 @@
 - **真的視窗**：同一頁 96 個畫布、同樣的動作跑兩次，每次截螢幕約 1,200 張，沒有空白的畫布，沒有 `contextlost`，不動時 60 fps。切分頁時那一格白的還在。
 - **很多小畫布的一頁**，照「Windows 上量到的」那個表再量，新舊兩版各 8 次：切走 9 秒後的中位數是 550 和 566 MiB（530 到 627），關掉後 430 和 415 MiB（357 到 469）。每次差到 100 MiB，表裡的是只量一次的。
 - 系統記憶體那一項原本寫得不對，改在上面「沒有修的」裡。
+
+**4d，Linux 補驗 macOS 的修正**（2027-01-02，同一台筆電，插著電；新的版本有上面全部的修正和 4e，舊的是 macOS 的兩個 `viz` 修正之前的）：
+
+- `viz` 578、`compositor` 385、`shell` 225 + 25 + 1 + 1,360 個測試都過；`mutants-drawn.toml` 的 4 個在 Linux 上也都抓到。
+- 剛開的瀏覽器，8 個 3840×2178、每格都畫，新舊輪流各兩次：切走 5 秒後 366 和 367 MiB（舊版 366 和 370），再關掉 95 和 96（99 和 102）；看得到時直接關掉 105 和 106（104 和 109）；空的時候是 84。沒有多留，舊版也沒有，和 Windows 一樣。
+
+**4e，預設打開**（2027-01-02）：
+
+- `--gpu-canvas` 拿掉了，畫布由 GPU 畫跟著 `--gpu-raster`：`gpu`（預設）和 `any` 時用，`off` 時不用。比畫面的測試由 CPU 畫。
+- 沒有帶任何開關的瀏覽器，畫布真的由 GPU 畫（一張圖表 3 秒 176 批），帶 `--gpu-raster=off` 時 0 批。
+- 整個階段的檢查：`cargo test --workspace` 12,796 個過、2 個失敗、14 個略過；格式、clippy、`protocol_overview.py` 和八項 `sanity.py` 都過；`test.py boundary` 84 個情境和 20 個新的 seed 都和預期一樣；`test.py browser fuzz` 五個各跑 3 分鐘，沒有失敗；reftest 的 `canvas` 15 個，由 CPU 畫和 `--gpu-raster` 都過；`viz_mode_test.py` 8 個和 `canvas_test.py` 4 個都過。
+- 失敗的兩個：
+  - `viz` 的 `large_textures_have_only_the_memory_that_they_take`（4d 在 Windows 上加的）在 Linux 上和別的測試一起跑時失敗：兩個測試同時各開一個裝置，EGL 不接受。測試改成一次開一個，`viz` 的整套跑 20 次都過。
+  - `shell` 的 `devtools::what_a_task_leaves_for_the_browser_goes_as_it_ends`：以前就有的，假設走網路的比 blob 先到。單獨跑 8 次都過。
+- mutation test 2 個都抓到（`mutants-default.toml`）。
+- 用新的預設量一輪（3840×2178，每種 4 秒），由 CPU 畫 / 由 GPU 畫，每格的 CPU 時間：`chart` 33.4 / 4.8 ms、`sprites` 42.9 / 1.9、`lighter` 31.8 / 6.3、`texture` 40.0 / 4.2、`worker` 39.3 / 4.7。由 GPU 畫的都有 60 fps，由 CPU 畫的是 28 到 41。

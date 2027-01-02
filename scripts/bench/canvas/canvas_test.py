@@ -73,7 +73,7 @@ class Running(unittest.TestCase):
         binary = common.machopo_binary()
         # The video is decoded by the CPU, as all tests have it.
         both = ["--webgl=any", "--disable-accelerated-video-decode"]
-        by_any = {"machopo, GPU": ["--gpu-raster=any", "--gpu-canvas", *both],
+        by_any = {"machopo, GPU": ["--gpu-raster=any", *both],
                   "machopo, CPU": ["--gpu-raster=off", *both]}
         video = common.ROOT / "crates" / "media" / "tests" / "data" / "moving.webm"
         with mock.patch.object(canvas, "SETTLE", 1.0), mock.patch.dict(canvas.SWITCHES, by_any):
@@ -87,7 +87,7 @@ class Running(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "was read for canvas"):
                     canvas.measure("machopo, GPU", binary, "canvas", 1, 0.3)
             # The CPU's numbers aren't taken for the GPU's.
-            with mock.patch.dict(canvas.SWITCHES, {"machopo, GPU": ["--gpu-raster=off", "--gpu-canvas"]}):
+            with mock.patch.dict(canvas.SWITCHES, {"machopo, GPU": ["--gpu-raster=off"]}):
                 with self.assertRaisesRegex(SystemExit, "the CPU drew the canvas of blank"):
                     canvas.measure("machopo, GPU", binary, "blank", 1, 0.3)
 

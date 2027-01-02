@@ -1,0 +1,17 @@
+# Canvases are the GPU process's to draw where it draws the pages.
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "gpu_raster::the_gpu_process_draws_canvases_as_the_cpu_does", "gpu_raster::canvases_are_drawn_with_videos"]
+timeout = 300
+
+[[mutant]]
+name = "canvases have none of the GPU's memory"
+file = "crates/shell/src/browser_window.rs"
+from = '''let shared_image_limits = browser::shared_image_limits(tile_memory_limit, memory);'''
+to = '''let mut shared_image_limits = browser::shared_image_limits(tile_memory_limit, memory);
+        shared_image_limits.canvas_bytes_per_client = 0;'''
+
+[[mutant]]
+name = "the tool takes a canvas that the CPU drew for the GPU's"
+file = "scripts/bench/canvas/canvas.py"
+from = '''ON_GPU.search(logged) is not None, browser == "machopo, GPU"'''
+to = '''ON_GPU.search(logged) is not None, ON_GPU.search(logged) is not None'''
+test = ["python3", "scripts/bench/canvas/canvas_test.py"]

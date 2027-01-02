@@ -63,7 +63,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--lang LANGUAGE] [--scal
            [--gpu-process | --in-process-gpu]
            [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
            [--disable-accelerated-video-decode] [--webgl off|gpu|any]
-           [--gpu-raster off|gpu|any] [--gpu-canvas]
+           [--gpu-raster off|gpu|any]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
            [URL|PATH]
        machopo --remote-debugging-pipe [--headless [--hang-timeout MS]
@@ -77,7 +77,7 @@ usage: machopo [--ui-layout LAYOUT] [--ui-theme THEME] [--lang LANGUAGE] [--scal
            [--gpu-process | --in-process-gpu]
            [--gpu-watchdog-timeout-seconds N | --disable-gpu-watchdog]
            [--disable-accelerated-video-decode] [--webgl off|gpu|any]
-           [--gpu-raster off|gpu|any] [--gpu-canvas]
+           [--gpu-raster off|gpu|any]
            [--remote-debugging-port PORT [--remote-allow-origins ORIGINS]]
 
 Options that take a value take it as --name VALUE or --name=VALUE.";
@@ -172,14 +172,12 @@ Options:
   --gpu-raster off|gpu|any
                       What the GPU process draws of the pages: only the
                       window, from what the pages' own processes drew on
-                      the CPU; what is in them too, on a GPU, which is the
+                      the CPU; what is in them too, and what is on their
+                      2D canvases but small ones, on a GPU, which is the
                       default (where there is none, the CPU draws them);
                       or also on a driver that draws on the CPU, and
                       nothing is drawn till the GPU process can draw
                       that too, for tests.
-  --gpu-canvas        Where the GPU process draws what is in the pages, it
-                      draws their 2D canvases too: not all that they do works
-                      there yet.
   --no-sandbox        A renderer process isn't put in the operating
                       system's sandbox, nor the GPU process, as
                       Chromium's switch: a page that takes over its
@@ -401,8 +399,6 @@ struct Args {
     /// `--disable-accelerated-video-decode`, `--webgl` and `--gpu-raster`: what drivers
     /// may do besides draw the window.
     gpu_preferences: GpuPreferences,
-    /// `--gpu-canvas`.
-    gpu_canvas: bool,
     /// `--allow-third-party-modules`: a renderer process and the GPU
     /// process may load DLLs that Microsoft didn't sign.
     allow_third_party_modules: bool,
@@ -487,7 +483,6 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut in_process_gpu = false;
     let mut gpu_watchdog_timeout = None;
     let mut disable_gpu_watchdog = false;
-    let mut gpu_canvas = false;
     let mut gpu_preferences = GpuPreferences {
         decodes_videos: true,
         webgl: WebGlDrivers::Gpu,
@@ -592,7 +587,6 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
                 let drivers = value(shell::GPU_RASTER_SWITCH)?;
                 gpu_preferences.gpu_raster = shell::parse_gpu_raster(&drivers)?;
             }
-            shell::GPU_CANVAS_SWITCH => gpu_canvas = true,
             "--no-sandbox" => no_sandbox = true,
             "--disable-audio-output" => disable_audio_output = true,
             "--autoplay-policy" => {
@@ -788,7 +782,6 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         no_sandbox,
         gpu_watchdog,
         gpu_preferences,
-        gpu_canvas,
         allow_third_party_modules,
         remote_debugging,
         blocked_loopback_ports,
@@ -1197,7 +1190,6 @@ fn main() -> ExitCode {
     }
     shell::gpu_watchdog::set(args.gpu_watchdog);
     shell::set_gpu_preferences(args.gpu_preferences);
-    shell::GPU_CANVAS.store(args.gpu_canvas, std::sync::atomic::Ordering::Relaxed);
     if args.allow_third_party_modules {
         shell::renderer_sandbox::allow_third_party_modules();
     }
@@ -1729,13 +1721,6 @@ mod tests {
         assert!(parse(&["--gpu-raster", "on"]).is_err());
         assert!(parse(&["--gpu-raster"]).is_err());
         assert!(help().contains("--gpu-raster off|gpu|any"));
-    }
-
-    #[test]
-    fn the_gpu_draws_canvases_only_if_told_to() {
-        assert!(!run(&[]).gpu_canvas);
-        assert!(run(&["--gpu-canvas"]).gpu_canvas);
-        assert!(help().contains("--gpu-canvas"));
     }
 
     /// Pages wait for the user to act on them before they play, as Chrome's do,

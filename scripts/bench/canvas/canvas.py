@@ -12,7 +12,7 @@ is WebGL's, which draws the chart, a texture made of a 2D canvas. In `worker`
 and `bitmap` a worker draws the chart, on the page's canvas or on one of its
 own whose `ImageBitmap` the page shows. Each browser (`BROWSERS`) runs it
 headless, one after the other, `--runs` times over: machopo with its canvases
-drawn by its renderer's CPU and by its GPU process, and Chrome for Testing,
+(and the pages around them) drawn by its renderer's CPU and by its GPU process, and Chrome for Testing,
 with the GPU. After `SETTLE` seconds the tool looks for `--seconds` at the
 frames the page drew, the CPU time of all of the browser's processes, and how busy they kept the GPU and what memory of it they have
 (Linux, where the driver tells: `drm-engine-*` in `/proc/PID/fdinfo`).
@@ -64,8 +64,8 @@ READ = re.compile(r"(?:canvases|videos|webgl)_read=")
 LOG = ",".join(["error", "compositor::gpu_raster=debug",
                 *(f"renderer::{name}=debug" for name in ("canvas_readback", "video_decoder", "webgl"))])
 SWITCHES = {
-    "machopo, CPU": ["--gpu-raster=gpu"],
-    "machopo, GPU": ["--gpu-raster=gpu", "--gpu-canvas"],
+    "machopo, CPU": ["--gpu-raster=off"],
+    "machopo, GPU": ["--gpu-raster=gpu"],
 }
 CHROME = "Chrome"
 BROWSERS = (*SWITCHES, CHROME)
@@ -172,7 +172,7 @@ def measure(browser: str, binary: Path, kind: str, scale: float, seconds: float,
             else:
                 log.seek(start)
                 logged = log.read()
-                on_gpu, should_be = ON_GPU.search(logged) is not None, "--gpu-canvas" in arguments
+                on_gpu, should_be = ON_GPU.search(logged) is not None, browser == "machopo, GPU"
                 if should_be and READ.search(logged):
                     raise SystemExit(f"{browser}: what the GPU process has was read for {kind}")
         finally:
