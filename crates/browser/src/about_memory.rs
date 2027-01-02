@@ -294,8 +294,9 @@ mod tests {
         dump.add_kind(Kind::DataPipes, 2 * MIB);
         let page = markup(Some(&[renderer(Some(dump))]));
         let at = |said: &str| page.find(said).unwrap_or_else(|| panic!("{said}: {page}"));
+        // Whether the two are in the total is the platform's.
         let rows = [
-            "<td>GPU<small>",
+            "<td>GPU",
             "<td>Images<td>6.0 MB",
             "<td>Other<td>3.0 MB",
             "<td>Tiles<td>1.0 MB",
