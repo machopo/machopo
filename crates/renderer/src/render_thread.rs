@@ -2128,7 +2128,14 @@ impl RenderThread {
                     match task {
                         ToMainThread::BeginMainFrame { args, scroll } => {
                             active.apply_compositor_scroll(scroll);
-                            active.begin_main_frame(args);
+                            // One that was on its way as the page was hidden is done
+                            // without, as in Chromium's `ProxyMain::BeginMainFrame`: what
+                            // wants it gets one when the page is shown.
+                            if active.effective_compositor_visible() {
+                                active.begin_main_frame(args);
+                            } else {
+                                active.widget().layer_tree_host.abort_main_frame();
+                            }
                         }
                         ToMainThread::Input {
                             event,

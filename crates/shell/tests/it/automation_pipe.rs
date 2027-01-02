@@ -3157,6 +3157,57 @@ fn tabs_are_opened_shown_and_closed() {
     assert!(wait(&mut browser.child).success());
 }
 
+/// A tab runs no animation frame once it knows that it isn't shown, though one was on its
+/// way to it: that runs when it is shown again.
+#[test]
+fn no_animation_frame_runs_in_a_tab_that_isnt_shown() {
+    // Each frame is long, with a long task after it. What hides the tab comes before that
+    // task half of the time, and the next frame while that runs.
+    let page = "<!DOCTYPE html><script>\
+        let frames = 0, hidden = 0;\
+        const busy = () => { const from = performance.now();\
+            while (performance.now() - from < 40); };\
+        const task = new MessageChannel();\
+        task.port1.onmessage = busy;\
+        const frame = () => { frames++; hidden += document.hidden;\
+            task.port2.postMessage(0); busy(); requestAnimationFrame(frame); };\
+        requestAnimationFrame(frame);\
+        </script>";
+    let server = server(&[("/", Route::ok("text/html", page))]);
+    let mut browser = Browser::start();
+    let drawn = browser.targets()[0].clone();
+    let session = browser.attach_to(&drawn);
+    browser.navigate(&session, &server.url("/"));
+    let background = json!({ "url": "about:blank", "background": true });
+    let created = browser
+        .call(None, "Target.createTarget", background)
+        .unwrap();
+    let other = created["targetId"].as_str().unwrap().to_owned();
+    let more_frames = "const from = frames;\
+        return new Promise(r => { const look = () =>\
+            frames > from + 1 ? r(true) : setTimeout(look, 5); look(); })";
+    for round in 0..12 {
+        assert_eq!(
+            script(&mut browser, &session, more_frames, json!([])),
+            Ok(json!(true))
+        );
+        for shown in [&other, &drawn] {
+            browser
+                .call(None, "Target.activateTarget", json!({ "targetId": shown }))
+                .unwrap();
+            let is_hidden = shown == &other;
+            let told = "const [is_hidden] = arguments;\
+                return new Promise(r => { const look = () =>\
+                    document.hidden === is_hidden ? r(hidden) : setTimeout(look, 5); look(); })";
+            assert_eq!(
+                script(&mut browser, &session, told, json!([is_hidden])),
+                Ok(json!(0)),
+                "round {round}"
+            );
+        }
+    }
+}
+
 /// Execute Script in `frame` (the top-level one if none).
 pub(crate) fn script_in(
     browser: &mut Browser,
