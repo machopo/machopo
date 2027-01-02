@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 1. 在開發機上裝得起來：`installer.iss`、做安裝程式、安裝程式的 `smoke`；試 sandbox 和 Restart Manager | ✅ 完成 | 2027-01-02 |
 | 2. 每天發佈：workflow、Release 的說明、下載頁 | 🚧 2027-01-02 起每天發佈，下載頁也上線了；還沒有人從下載頁裝過 | |
-| 3. 不再發 zip（已決定的事項第 5 條） | 🚧 在這台上做過、試過，還沒發佈 | |
+| 3. 不再發 zip（已決定的事項第 5 條） | 🚧 在這台和 CI 上做過、試過，還沒發佈 | |
 
 ## 驗收
 
@@ -52,7 +52,8 @@
 
 - **做法**：`package` 直接做安裝程式，`installer` 那個命令拿掉；裝的那些檔案留一份在 `target/dist/installed/`，試裝時和它比對。workflow 的步驟變成三個平台一樣，publish 的清單和說明各少一列。
 - **真的做過、裝過**：`package` 編了約 14 分鐘，安裝程式 45,588,954 bytes，裝的 13 個檔案和之前 zip 裡的同名、不多不少。`dist.py smoke` 五個步驟都過。
-- **workflow**：用 `yaml` 套件讀過；publish 看檔案齊不齊的那一段在本機用假的檔案跑過，齊全時過，少了安裝程式就停。還沒有在 CI 上跑。
+- **workflow**：用 `yaml` 套件讀過；publish 看檔案齊不齊的那一段在本機用假的檔案跑過，齊全時過，少了安裝程式就停。
+- **在 CI 上試做**（GitHub Actions 的 run 53285570273，commit `0269b5d4`，不發佈、不簽章）：Windows 和 Linux 成功。`windows-2025` 上做的安裝程式 45,588,251 bytes，試裝 15 秒，五個步驟都過。macOS 的 job 一步都沒有跑：GitHub 15 分鐘內沒有空的機器，就取消了。它的步驟這次沒有改，所以不等它。
 - **下載頁**：`npm run build` 過，寬的畫面看過截圖。
 - **測試**：`dist_test.py` 51 個（拿掉 2 個，加 2 個）。`mutants.toml` 27 個，全抓到。
 - **沒有跑的**：沒有改 Rust，所以沒有跑 `cargo test`、clippy 和 `cargo fmt`。
