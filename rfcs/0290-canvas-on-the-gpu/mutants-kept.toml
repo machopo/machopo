@@ -1,0 +1,145 @@
+# What a tab that isn't shown, or isn't drawn on any more, keeps in the GPU process: `compositor`,
+# `raster` and `viz`.
+test = ["cargo", "test", "-q", "-p", "compositor", "-p", "raster", "--lib"]
+timeout = 180
+
+[[mutant]]
+name = "a tab is hidden before its canvases' last pictures are drawn"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """        if !visible {
+            self.draw_canvases_as_they_are(gpu);
+        }
+"""
+to = ""
+
+[[mutant]]
+name = "a frame is drawn as a tab is hidden, whether or not one is due"
+file = "crates/compositor/src/proxy_impl.rs"
+from = "if self.needs_redraw && self.host_impl.shows_canvases() {"
+to = "if self.host_impl.shows_canvases() {"
+
+[[mutant]]
+name = "a frame is drawn for a page without canvases"
+file = "crates/compositor/src/proxy_impl.rs"
+from = "if self.needs_redraw && self.host_impl.shows_canvases() {"
+to = "if self.needs_redraw {"
+
+[[mutant]]
+name = "a BeginFrame is answered again after that frame"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """            self.begin_frame_pending = false;
+            self.draw_or_answer(gpu);
+"""
+to = """            self.draw_or_answer(gpu);
+"""
+
+[[mutant]]
+name = "a page is hidden before what waits for its canvases is drawn"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """!visible && self.pending_commit.as_ref().is_some_and(waits_for_canvases);"""
+to = """visible && self.pending_commit.as_ref().is_some_and(waits_for_canvases);"""
+
+[[mutant]]
+name = "it isn't hidden after that either"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """                    if self.hides_once_drawn {
+                        self.set_visible(false, gpu);
+                    }
+"""
+to = ""
+
+[[mutant]]
+name = "it is hidden though it is shown again"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """        self.hides_once_drawn =
+            !visible && self.pending_commit"""
+to = """        self.hides_once_drawn |=
+            !visible && self.pending_commit"""
+
+[[mutant]]
+name = "what canvases are drawn with stays as the last page is hidden late"
+file = "crates/compositor/src/proxy_main.rs"
+from = """                        if was_visible && !proxies"""
+to = """                        if false && !proxies"""
+
+[[mutant]]
+name = "a main frame runs in a hidden tab"
+file = "crates/renderer/src/render_thread.rs"
+from = """                            if active.effective_compositor_visible() {"""
+to = """                            if true {"""
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "no_animation_frame_runs"]
+timeout = 600
+
+[[mutant]]
+name = "the compositor isn't told that it didn't"
+file = "crates/renderer/src/render_thread.rs"
+from = """                            } else {
+                                active.widget().layer_tree_host.abort_main_frame();
+                            }
+"""
+to = """                            }
+"""
+test = ["cargo", "test", "-q", "-p", "shell", "--test", "it", "--", "no_animation_frame_runs"]
+timeout = 600
+
+[[mutant]]
+name = "images nobody has wait for the next batch"
+file = "crates/compositor/src/proxy_impl.rs"
+from = """                gpu.let_go_of_gone_images();
+"""
+to = ""
+
+[[mutant]]
+name = "the GPU process isn't told which"
+file = "crates/compositor/src/gpu_raster.rs"
+from = "if recording.let_go_of(link, gone).is_err() {"
+to = "if recording.let_go_of(link, Vec::new()).is_err() || gone.len() > MAX_IMAGES {"
+
+[[mutant]]
+name = "it is told though there are none"
+file = "crates/compositor/src/gpu_raster.rs"
+from = """        if images.is_empty() {
+            return Ok(());
+        }
+        let images = BoundedVec"""
+to = """        let images = BoundedVec"""
+
+[[mutant]]
+name = "the recorder is kept though the GPU process has gone"
+file = "crates/compositor/src/gpu_raster.rs"
+from = """        if recording.let_go_of(link, gone).is_err() {
+            self.recording = None;
+        }
+"""
+to = """        recording.let_go_of(link, gone).ok();
+"""
+
+[[mutant]]
+name = "what the batch draws goes before it"
+file = "crates/raster/src/gpu_images.rs"
+from = "let stays = std::mem::take(&mut texture.in_batch) || !texture.of.is_gone();"
+to = "let stays = !texture.of.is_gone();"
+
+[[mutant]]
+name = "what goes is still counted"
+file = "crates/raster/src/gpu_images.rs"
+from = """                *bytes = bytes.saturating_sub(texture.bytes());
+            }
+            stays"""
+to = """                *bytes = bytes.saturating_sub(0);
+            }
+            stays"""
+
+[[mutant]]
+name = "blocks of the driver's memory are twice as large as a 4K picture"
+file = "crates/viz/src/gpu_context.rs"
+from = "const DRIVER_MEMORY_BLOCKS: std::ops::Range<u64> = (8 << 20)..(16 << 20);"
+to = "const DRIVER_MEMORY_BLOCKS: std::ops::Range<u64> = (8 << 20)..(64 << 20);"
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "gpu_context"]
+
+[[mutant]]
+name = "blocks of the driver's memory are large from the first"
+file = "crates/viz/src/gpu_context.rs"
+from = "const DRIVER_MEMORY_BLOCKS: std::ops::Range<u64> = (8 << 20)..(16 << 20);"
+to = "const DRIVER_MEMORY_BLOCKS: std::ops::Range<u64> = (128 << 20)..(128 << 20);"
+test = ["cargo", "test", "-q", "-p", "viz", "--lib", "--", "gpu_context"]

@@ -196,10 +196,7 @@ impl Recording {
         if !std::mem::replace(&mut self.begun, true) {
             link.send(self.of, GpuRasterMsg::Begin)?;
         }
-        if !gone.is_empty() {
-            let gone = BoundedVec::try_new(gone).expect("no more than there may be");
-            link.send(self.of, GpuRasterMsg::LetGoOfImages(gone))?;
-        }
+        self.let_go_of(link, gone)?;
         self.send_images(link, &new)?;
         let commands = link.regions(&self.words)?;
         let words = u32::try_from(self.words.len());
@@ -228,6 +225,15 @@ impl Recording {
             commands,
         };
         link.send(self.of, GpuRasterMsg::Draw(batch))
+    }
+
+    /// The GPU process lets go of `images`, by what the batches called them.
+    fn let_go_of(&self, link: &GpuRasterLink, images: Vec<u64>) -> Result<(), NotSent> {
+        if images.is_empty() {
+            return Ok(());
+        }
+        let images = BoundedVec::try_new(images).expect("no more than there may be");
+        link.send(self.of, GpuRasterMsg::LetGoOfImages(images))
     }
 
     /// Sends the pixels of `images`: a region is on its way before the next is
@@ -396,6 +402,20 @@ impl GpuRaster {
     pub(crate) fn let_go(&mut self) {
         if let Some((recording, link)) = self.recording.take().zip(self.link.as_ref()) {
             recording.let_go(link);
+        }
+    }
+
+    /// The images that nobody has any more go in the GPU process, once a frame is drawn:
+    /// with the next batch they would too, but a page whose canvases or videos alone change
+    /// may have none for as long as it is shown. `cc::GpuImageDecodeCache` lets go of one as
+    /// its last user does.
+    pub(crate) fn let_go_of_gone_images(&mut self) {
+        let Some((recording, link)) = self.recording.as_mut().zip(self.link.as_ref()) else {
+            return;
+        };
+        let gone = recording.recorder.take_gone_images();
+        if recording.let_go_of(link, gone).is_err() {
+            self.recording = None;
         }
     }
 

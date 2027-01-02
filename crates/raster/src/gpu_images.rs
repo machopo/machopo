@@ -434,7 +434,8 @@ impl GpuImages {
         Some((id, size))
     }
 
-    /// A texture of `pixels` for this tile alone: gone with the batch after.
+    /// A texture of `pixels` for this tile alone: gone with the batch after, if not
+    /// [before](Self::take_gone).
     /// `None` if there is [no room](Self::no_room).
     pub(crate) fn texture_once(&mut self, pixels: &Arc<Pixmap>) -> Option<TextureId> {
         let size = (pixels.width(), pixels.height());
@@ -637,6 +638,26 @@ impl GpuImages {
     /// has any more go (a canvas's pictures of before), but not before what
     /// draws them.
     pub(crate) fn end_batch(&mut self) -> ImageChanges {
+        let gone = self.take_gone();
+        self.sent
+            .extend(self.new.iter().filter_map(|image| image.of));
+        let (videos, lent): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lent)
+            .into_values()
+            .partition(|lent| lent.is_video);
+        let lent_image = |Lent { id, image, .. }| LentImage { id: id.0, image };
+        ImageChanges {
+            gone,
+            new: std::mem::take(&mut self.new),
+            drawn: std::mem::take(&mut self.batch_draws),
+            lent: lent.into_iter().map(lent_image).collect(),
+            videos: videos.into_iter().map(lent_image).collect(),
+        }
+    }
+
+    /// As a batch ends, or when nothing was recorded since the last: lets go of
+    /// what nobody has any more, and the batch doesn't draw. The ids of those, and of
+    /// what made room.
+    pub(crate) fn take_gone(&mut self) -> Vec<u64> {
         let (gone, bytes) = (&mut self.gone, &mut self.bytes);
         self.textures.retain(|_, texture| {
             let stays = std::mem::take(&mut texture.in_batch) || !texture.of.is_gone();
@@ -646,19 +667,7 @@ impl GpuImages {
             }
             stays
         });
-        self.sent
-            .extend(self.new.iter().filter_map(|image| image.of));
-        let (videos, lent): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lent)
-            .into_values()
-            .partition(|lent| lent.is_video);
-        let lent_image = |Lent { id, image, .. }| LentImage { id: id.0, image };
-        ImageChanges {
-            gone: std::mem::take(&mut self.gone),
-            new: std::mem::take(&mut self.new),
-            drawn: std::mem::take(&mut self.batch_draws),
-            lent: lent.into_iter().map(lent_image).collect(),
-            videos: videos.into_iter().map(lent_image).collect(),
-        }
+        std::mem::take(&mut self.gone)
     }
 
     /// The images (and which frame) that the batches ended since the last time

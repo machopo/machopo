@@ -986,6 +986,20 @@ fn images_stay_within_what_the_gpu_process_keeps() {
     assert_eq!(kept.most, most);
 }
 
+/// Nothing builds on what the GPU process had, if it has gone as it is to let go of an image.
+#[test]
+fn what_lets_go_of_an_image_may_find_the_gpu_process_gone() {
+    let mut page = Compositor::with_images(16 << 20);
+    page.drawn(&[pictures(&[image(20, 30)])]);
+    page.gpu.let_go_of_gone_images();
+    assert!(page.gpu.has_glyphs());
+    page.drawn(&[pictures(&[image(20, 30)])]);
+    page.sent.take();
+    page.sent.sent_before_refused(0);
+    page.gpu.let_go_of_gone_images();
+    assert!(!page.gpu.has_glyphs());
+}
+
 /// A tile with patterns, each so wide.
 fn patterned(sides: impl IntoIterator<Item = usize>) -> RasterJob {
     let pattern = |side: usize| {
@@ -1782,7 +1796,8 @@ fn page_of_a_large_picture() -> (PictureLayer, GpuRasterClientMsg) {
     )
 }
 
-/// Tiles that only the CPU draws are drawn by it, and shown as the others are.
+/// Tiles that only the CPU draws are drawn by it, and shown as the others are. What they
+/// were sent as is let go of with the next, and the last's as the frame is drawn.
 #[test]
 fn tiles_of_the_cpus_are_the_gpu_processs_to_show() {
     let mut process = Process::new();
@@ -1795,12 +1810,14 @@ fn tiles_of_the_cpus_are_the_gpu_processs_to_show() {
     for msg in sent {
         if let GpuRasterMsg::Draw(batch) = &msg {
             drawn.push((batch.tiles.len(), kept.images.len()));
+            let size = Size::new(100, 40);
+            assert!(kept.images.values().all(|image| image.0 == size));
         }
         kept.take(vec![msg]);
     }
     // As many at a time as there are threads to draw them on.
     assert_eq!(drawn, [(1, 0), (1, 1), (1, 1)]);
-    assert_eq!(kept.images.values().next().unwrap().0, Size::new(100, 40));
+    assert!(kept.images.is_empty());
     assert_eq!(shown.len(), GPU_TILES);
     assert_eq!(process.pages[0].viz.made(), 0);
 }
@@ -1843,6 +1860,61 @@ fn the_first_frame_is_the_gpu_processs_if_it_draws_already() {
     let shown = process.open();
     assert_eq!(mailboxes(&process.gpu.batches()), shown);
     assert_eq!(process.pages[0].viz.made(), 0);
+}
+
+/// An image goes in the GPU process with the frame after the last that shows it, though no
+/// tile is drawn for that: a canvas that the CPU drew at first is the GPU process's then.
+#[test]
+fn an_image_nobody_has_goes_though_no_tile_is_drawn() {
+    let mut process = Process::new();
+    process.says(GpuRasterClientMsg::On {
+        image_bytes: 16 << 20,
+        canvas_bytes: 0,
+    });
+    let picture = || PictureLayer {
+        id: LayerId(2),
+        display_list: lines_and(image(30, 30), RectF::new(0.0, 0.0, 30.0, 30.0)),
+        contents_opaque: false,
+        background_color: Color::TRANSPARENT,
+        ..page(40.0)
+    };
+    // The same each time, so that its tiles stay as they are.
+    let below = page(100.0);
+    process.open_with(below.clone(), true);
+    let mut kept = Kept::default();
+    kept.take(process.gpu.take());
+    assert!(kept.images.is_empty());
+
+    let show = |process: &mut Process, layers: Vec<PictureLayer>| {
+        let page = &mut process.pages[0];
+        page.host
+            .set_layers(layers, crate::PropertyTrees::default());
+        page.host.set_needs_begin_main_frame(true);
+        assert_eq!(page.to_viz.recv_timeout(TIMEOUT), Ok(ToViz::Needs(true)));
+        process.begin_frame(&process.pages[0]);
+        let page = &mut process.pages[0];
+        page.host.commit(Vec::new());
+        page.host.set_needs_begin_main_frame(false);
+        process.settle();
+        let page = &process.pages[0];
+        if page.to_viz.is_empty() {
+            // As in `open_with`.
+            process.begin_frame(page);
+        }
+        page.frame();
+        process.settle();
+        process.gpu.take()
+    };
+    kept.take(show(&mut process, vec![below.clone(), picture()]));
+    assert_eq!(kept.images.len(), 1);
+    let sent = show(&mut process, vec![below.clone()]);
+    assert!(
+        matches!(sent[..], [GpuRasterMsg::LetGoOfImages(_)]),
+        "{sent:?}"
+    );
+    kept.take(sent);
+    assert!(kept.images.is_empty());
+    assert!(show(&mut process, vec![below.clone()]).is_empty());
 }
 
 /// The pages of a process have one glyph cache: a batch of one builds on

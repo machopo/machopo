@@ -1197,6 +1197,7 @@ impl ProxyImpl {
             }
             self.tell_raster_failure();
             if self.host_impl.draw_and_submit().is_some() {
+                gpu.let_go_of_gone_images();
                 return;
             }
         }
