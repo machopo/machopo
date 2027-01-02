@@ -30,6 +30,17 @@ use base::memory;
 
 pub use usage::register_memory_dump_provider;
 
+/// Gives the system back the pages of this thread's with nothing in them, what
+/// other threads freed in them counted, and those any thread has left
+/// (`base::memory::collect_thread`'s).
+pub fn collect_thread() {
+    // SAFETY: a thread may at any time, for itself.
+    #[cfg(not(miri))]
+    unsafe {
+        libmimalloc_sys::mi_collect(true);
+    }
+}
+
 /// What the blocks come from. Miri runs no C, and checks the rest with the
 /// allocator it has.
 #[cfg(not(miri))]

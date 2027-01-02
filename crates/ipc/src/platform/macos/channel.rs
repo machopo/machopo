@@ -469,16 +469,19 @@ impl Waiter<Channel> for PortWaiter {
         self.born_gone.retain(|served| *served != key);
     }
 
-    fn wait<R>(&mut self, then: impl FnOnce(Waited<'_, Right>) -> R) -> R {
+    fn wait_for<R, F>(&mut self, limit: Option<Duration>, then: F) -> Result<R, F>
+    where
+        F: FnOnce(Waited<'_, Right>) -> R,
+    {
         let mut handles = Vec::new();
         let (key, event, received) = loop {
             if self.wake.woken.swap(false, Ordering::SeqCst) {
-                return then(Waited::Interrupted);
+                return Ok(then(Waited::Interrupted));
             }
             if let Some(key) = self.born_gone.pop() {
                 break (key, Event::PeerGone, None);
             }
-            let received = match message::receive(&mut self.buffer, self.set.name(), None) {
+            let received = match message::receive(&mut self.buffer, self.set.name(), limit) {
                 Ok(received) => received,
                 // What is laid out otherwise than a message only a
                 // channel's peer could have sent to its port: a peer
@@ -487,12 +490,11 @@ impl Waiter<Channel> for PortWaiter {
                     Some((key, _)) => break (key, Event::PeerGone, None),
                     None => continue,
                 },
+                Err(ReceiveError::TimedOut) => return Err(then),
                 // A message longer than the buffer is gone with nothing
                 // to say whose it was: its channel finds the messages
                 // after it out of order, and is closed then.
-                Err(ReceiveError::TooLarge | ReceiveError::TimedOut | ReceiveError::Kernel(_)) => {
-                    continue;
-                }
+                Err(ReceiveError::TooLarge | ReceiveError::Kernel(_)) => continue,
             };
             // A wake (the flag says whether it is still to be told), or
             // a message to a port no longer served.
@@ -528,12 +530,12 @@ impl Waiter<Channel> for PortWaiter {
             break (key, Event::Read, Some(received));
         };
         let Some(mut received) = received else {
-            return then(Waited::Channel {
+            return Ok(then(Waited::Channel {
                 key,
                 event,
                 bytes: &[],
                 handles: &mut handles,
-            });
+            }));
         };
         // Each right is a handle, which what it is for takes only if it
         // is of its kind: a region and a file only a send right, an end
@@ -541,12 +543,12 @@ impl Waiter<Channel> for PortWaiter {
         handles.append(&mut received.rights);
         // The bytes are lent where they are: in the buffer, or in the
         // memory the message brought, which is unmapped after.
-        then(Waited::Channel {
+        Ok(then(Waited::Channel {
             key,
             event,
             bytes: self.buffer.body(&received),
             handles: &mut handles,
-        })
+        }))
     }
 }
 

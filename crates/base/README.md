@@ -1,6 +1,6 @@
 # base
 
-對應 Chromium 的 `base/`：各個 crate 共用、和瀏覽器無關的小工具，沒有依賴。現在有整數轉型（`numerics`）、序號（`SequenceNumber`、`AtomicSequenceNumber`）、預算（`budget`）、Rust 的記憶體用在哪裡（`memory`：標和總帳的數字，見 `crates/allocator/README.md`）、這個 process 的記憶體從哪裡來（`memory_dump`，見下面）和暫存目錄（`ScopedTempDir`）。
+對應 Chromium 的 `base/`：各個 crate 共用、和瀏覽器無關的小工具，沒有依賴。現在有整數轉型（`numerics`）、序號（`SequenceNumber`、`AtomicSequenceNumber`）、預算（`budget`）、Rust 的記憶體用在哪裡、閒著的 thread 什麼時候還回去（`memory`：標、總帳的數字和 `collect_thread`，見 `crates/allocator/README.md`）、這個 process 的記憶體從哪裡來（`memory_dump`，見下面）和暫存目錄（`ScopedTempDir`）。
 
 ## 記憶體從哪裡來（`memory_dump`）
 

@@ -170,6 +170,60 @@ gc();
     );
 }
 
+/// Each thread that loads and runs a page gives back the memory kept for it
+/// (`CollectThreadMemory`) once it has been idle for a while: the renderer's
+/// main and IO threads, and the browser's.
+#[test]
+fn threads_give_back_their_memory_once_idle() {
+    const THREADS: [&str; 4] = [
+        "CrRendererMain",
+        "Chrome_ChildIOThread",
+        "Chrome_IOThread",
+        "NetworkService",
+    ];
+    let page = "<!DOCTYPE html><script>performance.mark('here')</script>";
+    // The trace is whole only once machopo has ended: for longer, where the
+    // machine was too busy for a thread to be idle.
+    for idle in [3, 10, 30] {
+        let server = server(&[("/page", Route::ok("text/html", page))]);
+        let file = trace_file("idle-memory");
+        let args = ["--process-per-tab"];
+        let env = [("MACHOPO_TRACE", file.as_os_str())];
+        let mut browser = Browser::start_with_args_and_env(&args, &env);
+        let session = browser.attach();
+        browser.navigate(&session, &server.url("/page"));
+        browser.drawn(&session);
+        std::thread::sleep(idle * base::memory::IDLE);
+        assert!(browser.end().success());
+
+        let traces = [file.clone()].into_iter().chain(child_files(&file));
+        let traces: Vec<Trace> = traces
+            .map(|file| Trace::read(&std::fs::read(file).unwrap()))
+            .collect();
+        let events = || traces.iter().flat_map(|trace| &trace.events);
+        let here = events().find(|event| event.name == "here").unwrap().time;
+        let collected = |name: &str| {
+            traces.iter().any(|trace| {
+                trace.events.iter().any(|event| {
+                    let track = event.track.and_then(|track| trace.tracks.get(&track));
+                    let thread = track.and_then(|track| track.thread.as_deref());
+                    event.name == "CollectThreadMemory"
+                        && event.time > here
+                        && thread.map(canonical_thread) == Some(name)
+                })
+            })
+        };
+        let left: Vec<&str> = THREADS
+            .into_iter()
+            .filter(|name| !collected(name))
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        assert!(idle < 30, "{left:?} kept theirs");
+    }
+}
+
 /// The trace of machopo loading `path` from `routes`, with `env`.
 fn traced(
     name: &str,

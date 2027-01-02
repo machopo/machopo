@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use base::memory_dump::Kind;
 
@@ -429,7 +430,10 @@ impl Waiter<Local> for LocalWaiter {
         });
     }
 
-    fn wait<R>(&mut self, then: impl FnOnce(Waited<'_, Handle>) -> R) -> R {
+    fn wait_for<R, F>(&mut self, limit: Option<Duration>, then: F) -> Result<R, F>
+    where
+        F: FnOnce(Waited<'_, Handle>) -> R,
+    {
         let mut bytes = Vec::new();
         let mut handles = Vec::new();
         loop {
@@ -440,14 +444,26 @@ impl Waiter<Local> for LocalWaiter {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 while !signal.interrupted && !signal.arrived {
-                    signal = self
+                    let Some(limit) = limit else {
+                        signal = self
+                            .signal
+                            .1
+                            .wait(signal)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        continue;
+                    };
+                    let (now, waited) = self
                         .signal
                         .1
-                        .wait(signal)
+                        .wait_timeout(signal, limit)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    signal = now;
+                    if waited.timed_out() && !signal.interrupted && !signal.arrived {
+                        return Err(then);
+                    }
                 }
                 if std::mem::take(&mut signal.interrupted) {
-                    return then(Waited::Interrupted);
+                    return Ok(then(Waited::Interrupted));
                 }
                 // Cleared before the ends are looked at: what arrives
                 // while looking sets it again.
@@ -471,12 +487,12 @@ impl Waiter<Local> for LocalWaiter {
                     self.after = at.wrapping_add(1);
                     // There may be more, here or at another end.
                     signal(&self.signal, |signal| signal.arrived = true);
-                    return then(Waited::Channel {
+                    return Ok(then(Waited::Channel {
                         key: *key,
                         event,
                         bytes: &bytes,
                         handles: &mut handles,
-                    });
+                    }));
                 }
             }
         }

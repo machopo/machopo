@@ -23,6 +23,8 @@ mod endpoint_fuzz;
 mod file_in_message;
 mod frame_fuzz;
 mod getter;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod idle_memory;
 // Wherever there is a platform's pipe to be driven through.
 #[cfg(any(unix, windows))]
 mod inherited_pipe;

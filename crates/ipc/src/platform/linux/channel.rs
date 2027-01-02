@@ -24,10 +24,11 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use base::memory_dump::Kind;
 use rustix::event::epoll::{self, EventData, EventFlags};
-use rustix::event::{EventfdFlags, eventfd};
+use rustix::event::{EventfdFlags, Timespec, eventfd};
 use rustix::io::{Errno, FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
 use rustix::net::sockopt::{socket_domain, socket_type};
 use rustix::net::{
@@ -456,7 +457,12 @@ impl Waiter<Channel> for EpollWaiter {
         // no channel has: keys aren't used again.
     }
 
-    fn wait<R>(&mut self, then: impl FnOnce(Waited<'_, OwnedFd>) -> R) -> R {
+    fn wait_for<R, F>(&mut self, limit: Option<Duration>, then: F) -> Result<R, F>
+    where
+        F: FnOnce(Waited<'_, OwnedFd>) -> R,
+    {
+        // One past what the kernel counts to is none.
+        let limit = limit.and_then(|limit| Timespec::try_from(limit).ok());
         let mut handles = Vec::new();
         let (key, event, len) = loop {
             let Some((told, flags)) = self.ready.pop_front() else {
@@ -464,7 +470,11 @@ impl Waiter<Channel> for EpollWaiter {
                 // worth, which would keep the waiter to one thread.
                 let mut events = [MaybeUninit::<epoll::Event>::uninit(); EVENTS];
                 // Interrupted by a signal, or refused: waited again.
-                if let Ok((told, _)) = epoll::wait(&*self.epoll, &mut events[..], None) {
+                if let Ok((told, _)) = epoll::wait(&*self.epoll, &mut events[..], limit.as_ref()) {
+                    // Told of nothing: the time is up.
+                    if told.is_empty() {
+                        return Err(then);
+                    }
                     self.ready
                         .extend(told.iter().map(|event| (event.data.u64(), event.flags)));
                 }
@@ -474,7 +484,7 @@ impl Waiter<Channel> for EpollWaiter {
                 // Every wake asked for until now, as one.
                 let mut count = [0; 8];
                 let _ = rustix::io::read(&*self.interrupt, &mut count);
-                return then(Waited::Interrupted);
+                return Ok(then(Waited::Interrupted));
             }
             let Some((key, end)) = self
                 .channels
@@ -528,12 +538,12 @@ impl Waiter<Channel> for EpollWaiter {
             }
             break (key, Event::Read, read.bytes);
         };
-        then(Waited::Channel {
+        Ok(then(Waited::Channel {
             key,
             event,
             bytes: self.buffer.get(..len).unwrap_or_default(),
             handles: &mut handles,
-        })
+        }))
     }
 }
 

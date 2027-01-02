@@ -33,6 +33,7 @@ use crate::canvas_encoder::CanvasEncoder;
 use crate::clock::Clock;
 use crate::crypto_worker::CryptoWorker;
 use crate::frame_widget::FrameWidget;
+use crate::idle_memory::IdleCollector;
 use crate::loader::BlobUrls;
 use crate::navigation_timing::NavigationTiming;
 use crate::pending_user_input::{Pending, PendingUserInput};
@@ -700,6 +701,7 @@ struct ThreadState {
     id_prefix: u64,
     /// When the idle period running ends, if one is (Blink's `IdleHelper`).
     idle_period_end: Option<f64>,
+    idle_collector: IdleCollector,
     caret_blink_interval: Option<Duration>,
     parser_budget: ParserBudget,
     new_content_rendering_delay: Duration,
@@ -1339,6 +1341,7 @@ impl RenderThread {
                 compositor: Some(compositor),
                 id_prefix,
                 idle_period_end: None,
+                idle_collector: IdleCollector::default(),
                 caret_blink_interval: flags.caret_blink_interval.filter(|i| !i.is_zero()),
                 parser_budget: flags.parser_budget,
                 new_content_rendering_delay: flags.new_content_rendering_delay,
@@ -1613,6 +1616,11 @@ impl RenderThread {
                 }
             }
             InternalTask::Guests => self.run_due_guests(),
+            InternalTask::CollectMemory => {
+                if self.thread.idle_collector.look(Instant::now()) {
+                    memory::collect_thread();
+                }
+            }
             InternalTask::PlatformTasks(priority) => {
                 self.thread.scheduler.platform_tasks_taken(priority);
                 trace_event::in_scope(
@@ -1689,6 +1697,17 @@ impl RenderThread {
             let _ = engine.dom_mut().take_dom_changes();
         }
         self.clear_request_stacks();
+        self.post_collect_memory();
+    }
+
+    /// Has the thread look, a while after its last task, whether it is idle and
+    /// gives back its memory.
+    fn post_collect_memory(&mut self) {
+        if let Some(at) = self.thread.idle_collector.task_ended(Instant::now()) {
+            self.thread
+                .scheduler
+                .post_internal_once_at(InternalTask::CollectMemory, at);
+        }
     }
 
     fn flush_pending_csp_reports(&mut self) {

@@ -11,10 +11,11 @@
 static GLOBAL: allocator::Allocator = allocator::Allocator;
 ```
 
-只有 `shell` 的 `machopo` 這樣寫。每個 process 另外登記一次「握著」的數字（見下面）。在 Linux 上它會打開一個檔案，所以子 process 在進 sandbox 之前登記，browser 在拿走 `--remote-debugging-pipe` 的 3 和 4 號 descriptor 之後：
+只有 `shell` 的 `machopo` 這樣寫。每個 process 另外登記兩件事：「握著」的數字（見「握著多少」；在 Linux 上它會打開一個檔案，所以子 process 在進 sandbox 之前登記，browser 在拿走 `--remote-debugging-pipe` 的 3 和 4 號 descriptor 之後），和閒著的 thread 怎麼把記憶體還回去（見「閒下來時還回去」）：
 
 ```rust
 let _allocator = allocator::register_memory_dump_provider();
+base::memory::set_collector(allocator::collect_thread);
 ```
 
 其他 crate 的測試用平台的 allocator，總帳永遠是關的。
@@ -71,6 +72,15 @@ match memory::usage() {
 - **Linux 上不跟系統要 2 MB 的大頁**（mimalloc 的 `no_thp`；它預設會要）：要了的話，一頁裡只有幾個 byte 也佔 2 MB，空白頁的三個 process 因此多佔約 50 MB。Chromium、Firefox 和 WebKit 的 allocator 也不要。系統設成一律給的（`/sys/kernel/mm/transparent_hugepage/enabled` 是 `always`）照樣會給，那時用 `MIMALLOC_ALLOW_THP=0` 關掉。
 - macOS 和 Windows 上走一遍所有區段，macOS 的 renderer 有上萬個，要幾毫秒，所以在收集的 thread 上做。
 - **Windows 的區段沒有名字**，照它怎麼來的分。總量（private bytes）把要了的都算進去，寫過沒有都一樣，所以這裡也是。
+
+## 閒下來時還回去
+
+mimalloc 的每條 thread 有自己的頁。別的 thread 釋放它的東西時只記在那一頁上，等它下次要記憶體時才收；它去睡了就一直握著。這件事只有它自己能做，所以會睡著的 thread 在睡了 `base::memory::IDLE`（1 秒）之後叫一次 `base::memory::collect_thread()`，做完就一直睡到又有事做。大家放掉、還沒還給系統的頁，它也一起還：
+
+- Chromium 的 thread pool 也這樣（`WorkerThread::Delegate::WaitForWork`，閒 1 秒叫 `ThreadCache::PurgeCurrentThread`），main thread 由 `MemoryReclaimer` 排 task。Chromium 開著的第一分鐘不做，我們沒有這一條。
+- 做了的：renderer 的 main thread（`InternalTask::CollectMemory`）、`ipc` 的 `IoLoop` 的每一條（三種 process 的 IO thread，還有聲音的 `AudioIOThread` 和 `AudioDeviceThread`）、`NetworkService`（`net` 的 `idle_memory`）。
+- 新的 thread 從別的 thread 拿大塊的東西、或把大塊的交出去，而且常常睡著時，才值得加。加的時候不能每秒醒來看：閒著的 process 不該用電。
+- 沒有登記的執行檔（測試）叫了什麼都不做。在 trace 裡是 `CollectThreadMemory`。
 
 ## 測試
 

@@ -1021,12 +1021,19 @@ fn sandbox_warning(no_sandbox: bool, process_per_tab: bool) -> Option<&'static s
     }
 }
 
+/// What an idle thread gives back its memory with, in every process.
+fn collect_thread_memory() {
+    let _span = trace_event::trace_event!("CollectThreadMemory");
+    allocator::collect_thread();
+}
+
 /// The GPU process: its log and its trace (a file of its own, as a
 /// renderer process's is), in its sandbox where there is one, then Viz
 /// until its browser goes.
 fn gpu_process() -> ExitCode {
     // Before its sandbox, which may not let it look then.
     let _allocator = allocator::register_memory_dump_provider();
+    memory::set_collector(collect_thread_memory);
     let _part = memory::part(Part::Viz);
     let file = std::env::var_os("MACHOPO_TRACE").map(|file| {
         let mut file = file;
@@ -1074,6 +1081,7 @@ fn gpu_process() -> ExitCode {
 fn renderer_process() -> ExitCode {
     // Before its sandbox, which may not let it look then.
     let _allocator = allocator::register_memory_dump_provider();
+    memory::set_collector(collect_thread_memory);
     // What it writes is opened first, while it has the file system:
     // its census's file, a file of its own as its trace is, and its
     // trace's. On Windows it is in its sandbox already, and takes the
@@ -1195,6 +1203,7 @@ fn main() -> ExitCode {
     // The browser says what its allocator has when it is asked, as the
     // processes it starts do.
     let _allocator = allocator::register_memory_dump_provider();
+    memory::set_collector(collect_thread_memory);
     let _part = memory::part(Part::Ui);
     // Before the files and the renderers the browser opens, which take it.
     shell::fd_limit::increase_fd_limit();

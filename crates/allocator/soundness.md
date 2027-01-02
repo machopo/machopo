@@ -46,6 +46,7 @@ Rust 交回來的指標不一定管得到整塊。`Box<T>` 的指標照 Stacked 
 | `ledger::owned` | I2：這一塊剛配置好，還沒有別人有 |
 | `ledger::dealloc` | I1、I2、I3、I5。先讀再釋放 |
 | `ledger::realloc` | I1、I2、I3、I5。先讀再改大小，因為縮小之後那個 byte 就不在了。失敗時原本的那一塊沒有動過，它的最後一個 byte 也還在 |
+| `collect_thread` 的 `mi_collect` | 只整理叫它的那條 thread 自己的頁、已經結束的 thread 留下的，和大家都不用了的；哪條 thread 什麼時候叫都可以，不會在配置或釋放的中間叫到（那裡面不會回頭叫我們，I4）。還在用的每一塊都不動 |
 
 `src/usage.rs` 只問系統有多少，不配置也不釋放任何一塊：
 

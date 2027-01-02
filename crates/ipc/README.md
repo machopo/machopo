@@ -305,8 +305,8 @@ impl Handler<P> for MyHandler {
 
 - **平台的介面是兩個角色**，裡面都沒有判斷：
   - `Platform`（每條通道一個）：`CHILD_ATTACHES_PLATFORM_HANDLES`（child 能不能附 `PlatformHandle`：只在 handle 由 kernel 搬的平台、有人要用時是 `true`）、`write`（`Transport`）、`map`（對方給的 handle 變成記憶體）、`create`（建一塊 region：這一端的 mapping 和給對方的 handle；兩者都要說這塊給什麼用，`base::memory_dump::Kind`，對方給的是 ring 時之後才知道，用 `Memory::is_now` 改）、`create_lane` 和 `lane_reader`（一個對端寫、另一條通道的對端讀的 region：建它，和寫的一方 map 好之後給讀的一方的 handle；沒有的平台回 `None`）、`send_file` 和 `file`（開著的檔案和 handle 之間；不交檔案的平台回 `None`）、`ends`、`send_end`、`end` 和 `channel`（一條要交給兩個對端的新通道的兩端、一端和 handle 之間、一端變成通道；三個平台和 `local` 都交）、`direct_ends` 和 `direct_end`（同樣兩件事，兩端都不能附 handle 的）、`shut`（通道結束時關掉傳輸，對方的平台才知道）。
-  - `Waiter`（每條 IO thread 一個）：`add` 和 `remove`（哪些通道要等）、`interrupter`（別的 thread 打斷它的等待用的）、`wait`（等到有事做：哪一條通道讀到位元組和 handle、又有空間、對方不在了，或是被打斷）。位元組是「借」出來的，平台自己記憶體裡有的（例如 out-of-line 的訊息）不用再複製一次。
-- **一個 process 一條 IO thread**：`IoLoop` 等這個 process 所有的通道，來了什麼就推那一條通道的端點一步。Browser 只開一個，所有 renderer 的端點都交給它；child 開一個，裡面只有它那一條。型別不擋一個 process 開兩個（測試會這樣扮演兩端），這是用法上的規定。
+  - `Waiter`（每條 IO thread 一個）：`add` 和 `remove`（哪些通道要等）、`interrupter`（別的 thread 打斷它的等待用的）、`wait_for`（最多等這麼久，沒事就把要做的還回來；`wait` 是沒有期限的它。等到有事做：哪一條通道讀到位元組和 handle、又有空間、對方不在了，或是被打斷）。位元組是「借」出來的，平台自己記憶體裡有的（例如 out-of-line 的訊息）不用再複製一次。
+- **一個 process 一條 IO thread**：`IoLoop` 等這個 process 所有的通道，來了什麼就推那一條通道的端點一步。Browser 只開一個，所有 renderer 的端點都交給它；child 開一個，裡面只有它那一條。沒事滿 1 秒（`base::memory::IDLE`）時把 allocator 替這條 thread 留著的還回去（`memory::collect_thread`），之後一直睡到有事，不會每秒醒來。型別不擋一個 process 開兩個（測試會這樣扮演兩端），這是用法上的規定。
 - **通道被叫醒**（佇列有東西要寫、管道有資料要送、別的 thread 關了它）：迴圈在端點交給它時把 callback 裝到通道上（核心的 `Sender::on_wake`），callback 記下是哪一條、打斷那條 thread 的等待，迴圈推它一步。這一段不經過平台。還沒交給迴圈的通道叫醒沒有作用；交給迴圈時先推一步，所以之前排著的不會掉。「通道被叫醒」（`Event::Woken`）和「等待被打斷」（`Waited::Interrupted`）是兩件事：後者只是迴圈自己有事（有通道被叫醒、有端點交進來、要停）。
 - **迴圈的順序只有一份**（`turn`）：讀到的餵給通道，核心自己的訊息當場處理、其餘的交給 `handler`；這一批讀過的 region 合成一則 `Released`；建好排著要給對方的 region；管道的來源有多少、對方有多少空間就寫多少進 ring，每條管道一輪一則 `PipeData`；最後寫出等著的。`run` 就是「等、`turn`」。
 - **型別在 IO thread 上解**：`handler` 看目的地決定型別，`decode` 時從對方的 region 複製出來。`decode` 的錯誤傳回去，通道就關掉。

@@ -78,6 +78,8 @@ Input 和 `BeginFrame` 先到 compositor thread：它能處理的捲動不經過
 
 Renderer 的 compositor 直接把 frame 送給 Viz，不經過 Browser，這點和 Chromium 相同。
 
+**閒下來時把記憶體還給系統**：別的 thread 釋放了一條 thread 的東西，要它自己整理才還得回去，它睡著就一直握著。所以 `CrRendererMain`、每個 process 的 IO thread 和 `NetworkService` 閒滿 1 秒各整理一次（`base::memory::collect_thread`），之後睡到又有事做；其他的 thread 還沒有（見 `crates/allocator/README.md` 的「閒下來時還回去」）。
+
 **machopodriver** 是另一個 process，對應 chromedriver：它提供 WebDriver 的 HTTP API（`WebDriverServer` thread，hyper 和單執行緒的 tokio），依序處理指令（`WebDriverDispatcher`），每個 session 啟動一個 `machopo --remote-debugging-pipe --headless`，經過它的 pipe（fd 3、4，照 Chrome 的 `--remote-debugging-pipe`；`ipc::platform::spawn_with_pipe` 在 child 裡放到那兩個號碼，Windows 上是 `--remote-debugging-io-pipes` 指名的 handle）送照 CDP 格式的訊息（`protocol::automation`，讀的是 `MachopoPipeReader`）。machopo 和 machopodriver 之間不是 renderer 的邊界：訊息只到 Browser 的 UI thread，要 DOM 的（執行 script、找元素、讀元素，`protocol::webdriver`）再由 Browser 經過 `protocol` 的 renderer 訊息轉過去，renderer 在 main thread 上照規範的演算法做（不注入 JS），元素參照是 renderer 的前綴、document 的 id 和 `NodeId` 拼成的字串，不存表；在子 frame 裡做時帶 frame 的 id（frame 的 token：建 frame 時抽的 128 bit，記在 `dom` 的 frame 上，寫成 32 個大寫 hex，和主 frame 的一樣；frame 導覽時不變，Chromium 的 frame token），renderer 照 token 問 engine（`ScriptEngine::frame_of_token`：frame 的樹在 engine 的 `dom` 裡）。情境的執行器用同一套訊息、同一個 host（`automation_session`），在同一個 process 裡經過 channel。machopo 的 log 和網頁的輸出（`console.log`、沒接住的例外）照 Chrome 都在 stderr；stdin 和 stdout 不是 pipe 的一部分。
 
 ### Process 的邊界

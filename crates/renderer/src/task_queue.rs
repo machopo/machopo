@@ -212,6 +212,9 @@ pub(crate) enum InternalTask {
     NetworkIdle(LocalFrameToken),
     /// The engine's guests whose waits are over (a wasm guest's).
     Guests,
+    /// The thread may have been idle long enough to give back the memory
+    /// kept for it (Chromium's `MemoryReclaimer`).
+    CollectMemory,
 }
 
 impl InternalTask {
@@ -234,7 +237,8 @@ impl InternalTask {
             | Self::NavigationCancellationWindowEnded(..)
             | Self::NewContentTimeout(_)
             | Self::NetworkIdle(_)
-            | Self::Guests => TaskQueue::Internal,
+            | Self::Guests
+            | Self::CollectMemory => TaskQueue::Internal,
         }
     }
 }

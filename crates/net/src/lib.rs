@@ -78,6 +78,7 @@ pub mod frame_ancestors;
 mod host_mapping;
 mod http;
 mod http_cache;
+mod idle_memory;
 mod keepalive;
 mod media_urls;
 mod mime;
@@ -697,6 +698,8 @@ impl NetworkContext {
                         clear_site_data_delegate: Arc::clone(&service_delegate),
                         internal_tx: reporting_internal_tx.clone(),
                     };
+                    let worked = Arc::new(tokio::sync::Notify::new());
+                    tokio::spawn(idle_memory::collect_once_idle(Arc::clone(&worked)));
                     enum LoopEvent {
                         Job(Option<Box<Job>>),
                         ReportingInternal(reporting::ReportingInternalEvent),
@@ -726,7 +729,10 @@ impl NetworkContext {
                             .await
                         };
                         let job = match event {
-                            LoopEvent::Job(Some(job)) => *job,
+                            LoopEvent::Job(Some(job)) => {
+                                worked.notify_one();
+                                *job
+                            }
                             LoopEvent::Job(None) => {
                                 reporting.flush_all(&reporting_deps);
                                 break;

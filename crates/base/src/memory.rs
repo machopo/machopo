@@ -7,7 +7,9 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// What memory is for, by what a page is made of rather than by which crate
 /// makes it: another implementation of layout is still layout.
@@ -167,6 +169,29 @@ impl Drop for InPart {
 /// pool's threads, which have no scope around their work.
 pub fn thread_is(part: Part) {
     LOCAL.with(|local| local.part.set(part));
+}
+
+/// How long a thread has nothing to do before it gives back what its allocator
+/// keeps for it ([`collect_thread`]): a shorter sleep would have it ask for the
+/// same again (Chromium's `kPurgeThreadCacheIdleDelay`).
+pub const IDLE: Duration = Duration::from_secs(1);
+
+static COLLECTOR: OnceLock<fn()> = OnceLock::new();
+
+/// What [`collect_thread`] does, from now on: the executable's allocator's. The
+/// first is kept.
+pub fn set_collector(collect: fn()) {
+    let _ = COLLECTOR.set(collect);
+}
+
+/// Gives the system back what the allocator keeps for this thread and has no use
+/// for (Chromium's `ThreadCache::PurgeCurrentThread`). Only the thread itself
+/// can: what others freed of it stays until it next allocates, which a thread
+/// that sleeps doesn't. For one that has slept for [`IDLE`], once.
+pub fn collect_thread() {
+    if let Some(collect) = COLLECTOR.get() {
+        collect();
+    }
 }
 
 /// The allocator keeps the ledger from now on. For the allocator, before it

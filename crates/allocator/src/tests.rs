@@ -2,6 +2,8 @@ use std::process::Command;
 use std::sync::mpsc;
 
 use base::memory::{Part, part};
+#[cfg(not(miri))]
+use base::memory_dump;
 
 #[cfg(not(miri))]
 use mimalloc::MiMalloc;
@@ -356,4 +358,49 @@ fn a_page_is_committed_as_it_fills() {
     } else {
         assert!((1_000 << 10..2 << 20).contains(&more), "{more}");
     }
+}
+
+/// What other threads free of a thread's own stays held until the thread gives
+/// it back, and then goes to the system at once. In a process of its own: other
+/// tests' blocks come and go.
+#[cfg(not(miri))]
+#[test]
+fn a_thread_gives_back_what_others_freed_of_its_own() {
+    if std::env::var_os(IN_CHILD).is_none() {
+        let name = "a_thread_gives_back_what_others_freed_of_its_own";
+        return passes_in_child(name, |child| child);
+    }
+    const MIB: u64 = 1 << 20;
+    let _registered = register_memory_dump_provider();
+    let held = || {
+        let (done, dump) = mpsc::channel();
+        let wait = std::time::Duration::from_secs(60);
+        let said = memory_dump::collect_on_thread(wait, move |dump| done.send(dump).unwrap());
+        said.unwrap();
+        let dump = dump.recv().unwrap();
+        dump.of(memory_dump::Source::Rust).held.expect("said")
+    };
+    // What it says it in has its place from here on.
+    held();
+    let before = held();
+    let (give, given) = mpsc::channel();
+    let (go, may_go) = mpsc::channel();
+    let (gone, went) = mpsc::channel();
+    let owner = std::thread::spawn(move || {
+        give.send(vec![vec![1_u8; 16 << 10]; 4 << 10]).unwrap();
+        may_go.recv().unwrap();
+        collect_thread();
+        gone.send(()).unwrap();
+        // Ended, it would leave its pages to the others.
+        let _ = may_go.recv();
+    });
+    drop(given.recv().unwrap());
+    let freed = held();
+    assert!(freed >= before + 50 * MIB, "{freed} {before}");
+    go.send(()).unwrap();
+    went.recv().unwrap();
+    let after = held();
+    assert!(after < before + 10 * MIB, "{after} {before}");
+    drop(go);
+    owner.join().unwrap();
 }

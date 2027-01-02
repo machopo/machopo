@@ -28,6 +28,7 @@ mod direct;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::Duration;
 
 use base::AtomicSequenceNumber;
 use base::memory::{self, Part};
@@ -232,7 +233,21 @@ pub trait Waiter<P: Platform>: Sized {
     fn remove(&mut self, key: Key);
 
     /// Waits until there is something to do, then has `then` do it.
-    fn wait<R>(&mut self, then: impl FnOnce(Waited<'_, P::Handle>) -> R) -> R;
+    fn wait<R>(&mut self, mut then: impl FnOnce(Waited<'_, P::Handle>) -> R) -> R {
+        loop {
+            match self.wait_for(None, then) {
+                Ok(done) => return done,
+                Err(back) => then = back,
+            }
+        }
+    }
+
+    /// [`wait`](Self::wait), until `limit` has passed with nothing to do:
+    /// `then` is given back. (A wake that comes to nothing may start the
+    /// `limit` over.)
+    fn wait_for<R, F>(&mut self, limit: Option<Duration>, then: F) -> Result<R, F>
+    where
+        F: FnOnce(Waited<'_, P::Handle>) -> R;
 }
 
 /// What an endpoint is made with.
@@ -2465,8 +2480,12 @@ impl<P: Platform> IoLoop<P> {
         Some((io, LoopHandle(shared)))
     }
 
-    /// The IO thread's loop, until it is stopped.
+    /// The IO thread's loop, until it is stopped. Once it has had nothing to
+    /// do for a while it gives back the memory kept for its thread, and then
+    /// waits for as long as it takes.
     pub fn run(mut self) {
+        // How long it waits before that: `None` with nothing done since.
+        let mut idle_limit = None;
         loop {
             let (joining, woken, stop) = {
                 let mut pending = self.shared.pending();
@@ -2498,7 +2517,7 @@ impl<P: Platform> IoLoop<P> {
                 self.leave(gone);
             }
             let Self { waiter, served, .. } = &mut self;
-            let gone = waiter.wait(|waited| match waited {
+            let done = waiter.wait_for(idle_limit, |waited| match waited {
                 Waited::Interrupted => None,
                 Waited::Channel {
                     key,
@@ -2507,7 +2526,13 @@ impl<P: Platform> IoLoop<P> {
                     handles,
                 } => turn(served, key, event, bytes, handles),
             });
-            self.leave(gone);
+            if let Ok(gone) = done {
+                self.leave(gone);
+                idle_limit = Some(memory::IDLE);
+            } else {
+                memory::collect_thread();
+                idle_limit = None;
+            }
         }
     }
 

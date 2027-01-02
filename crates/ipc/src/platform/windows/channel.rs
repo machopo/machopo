@@ -46,6 +46,7 @@ use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use sunaba::windows::{Child, Policy as Sandbox};
 
 use base::AtomicSequenceNumber;
@@ -1185,11 +1186,16 @@ impl Waiter<Channel> for IocpWaiter {
         self.writable.retain(|served| *served != key);
     }
 
-    fn wait<R>(&mut self, then: impl FnOnce(Waited<'_, OwnedHandle>) -> R) -> R {
+    fn wait_for<R, F>(&mut self, limit: Option<Duration>, then: F) -> Result<R, F>
+    where
+        F: FnOnce(Waited<'_, OwnedHandle>) -> R,
+    {
+        // One past what the port counts to is none.
+        let limit = limit.and_then(|limit| u32::try_from(limit.as_millis()).ok());
         let mut handles = Vec::new();
         let (key, event) = loop {
             if self.interrupt.asked.swap(false, Ordering::SeqCst) {
-                return then(Waited::Interrupted);
+                return Ok(then(Waited::Interrupted));
             }
             if let Some(key) = self.writable.pop_front() {
                 break (key, Event::Writable);
@@ -1222,12 +1228,12 @@ impl Waiter<Channel> for IocpWaiter {
                         // and only this thread starts one, after this
                         // call: nothing writes them while they are lent.
                         let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
-                        return then(Waited::Channel {
+                        return Ok(then(Waited::Channel {
                             key,
                             event: Event::Read,
                             bytes,
                             handles: &mut handles,
-                        });
+                        }));
                     }
                     Next::More => match end.read() {
                         Started::Going => {
@@ -1254,12 +1260,20 @@ impl Waiter<Channel> for IocpWaiter {
                     &raw mut port_key,
                     &raw mut overlapped,
                     // Only a look, with ends waiting for their turn.
-                    if waiting { 0 } else { INFINITE },
+                    if waiting {
+                        0
+                    } else {
+                        limit.unwrap_or(INFINITE)
+                    },
                 ) != 0
             };
             // An interrupt's (the flag says whether it is still to be
-            // told), or nothing was there to take.
+            // told), or nothing was there to take: the time is up, where
+            // that was waited for.
             if overlapped.is_null() {
+                if !done && !waiting && limit.is_some() {
+                    return Err(then);
+                }
                 continue;
             }
             let operation: *mut Operation = overlapped.cast();
@@ -1312,12 +1326,12 @@ impl Waiter<Channel> for IocpWaiter {
             // Told once: its other operation's failing says no more.
             self.remove(key);
         }
-        then(Waited::Channel {
+        Ok(then(Waited::Channel {
             key,
             event,
             bytes: &[],
             handles: &mut handles,
-        })
+        }))
     }
 }
 
@@ -1491,14 +1505,16 @@ mod tests {
         told
     }
 
-    /// What a waiter of several ends says next.
+    /// What a waiter of several ends says next: that the time is up is not
+    /// it, with as much of it as there is.
     fn told(waiter: &mut IocpWaiter) -> Option<(Key, Event, Vec<u8>)> {
-        waiter.wait(|waited| match waited {
+        let told = waiter.wait_for(Some(Duration::from_secs(60)), |waited| match waited {
             Waited::Interrupted => None,
             Waited::Channel {
                 key, event, bytes, ..
             } => Some((key, event, bytes.to_vec())),
-        })
+        });
+        told.unwrap_or_else(|_| panic!("the time is up"))
     }
 
     /// As `later`, for a waiter of several ends.

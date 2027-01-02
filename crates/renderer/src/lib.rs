@@ -52,6 +52,7 @@ mod font_data;
 mod font_decoder;
 mod frame_view;
 mod frame_widget;
+mod idle_memory;
 mod idleness_detector;
 mod initiator;
 mod loader;

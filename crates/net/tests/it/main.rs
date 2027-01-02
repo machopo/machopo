@@ -23,6 +23,7 @@ mod embedder_policy;
 mod event_source;
 mod hsts;
 mod http_cache;
+mod idle_memory;
 mod keepalive;
 mod load;
 mod mixed_content;
