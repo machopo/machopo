@@ -826,8 +826,8 @@ pub(crate) fn unload_frame_document(
 }
 
 /// The realms of `removed`, frames gone from the engine's records: no
-/// realm's of the same origin by its token, and gone for the inspector
-/// (`ScriptHost::realms_gone`).
+/// realm's of the same origin by its token, kept by no wrapper boilerplate,
+/// and gone for the inspector (`ScriptHost::realms_gone`).
 pub(crate) fn realms_gone(scope: &mut Scope<'_, '_, '_>, removed: &[Frame]) {
     let mut forgotten = Vec::new();
     let mut dropped_stream_ports = Vec::new();
@@ -883,6 +883,8 @@ pub(crate) fn realms_gone(scope: &mut Scope<'_, '_, '_>, removed: &[Frame]) {
     }
     reset_detached_tokens(scope.scope(), removed);
     for removed in removed {
+        let context = v8::Local::new(scope.scope(), &removed.engine.context);
+        crate::templates::forget_realm(scope, context);
         crate::devtools::realm_destroyed(scope.scope(), &removed.engine.context);
     }
 }
@@ -922,9 +924,9 @@ pub(crate) fn window_leaving(scope: &mut Scope<'_, '_, '_>, frame: FrameId) {
 /// `frame` is to show a new document (`FrameHost::realm_left`): its realm
 /// is left by its global proxy, which goes to the next realm (HTML's
 /// `WindowProxy`), what its script finds by name staying its own window's;
-/// it is no realm's of the same origin by its token, and gone for the
-/// inspector, a local root's with every realm in its context group
-/// (`Runtime.executionContextsCleared`).
+/// it is no realm's of the same origin by its token, kept by no wrapper
+/// boilerplate, and gone for the inspector, a local root's with every realm
+/// in its context group (`Runtime.executionContextsCleared`).
 pub(crate) fn realm_left(scope: &mut Scope<'_, '_, '_>, frame: FrameId, is_local_root: bool) {
     let (state, _) = scope.state();
     let Some(before) = state
@@ -942,6 +944,7 @@ pub(crate) fn realm_left(scope: &mut Scope<'_, '_, '_>, frame: FrameId, is_local
     // leaves a stale matching token on this detached realm.
     context.use_default_security_token();
     context.detach_global();
+    crate::templates::forget_realm(scope, context);
     if !is_local_root {
         crate::devtools::realm_destroyed(scope.scope(), &before);
     } else if let Some(context_group) = context_group {

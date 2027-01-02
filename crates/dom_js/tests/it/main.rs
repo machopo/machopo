@@ -86,6 +86,7 @@ mod permissions_policy;
 mod popover;
 mod queries;
 mod ranges;
+mod realms;
 mod remote_frame;
 mod remote_message;
 mod remote_navigation;

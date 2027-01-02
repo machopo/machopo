@@ -1511,20 +1511,37 @@ pub(crate) fn new_wrapper_unwrapped<'s>(
     let instance = template.instance_template(scope_);
     let boilerplate =
         bindings::Boilerplate::instantiate(scope_, instance).expect("a wrapper boilerplate");
-    let context = v8::Global::new(scope_, context);
-    scope.state_mut().0.boilerplates[interface] = Some((context, boilerplate));
     if scope.state().0.has_secure_in_chain[interface] {
         ensure_secure_prototype_chain(scope, interface);
     }
     ensure_unscopables_chain(scope, interface);
-    let boilerplate = {
-        let (state, mut no_gc) = scope.state();
-        let (_, boilerplate) = state.boilerplates[interface]
-            .as_ref()
-            .expect("the boilerplate just made");
-        no_gc.boilerplate(boilerplate)
-    };
-    bindings::new_wrapper(scope.scope(), boilerplate)
+    let copied = scope.state().1.boilerplate(&boilerplate);
+    let wrapper = bindings::new_wrapper(scope.scope(), copied);
+    if context.get_slot::<RealmGone>().is_none() {
+        let context = v8::Global::new(scope.scope(), context);
+        scope.state_mut().0.boilerplates[interface] = Some((context, boilerplate));
+    }
+    wrapper
+}
+
+/// What a realm that went has in its context's slots (`forget_realm`). An
+/// `Rc` there, as rusty_v8 has them, read only where a boilerplate is made.
+struct RealmGone;
+
+/// `context`'s realm went: its frame did, or shows another document. Its
+/// boilerplates are let go of, and it gets no more (Blink's
+/// `ScriptState::DisposePerContextData`): they are strong handles, which
+/// would keep the realm, its page with it, till another realm's wrapper of
+/// each of those interfaces took their places. Its script may still run, by
+/// a function another realm holds: each wrapper it makes then is of a
+/// boilerplate of its own.
+pub(crate) fn forget_realm(scope: &mut Scope<'_, '_, '_>, context: v8::Local<'_, v8::Context>) {
+    context.set_slot(std::rc::Rc::new(RealmGone));
+    for slot in &mut scope.state_mut().0.boilerplates {
+        if slot.as_ref().is_some_and(|(of, _)| *of == context) {
+            *slot = None;
+        }
+    }
 }
 
 /// The kind of global a realm's is: what its realm has of the table
@@ -2401,7 +2418,7 @@ mod tests {
 
     use dom_api::{INTERFACES, MemberKind, TypeDesc, TypedOverload, TypedVisitor};
 
-    use super::{GlobalKind, maybe_rejecting, rejecting, state, string};
+    use super::{GlobalKind, forget_realm, maybe_rejecting, new_wrapper, rejecting, state, string};
 
     #[test]
     fn typed_overload_length_picks_minimum_across_forms() {
@@ -2560,6 +2577,52 @@ mod tests {
         // Enter JS so V8's stack guard turns the pending request into a
         // termination exception before `function.call` returns to `call_rejecting`.
         let _ = eval(scope, "for (;;) {}");
+    }
+
+    /// A realm that went has no boilerplate kept, and gets none as its
+    /// script makes more wrappers; another realm's stay.
+    #[test]
+    fn a_realm_gone_keeps_no_boilerplate() {
+        bindings::initialize();
+        let mut isolate = v8::Isolate::new(v8::CreateParams::default());
+        v8::scope!(let scope, &mut isolate);
+        let gone = v8::Context::new(scope, Default::default());
+        let shown = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, shown);
+        state::install(scope, GlobalKind::Window);
+        let index = |name| INTERFACES.iter().position(|desc| desc.name == name);
+        let (event, target) = (index("Event").unwrap(), index("EventTarget").unwrap());
+        let wrapper_in = |scope: &mut v8::PinScope<'_, '_>, context, interface| {
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let mut scope = state::scope(scope).expect("the isolate's DOM");
+            new_wrapper(&mut scope, interface);
+        };
+        let kept = |scope: &mut v8::PinScope<'_, '_>, interface: usize| {
+            let mut scope = state::scope(scope).expect("the isolate's DOM");
+            let (state, _) = scope.state();
+            let (of, _) = state.boilerplates[interface].as_ref()?;
+            Some(*of == gone)
+        };
+
+        wrapper_in(scope, gone, event);
+        wrapper_in(scope, shown, target);
+        assert_eq!(
+            [kept(scope, event), kept(scope, target)],
+            [Some(true), Some(false)]
+        );
+        forget_realm(&mut state::scope(scope).expect("the isolate's DOM"), gone);
+        assert_eq!(
+            [kept(scope, event), kept(scope, target)],
+            [None, Some(false)]
+        );
+        wrapper_in(scope, gone, event);
+        wrapper_in(scope, gone, target);
+        assert_eq!(
+            [kept(scope, event), kept(scope, target)],
+            [None, Some(false)]
+        );
+        wrapper_in(scope, shown, event);
+        assert_eq!(kept(scope, event), Some(false));
     }
 
     #[test]

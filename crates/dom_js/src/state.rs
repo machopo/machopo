@@ -69,7 +69,8 @@ pub(crate) struct State {
     /// Each interface's wrapper boilerplate, wrapping nothing, and its
     /// context: a new wrapper in that context is a copy of it (Blink's
     /// `V8PerContextData`'s wrapper boilerplates); in another, it is made
-    /// anew there.
+    /// anew there. Strong: a realm that goes has its own taken out
+    /// (`templates::forget_realm`).
     pub(crate) boilerplates: Vec<Option<Boilerplate>>,
     /// Each interface's named properties' special operations, by its index
     /// in `INTERFACES`: found as its template is made.
