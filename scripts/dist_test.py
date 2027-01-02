@@ -1264,7 +1264,7 @@ class TryFlatpak(unittest.TestCase):
         exported.write_bytes(b"")
         code, said = self.try_it()
         self.assertEqual(code, 1)
-        self.assertIn(f"removed, it leaves ['{exported}']", said)
+        self.assertIn(f"removed, it leaves {[str(exported)]}", said)
 
     def test_what_it_was_made_of_isnt_there(self):
         (self.dist / dist.ARCHIVES[LINUX]).unlink()
