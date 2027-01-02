@@ -357,6 +357,8 @@
 
 branch 重寫過歷史，本機有舊的要 `git fetch` 之後 `git reset --hard origin/0292`，先確認沒有自己未提交的東西。`vello` 的 fork 也換了 commit，Cargo 會自己抓。
 
+**Linux 先修一個**：`viz_platform` 的 `linux::shared_texture::tests::what_is_made_is_in_use` 在 CI 上失敗（`0292` 每次 push 都是；第 1 段時沒發現，Fedora 上沒有碰到）。CI 沒有顯示卡，用的是 llvmpipe：它說在用 1,650 MB，多要了 128 MB 的 buffer 之後只多 0.4 MB。看起來它的 `VK_EXT_memory_budget` 說的是整台電腦用了多少，不是這個 process 的【推論，沒有看 Mesa 的原始碼】。這樣在沒有顯示卡的 Linux 上，GPU process 的「顯示卡在用」會是錯的。建議的修法：在 CPU 上畫的 adapter（`VK_PHYSICAL_DEVICE_TYPE_CPU`）當成說不出來，`gpu_memory_in_use` 回 `None`。先照 Mesa 的原始碼確認，再改；也寫進 `docs/limitations.md` 的「Linux 上顯示卡的記憶體」那一條。
+
 只有這兩個平台會編、這兩段改過的程式：`crates/ipc/src/platform/{linux,windows}/{memory,channel}.rs`、`crates/ipc/tests/it/linux_channel.rs`、`crates/viz_platform/src/linux/{dmabuf,wayland}.rs`、`crates/viz_platform/src/windows/dcomp.rs`。
 
 1. **編得過**：`cargo clippy --workspace --all-targets -- -D warnings`。
