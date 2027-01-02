@@ -22,7 +22,7 @@
 | C3：[RFC 0284](../0284-css-masking-and-blending/README.md)，做完 2026-12-31 | `mask` 和混色 | `mask` 的全部 longhand（圖片、漸層、`mask-composite`、`mask-mode`）、`mask-border` 不做；`mix-blend-mode`、`background-blend-mode`、和 `isolation` 接起來 | M | — | `css`、`paint`、`compositor`、`viz`、`raster`、`protocol` |
 | H1：[RFC 0288](../0288-elements-in-name-only/README.md)，做完 2026-12-31 | 只有名字的 HTML 元素 | `<details>` 和 `<summary>`（`HTMLDetailsElement`、`name` 的互斥、`toggle`、`::details-content`）、`<fieldset>` 和 `<legend>` 的排版、`<progress>` 和 `<meter>` 的外觀、圖片的 `alt` 和破圖的圖示、`hidden=until-found` | M | — | `dom`、`dom_api`、`style`、`layout`、`paint` |
 | C4：[RFC 0291](../0291-scrollbar-styles-and-scroll-boundaries/README.md)，做完 2027-01-01 | 捲軸和捲動的邊界 | `scrollbar-width`、`scrollbar-color`、`scrollbar-gutter`、`::-webkit-scrollbar`、`overscroll-behavior`、`scroll-margin`、`scroll-padding`、`overflow-clip-margin` | S–M | — | `css`、`layout`、`paint`、`compositor` |
-| C9 | 文字和控制項的小件 | `text-wrap-style`、`text-align-last`、`text-align: match-parent`、`line-break`、`quotes` 和 `open-quote`、`field-sizing`、`accent-color`、字型的 `size-adjust` 和度量的 override | M | — | `css`、`computed_style`、`style_resolver`、`layout`、`text`、`paint` |
+| C9：[RFC 0295](../0295-text-and-control-gaps/README.md)，草稿 2027-01-03 | 文字和控制項的小件 | `text-wrap-style`、`text-align: justify`、`text-align-last`、`text-align: match-parent`、`line-break`、`quotes` 和 `open-quote`、`field-sizing`、`accent-color`、字型的 `size-adjust` 和度量的 override | M | — | `css`、`computed_style`、`style_resolver`、`layout`、`text`、`paint` |
 
 ### M2：表單、捲動、SVG 和載入補完
 
@@ -83,7 +83,7 @@
 - **D2**：定好了，在 [RFC 0281](../0281-permissions-clipboard-and-small-apis/README.md) 的「已決定的事項」。
 - **C1**：做完了，選了什麼在 [RFC 0280](../0280-css-paint-gaps/README.md) 的「已決定的事項」：漸層字在 raster 裡用字當遮罩，`skip-ink` 的斷開在 paint 算。
 - **C2**：定好了，在 [RFC 0285](../0285-css-value-gaps/README.md) 的「已決定的事項」。
-- **C9**：斷行由 parley 做，`text-wrap-style` 的 `balance` 和 `pretty` 在它外面試幾種寬度，還是改它；`accent-color` 用在哪些控制項。
+- **C9**：在 [RFC 0295](../0295-text-and-control-gaps/README.md) 裡定。斷行已經是 machopo 自己的，試排一行不改狀態，所以 `balance` 和 `pretty` 直接接在它上面；`accent-color` 照 Chrome 用在勾選框、圓鈕、滑桿和進度條。`text-align: justify` 也放進去（2027-01-03）：寫草稿時才發現它從來沒有做過。
 - **C10**：`zoom` 影響每一個長度，在 computed style 套還是 layout 套；script 讀到的尺寸是放大之前還是之後的。
 - **C3**：做完了，誰畫、Viz 怎麼混在 [RFC 0284](../0284-css-masking-and-blending/README.md) 的「已決定的事項」。
 - **C8**：做完了，誰擁有匯入的 sheet 在 [RFC 0283](../0283-css-import/README.md) 的「已決定的事項」。
