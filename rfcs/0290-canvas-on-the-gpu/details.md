@@ -339,6 +339,8 @@ MotionMark 裡用 2D 畫布的四項（版本和跑法同 [RFC 0282 量的](../0
 | 這裡，8 個 2560×1452 的 | 80 | 343 | 348 | 33，約兩張 |
 
 - 做完之後（備用的 5 秒沒用就放掉）：8 個 3840×2178 的從 639 變成 371 MiB，每個留著 36 MiB，約一張。8 個 2560×1452 的剩 283 MiB，比 8 張多約 90 MiB；多的是向驅動一大塊一大塊要的、沒有用到的部分，第 4 段在 Windows 上查到並改小了（「Windows 上量到的」）。
+- 2027-01-02 接上 macOS 和 Windows 的修正之後再量，這次每格都在畫、瀏覽器一開就載入。切走 15 秒之後剩下的，修正之前和之後：8 個 3840×2178 的 371、371、403 和 372、369、370 MiB（Chrome 540、494、541），8 個 2560×1452 的 221、287 和 221、205 MiB。在這裡修正之前也沒有 Windows 上多的那幾百 MiB。
+- 同一次量的，看得到的一個 3840×2178 的畫布（`bench.py canvas`，各三輪）：顯示卡的記憶體 chart 255 → 171、sprites 255 → 172、multiply 257 → 181、canvas 319 → 208、texture 775 → 656 MiB，都是因為一次向驅動要的變少。每格的 CPU 和 GPU 時間沒有變多，都有 60 fps。
 - Chromium 看不到時不再重用，把多的放掉（`CanvasRenderingContext2D::PageVisibilityChanged` 的 `SetResourceRecyclingEnabled`）。
 - Firefox 和 WebKit 只讀了原始碼，畫布的程式裡沒看到針對看不到的處理；Firefox 是系統說記憶體不夠時才放（`CanvasRenderingContext2D::OnMemoryPressure`）。
 

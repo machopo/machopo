@@ -281,6 +281,8 @@
 
 **4d，Linux 上用電池時的耗電**（2027-01-02）：由 GPU 畫比由 CPU 畫，整台少用約四成的電；和 Chrome 比，圖表少用，小圖片一樣（`details.md` 的「用電池時的耗電」）。
 
+**4d，Linux 再量一次看不到的分頁**（2027-01-02，branch 在 `cc7864089`，有 macOS 和 Windows 的修正）：每格都畫的 8 個 4K 畫布切走後剩約 370 MiB，比 Chrome 少；看得到的畫布占的記憶體也少了三分之一，沒有變慢（`details.md` 的「看不到的分頁留著多少」）。
+
 **4d，macOS 和 Windows 要看的**（整份一次做完，不用每段都跑）：
 
 1. 測試：`cargo test -p gfx -p canvas -p protocol -p webgl -p compositor -p raster -p renderer -p viz -p browser -p dom -p dom_js -p shell`。
@@ -327,7 +329,7 @@
   - 同一頁另外占著幾百 MiB 的系統記憶體：反覆開關 60 次，從約 200 MiB 長到 550 MiB，第 40 次之後不再長（551、551、550）；不用 GPU 畫時是 50 MiB。原本只開關 7 次，寫成停在 300 到 370 MiB，次數不夠。看得到的約 76 MiB 像是 wgpu 上傳用的塊，其他的是誰的沒有查。
   - 畫布自己用的圖片（`GpuCanvases`）沒有人要了，還是等下一批或分頁藏起來才放掉。
   - 藏起來時 commit 在等圖片解碼的話不等它，那一次還是兩張。
-- **Linux 要再量一次**第 4 項，而且要量每格都畫的、剛開瀏覽器就量的：之前在 Linux 上只量畫好就不動的，那種在 Windows 上修之前也是好的（341 MiB），所以看不出來。macOS 已經這樣再量過，見下面。
+- 第 4 項要量每格都畫的、剛開瀏覽器就量的才看得出來：之前在 Linux 上只量畫好就不動的，那種在 Windows 上修之前也是好的（341 MiB）。Linux（上面）和 macOS（下面）都這樣再量過了。
 
 **4d，macOS 再驗證一次**（2027-01-02，同一台 MacBook Air，插著電，branch 在 `cc7864089`，有 Windows 上修好的五個；沒有視窗）：
 
