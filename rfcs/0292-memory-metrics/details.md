@@ -171,6 +171,41 @@
 - 「其他」逐塊看過（用一個插進 GPU process 的小工具列出 Metal 裡還活著的每一塊）：`wgpu` 填零用的 0.5 MB、`viz` 自己上傳用的 buffer、每一塊對齊多出來的，和驅動自己的 1 到 2.5 MB。
 - 影片每次差幾張，看解碼器當時留著幾張。各種類是問過驅動之後才讀的，影片在播時中間可能剛好換一張：CNN 量了六次，「其他」四次是 3.4 到 3.5，兩次少了一張畫面（約 3 MB），其中一次是 0。表裡的是前一種。
 
+**Windows**：2027-01-02，Windows 11 26300，Radeon RX 7900 XTX，做法和上面一樣，都開 10 秒。用的是這台 2026-12-31 自己錄的那一份，不是 macOS 的，所以只比大概。CNN 關掉了在顯示卡上解碼（`--disable-accelerated-video-decode`）。「要了還空著的」加進來之後重量過，七頁分三組同時跑。
+
+| | Hacker News | GitHub | MDN | Wikipedia | YouTube | Stripe | CNN |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| process 有幾個 | 3 | 3 | 4 | 3 | 4 | 4 | 27 |
+| 總量 | 316 | 551 | 576 | 508 | 773 | 811 | 2,172 |
+| Rust | 110／14 | 259／66 | 268／70 | 219／42 | 339／86 | 315／68 | 940／193 |
+| V8 | 5／3 | 44／23 | 35／22 | 17／11 | 123／82 | 90／55 | 313／165 |
+| 顯示卡 | 105／98 | 125／118 | 131／125 | 138／131 | 152／145 | 198／210 | 252／232 |
+| C 的 `malloc` | 27／23 | 47／36 | 48／39 | 51／44 | 85／70 | 84／66 | 236／211 |
+| 程式自己的 | 21 | 21 | 26 | 21 | 26 | 27 | 141 |
+| `ArrayBuffer` | 0 | 1／0 | 1／0 | 1／0 | 1／0 | 25／13 | 6／0 |
+| DOM 的 heap | 4／0 | 7／2 | 14／6 | 6／3 | 14／5 | 11／2 | 95／5 |
+
+顯示卡在用的，各種類：
+
+| | 空白頁 | Hacker News | GitHub | MDN | Wikipedia | YouTube | Stripe | CNN |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| tile | 0.8 | 4.6 | 5.7 | 9.8 | 9.9 | 10.2 | 13.4 | 6.4 |
+| canvas | 0 | 0 | 0 | 0 | 0 | 0 | 8.9 | 0.1 |
+| 畫它們用的（Vello 的） | 0 | 7.7 | 11.6 | 8.5 | 8.5 | 11.9 | 11.5 | 11.9 |
+| 留著再用的 texture | 0.8 | 4.9 | 7.0 | 9.9 | 10.1 | 7.2 | 8.9 | 15.5 |
+| 圖片 | 0 | 0 | 0.1 | 0 | 0.2 | 0.6 | 9.9 | 1.7 |
+| render pass | 0 | 0 | 1.9 | 0 | 0 | 0 | 6.7 | 0 |
+| 視窗（headless 只有一張） | 1.8 | 1.8 | 1.8 | 1.8 | 1.8 | 1.8 | 1.8 | 1.8 |
+| 影片 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 28.5 |
+| WebGL | 0 | 0 | 0 | 0 | 0 | 0 | 11.9 | 1.9 |
+| 要了還空著的 | 37.4 | 42.7 | 43.7 | 44.8 | 43.2 | 42.7 | 60.5 | 96.0 |
+| 其他 | 30.6 | 36.5 | 46.5 | 50.3 | 57.3 | 71.0 | 76.7 | 68.5 |
+| 其他佔在用的 | 43% | 37% | 39% | 40% | 44% | 49% | 36% | 29% |
+| 在用 | 71.4 | 98.3 | 118.2 | 125.1 | 130.9 | 145.3 | 210.2 | 232.4 |
+
+- 說得出種類的和 macOS 的差不多，多的是「要了還空著的」和「其他」：前者空白頁就有 37.4 MB，其中 30.5 是 descriptor 表，Metal 上兩樣都沒有。「其他」是什麼見 `progress.md` 的「2 和 3，Linux 和 Windows」。
+- Stripe 的 canvas 不是每次都在顯示卡上：跑了六次，四次是 8.9 MB，圖片也跟著是 9.9 MB，都和 macOS 一樣（表裡的是這種）；兩次 canvas 是 0，圖片只有 1 MB。看起來是 GPU process 還沒說它會畫 canvas 之前就畫好、之後沒有再畫，就留在 CPU 上（測試頁上確定是這樣，Stripe 上沒有追）。
+
 共用記憶體 map 的大多沒有碰過：CNN 各 process 加起來 map 了 228 MB，只佔 15 MB。最大的是直接通道，每個 renderer 一開始就各 map 4 MB，GPU process 再 map 同一塊，所以 CNN 的 25 個 renderer 是 200 MB。
 
 Metal 怎麼算 `IOSurface`（小程式，10 張 2048 × 2048 的 NV12，各 6 MB）：每張先做 Y 的 texture，`currentAllocatedSize` 多 60.5 MB；再做 UV 的，又多 60.2 MB。process 的總量從頭到尾是 64 MB。同一個平面開兩次也一樣：4 張 2048 × 2048 的 BGRA（共 64 MB），第一次多 64 MB，第二次再多 64 MB。WebGL 給頁面看的圖不會這樣：ANGLE 和 wgpu 用的是同一個 `MTLTexture`。`CAMetalLayer` 的每一張也算在 `currentAllocatedSize` 裡。
@@ -189,6 +224,9 @@ Metal 怎麼算 `IOSurface`（小程式，10 張 2048 × 2048 的 NV12，各 6 M
 - V8 的 heap 在 YouTube 上要的是用的兩倍多。
 - `ipc` 送訊息用的緩衝區（`endpoint.rs` 的 `scratch`）留在送過的最大那一則的大小，直到通道結束：`localStorage` 存 3 MB 之後，兩邊的 process 各多留著約 4 MB。
 - Linux 上 mimalloc 要 huge page（`MADV_HUGEPAGE`），碰到一個 byte 就佔 2 MB：空白頁的三個 process 各握著 20 到 30 MB，在用的不到 2 MB。關掉時（`MIMALLOC_ALLOW_THP=0`）三個 process 的總量從 113.7 降到 53.8 MB（2027-01-01，Fedora 45，`perf` profile，各量一次）。速度的影響還沒量。
+- Windows 上 `wgpu` 一建立 device 就配一張一百萬格的 descriptor 表，30.5 MB，空白頁也有：一格 32 bytes，格數是 `max_non_sampler_bindings`，我們用的是它的預設值。改成一萬格時，空白頁在用的從 71.4 降到 41.2 MB，Hacker News 從 98.3 降到 68.0（2027-01-02，各量一次）。一頁真的要用幾格還沒有量，不夠時會畫不出來。
+- Windows 上 `wgpu` 向驅動一次要 8 到 16 MB，裡面空著的在七頁上是 6 到 55 MB，Stripe 和 CNN 最多。
+- Windows 上每個 process 一開始，Rust 就握著約 18 到 20 MB，在用的不到 2 MB。CNN 有 27 個 process，加起來握著 940 MB，在用 193。原因沒有查。
 
 ## 三種做法
 
@@ -237,6 +275,11 @@ Metal 怎麼算 `IOSurface`（小程式，10 張 2048 × 2048 的 NV12，各 6 M
 - 沒有人回報的是「heap-unclassified」，平常佔一到兩成；更高就代表要補回報的程式。DMD 找得出是哪些。
 - 走訪的優先於計數的：錯比較少、不問就沒有成本。計數只用在改不了的程式。
 - 大小問 allocator（`mallocSizeOf`），不用 `sizeof` 或公式算，因為公式漏掉 allocator 多給的部分。
+
+**顯示卡配了還空著的、驅動自己的**（2027-01-02 讀的，只看 Windows）：
+
+- Chromium：畫圖的那一層（Dawn）能說配了多少、用了多少，但只在 Vulkan 上回報；Direct3D 上只有它自己配過的東西的估計【程式只讀到一部分，這一點照摘要寫的】。驅動自己的沒有一項（`gpu/command_buffer/service/dawn_context_provider.cc`）。
+- Firefox：向系統問這個 process 用了顯示卡多少（`D3DKMTQueryStatistics`），列成 `gpu-committed`、`gpu-dedicated`、`gpu-shared` 三行。沒有把空著的或驅動自己的分出來（`gfx/thebes/gfxWindowsPlatform.cpp`）。
 
 ## 各平台的資料從哪裡來
 

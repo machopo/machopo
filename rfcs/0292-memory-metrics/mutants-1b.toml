@@ -330,8 +330,8 @@ test = ["cargo", "test", "-q", "--offline", "-p", "bindings", "--lib", "--", "me
 [[mutant]]
 name = "the driver isn't asked"
 file = "crates/viz/src/gpu_context.rs"
-from = '''let bytes = gpu_memory_in_use(&self.0);'''
-to = '''let bytes = gpu_memory_in_use(&self.0).filter(|_| false);'''
+from = '''let bytes = gpu_memory_in_use(&self.adapter);'''
+to = '''let bytes = gpu_memory_in_use(&self.adapter).filter(|_| false);'''
 test = ["cargo", "test", "-q", "--offline", "-p", "viz", "-p", "viz_platform", "--lib", "--", "gpu_context", "shared_texture"]
 
 [[mutant]]

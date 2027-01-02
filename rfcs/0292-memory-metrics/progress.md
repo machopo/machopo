@@ -15,9 +15,9 @@
 | 　1c-2 Windows | ✅ | 2027-01-01 |
 | 2. 總帳的標，所有 process | ✅ macOS | 2027-01-01 |
 | 3. 顯示卡和共用記憶體的種類 | ✅ macOS | 2027-01-02 |
-| 第 2、3 段在另外兩個平台上跑，照「2 和 3，Linux 和 Windows」的步驟 | 🔄 | |
+| 第 2、3 段在另外兩個平台上跑，照「2 和 3，Linux 和 Windows」的步驟 | ✅ | 2027-01-02 |
 | 　Linux | ✅ | 2027-01-02 |
-| 　Windows | | |
+| 　Windows | ✅ | 2027-01-02 |
 
 ## 驗收
 
@@ -46,7 +46,8 @@
 | 每一種 texture 算成它的種類，放進池子、再拿出來跟著變；視窗的乘上它有幾張；解碼器的畫面算一次 | `cargo test -p viz --lib -- counted windows_pictures`，`cargo test -p viz_platform --lib what_is_made` |
 | 畫 tile 和 canvas 用的有多大，跟著它長大；圖片從來了算到放掉 | `cargo test -p viz --lib -- counted`；fork 的 `cargo test -p vello_tests --test tests remote_player_tells` |
 | 真的 process 裡，頁面用到的種類都有，加起來不超過在用的 | `cargo test -p shell --test it the_gpus_and_shared` |
-| 錄好的幾頁上，顯示卡在用的裡說不出種類的不到兩成 | `bench.py memory`；macOS 七頁是 4% 到 13%，見下面第 3 段的 |
+| `wgpu` 要了還空著的算成一種：表一開始就算，東西放進去就變少，device 走了就沒有；表真的有說的那麼大 | `cargo test -p viz --lib what_nothing_is_in`，`cargo test -p viz_platform --lib a_devices_table`（Windows） |
+| 錄好的幾頁上，顯示卡在用的裡說不出種類的不到兩成，超過的說得出剩下的是什麼 | `bench.py memory`；macOS 七頁是 4% 到 13%，見下面第 3 段的；Windows 是 29% 到 49%，見「2 和 3，Linux 和 Windows」 |
 
 ## 做過的檢查
 
@@ -435,3 +436,42 @@ branch 重寫過歷史，本機有舊的要 `git fetch` 之後 `git reset --hard
   - `browser` 的 `the_kinds_are_under_the_gpus_and_shared_memory` 只適合 macOS：它找的那一列，在 Linux 上寫的是「GPU (not in the total)」。頁面是對的，只改了測試。CI 上和先修的那一個一起失敗，上面沒有寫到。
 - **改完之後**：`browser`、`viz`、`viz_platform` 和 `shell` 3,327 個過、1 個失敗、12 個略過；clippy、`cargo fmt --check`、八項 `sanity.py`、`protocol_overview.py --check` 和 `memory_test.py` 都過。失敗的是 `shell` 的 `frame_ancestors_violation_replays_on_late_log_enable_and_clears`，和這份無關，第一次整套跑時是過的，之後連跑 60 次也都過：browser 印「[console] …」分三次寫進 stderr（`web_contents.rs` 的 `eprintln!`），GPU process 的一行 log 剛好插在文字和換行中間。沒有修。
 - **沒有驗證的**：驅動說得出用了多少的 Linux 顯示卡（Intel、NVIDIA）。
+
+**Windows**（2027-01-02，Windows 11 26300，Radeon RX 7900 XTX；頁面用這台 2026-12-31 自己錄的那一份）。五步都做了。第 4 步的兩成沒有過，也不可能靠補種類過，所以多加了一種、改了驗收（`README.md` 的第 16 項決定）。
+
+- **第 1 步**：一開始編不過，改好之後沒有警告。`ipc` 的 `windows/channel.rs` 自己有一個叫 `Kind` 的型別（讀還是寫），和這一段加進來的同名；改叫 `Direction`。
+- **第 2 步**：`memory_usage` 有兩個測試要改，都是測試假設的不成立，不是算錯。測試頁的 canvas 只在載入時畫一次，這裡的 GPU process 開得比較慢，那時還沒說它會畫 canvas，就留在 CPU 上。兩個都改成一直重畫。
+  - `the_gpus_and_shared_memory_are_of_kinds` 每次都失敗，少了「canvas」那一種。
+  - `little_is_nobodys` 只在電腦忙的時候失敗（整套跑的時候碰到一次；四份同時跑、旁邊佔著四分之三的 CPU 時，40 次裡 8 次），GPU process 的「Canvas」只有 288 bytes。中途才搬到顯示卡上的 canvas 用的也比較少（2.6 萬 bytes，一開始就在的是 9.6 萬），所以那一項的門檻從 4 萬降到 1.2 萬；故意把它標成「Raster」時照樣抓得到。
+  - 改好之後，同樣的負載下兩個各 40 次都過，三個測試連跑 12 次都過。
+  - 接上 Linux 那幾個 commit 之後，`cargo test --workspace` 12,934 個過、1 個失敗（就是 `little_is_nobodys`）、13 個略過。修好之後只重跑了 `shell`，1,592 個都過。clippy、`cargo fmt --check`、八項 `sanity.py`、`protocol_overview.py --check` 和 `memory_test.py` 都過。
+- **第 3 步**：過。YouTube 上每個 process 的「其他」最多是 Rust 在用的 4.9%（google.com 的 renderer，1.8 MB 裡的），主要的 renderer 是 1.0%。七頁裡最多 6.2%（CNN 的小 renderer）。
+- **第 4 步**：「Raster」是 6.3 到 11.9 MB，和 macOS 差不多。**「其他」第一次量是 71% 到 81%，空白頁 95%，沒有過**。用一份印出 `wgpu` 每一塊的臨時版本再跑一次，拆開來是（MB，那一次的總數和表裡的差一點）：
+
+| | 空白頁 | Hacker News | GitHub | MDN | Wikipedia | YouTube | Stripe | CNN |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 驅動說在用的 | 71.4 | 98.3 | 118.2 | 116.3 | 134.1 | 131.5 | 210.7 | 217.7 |
+| 說得出種類的 | 3.4 | 19.1 | 28.0 | 30.0 | 32.1 | 32.1 | 57.0 | 68.2 |
+| `wgpu` 的 descriptor 表 | 30.3 | 30.3 | 30.3 | 30.3 | 30.3 | 30.3 | 30.3 | 30.3 |
+| `wgpu` 要了還空著的 | 6.9 | 12.2 | 13.5 | 5.8 | 10.8 | 10.6 | 47.9 | 55.2 |
+| 我們配的，沒有標 | 1.7 | 4.7 | 10.5 | 8.2 | 9.1 | 9.3 | 11.0 | 22.5 |
+| 驅動自己的 | 29.1 | 32.0 | 35.9 | 42.0 | 51.8 | 49.2 | 64.5 | 41.5 |
+| 驅動自己的佔在用的 | 41% | 33% | 30% | 36% | 39% | 37% | 31% | 19% |
+
+  - 「驅動自己的」是減出來的。空白頁的 29 MB 照先後看：我們還沒建立 device 就有 9.5；第一批 shader 在編的時候多了約 14；送出第一個 frame 時多 2.4。
+  - 「我們配的，沒有標」是上傳用的緩衝區、每個 bind group 一塊 64 KiB 的索引、`wgpu` 填零用的那些。
+  - 就算前面三列都標出來，光是驅動自己的就有六頁超過兩成。
+  - **加了「Reserved」**：表裡 descriptor 表和空著的那兩列合成的一種。被問到時才向 `wgpu` 讀；表的大小是格數乘上驅動說的一格多大，在這張顯示卡上用幾個 device 對過，真的有那麼大。軟體繪圖（WARP）的表驅動沒有算進來，所以說 0。
+  - **重量之後「其他」是 29% 到 49%，空白頁 43%**（表在 `details.md` 的「錄好的七頁」）。空白頁的「Reserved」是 37.4 MB，「其他」從 68.0 降到 30.6，和上面拆開來的對得上。剩下的是驅動自己的，和我們配的、沒有標的那些；後者在七頁上佔在用的 5% 到 10%。
+  - CNN 沒有照步驟做：它的影片會在顯示卡上解碼，驅動出錯時整台電腦可能要重開機，要先問過人才跑，所以先關掉了。六次的「其他」都是 164.6，沒有 0，但走的不是要驗的那條路：**解碼器的畫面有沒有算兩次，在 Windows 上還沒有驗證**。
+- **第 5 步**：過。不是用手開 `about:memory`，是用程式開真的視窗、改大小、關分頁，讀同一份數字（`Machopo.getMemory`）；頁面是 Wikipedia 的一篇。「視窗」在每一種大小都正好是像素 × 4 bytes × 3 張：
+
+| 視窗裡面的大小 | 1536×1152 | 1878×1144 | 1378×944 | 878×644 |
+| --- | --- | --- | --- | --- |
+| 「視窗」（MB） | 20.2 | 24.6 | 14.9 | 6.5 |
+
+  - 關掉分頁後一秒，「tile」從 68.8 降到 26.2 MB，「Raster」從 9.1 降到 6.8。
+  - 來回改大小 44 次時，「tile」從 33 長到 53 到 60 MB 就停住，視窗變小也不會降，要關掉分頁才降。「其他」後半慢慢長，30 次約多 8 MB，會不會停沒有看出來，也沒有查。
+- **mutation test**：`rfcs/0292-memory-metrics/mutants-3-windows.toml`，`ipc` 在 Windows 上的共用記憶體和「Reserved」，11 個都抓到。改了名字的那一行讓 1b 的 `the driver isn't asked` 對不上，更新之後也抓到。1a 和 1b 還有 5 個更早就對不上現在的程式，沒有動。
+- **加了「Reserved」之後再跑一次**：`cargo test --workspace` 12,937 個過、0 個失敗、13 個略過；`memory_usage` 用軟體繪圖（`MACHOPO_GPU_ADAPTER=cpu`）也過；clippy、`cargo fmt --check`、八項 `sanity.py`、`protocol_overview.py --check` 和 `memory_test.py` 都過。`base`、`ipc`、`viz_platform` 和 `viz` 在 Linux 和 macOS 上編得過（在這台上用 clippy 看的，沒有跑）。
+- **沒有驗證的**：上面說的解碼器的畫面；別的顯示卡；「Reserved」在 Linux 和 macOS 上沒有跑過（Linux 上應該有空著的那一半，macOS 上應該沒有這一種）；視窗張數的那一行（`windows/dcomp.rs` 的 `buffers`）沒有自動測試，只有第 5 步看過。
