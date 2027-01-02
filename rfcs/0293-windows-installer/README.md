@@ -96,7 +96,9 @@ renderer 和 GPU process 在 AppContainer 裡。從「下載」資料夾跑沒�
 
 ### 發佈
 
-`nightly-release.yml` 的 Windows 那個 job 在打包之後多兩步：做安裝程式、試裝。publish 要等齊的檔案清單和 Release 的說明各多一列。下載頁（`machopo.org` 的 repo，五種語言）把安裝程式放在第一個，zip 寫成「不用安裝的版本」。
+`nightly-release.yml` 的 Windows 那個 job 在試過 zip 之後多兩步：做安裝程式、試裝。publish 要等齊的檔案清單和 Release 的說明各多一列；少了安裝程式，那天三個平台都不發佈，和少了別的檔案一樣。下載頁（`machopo.org` 的 repo，只有英文）的 Windows 按鈕換成安裝程式，zip 寫在下面的「Without installing」，要找哪一天開始壞的人也請他們用 zip。
+
+下載頁要等第一個有安裝程式的 Release 發佈之後才能上線：它的連結指到最新的 Release，先上線就是 404。
 
 ### 測試
 

@@ -24,6 +24,7 @@ import json
 import os
 import plistlib
 import queue
+import re
 import shutil
 import struct
 import subprocess
@@ -510,6 +511,29 @@ class Installer(unittest.TestCase):
         for name in ("machopo.zip", "machopo.exe"):
             with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(dist.cmd_installer(argparse.Namespace(file=self.folder / name)), 2)
+
+
+class Release(unittest.TestCase):
+    """What `nightly-release.yml` waits for and tells of is what is made."""
+
+    def setUp(self) -> None:
+        self.workflow = (dist.ROOT / ".github" / "workflows" / "nightly-release.yml").read_text(encoding="utf-8")
+
+    def test_it_waits_for_every_file(self):
+        expected = re.search(r"cat > \.\./expected <<'END'\n(.*?)\n +END\n", self.workflow, re.DOTALL)[1].split()
+        symbols = "machopo-x86_64-pc-windows-msvc-symbols.zip"
+        # In the order of `LC_ALL=C sort`, which they are compared in.
+        self.assertEqual(expected, sorted([*dist.ARCHIVES.values(), dist.SETUP, symbols, *dist.SOURCES]))
+
+    def test_it_says_which_is_for_whom(self):
+        notes = re.search(r"cat > notes\.md <<END\n(.*?)\n +END\n", self.workflow, re.DOTALL)[1]
+        rows = re.findall(r"^ +\| .* \| \\`(\S+)\\` \|$", notes, re.MULTILINE)
+        self.assertCountEqual(rows, [*dist.ARCHIVES.values(), dist.SETUP])
+
+    def test_the_installer_is_made_and_tried(self):
+        made, tried = (self.workflow.find(f"scripts/dist.py {what}") for what in
+                       ('installer "target/dist/${{ matrix.file }}"', f"smoke target/dist/{dist.SETUP}"))
+        self.assertTrue(0 < made < tried < self.workflow.find("name: machopo-${{ matrix.target }}"))
 
 
 class Windows:

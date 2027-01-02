@@ -1,6 +1,6 @@
 # What `dist.py installer` does, and what its trial (`dist.py smoke` on a
 # setup.exe) looks at.
-test = ["python3", "scripts/dist_test.py", "-k", "nstaller"]
+test = ["python3", "scripts/dist_test.py", "-k", "nstaller", "-k", "Release"]
 timeout = 60
 
 [[mutant]]
@@ -128,3 +128,39 @@ name = "the-folder-may-stay"
 file = "scripts/dist.py"
 from = "    until_gone(folder)\n"
 to = ""
+
+[[mutant]]
+name = "the-release-does-not-wait-for-the-installer"
+file = ".github/workflows/nightly-release.yml"
+from = """          machopo-x86_64-pc-windows-msvc-setup.exe
+"""
+to = ""
+
+[[mutant]]
+name = "the-list-is-in-another-order"
+file = ".github/workflows/nightly-release.yml"
+from = """          machopo-x86_64-pc-windows-msvc-setup.exe
+          machopo-x86_64-pc-windows-msvc-symbols.zip
+"""
+to = """          machopo-x86_64-pc-windows-msvc-symbols.zip
+          machopo-x86_64-pc-windows-msvc-setup.exe
+"""
+
+[[mutant]]
+name = "the-release-does-not-tell-of-the-installer"
+file = ".github/workflows/nightly-release.yml"
+from = """          | Windows 11, x86-64 | \\`machopo-x86_64-pc-windows-msvc-setup.exe\\` |
+"""
+to = ""
+
+[[mutant]]
+name = "the-installer-is-not-made"
+file = ".github/workflows/nightly-release.yml"
+from = """scripts/dist.py installer "target"""
+to = """scripts/dist.py smoke "target"""
+
+[[mutant]]
+name = "the-installer-is-not-tried"
+file = ".github/workflows/nightly-release.yml"
+from = """smoke target/dist/machopo-x86_64-pc-windows-msvc-setup.exe"""
+to = """smoke target/dist/machopo-x86_64-pc-windows-msvc.zip"""

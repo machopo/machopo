@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. 在開發機上裝得起來：`installer.iss`、`dist.py installer`、安裝程式的 `smoke`；試 sandbox 和 Restart Manager | ✅ 完成 | 2027-01-02 |
-| 2. 每天發佈：workflow、Release 的說明、下載頁 | ⬜ 未開始 | |
+| 2. 每天發佈：workflow、Release 的說明、下載頁 | 🚧 寫好了，還沒在 CI 上跑過，也還沒發佈 | |
 
 ## 驗收
 
@@ -17,8 +17,8 @@
 | 新的一版蓋過舊的，舊版才有的授權檔不見，個人資料沒動 | `dist.py smoke <setup.exe>` |
 | 移除之後只剩個人資料 | `dist.py smoke <setup.exe>` |
 | 安靜地裝，machopo 開著時失敗、不動到它 | `dist.py smoke <setup.exe>` |
-| 裝不起來的那天不發佈 | 第 2 段：workflow 的步驟 |
-| 從下載頁下載、裝起來 | 第 2 段：第一次發佈之後人裝一次 |
+| 裝不起來的那天不發佈 | 第 2 段：workflow 的步驟；`dist_test.py` 看 publish 等的清單 |
+| 從下載頁下載、裝起來，說明和看到的警告一樣（瀏覽器的、SmartScreen 的） | 第 2 段：第一次發佈之後人裝一次 |
 
 ## 做過的檢查
 
@@ -37,3 +37,10 @@
 - **測試**：`dist_test.py` 48 個（新的 10 個）。
 - **mutation test**：`mutants.toml` 19 個全抓到。`.iss` 另外弄壞五種，做成真的安裝程式跑 `dist.py smoke`，都抓到：開著照裝、開著照移除、不刪舊的授權檔、少一個檔案、沒有捷徑。句子和畫面上的按鈕 `smoke` 看不到（`docs/test-gaps.md`）。
 - **沒有跑的**：這一段沒有改 Rust，所以沒有跑 `cargo test`、clippy 和 `cargo fmt`。
+
+### 第 2 段（2027-01-02，Windows 11）
+
+- **workflow**：`nightly-release.yml` 的 Windows 那個 job 多了做和試安裝程式兩步，publish 的清單和說明各多一列。語法用 `yaml` 套件讀過；publish 的兩段指令在本機用假的檔案和假的 `gh` 跑過：檔案齊全時過，少了安裝程式就停。還沒有在 GitHub 的 runner 上跑過。
+- **下載頁**（`machopo.org` 的 branch `windows-installer`，只有英文）：`npm run build` 過，寬、窄兩種畫面看過截圖。要等第一個有安裝程式的 Release 才能上線。
+- **測試**：`dist_test.py` 51 個（新的 3 個：publish 等的清單和順序就是做出來的那些檔案、說明每個平台都有、安裝程式有做也有試）。
+- **mutation test**：`mutants.toml` 加到 24 個，全抓到。
