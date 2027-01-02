@@ -565,6 +565,14 @@ const CONVERTED: wgpu::TextureUsages =
 const DRAWN_IMAGE: wgpu::TextureUsages =
     wgpu::TextureUsages::TEXTURE_BINDING.union(wgpu::TextureUsages::RENDER_ATTACHMENT);
 
+/// How much of the driver's memory wgpu asks for at a time, for what fits in it; what
+/// doesn't has a block to itself. By default that is 128 MiB, most of which nothing was in,
+/// and with small ones it drew no faster or slower. Nor are they of 64 MiB, as Firefox's are
+/// (`MemoryHints::MemoryUsage`): a picture of a canvas as large as a 4K screen takes a little
+/// more than half of one, whose rest is of use to nothing as large. Chromium asks for 64 KiB
+/// at a time.
+const DRIVER_MEMORY_BLOCKS: std::ops::Range<u64> = (8 << 20)..(16 << 20);
+
 /// How much the pool keeps: about a screen's worth of tiles twice over at
 /// a device scale factor of 2 (cc's pool keeps what its tile manager's
 /// memory limit leaves).
@@ -891,10 +899,9 @@ impl GpuContext {
             label: Some("viz"),
             required_features: features(&adapter),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            // Small blocks of the driver's memory: by default wgpu asks for 128 MiB
-            // at a time, most of which nothing was in, and drew no faster for it.
-            // Firefox does the same; Chromium asks for 64 KiB at a time.
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            memory_hints: wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: DRIVER_MEMORY_BLOCKS,
+            },
             ..Default::default()
         };
         // Another driver's pictures need it to, if there are any: no window does without
@@ -1746,6 +1753,35 @@ fn bind_group(
 mod tests {
     use super::*;
     use wgpu::DeviceType::*;
+
+    /// Large textures have no more of the driver's memory than they take, and give back that of
+    /// each that goes, whichever stay. Only what wgpu's Metal has isn't told.
+    #[test]
+    fn large_textures_have_only_the_memory_that_they_take() {
+        let gpu = GpuContext::new(None, &DeviceNeeds::default(), 0).unwrap();
+        let has = || {
+            let report = gpu.device.generate_allocator_report()?;
+            Some((report.total_reserved_bytes, report.total_allocated_bytes))
+        };
+        let size = Size::new(3840, 2160);
+        let bytes = u64::try_from(size.checked_byte_size().unwrap()).unwrap();
+        // The more blocks there are, the larger is the next, up to the largest: 4 MiB each.
+        let _small: Vec<_> = (0..40).map(|_| gpu.canvas(Size::new(1024, 1024))).collect();
+        let Some((reserved, taken)) = has() else {
+            return;
+        };
+        let (stay, go): (Vec<_>, Vec<_>) =
+            (0..8).map(|_| (gpu.canvas(size), gpu.canvas(size))).unzip();
+        let (all, all_taken) = has().unwrap();
+        let (more, more_taken) = (all - reserved, all_taken - taken);
+        assert!(more_taken >= 16 * bytes);
+        assert!(more <= more_taken + bytes, "{more} bytes for {more_taken}");
+        drop(go);
+        gpu.finish();
+        let (left, _) = has().unwrap();
+        assert!(all - left >= 8 * bytes, "{all} bytes, then {left}");
+        drop(stay);
+    }
 
     #[test]
     fn the_adapter_is_a_gpu_wherever_there_is_one() {
