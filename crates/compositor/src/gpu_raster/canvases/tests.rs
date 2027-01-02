@@ -570,6 +570,21 @@ fn what_a_batch_has_no_room_for_goes_in_the_next() {
     assert_eq!(sent, shown);
 }
 
+/// However many canvases are drawn at once, a batch has few, as it has of tiles: all are
+/// drawn, each once.
+#[test]
+fn many_canvases_go_a_few_at_a_time() {
+    let page = Page::new();
+    let mut many: Vec<_> = (0..20).map(|_| page.canvas(LEAST)).collect();
+    page.draw(many.iter_mut().map(|one| one.drawn(square(1))).collect());
+    let batches = page.batches();
+    let canvases: Vec<_> = batches.iter().map(|batch| batch.tiles.len()).collect();
+    assert_eq!(canvases, [8, 8, 4]);
+    let sent = batches.iter().flat_map(|batch| batch.tiles.iter());
+    let shown = many.iter().map(|one| one.picture().mailbox());
+    assert!(sent.map(|tile| tile.mailbox).eq(shown));
+}
+
 /// More than a batch has room for on one canvas is drawn a part after the other, each over
 /// the last, none of which stays but what is shown.
 #[test]

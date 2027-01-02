@@ -161,7 +161,7 @@ Renderer 可以是 Browser process 裡的 thread，也可以是自己的 process
 
 **網頁的 tile 可以由 GPU process 上色**（`--gpu-raster off|gpu|any`；`protocol::gpu_raster`）。預設是 `gpu`：有顯示卡就由它上色，沒有時整頁由 CPU 畫；比畫面的自動測試是 `off`。Chromium 把整份繪圖指令交給 GPU process（OOP-R），這裡 renderer 自己算好形狀，GPU process 只檢查、上色：
 
-- renderer 這一側是 `compositor` 的 `GpuRaster`，每個 process 一個，由 compositor thread 的迴圈（`CompositorRunner`）擁有，借給正在畫 tile 的那個 local root，所以不用鎖。一次要畫的 tile 用 `raster` 的 `TileRecorder` 記成一批（`TileBatch`），命令放在通道的 region 裡，在用到它們的 frame 之前送；每個 tile 一送出去就是一張 shared image，之後和 CPU 畫的一樣。
+- renderer 這一側是 `compositor` 的 `GpuRaster`，每個 process 一個，由 compositor thread 的迴圈（`CompositorRunner`）擁有，借給正在畫 tile 的那個 local root，所以不用鎖。一次要畫的 tile 用 `raster` 的 `TileRecorder` 記成幾批（`TileBatch`），命令放在通道的 region 裡，在用到它們的 frame 之前送；一批最多 8 塊，canvas 的也是（`MAX_BATCH_TILES`，GPU process 不收更大的）：wgpu 把最大的一批用過的 command list 都留著重用，一批越大，GPU process 一直占著的記憶體越多；每個 tile 一送出去就是一張 shared image，之後和 CPU 畫的一樣。
 - **tile 的大小看誰畫**：GPU process 畫的最大 2048×512（`protocol::gpu_raster::MAX_TILE_SIZE`，切到內容的邊緣為止），不看螢幕多大：每個 tile 有固定的開銷，太小不划算，太大的話捲動時一次更新要做的事變多。CPU 畫的是 256×256，要送的像素剛好一塊 region。換人畫時，`prepare_tiles` 把每個 layer 重切（`PictureLayerTiling::cut_into`），一頁的 tile 不會有兩種大小。
 - **GPU process 畫過的 tile 變了，只重畫有變的那一塊**（Chromium 的 partial raster）。`PictureLayerTiling::keeping` 留著變之前的那張和包住所有改變的方框，累積到真的重畫為止。`part_to_draw` 把方框往外放一個像素、對齊到 64 的倍數，當成一個小的 tile 記錄（`BatchTile::part`）。GPU process 把小的畫好，做一張新的，先複製舊的、再把小的蓋上去：舊的那張可能還在畫面上，不能直接改。整塊重畫的時候有三種：變的超過一半、tile 整塊是單色、放不下新舊兩張（舊的先放掉，記憶體的上限和以前一樣）。CPU 畫的 tile 小，一直是整塊重畫。所以 raster invalidation 少報了，畫面上會留著舊的內容，不會再被同一個 tile 的重畫蓋掉。
 - 自己一批還放不下的 tile（和只有 canvas 才有的、會擦掉底下的混色），由 CPU 照同樣的大小（只重畫一塊時是那一塊的）畫好，當成一張只有它用的圖片跟著下一批送（`TileRecorder::record_pixels`），GPU process 原樣貼上去。連這樣都送不了時，整頁換回 CPU，同一個 frame 就重切、重畫。

@@ -496,16 +496,21 @@ impl Kept {
     }
 }
 
-/// One that takes about a tenth of what a batch is ended at.
+/// One that takes about a third of what a batch is ended at.
 fn intricate() -> RasterJob {
     let dot = |at: usize| PaintOp::DrawRRect {
         rrect: RRectF::new(
-            RectF::new((at % 60) as f32 + 0.3, (at / 60) as f32 + 0.4, 3.1, 3.2),
+            RectF::new(
+                (at % 60) as f32 + 0.3,
+                (at / 60 % 60) as f32 + 0.4,
+                3.1,
+                3.2,
+            ),
             [SizeF::new(1.5, 1.5); 4],
         ),
         flags: PaintFlags::fill(Color::rgb(at as u8, 0, 0)),
     };
-    job((0..3600).map(dot).collect())
+    job((0..12_000).map(dot).collect())
 }
 
 /// One of `count` gradients that none of another `first` has, each of which
@@ -681,11 +686,12 @@ fn what_only_the_cpu_draws_is_left_to_it() {
 fn what_a_batch_has_no_room_for_goes_in_the_next() {
     let mut page = Compositor::new();
     let many: Vec<_> = (0..=MAX_BATCH_TILES).map(square).collect();
-    let much: Vec<_> = (0..15).map(|_| intricate()).collect();
+    let much: Vec<_> = (0..5).map(|_| intricate()).collect();
     for (jobs, more) in [(many, false), (much, true)] {
         let images = page.drawn(&jobs);
         let batches = page.sent.batches();
         assert!(batches.len() > 1);
+        assert_eq!(batches[0].tiles.len() < MAX_BATCH_TILES, more);
         let first: Vec<_> = batches.iter().map(|batch| batch.first).collect();
         assert_eq!(
             first.iter().filter(|first| **first).count(),
@@ -802,6 +808,18 @@ fn tiles_of_a_batch_that_is_too_long_are_the_cpus() {
             GpuRasterMsg::LetGo
         ]
     ));
+}
+
+/// However many tiles there are at once, a batch has few: the GPU process keeps memory for
+/// as many as its largest had.
+#[test]
+fn many_tiles_go_a_few_at_a_time() {
+    let mut page = Compositor::new();
+    let many: Vec<_> = (0..20).map(square).collect();
+    page.drawn(&many);
+    let batches = page.sent.batches();
+    let tiles: Vec<_> = batches.iter().map(|batch| batch.tiles.len()).collect();
+    assert_eq!(tiles, [8, 8, 4]);
 }
 
 /// What the CPU drew of a batch's tiles.

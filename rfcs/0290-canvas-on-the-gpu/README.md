@@ -267,6 +267,11 @@ GPU process 的檢查和 RFC 0282 的一樣：先複製再檢查、每個編號�
 10. **畫布的快取還是自己算，備用的 texture 照「還在的圖」留，5 秒沒用就放掉**（2027-01-01，看完程式只有這樣說得通，沒有另外問）：
    - 圖片的快取和暫存的圖層和 tile 的分開算，各有上限。Chromium 的畫布也有自己的圖片快取（64 MiB，`WebGraphicsContext3DProviderImpl::ImageDecodeCache`），這裡是 256 MiB，因為比快取大的圖片要把畫布讀回來用 CPU 畫，64 MiB 放不下 2,400 萬像素的照片。分頁看不到時整個放掉，所以多出來的只在看得到時。
    - 每張還在的圖最多留三張備用，和 Chromium 一樣（`kMaxRecycledCanvasResources`）；合計超過 256 MiB 時，最多留和圖一樣多，因為備用的不在任何人的帳上。5 秒沒用的放掉，Chromium 的 tile 也是 5 秒（`cc::ResourcePool`）。第 8 條要的「切走時放掉」就是這樣來的，不用另外告訴 GPU process。
+11. **一批最多 8 張，畫布和 tile 都是**（2027-01-02），原本是 256。理由：wgpu 在 D3D12 上把用過的 command list 全部留著重用，每個 encoder 留的是它畫過最大的一批那麼多，一頁 96 個小畫布反覆開關後，GPU process 占到 2.2 GB；8 張時是 1.0 GB，用 CPU 畫是 0.5 GB，CPU 的用量只多約 3%。Vulkan 的後端也這樣留：Linux 上約 1 GB 降到和用 CPU 畫差不多，CPU 多約 6%（`progress.md` 的「很多小畫布為什麼多占記憶體」）。送的那一側照 8 張分批，GPU process 不收更大的。
+   - 代價：Windows 上還是會留著約 0.5 GB，網頁關掉也還在。
+   - 原本想在 GPU process 裡把收到的一批拆開畫，做不到：Vello 一次把整批畫進同一個 encoder，要拆就要改 fork。
+   - 不選改 wgpu、限制一個 encoder 留幾份：要多維護一個 fork，留著的是 1.4 GB，CPU 多約 12%（list 一直重建）。
+   - 其他瀏覽器怎麼做沒有查：這是 wgpu 的作法造成的，它們都不用它畫畫布。
 
 ## 待決定
 
