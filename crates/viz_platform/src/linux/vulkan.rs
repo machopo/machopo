@@ -276,15 +276,18 @@ pub fn gpu_memory(adapter: &wgpu::Adapter) -> Option<u64> {
 }
 
 /// How many bytes `adapter`'s driver has for this process now, its own and the computer's, as it
-/// estimates it. None if it can't say (`VK_EXT_memory_budget`), or isn't Vulkan's.
+/// estimates it. None if it can't say (`VK_EXT_memory_budget`), or isn't Vulkan's, or draws on
+/// the CPU: Mesa's says what the whole computer uses, or (from 26.3 on) all that the process has
+/// from `malloc`.
 pub fn gpu_memory_in_use(adapter: &wgpu::Adapter) -> Option<u64> {
     // SAFETY: only what the adapter is is asked, which it is alive for.
     let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
     let instance = hal.shared_instance();
     let capabilities = hal.physical_device_capabilities();
-    let version = capabilities.properties().api_version;
-    if instance.instance_api_version().min(version) < vk::API_VERSION_1_1
+    let properties = capabilities.properties();
+    if instance.instance_api_version().min(properties.api_version) < vk::API_VERSION_1_1
         || !capabilities.supports_extension(ash::ext::memory_budget::NAME)
+        || properties.device_type == vk::PhysicalDeviceType::CPU
     {
         return None;
     }

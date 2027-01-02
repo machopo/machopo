@@ -506,15 +506,18 @@ pub(super) mod tests {
         }
     }
 
-    /// What is made on a device is in it, where the driver can say. Other tests make things at
-    /// the same time, smaller ones.
+    /// What is made on a device is in it, where the driver can say: one on the CPU can't.
+    /// Other tests make things at the same time, smaller ones.
     #[test]
     fn what_is_made_is_in_use() {
         for adapter in pollster::block_on(instance().enumerate_adapters(wgpu::Backends::VULKAN)) {
+            let wgpu::AdapterInfo {
+                name, device_type, ..
+            } = adapter.get_info();
             let Some(before) = gpu_memory_in_use(&adapter) else {
                 continue;
             };
-            let name = adapter.get_info().name;
+            assert_ne!(device_type, wgpu::DeviceType::Cpu, "{name}: {before}");
             let descriptor = wgpu::DeviceDescriptor::default();
             let (device, _queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
             let _made = device.create_buffer(&wgpu::BufferDescriptor {
