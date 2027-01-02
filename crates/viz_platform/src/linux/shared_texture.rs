@@ -47,6 +47,10 @@ pub(super) struct Device {
     pub(super) queue: wgpu::Queue,
     /// Held by whoever submits.
     pub(super) submit_lock: Arc<Mutex<()>>,
+    /// Whether it draws on the CPU, as Mesa's lavapipe: that ends the pass it is drawing when a
+    /// sync_file is exported, on the thread that asks and with no lock of its own. What others
+    /// submit then may be left out or drawn twice, so none do till it is exported.
+    pub(super) is_cpu: bool,
 }
 
 impl SharedTextures {
@@ -62,6 +66,7 @@ impl SharedTextures {
             vulkan: vulkan_device(device)?,
             queue: queue.clone(),
             submit_lock: submit_lock.clone(),
+            is_cpu: device.adapter_info().device_type == wgpu::DeviceType::Cpu,
         };
         Ok(Self { on: Arc::new(on) })
     }
@@ -178,6 +183,7 @@ impl Shared {
             vulkan,
             queue,
             submit_lock,
+            is_cpu: _,
         } = &*self.on;
         let mut encoder = vulkan
             .device

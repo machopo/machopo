@@ -133,9 +133,10 @@ impl LentTexture {
             self.turns.push_back(turn);
             return Err("the device is lost".to_owned());
         }
-        drop(submitting);
+        let submitting = self.on.is_cpu.then_some(submitting);
         // SAFETY: the submission that was just made signals it.
         let drawn = unsafe { export_sync_file(vulkan, turn.drawn) };
+        drop(submitting);
         match drawn {
             Ok(drawn) => {
                 self.turns.push_back(turn);
@@ -206,6 +207,7 @@ impl Drop for LentTexture {
 mod tests {
     use std::time::Instant;
 
+    use super::super::super::test_planes::read;
     use super::super::shared_texture::tests::{LINEAR, instance, is_alone, is_done, on_each};
     use super::super::test_decoder::SlowWork;
     use super::super::vulkan::SUBMISSION_TIMEOUT;
@@ -280,6 +282,143 @@ mod tests {
             drop(texture);
             let report = instance.generate_report().unwrap();
             assert_eq!(report.hub_report().textures.num_kept_from_user, 0);
+        }
+    }
+
+    /// Draws to all of its target, a part in 255 more each time.
+    const ADDS: &str = "
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+            return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+        }
+        @fragment fn fs() -> @location(0) vec4f {
+            return vec4f(1.0 / 255.0);
+        }";
+
+    /// Submits `times` a pass that adds to what it is drawn on, one at a time. What it comes to
+    /// is how many of them were drawn.
+    fn add(on: &Device, times: u8) -> Vec<u8> {
+        const SIDE: u32 = 64;
+        let device = &on.vulkan.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(ADDS.into()),
+        });
+        let one = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: None,
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: None,
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    blend: Some(wgpu::BlendState {
+                        color: one,
+                        alpha: one,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let extent = wgpu::Extent3d {
+            width: SIDE,
+            height: SIDE,
+            depth_or_array_layers: 1,
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let submit = |encoder: wgpu::CommandEncoder| {
+            let _submitting = on.submit_lock.lock().unwrap();
+            on.queue.submit([encoder.finish()]);
+        };
+        // The first is on nothing, which wgpu makes 0.
+        for _ in 0..times {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.create_view(&Default::default()),
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            submit(encoder);
+        }
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256 * u64::from(SIDE),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+            },
+            extent,
+        );
+        submit(encoder);
+        read(device, &buffer, SIDE as usize)
+    }
+
+    /// What another thread has the GPU draw as this hands over what it drew is drawn, and once.
+    /// Mesa's driver on the CPU gets it wrong by itself, but seldom: hence the rounds.
+    #[test]
+    fn what_others_submit_meanwhile_is_drawn_once() {
+        // Fewer than there is room for: one too many shows.
+        const TIMES: u8 = 200;
+        const ROUNDS: usize = 20;
+        for (adapter, textures) in on_each(&instance()) {
+            let name = adapter.get_info().name;
+            let mut texture = textures.make_lent(Size::new(64, 64), &[LINEAR]).unwrap();
+            std::thread::scope(|scope| {
+                let other = scope.spawn(|| [(); ROUNDS].map(|()| add(&textures.on, TIMES)));
+                let mut read = None;
+                while !other.is_finished() {
+                    read = texture.fill(read);
+                }
+                for added in other.join().unwrap() {
+                    let wrong = added.iter().find(|&&times| times != TIMES);
+                    assert_eq!(wrong, None, "{name}");
+                }
+            });
         }
     }
 
