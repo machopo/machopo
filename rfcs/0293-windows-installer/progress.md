@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. 在開發機上裝得起來：`installer.iss`、`dist.py installer`、安裝程式的 `smoke`；試 sandbox 和 Restart Manager | ✅ 完成 | 2027-01-02 |
-| 2. 每天發佈：workflow、Release 的說明、下載頁 | 🚧 寫好了，還沒在 CI 上跑過，也還沒發佈 | |
+| 2. 每天發佈：workflow、Release 的說明、下載頁 | 🚧 在 CI 上試做過，還沒發佈 | |
 
 ## 驗收
 
@@ -40,7 +40,8 @@
 
 ### 第 2 段（2027-01-02，Windows 11）
 
-- **workflow**：`nightly-release.yml` 的 Windows 那個 job 多了做和試安裝程式兩步，publish 的清單和說明各多一列。語法用 `yaml` 套件讀過；publish 的兩段指令在本機用假的檔案和假的 `gh` 跑過：檔案齊全時過，少了安裝程式就停。還沒有在 GitHub 的 runner 上跑過。
+- **workflow**：`nightly-release.yml` 的 Windows 那個 job 多了做和試安裝程式兩步，publish 的清單和說明各多一列。語法用 `yaml` 套件讀過；publish 的兩段指令在本機用假的檔案和假的 `gh` 跑過：檔案齊全時過，少了安裝程式就停。
+- **在 CI 上試做**（GitHub Actions 的 run 53257882735，commit `7092000c`，不發佈、不簽章）：三個平台都成功，共 29 分鐘。`windows-2025` 上做安裝程式 31 秒（45,590,905 bytes），試裝 11 秒，五個步驟都過；整個 Windows 的 job 多 42 秒。publish 那個 job 沒有跑，第一次真的發佈時才看得到。
 - **下載頁**（`machopo.org` 的 branch `windows-installer`，只有英文）：`npm run build` 過，寬、窄兩種畫面看過截圖。要等第一個有安裝程式的 Release 才能上線。
 - **測試**：`dist_test.py` 51 個（新的 3 個：publish 等的清單和順序就是做出來的那些檔案、說明每個平台都有、安裝程式有做也有試）。
 - **mutation test**：`mutants.toml` 加到 24 個，全抓到。
