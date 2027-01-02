@@ -10,8 +10,8 @@
 | 1. 裝得起來：在 GitHub 的 `ubuntu-24.04` 上試 | ✅ 完成 | 2027-01-02 |
 | 2. 每天發佈：合併三天的庫（`dist.py flatpak-site`），workflow 分成簽、試、發佈、放上 Pages | ✅ 完成 | 2027-01-02 |
 | 2. 每天發佈：鑰匙、Pages 的網域、DNS | ✅ 完成 | 2027-01-02 |
-| 2. 每天發佈：拿掉 `.tar.gz`（已決定的事項第 4 條） | ✅ 寫完，下載頁放上去之後才 merge | 2027-01-02 |
-| 2. 每天發佈：`nightly.yml`、第一次真的發佈、下載頁 | 進行中：第一次發佈了、裝得起來；下載頁寫好了、還沒有放上去；隔天的更新還沒有試 | |
+| 2. 每天發佈：拿掉 `.tar.gz`（已決定的事項第 4 條） | ✅ 寫完，在 GitHub 上試過之後 merge | 2027-01-02 |
+| 2. 每天發佈：`nightly.yml`、第一次真的發佈、下載頁 | 進行中：都上線了、裝得起來；隔天的更新還沒有試 | |
 | 3. 實機：SteamOS、NVIDIA | 未開始 | |
 
 ## 驗收
@@ -62,7 +62,7 @@
 - **下載頁**：在本機編過，寬和窄的各截圖看過一次。裡面的 `.flatpakref` 是用 `dist.py` 的 `flatpakref` 和使用者給的公鑰做的，和真的鑰匙簽出來的那一次做的一模一樣。
 - **測試**：`dist_test.py` 79 個通過；mutation test 35 個（第 1 段的 26 個和新的 9 個）全抓到。
 - **rebase 到 `main`（`c41fb3a94`）**：RFC 0293 同一天拿掉了 Windows 的 zip，`dist.py` 和 workflow 有衝突，解完再用真的 Flatpak 跑一次 `try-flatpak`，全過。`cargo test --workspace` 12960 個全過（在 `9d0df5d9c` 上跑的，之後的兩個 commit 沒有動 Rust）；clippy、fmt、八項 `sanity.py`、`protocol_overview.py --check` 都過。clippy 先抓到一個 `main` 上就有的：一個測試建的 texture 沒有註明不用算，補了。
-- **第一次真的發佈**（53300342109，`6b62b0721`，手動開始，35 分鐘）：Release 和 https://pkg.machopo.org 都有了。從 `.flatpakref` 裝，Fedora 45（Flatpak 1.18.6）8 秒（runtime 已經有），乾淨的 Ubuntu 24.04 容器（1.14.6）連 runtime 23 秒；兩邊都裝得起來、`smoke` 全過、有 H.264 和 AAC。下載頁還沒有 push，用的是要放上去的那一個 `.flatpakref`。
+- **第一次真的發佈**（53300342109，`6b62b0721`，手動開始，35 分鐘）：Release 和 https://pkg.machopo.org 都有了。從 `.flatpakref` 裝，Fedora 45（Flatpak 1.18.6）8 秒（runtime 已經有），乾淨的 Ubuntu 24.04 容器（1.14.6）連 runtime 23 秒；兩邊都裝得起來、`smoke` 全過、有 H.264 和 AAC。下載頁接著放上去，照頁面上的那一行從 machopo.org 裝也成功。
 - **同一天發第二次**：workflow 一天只發一個，所以先把當天原本的 Release 改名，新的成功之後才刪；直接刪的話，發佈前 `latest` 是前一天的，那天沒有 Windows 的安裝程式，下載頁的連結會斷。
 
 ### 拿掉 `.tar.gz`（2027-01-02）
