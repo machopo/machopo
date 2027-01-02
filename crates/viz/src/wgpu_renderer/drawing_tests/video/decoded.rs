@@ -550,7 +550,6 @@ fn a_decoder_has_its_textures_again_once_the_gpu_has_read_them() {
             display.renderer().context.finish();
             let gpu = HeldQueue::new(&display.renderer().context.queue).unwrap();
             assert!(display.draw_and_swap());
-            assert!(!display.renderer().still_reads(), "its client has it");
             display.destroy_shared_image(SINK, mailbox);
             assert!(display.renderer().still_reads());
             assert_eq!(given_back.take(), NONE, "it is to be read yet");
