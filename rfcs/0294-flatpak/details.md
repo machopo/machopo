@@ -129,7 +129,53 @@ Chromium 在 `content/browser/child_process_host_impl.cc` 從 `/proc/self/exe` �
 - **Firefox 的外洩**：2026-08-10 公告換掉簽章的子鑰匙，因為沒有加密的一份被 commit 到私有的 GitHub repo。Fedora 42 以前和 RHEL 的使用者要自己刪掉舊的鑰匙才能繼續更新，Fedora 43 起只要確認一次。
 - **選 RSA 4096**：試過。ed25519 比較短，但沒有別的好處。
 - **不設到期日**：到期之後，沒有跟著換的人更新會停掉，而我們換鑰匙靠的是索引帶新的公鑰，不靠到期。代價是外洩的那把不會自己失效。
+- **產生的步驟**在下一節。
 - **私鑰不另外加密碼**：密碼也要放在同一個 environment 裡，拿得到一個就拿得到另一個。離線的備份由使用者自己加密收著。
+
+### 產生鑰匙
+
+由使用者在自己的 Linux 電腦上做，一次。鑰匙放在記憶體裡的暫時資料夾，不進平常用的 `~/.gnupg`，做完就沒有了。下面的指令 2027-01-02 用一把丟掉的鑰匙試過（`gh` 的兩行沒有）。
+
+1. 產生鑰匙：
+
+   ```sh
+   export GNUPGHOME=$(mktemp -d -p "$XDG_RUNTIME_DIR")
+   gpg --batch --passphrase '' --quick-generate-key 'Machopo Nightly' rsa4096 sign never
+   ```
+
+2. 做離線的備份。會請你設一個密碼，密碼和檔案分開收。檔案放進隨身碟或密碼管理程式，不放上任何網站：
+
+   ```sh
+   gpg --armor --export-secret-keys | gpg --symmetric --output ~/machopo-nightly-key.gpg
+   ```
+
+3. 確認備份讀得回來。它會再問一次密碼，最後一行要是 `secret keys imported: 1`：
+
+   ```sh
+   mkdir -m 700 "$GNUPGHOME/check"
+   gpg --decrypt ~/machopo-nightly-key.gpg | GNUPGHOME="$GNUPGHOME/check" gpg --import
+   ```
+
+4. 放進 `nightly-builds` 的 `linux-signing` environment，只准 `main` 用，和 macOS 的 `signing` 一樣：
+
+   ```sh
+   gh api --method PUT repos/machopo/nightly-builds/environments/linux-signing \
+     -F 'deployment_branch_policy[protected_branches]=false' -F 'deployment_branch_policy[custom_branch_policies]=true'
+   gh api --method POST repos/machopo/nightly-builds/environments/linux-signing/deployment-branch-policies -f name=main
+   gpg --armor --export-secret-keys | gh secret set FLATPAK_KEY --repo machopo/nightly-builds --env linux-signing
+   ```
+
+5. 匯出公鑰。這一份可以給任何人看，之後 commit 進 repo：
+
+   ```sh
+   gpg --armor --export > ~/machopo-nightly-public.asc
+   ```
+
+6. 把隨身碟的備份收好之後，清掉電腦上的：
+
+   ```sh
+   gpgconf --kill all; rm -r "$GNUPGHOME"; unset GNUPGHOME; rm ~/machopo-nightly-key.gpg
+   ```
 
 ## 參考資料
 
@@ -146,3 +192,4 @@ Chromium 在 `content/browser/child_process_host_impl.cc` 從 `/proc/self/exe` �
 - Chromium：[`child_process_host_impl.cc`](https://chromium.googlesource.com/chromium/src/+/refs/heads/main/content/browser/child_process_host_impl.cc)
 - [GitHub Pages 的限制](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits)、[Release 的限制](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
 - [Cloudflare 的轉址](https://developers.cloudflare.com/rules/url-forwarding/)
+- [GitHub Pages 的自訂網域](https://docs.github.com/en/pages/configuring-a-custom-domain-for-your-github-pages-site/managing-a-custom-domain-for-your-github-pages-site)

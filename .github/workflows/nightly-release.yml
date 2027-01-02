@@ -21,7 +21,7 @@ on:
         type: boolean
         default: false
       sign:
-        description: Sign macOS's download and have Apple notarize it, with the secrets below
+        description: Sign macOS's download and have Apple notarize it, and sign the Flatpak, with the secrets below
         type: boolean
         default: false
     # All of them are the caller's, in its environment `signing`, which it has
@@ -36,6 +36,9 @@ on:
       NOTARY_KEY_ID:
         required: false
       NOTARY_ISSUER:
+        required: false
+      # This one is in its environment `linux-signing`.
+      FLATPAK_KEY:
         required: false
 
 permissions:
@@ -221,11 +224,54 @@ jobs:
           overwrite: true
 
   # Of the .tar.gz that runs, so that the two have the same files. Not where
-  # it was built: the runner that builds has the oldest glibc there is, and a
-  # Flatpak of that age.
+  # that was built, where the build scripts of hundreds of crates ran and one
+  # could have stayed to take the key: here nothing is built, and nothing of
+  # machopo's is run.
   flatpak:
-    name: The Flatpak
+    name: Make the Flatpak
     needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ inputs.sign && 'linux-signing' || '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: machopo-x86_64-unknown-linux-gnu
+          path: target/dist
+      # The second is what Flatpak looks at an icon that is an SVG with.
+      - name: Install Flatpak
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends flatpak librsvg2-common
+      # No other step has the key. Without `sign` it is one that is made for
+      # this run, which nobody's machopo knows.
+      - name: Make it, and sign it
+        env:
+          MACHOPO_FLATPAK_KEY: ${{ secrets.FLATPAK_KEY }}
+        run: >-
+          python3 scripts/dist.py flatpak ${{ !inputs.sign && '--throwaway-key' || '' }}
+          target/dist/machopo-x86_64-unknown-linux-gnu.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: flatpak
+          path: |
+            target/dist/machopo-x86_64-unknown-linux-gnu-flatpak.tar
+            target/dist/machopo-nightly.flatpakref
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  try-flatpak:
+    name: Try the Flatpak
+    needs: [prepare, flatpak]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -241,16 +287,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: machopo-x86_64-unknown-linux-gnu
+          pattern: "{flatpak,machopo-x86_64-unknown-linux-gnu}"
           path: target/dist
+          merge-multiple: true
       - name: Install Flatpak, and a keyring to try it with
         run: |
           sudo apt-get update -q
-          # The last is what Flatpak looks at an icon that is an SVG with.
           sudo apt-get install -y -q --no-install-recommends \
             flatpak gnome-keyring dbus-daemon libglib2.0-bin librsvg2-common
-      - name: Make it
-        run: python3 scripts/dist.py flatpak --throwaway-key target/dist/machopo-x86_64-unknown-linux-gnu.tar.gz
       - name: Try it
         run: python3 scripts/dist.py try-flatpak target/dist/machopo-x86_64-unknown-linux-gnu-flatpak.tar
 
@@ -259,7 +303,7 @@ jobs:
   # runs nothing of machopo's.
   publish:
     name: Publish
-    needs: [prepare, build]
+    needs: [prepare, build, try-flatpak]
     if: inputs.publish
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -279,6 +323,9 @@ jobs:
         with:
           path: files
           merge-multiple: true
+      # It is on machopo.org: who changes what is here can't change the key
+      # that people know it by too.
+      - run: rm files/machopo-nightly.flatpakref
       - name: Whether every file is there
         working-directory: files
         run: |
@@ -288,6 +335,7 @@ jobs:
           machopo-source.tar.gz
           machopo-x86_64-pc-windows-msvc-setup.exe
           machopo-x86_64-pc-windows-msvc-symbols.zip
+          machopo-x86_64-unknown-linux-gnu-flatpak.tar
           machopo-x86_64-unknown-linux-gnu.tar.gz
           END
           find . -type f -printf '%P\n' | LC_ALL=C sort | diff ../expected -
@@ -309,7 +357,7 @@ jobs:
           | Windows 11, x86-64 | \`machopo-x86_64-pc-windows-msvc-setup.exe\` |
           | Linux, x86-64 | \`machopo-x86_64-unknown-linux-gnu.tar.gz\` |
 
-          \`machopo-source.tar.gz\` and \`grempreg-source.tar.gz\` are the source it was built from: machopo's, and that of the FFmpeg in it (LGPL 2.1 or later). What GitHub calls "Source code" is only this repository's. The \`symbols.zip\` is for reading a crash on Windows.
+          \`machopo-source.tar.gz\` and \`grempreg-source.tar.gz\` are the source it was built from: machopo's, and that of the FFmpeg in it (LGPL 2.1 or later). What GitHub calls "Source code" is only this repository's. The \`symbols.zip\` is for reading a crash on Windows, and the \`flatpak.tar\` what the Flatpak's updates are served from.
           END
           gh release create "$DAY" files/* --draft --title "Nightly $DAY ($COMMIT)" --notes-file notes.md
       # The release's tag is on a commit of its own, which keeps the
@@ -322,3 +370,44 @@ jobs:
           tagged=$(gh api --method PUT "$file" -f message="Nightly $DAY ($COMMIT)" -f sha="$was" \
             -f content="$(printf '%s %s\n' "$DAY" "$SHA" | base64 -w 0)" --jq .commit.sha)
           gh release edit "$DAY" --draft=false --latest --target "$tagged"
+
+  # As a whole, so that an index and what it names are never of two days. A day
+  # that isn't served leaves everyone with the one before.
+  pages:
+    name: Serve the Flatpak
+    needs: [prepare, publish]
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment: github-pages
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: The Flatpaks of the last three days that had one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          name=machopo-x86_64-unknown-linux-gnu-flatpak.tar
+          days=$(gh api "repos/$GH_REPO/releases?per_page=30" --jq "
+            [.[] | select(.draft | not) | select(any(.assets[]; .name == \"$name\")) | .tag_name] | sort | reverse | .[:3][]")
+          files=()
+          for day in $days; do
+            gh release download "$day" --pattern "$name" --output "days/$day.tar"
+            files+=("days/$day.tar")
+          done
+          python3 scripts/dist.py flatpak-site "${files[@]}"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
+        with:
+          path: target/dist/flatpak-site
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

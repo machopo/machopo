@@ -178,3 +178,54 @@ from = '''        let why = if in_flatpak {'''
 to = '''        let why = if false && in_flatpak {'''
 test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "flatpak"]
 timeout = 600
+
+[[mutant]]
+name = "the-site-has-an-older-index"
+file = "scripts/dist.py"
+from = '''wanted = archive == archives[0] or'''
+to = '''wanted = archive == archives[-1] or'''
+test = ["python3", "scripts/dist_test.py", "-k", "Site"]
+
+[[mutant]]
+name = "the-site-has-one-day"
+file = "scripts/dist.py"
+from = '''or entry.name.startswith(("objects/", "summaries/"))'''
+to = '''or False'''
+test = ["python3", "scripts/dist_test.py", "-k", "Site"]
+
+[[mutant]]
+name = "the-site-has-the-older-summaries-not"
+file = "scripts/dist.py"
+from = '''or entry.name.startswith(("objects/", "summaries/"))'''
+to = '''or entry.name.startswith("objects/")'''
+test = ["python3", "scripts/dist_test.py", "-k", "Site"]
+
+[[mutant]]
+name = "the-site-before-stays"
+file = "scripts/dist.py"
+from = '''        shutil.rmtree(site, ignore_errors=True)
+        folder = site'''
+to = '''        folder = site'''
+test = ["python3", "scripts/dist_test.py", "-k", "Site"]
+
+[[mutant]]
+name = "a-site-of-nothing"
+file = "scripts/dist.py"
+from = '''        merge_repositories(files, folder)
+        commit_in(folder)'''
+to = '''        merge_repositories(files, folder)'''
+test = ["python3", "scripts/dist_test.py", "-k", "Site"]
+
+[[mutant]]
+name = "it-is-published-untried"
+file = ".github/workflows/nightly-release.yml"
+from = '''    needs: [prepare, build, try-flatpak]'''
+to = '''    needs: [prepare, build, flatpak]'''
+test = ["python3", "scripts/dist_test.py", "-k", "Release"]
+
+[[mutant]]
+name = "its-key-is-with-the-program"
+file = ".github/workflows/nightly-release.yml"
+from = '''      - run: rm files/machopo-nightly.flatpakref'''
+to = '''      - run: ls files/machopo-nightly.flatpakref'''
+test = ["python3", "scripts/dist_test.py", "-k", "Release"]

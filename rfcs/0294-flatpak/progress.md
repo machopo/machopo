@@ -8,7 +8,8 @@
 | --- | --- | --- |
 | 1. 裝得起來：`dist.py flatpak` 和 `try-flatpak`、app ID、聲音直接接、那句提醒；本機試 | ✅ 完成 | 2027-01-02 |
 | 1. 裝得起來：在 GitHub 的 `ubuntu-24.04` 上試 | ✅ 完成 | 2027-01-02 |
-| 2. 每天發佈：鑰匙、DNS、workflow、Pages、下載頁 | 未開始 | |
+| 2. 每天發佈：合併三天的庫（`dist.py flatpak-site`），workflow 分成簽、試、發佈、放上 Pages | ✅ 寫完，還沒有在 GitHub 上跑 | 2027-01-02 |
+| 2. 每天發佈：鑰匙、Pages 的網域、DNS、`nightly.yml`、下載頁 | 未開始 | |
 | 3. 實機：SteamOS、NVIDIA | 未開始 | |
 
 ## 驗收
@@ -24,7 +25,7 @@
 | 權限就是說好的五個，內容和 `.tar.gz` 一樣 | `dist_test.py`（`LayOut`） |
 | 聲音直接接 PulseAudio | 第 1 段：開視窗播，看系統說是誰在播 |
 | 視窗的 app ID 是 Flatpak 的名稱 | `shell` 的 `windows_are_named_as_their_desktop_entry`；第 1 段開視窗看過 |
-| 裝不起來的那天不發佈 | 第 2 段 |
+| 裝不起來的那天不發佈 | `dist_test.py`（`Release`：`publish` 等 `try-flatpak`） |
 
 ## 做過的檢查
 
@@ -47,3 +48,10 @@
 - **測試**：`dist_test.py` 74 個（新的 23 個），`shell` 新的 3 個。
 - **mutation test**：`mutants.toml` 26 個全抓到。
 - **跑過的檢查**：`cargo test --workspace` 12884 個全過；八個 `sanity.py`、fmt、clippy、`protocol_overview.py --check` 都過。`test.py scenarios --window` 154 個過 153 個，失敗的 `backgrounds` 在 `main` 上也失敗。
+
+### 第 2 段（2027-01-02）
+
+- **合併三天的庫**：做了三天份的，`dist.py flatpak-site` 合成一個 213,710,924 bytes 的網站，從本機的伺服器給 Flatpak。從第 1 天更新得到第 3 天；第 2 天和第 1 天也都退得回去。只放第 3 天的話，要第 2 天的會得到 404。
+- **workflow**：`actionlint` 剩下的是它不認得的 `job.workflow_*` 和一條原本就有的建議。分開之後的還沒有在 GitHub 上跑。
+- **產生鑰匙的步驟**：產生、備份、從備份還原，用一把丟掉的鑰匙試過；`gh` 的那幾行沒有。
+- **測試**：`dist_test.py` 78 個通過；mutation test 33 個（第 1 段的 26 個和新的 7 個）全抓到；八項 `sanity.py`、fmt 通過。

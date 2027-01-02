@@ -116,7 +116,7 @@ Flatpak 不讓裡面的程式再開 user namespace，也不能 `chroot`。所以
 ### 簽章
 
 - **一把 RSA 4096 的 OpenPGP 鑰匙**，名字是 `Machopo Nightly`，沒有個人的名字和 email，不設到期日。公鑰寫在 `.flatpakref` 裡。
-- **由使用者自己產生**：照這份 RFC 寫好的指令，在自己的電腦上做。私鑰存進 `machopo/nightly-builds` 新的 `linux-signing` environment，AI 助手不碰。
+- **由使用者自己產生**：照 `details.md` 的「產生鑰匙」，在自己的電腦上做。私鑰存進 `machopo/nightly-builds` 新的 `linux-signing` environment，AI 助手不碰。
 - **離線留一份備份**，不放上任何網站。存進 GitHub 的私鑰讀不回來：沒有備份又弄丟時，就送不出新的公鑰，裝過的人要重新安裝。
 - **另外開 environment**，不用 macOS 的 `signing`：macOS 在編 machopo 的那台機器上簽，那個 job 不該連 Linux 的鑰匙都拿得到。
 - **簽的東西**：那一天的 commit 和庫的索引（`summary`）。每個檔案的名字就是它的雜湊，所以簽這兩樣就夠。
@@ -133,7 +133,7 @@ Flatpak 不讓裡面的程式再開 user namespace，也不能 `chroot`。所以
 全部放在 `nightly-builds` 的 GitHub Pages，網域是我們自己的 `pkg.machopo.org`（machopo.org 的 DNS 在 Cloudflare，加一筆指過去）。庫在它底下的 `/flatpak/`。使用者的設定裡寫的是這個網址，所以以後要搬家，他們不用動。
 
 - **整個網站一次換掉**，索引和檔案不會有新舊混在一起的時候。
-- **留最近 3 天的檔案**：有人讀完索引、還沒下載完就換了一天，他要的那一個才還在。每天的庫另外打包放進那一天的 Release，做網站時拿最近三天的合在一起，索引用最新的那一份；不用從現在的網站把舊的抓回來。三天大約 210 MB，一個網站最多 1 GB。
+- **留最近 3 天的檔案**：有人讀完索引、還沒下載完就換了一天，他要的那一個才還在。每天的庫另外打包放進那一天的 Release，做網站時由 `dist.py flatpak-site` 把最近三天的合在一起，索引用最新的那一份；不用從現在的網站把舊的抓回來。這三天裡的每一天，裝過的人也都退得回去（`flatpak update --commit=`）。三天大約 210 MB，一個網站最多 1 GB。
 - **流量**：Pages 建議每月不超過 100 GB，每次更新 71 MB，大約是 47 個人每天更新。2026 年底 Linux 的 `.tar.gz` 一天下載 1 到 6 次，離得很遠。快到的時候把 `.filez`（檔案的內容，流量幾乎都在這裡）改放到 Release，在 Cloudflare 加一條轉址，Release 沒有流量上限；網址不變，使用者不會發現。這個做法已經在本機試過（`details.md` 的「庫的試做」）。
 
 不做差異檔（static delta）：試過，執行檔太大，Flatpak 不幫它做，每次更新照樣是整個 71 MB。
@@ -150,8 +150,13 @@ prepare ── build（三個平台）── sign Flatpak ── try Flatpak ─
 
 - **sign Flatpak**：只有它拿得到鑰匙。下載上一步的 `.tar.gz`，做成庫，簽好。不編譯、不執行 machopo：編 machopo 會跑幾百個依賴的 build script，鑰匙不能和它們在同一台機器上。
 - **try Flatpak**：沒有鑰匙，照使用者的樣子裝（下面的「測試」）。
-- **publish**：除了現在的，多放打包好的庫。
+- **publish**：除了現在的，多放打包好的庫。`.flatpakref` 不放：它在 machopo.org。
 - **Pages**：Release 發佈之後，把最近三天的庫合起來，換掉網站。這一步失敗時，大家停在前一天的，不會壞掉。
+- **上線的順序**：`nightly-builds` 的 `nightly.yml` 呼叫 `main` 的這一份，兩邊對不上時整個 workflow 一開始就失敗，那天三個平台都沒有新版。所以分三步，避開每天開始的 01:23 UTC 前後：
+  1. `nightly.yml` 先多給 `pages: write` 和 `id-token: write`：這一份的 `pages` 要，呼叫的那一方沒有給就不能跑；先給沒有影響。
+  2. 這個 branch merge 進 `main`。
+  3. `nightly.yml` 再多傳 `FLATPAK_KEY`：傳一個這一份還沒有宣告的 secret 也會失敗，所以不能和第 1 步一起。
+- **網域的順序**：先在 `nightly-builds` 的 Pages 設好 `pkg.machopo.org`，再在 Cloudflare 加 DNS。反過來的話，中間那段時間別人可以在自己的 repo 佔走這個網域（GitHub 的文件這樣說）。
 
 在主 repo 手動跑的沒有鑰匙，用當場產生的鑰匙簽，走一樣的路但不發佈。
 
@@ -172,7 +177,7 @@ prepare ── build（三個平台）── sign Flatpak ── try Flatpak ─
 ### 分階段
 
 1. **裝得起來**：`dist.py flatpak` 和 `try-flatpak`、app ID、聲音直接接 PulseAudio、那句教人改設定的話，用當場產生的鑰匙簽，本機和 CI 上都試。這一段不需要真的鑰匙。
-2. **每天發佈**：使用者產生鑰匙、在 Cloudflare 加一筆 DNS，然後是 workflow、Pages、下載頁（五種語言）。第一次真的發佈之後，照下載頁在 Fedora 和 Ubuntu 上各裝一次，隔天再更新一次。
+2. **每天發佈**：workflow 和合併三天的庫；使用者產生鑰匙；Pages 的網域，使用者在 Cloudflare 加一筆 DNS；下載頁（`machopo.org` 的 repo，只有英文）。第一次真的發佈之後，照下載頁在 Fedora 和 Ubuntu 上各裝一次，隔天再更新一次。
 3. **實機**：SteamOS 和 NVIDIA，照「待決定」的第 1 題。
 
 ## 缺點

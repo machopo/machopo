@@ -547,7 +547,7 @@ class Release(unittest.TestCase):
     def test_it_waits_for_every_file(self):
         expected = re.search(r"cat > \.\./expected <<'END'\n(.*?)\n +END\n", self.workflow, re.DOTALL)[1].split()
         # In the order of `LC_ALL=C sort`, which they are compared in.
-        self.assertEqual(expected, sorted([*dist.ARCHIVES.values(), dist.SYMBOLS, *dist.SOURCES]))
+        self.assertEqual(expected, sorted([*dist.ARCHIVES.values(), dist.REPOSITORY, dist.SYMBOLS, *dist.SOURCES]))
 
     def test_it_says_which_is_for_whom(self):
         notes = re.search(r"cat > notes\.md <<END\n(.*?)\n +END\n", self.workflow, re.DOTALL)[1]
@@ -562,9 +562,28 @@ class Release(unittest.TestCase):
         self.assertTrue(0 < made < tried < self.workflow.find("name: machopo-${{ matrix.target }}"))
 
     def test_the_flatpak_is_made_and_tried(self):
-        made = self.workflow.find(f"scripts/dist.py flatpak --throwaway-key target/dist/{dist.ARCHIVES[LINUX]}\n")
-        tried = self.workflow.find(f"scripts/dist.py try-flatpak target/dist/{dist.REPOSITORY}\n")
-        self.assertTrue(0 < made < tried)
+        """And only then is anything published; what is served is what is."""
+        flatpak, tried, publish, pages = (self.job(name) for name in ("flatpak", "try-flatpak", "publish", "pages"))
+        self.assertIn(f"target/dist/{dist.ARCHIVES[LINUX]}\n", flatpak)
+        for name in (dist.REPOSITORY, dist.FLATPAKREF):
+            self.assertIn(f"            target/dist/{name}\n", flatpak)
+        self.assertIn(f"scripts/dist.py try-flatpak target/dist/{dist.REPOSITORY}\n", tried)
+        self.assertIn("needs: [prepare, flatpak]\n", tried)
+        self.assertIn("needs: [prepare, build, try-flatpak]\n", publish)
+        self.assertIn(f"rm files/{dist.FLATPAKREF}\n", publish)
+        self.assertIn("needs: [prepare, publish]\n", pages)
+        self.assertIn(f"name={dist.REPOSITORY}\n", pages)
+        self.assertIn(f"path: target/dist/{dist.SITE}\n", pages)
+
+    def test_who_has_the_key(self):
+        """One step, which is given it under the name that it is read by."""
+        self.assertEqual(self.workflow.count("secrets.FLATPAK_KEY"), 1)
+        self.assertEqual(self.workflow.count("'linux-signing'"), 1)
+        self.assertIn(f"{dist.FLATPAK_KEY}: ${{{{ secrets.FLATPAK_KEY }}}}\n", self.job("flatpak"))
+        self.assertIn("environment: ${{ inputs.sign && 'linux-signing' || '' }}\n", self.job("flatpak"))
+
+    def job(self, name: str) -> str:
+        return re.search(rf"^  {name}:\n((?:(?:    .*)?\n)+)", self.workflow, re.MULTILINE)[1]
 
 
 class Windows:
@@ -995,6 +1014,71 @@ class MakeFlatpak(unittest.TestCase):
         keys = dist.Keys(self.folder / "keys")
         with mock.patch.object(dist.subprocess, "run", Signing(SECRET_KEYS).call):
             self.assertEqual(keys.secret(), [FIRST, SECOND])
+
+
+class Site(unittest.TestCase):
+    """What is served when some days' repositories are one."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+
+    def day(self, name: str, **files: str) -> Path:
+        """A day's repository: what every day's has, with its own in it."""
+        repository = self.folder / name
+        ref = "refs/heads/app/org.machopo.Machopo.Nightly/x86_64/nightly"
+        for path, body in {"config": "the same", "summary": name, "summary.idx": name, "summary.idx.sig": name,
+                           ref: name, "objects/00/shared.filez": "shared", f"objects/01/{name}.filez": name,
+                           f"summaries/{name}.gz": name, **files}.items():
+            (repository / path).parent.mkdir(parents=True, exist_ok=True)
+            (repository / path).write_text(body, encoding="utf-8")
+        dist.pack_repository(repository, self.folder / f"{name}.tar")
+        return self.folder / f"{name}.tar"
+
+    def site(self, *files: Path) -> tuple[int, str]:
+        said = io.StringIO()
+        with (mock.patch.object(dist, "OUT", self.folder / "out"), mock.patch.object(dist, "ROOT", self.folder),
+              contextlib.redirect_stdout(said)):
+            return dist.cmd_flatpak_site(argparse.Namespace(files=list(files))), said.getvalue()
+
+    def test_the_newest_with_what_the_others_indexes_name(self):
+        days = [self.day(name) for name in ("third", "second", "first")]
+        # One that is no longer among the days, of the time before.
+        self.site(self.day("long ago"))
+        code, said = self.site(*days)
+        self.assertEqual(code, 0, said)
+        site = self.folder / "out" / "flatpak-site"
+        self.assertIn(b"https://machopo.org/download/", (site / "index.html").read_bytes())
+        served = site / "flatpak"
+        self.assertTrue(f"/{served.name}/" == dist.urllib.parse.urlsplit(dist.SERVED_AT).path)
+        for name in ("summary", "summary.idx", "summary.idx.sig"):
+            self.assertEqual((served / name).read_text(encoding="utf-8"), "third")
+        self.assertEqual(dist.commit_in(served), "third")
+        for name in ("third", "second", "first"):
+            self.assertEqual((served / f"objects/01/{name}.filez").read_text(encoding="utf-8"), name)
+            self.assertEqual((served / f"summaries/{name}.gz").read_text(encoding="utf-8"), name)
+        self.assertEqual(len([path for path in served.rglob("*") if path.is_file()]), 5 + 1 + 3 + 3)
+
+    def test_what_only_an_older_one_has(self):
+        """Is nothing of today's."""
+        self.site(self.day("new"), self.day("old", **{"refs/heads/app/gone": "old"}))
+        self.assertFalse((self.folder / "out/flatpak-site/flatpak/refs/heads/app/gone").exists())
+
+    def test_what_is_no_repository(self):
+        code, said = self.site(self.day("new"), self.folder / "none.tar")
+        self.assertEqual(code, 2)
+        self.assertIn("none.tar", said)
+        for name in ("empty", "broken"):
+            with self.subTest(name):
+                file = self.folder / f"{name}.tar"
+                if name == "empty":
+                    tarfile.open(file, "w").close()
+                else:
+                    file.write_bytes(b"not a tar")
+                code, said = self.site(file)
+                self.assertEqual(code, 1)
+                self.assertIn("FAILED: ", said)
 
 
 class Somebodys(dist.Installed):

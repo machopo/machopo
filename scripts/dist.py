@@ -7,6 +7,7 @@ builds it every day):
     python3 scripts/dist.py sign FILE.dmg   # signs macOS's as ours, and has Apple check it
     python3 scripts/dist.py flatpak FILE.tar.gz  # the Flatpak that has what Linux's .tar.gz has
     python3 scripts/dist.py try-flatpak FILE.tar  # whether that installs, runs, is updated and removed
+    python3 scripts/dist.py flatpak-site FILE.tar …  # what is served of the last days', into target/dist/
     python3 scripts/dist.py sources         # the source it was built from, into target/dist/
 
 `package` builds machopo as it is measured (the `perf` profile), without its
@@ -48,6 +49,10 @@ machopo is open, one that isn't ours, another key. Those it makes of the
 `.tar.gz` beside it, with keys of its own. Nothing of the user's is touched:
 Flatpak has a folder in `target/`, which keeps the runtime it downloads, and
 machopo a home and a keyring that are gone afterwards.
+
+`flatpak-site` unpacks the repositories of some days, the newest first, into
+one: whoever read the index just before a new day's took its place still finds
+what that index names.
 
 `sources` packs machopo's and our FFmpeg's, which the LGPL has us give out in
 the place the downloads are given out in.
@@ -180,6 +185,16 @@ REPOSITORY = "machopo-x86_64-unknown-linux-gnu-flatpak.tar"
 FLATPAKREF = "machopo-nightly.flatpakref"
 SERVED_AT = "https://pkg.machopo.org/flatpak/"
 FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+# The site that has it, and what its front page says.
+SITE = "flatpak-site"
+SITE_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Machopo's packages</title>
+<p>What is here is for Flatpak to read. To install Machopo, go to
+<a href="https://machopo.org/download/">machopo.org/download</a>.</p>
+</html>
+"""
 # What `flatpak` reads in the environment: the key that signs it, as
 # `gpg --armor --export-secret-keys` writes it.
 FLATPAK_KEY = "MACHOPO_FLATPAK_KEY"
@@ -930,6 +945,40 @@ def pack_repository(repository: Path, archive: Path) -> None:
             file.add(path, path.name, filter=served)
 
 
+def merge_repositories(archives: list[Path], folder: Path) -> None:
+    """Unpacks the repositories of some days into one in `folder`. It is as
+    the first's, the newest's: of the others it has the files that are named
+    by a hash, which are what an index names."""
+    for archive in archives:
+        with tarfile.open(archive) as file:
+            for entry in file:
+                wanted = archive == archives[0] or entry.name.startswith(("objects/", "summaries/"))
+                if entry.isfile() and wanted and not (folder / entry.name).exists():
+                    file.extract(entry, folder, filter="data")
+
+
+def cmd_flatpak_site(args: argparse.Namespace) -> int:
+    files = [file.resolve() for file in args.files]
+    missing = [str(file) for file in files if file.suffix != ".tar" or not file.is_file()]
+    if missing:
+        print(f"no repository at {', '.join(missing)}")
+        return 2
+    site = OUT / SITE
+    try:
+        shutil.rmtree(site, ignore_errors=True)
+        folder = site / urllib.parse.urlsplit(SERVED_AT).path.strip("/")
+        folder.mkdir(parents=True)
+        merge_repositories(files, folder)
+        commit_in(folder)
+        (site / "index.html").write_text(SITE_PAGE, encoding="utf-8", newline="\n")
+    except (OSError, tarfile.TarError) as error:
+        print(f"FAILED: {error}")
+        return 1
+    size = sum(path.stat().st_size for path in site.rglob("*") if path.is_file())
+    print(f"{site.relative_to(ROOT).as_posix()}: {len(files)} days, {size:,} bytes")
+    return 0
+
+
 def cmd_flatpak(args: argparse.Namespace) -> int:
     file = args.file.resolve()
     if not file.name.endswith(".tar.gz") or not file.is_file():
@@ -1526,6 +1575,9 @@ def main() -> int:
                                 help="whether the Flatpak installs, runs, is updated and removed (Linux)")
     try_parser.add_argument("file", type=Path, help="the repository that `flatpak` packed, beside what it was made of")
     try_parser.set_defaults(run=cmd_try_flatpak)
+    site_parser = sub.add_parser("flatpak-site", help="unpacks the repositories of some days into one, to be served")
+    site_parser.add_argument("files", type=Path, nargs="+", help="what `flatpak` packed on each, the newest first")
+    site_parser.set_defaults(run=cmd_flatpak_site)
     sign_parser = sub.add_parser("sign", help="signs a .dmg as ours and has Apple notarize it (macOS)")
     sign_parser.add_argument("file", type=Path, help="the .dmg, which is replaced")
     sign_parser.set_defaults(run=cmd_sign)
