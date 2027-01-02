@@ -24,8 +24,13 @@ use crate::{BoundedBigBuffer, BoundedVec, MaxWireLen, RegionBuffer};
 /// larger ones, what is new at a scroll takes longer at once.
 pub const MAX_TILE_SIZE: gfx::Size = gfx::Size::new(2048, 512);
 
-/// The most tiles a batch has.
-pub const MAX_BATCH_TILES: usize = 256;
+/// The most tiles, or canvases' pictures, a batch has: few, as the GPU process keeps
+/// memory for as many as its largest batches had. Each is at least one render pass, for
+/// which wgpu has two of D3D12's command lists (or Vulkan's command buffers), and every
+/// encoder of its pool keeps all that it ever had at once, to use them again. Whichever
+/// encoder comes next draws the next batch, so each has as many as the largest in the end:
+/// with batches of a hundred, thousands of lists, which are more than a gigabyte.
+pub const MAX_BATCH_TILES: usize = 8;
 
 /// The most regions a batch's commands are in. Each is as long as the pixels
 /// of a tile that the CPU drew are, so that the two take turns with the same regions: with
@@ -746,7 +751,7 @@ mod tests {
             &[(most + 1, 1)],
             &[(1, most + 1)],
             &[(most, most), (1, 1)],
-            &[(most, most); 256],
+            &[(most, most); MAX_BATCH_TILES],
             &[(u32::MAX, u32::MAX); 3],
         ] {
             let checked = check(sizes, picture, RasterRecorder::Canvases);

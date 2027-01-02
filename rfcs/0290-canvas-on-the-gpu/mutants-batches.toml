@@ -1,0 +1,45 @@
+# How many tiles, or canvases' pictures, a batch has: `protocol` and `compositor`.
+test = ["cargo", "test", "-q", "-p", "protocol", "-p", "compositor", "--", "gpu_raster", "boundary"]
+timeout = 300
+
+[[mutant]]
+name = "a batch has as many as a page has"
+file = "crates/protocol/src/gpu_raster.rs"
+from = '''pub const MAX_BATCH_TILES: usize = 8;'''
+to = '''pub const MAX_BATCH_TILES: usize = 256;'''
+
+[[mutant]]
+name = "a batch has one more"
+file = "crates/protocol/src/gpu_raster.rs"
+from = '''pub const MAX_BATCH_TILES: usize = 8;'''
+to = '''pub const MAX_BATCH_TILES: usize = 9;'''
+
+[[mutant]]
+name = "a batch with one too many is taken"
+file = "crates/protocol/src/gpu_raster.rs"
+from = '''pub tiles: BoundedVec<BatchTile, MAX_BATCH_TILES>,'''
+to = '''pub tiles: BoundedVec<BatchTile, { MAX_BATCH_TILES + 1 }>,'''
+
+[[mutant]]
+name = "tiles go on into a batch that is full"
+file = "crates/compositor/src/gpu_raster.rs"
+from = '''if recorded.len() == MAX_BATCH_TILES {'''
+to = '''if recorded.len() == usize::MAX {'''
+
+[[mutant]]
+name = "a batch of tiles ends before it is full"
+file = "crates/compositor/src/gpu_raster.rs"
+from = '''if recorded.len() == MAX_BATCH_TILES {'''
+to = '''if recorded.len() == MAX_BATCH_TILES - 1 {'''
+
+[[mutant]]
+name = "a batch of canvases ends before it is full"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''self.tiles.len() < MAX_BATCH_TILES'''
+to = '''self.tiles.len() < MAX_BATCH_TILES - 1'''
+
+[[mutant]]
+name = "a batch has a canvas too many"
+file = "crates/compositor/src/gpu_raster/canvases.rs"
+from = '''self.tiles.len() < MAX_BATCH_TILES'''
+to = '''self.tiles.len() <= MAX_BATCH_TILES'''
