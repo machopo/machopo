@@ -38,7 +38,7 @@ use protocol::viz::{
 use protocol::webgl::{CanvasForWebGl, VideoConversion, WebGlPictureId};
 use raster::{CanvasDrawing, LentImage, NotRecorded, RasterCache};
 
-use super::{GpuRasterLink, Recording};
+use super::{GpuRasterLink, NotSent, Recording};
 use crate::shared_image::ToCome;
 use crate::{ClientSharedImage, Texture};
 
@@ -520,9 +520,16 @@ impl GpuCanvases {
             tiles, pictures, ..
         } = std::mem::take(batch);
         let video = |image| jobs.iter().find_map(|job| job.videos.get(&image));
-        recording
-            .send_batch(&self.link, None, tiles, video)
-            .map_err(|_| Stopped::NotSent)?;
+        match recording.send_batch(&self.link, None, tiles, video) {
+            Ok(()) => {}
+            Err(NotSent::TooLong) => {
+                tracing::error!("a batch of canvases is longer than the GPU process takes");
+                // Another recorder may make as much of them.
+                jobs.drain(..pictures.len());
+                return Err(Stopped::Broken);
+            }
+            Err(NotSent::Gone | NotSent::NoRegion) => return Err(Stopped::NotSent),
+        }
         for (job, picture) in jobs.iter_mut().zip(pictures) {
             job.start = job.ends.pop().unwrap_or(job.start);
             job.over = Some(picture);

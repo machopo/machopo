@@ -5,16 +5,18 @@ use std::sync::Weak;
 
 use compositor_paint::{BlendMode, PaintFlags};
 use gfx::{Color, ImageGenerator, RRectF, RectF, SizeF};
-use protocol::gpu_raster::{GpuRasterMsg, MAX_BATCH_LENT, MAX_BATCH_VIDEOS, ToGpuRaster};
+use protocol::gpu_raster::{
+    GpuRasterMsg, MAX_BATCH_BYTES, MAX_BATCH_LENT, MAX_BATCH_REGIONS, MAX_BATCH_VIDEOS, ToGpuRaster,
+};
 use protocol::viz::{
     Mailbox, SharedImage, SharedImageOf, VideoDecoderId, YuvColorSpace, YuvMatrix, YuvRange,
 };
-use raster::TileRecorder;
+use raster::{GpuRasterLimits, TileRecorder};
 
 use super::*;
 use crate::SharedImages;
 use crate::gpu_raster::limits;
-use crate::gpu_raster::tests::{Batch, Gpu, words};
+use crate::gpu_raster::tests::{Batch, Gpu, gradient_ops, words};
 use protocol::webgl::{WebGlContextId, WebGlPictureId};
 
 const IMAGE_BYTES: u64 = 1 << 20;
@@ -719,6 +721,57 @@ fn what_breaks_the_recorder_is_left_out() {
             assert_eq!(drawn, [other]);
         }
     }
+}
+
+/// A canvas whose gradients change with every frame sends no more with each.
+#[test]
+fn batches_stay_small_however_many_gradients_a_canvas_had() {
+    /// All of them together are more than a batch has room for.
+    const FRAMES: usize = 50;
+    const GRADIENTS: usize = MAX_BATCH_BYTES / 4096 / 40;
+    let page = Page::new();
+    let mut canvas = page.canvas(LEAST);
+    for frame in 0..FRAMES {
+        page.draw(vec![canvas.drawn(gradient_ops(frame, GRADIENTS))]);
+        let batches = page.batches();
+        assert_eq!(batches.len(), 1, "{frame}");
+        let regions = batches[0].commands.len();
+        assert!(regions <= MAX_BATCH_REGIONS / 8, "{frame}: {regions}");
+    }
+}
+
+/// A recorder whose batch is longer than the GPU process takes is as one that broke:
+/// nothing of the batch goes, nor is waited for, and what comes after is another's.
+#[test]
+fn a_batch_of_canvases_that_is_too_long_is_left_out() {
+    let page = Page::new();
+    let (mut one, mut other) = (page.canvas(LEAST), page.canvas(LEAST));
+    let limits = GpuRasterLimits {
+        batch_bytes: 8 * MAX_BATCH_BYTES,
+        ..limits(RasterRecorder::Canvases, 0)
+    };
+    page.canvases.there().recording = Some(Recording {
+        recorder: TileRecorder::new(&limits),
+        ..Recording::new(RasterRecorder::Canvases, 0)
+    });
+    page.draw(vec![
+        one.drawn(gradient_ops(0, MAX_BATCH_BYTES / 4096 + 1)),
+        other.drawn(square(1)),
+        one.drawn(square(2)),
+    ]);
+    assert!(one.is_settled() && other.is_settled());
+    let sent = page.sent.take();
+    let [
+        GpuRasterMsg::Begin,
+        GpuRasterMsg::LetGo,
+        GpuRasterMsg::Begin,
+        GpuRasterMsg::Draw(batch),
+    ] = &sent[..]
+    else {
+        panic!("{sent:?}");
+    };
+    let drawn: Vec<_> = batch.tiles.iter().map(|tile| tile.mailbox).collect();
+    assert_eq!(drawn, [one.picture().mailbox()]);
 }
 
 /// What a canvas had is lost with the GPU process, or what draws in it: nothing is drawn

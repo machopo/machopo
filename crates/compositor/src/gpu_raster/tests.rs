@@ -511,6 +511,10 @@ fn intricate() -> RasterJob {
 /// One of `count` gradients that none of another `first` has, each of which
 /// takes a ramp of colors, 4 KiB of the batch.
 fn gradients(first: usize, count: usize) -> RasterJob {
+    job(gradient_ops(first, count))
+}
+
+pub(crate) fn gradient_ops(first: usize, count: usize) -> Vec<PaintOp> {
     let strip = |at: usize| {
         let [.., r, g, b] = (first * count + at).to_be_bytes();
         let color = Color::rgb(r, g, b);
@@ -537,7 +541,7 @@ fn gradients(first: usize, count: usize) -> RasterJob {
             },
         }
     };
-    job((0..count).map(strip).collect())
+    (0..count).map(strip).collect()
 }
 
 /// One that breaks the recorder: it has no such op.
