@@ -3,7 +3,9 @@ WebAssembly or its GPU process, draws something else, or crashes, and passes
 on one that does: the machopo is a stand-in that answers as told. `package`
 stops at a license that isn't there or a machopo of another version, and what
 it packs is what `smoke` unpacks; `sources` stops at another commit and at a
-source with something missing. `sign` leaves a download alone until Apple has
+source with something missing. `installer` runs no Inno Setup but the one it
+knows, and its trial sees what a wrong one leaves behind, or takes along:
+Windows is a stand-in there. `sign` leaves a download alone until Apple has
 accepted it, and leaves no key behind, whatever fails: macOS's tools are
 stand-ins, too. Nothing is built or downloaded here.
 
@@ -15,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -437,6 +440,234 @@ class Package(unittest.TestCase):
         desktop = (dist.RESOURCES / "linux" / "machopo.desktop").read_text(encoding="utf-8")
         self.assertIn("\nExec=machopo %u\n", desktop)
         self.assertIn("\nIcon=machopo\n", desktop)
+
+
+class Installer(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def test_the_version_it_says(self):
+        self.assertEqual(dist.installer_version("machopo 0.0.1 (nightly 2027-01-02, 48773b8d)\n"),
+                         ("2027-01-02 (48773b8d)", "2027.1.2.0"))
+        for said in ("machopo 0.0.1\n", "machopo 0.0.1 (48773b8d)\n", "machopo 0.0.1 (nightly 2027-01-02)\n"):
+            with self.subTest(said), self.assertRaisesRegex(RuntimeError, "is no nightly"):
+                dist.installer_version(said)
+
+    def test_only_the_inno_setup_it_knows(self):
+        """Another is neither run nor kept."""
+        def run(command: list) -> None:
+            self.assertEqual(command[0], "curl", "what was downloaded is run")
+            Path(command[command.index("--output") + 1]).write_bytes(b"another")
+
+        with mock.patch.object(dist, "ROOT", self.folder), mock.patch.object(dist, "run", run):
+            with self.assertRaisesRegex(RuntimeError, "Inno Setup's hash is"):
+                dist.inno_setup()
+        self.assertEqual(list((self.folder / "target").iterdir()), [])
+
+    def test_inno_setup_is_kept(self):
+        ran = []
+
+        def run(command: list) -> None:
+            ran.append(Path(command[0]).name)
+            if command[0] == "curl":
+                Path(command[command.index("--output") + 1]).write_bytes(b"the one")
+            else:
+                to = Path(next(word for word in command if str(word).startswith("/DIR=")).removeprefix("/DIR="))
+                to.mkdir()
+                (to / "ISCC.exe").write_text("", encoding="utf-8")
+
+        # What one that was cut short left.
+        (self.folder / "target" / Path(dist.INNO_SETUP).stem).mkdir(parents=True)
+        with (mock.patch.object(dist, "ROOT", self.folder), mock.patch.object(dist, "run", run),
+              mock.patch.object(dist, "INNO_SETUP_SHA256", hashlib.sha256(b"the one").hexdigest())):
+            self.assertTrue(dist.inno_setup().is_file())
+            self.assertTrue(dist.inno_setup().is_file())
+        self.assertEqual(ran, ["curl", "setup.exe"])
+
+    def test_what_the_compiler_is_given(self):
+        archive = self.folder / dist.ARCHIVES["x86_64-pc-windows-msvc"]
+        with zipfile.ZipFile(archive, "w") as file:
+            file.writestr("machopo/machopo.exe", "")
+        compiled = []
+
+        def run(command: list) -> None:
+            given = dict(word.removeprefix("/D").split("=", 1) for word in command[2:-1])
+            self.assertTrue(Path(given["Files"], "machopo.exe").is_file())
+            self.assertTrue(command[-1].is_file())
+            compiled.append(given)
+            Path(given["Out"], given["Name"] + ".exe").write_text("setup", encoding="utf-8")
+
+        said = mock.Mock(stdout="machopo 0.0.1 (nightly 2027-01-02, 48773b8d)\n")
+        with (mock.patch.object(dist, "inno_setup", lambda: Path("ISCC.exe")), mock.patch.object(dist, "run", run),
+              mock.patch.object(dist.subprocess, "run", return_value=said), contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(dist.cmd_installer(argparse.Namespace(file=archive)), 0)
+        self.assertEqual((compiled[0]["Version"], compiled[0]["Numbers"]), ("2027-01-02 (48773b8d)", "2027.1.2.0"))
+        self.assertTrue((self.folder / dist.SETUP).is_file())
+
+    def test_what_is_no_zip(self):
+        for name in ("machopo.zip", "machopo.exe"):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(dist.cmd_installer(argparse.Namespace(file=self.folder / name)), 2)
+
+
+class Windows:
+    """What the installer and the uninstaller do, in `folder`; `wrong` is what
+    they do that they shouldn't."""
+
+    def __init__(self, folder: Path, wrong: str = "") -> None:
+        self.wrong = wrong
+        self.app = folder / "Programs" / dist.APP
+        self.start_menu = folder / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        self.start_menu.mkdir(parents=True)
+        self.shortcut = self.start_menu / f"{dist.APP}.lnk"
+        self.profile = folder / "Local" / "machopo" / "User Data"
+        self.setup = folder / dist.SETUP
+        self.files = {"machopo.exe": b"machopo", "README.txt": b"read me", "licenses/V8.txt": b"V8"}
+        with zipfile.ZipFile(folder / dist.ARCHIVES["x86_64-pc-windows-msvc"], "w") as archive:
+            archive.writestr("machopo/", b"")
+            for name, body in self.files.items():
+                archive.writestr(f"machopo/{name}", body)
+        self.entry, self.open, self.installs = {}, False, 0
+
+    def app_entry(self) -> dict[str, str]:
+        return self.entry
+
+    def start(self, binary: Path, log) -> mock.Mock:
+        assert binary == self.app / "machopo.exe"
+        self.open = True
+        pipe = mock.Mock()
+        pipe.close.side_effect = lambda: setattr(self, "open", False)
+
+        def call(method: str) -> dict:
+            if not self.open:
+                raise RuntimeError("machopo ended")
+            return {}
+
+        pipe.call.side_effect = call
+        return pipe
+
+    def unseen(self, program) -> int:
+        return self.install() if program == self.setup else self.remove()
+
+    def install(self) -> int:
+        self.installs += 1
+        if self.wrong == "fails" or (self.wrong == "fails again" and self.installs == 3):
+            return 1
+        if self.open:
+            if self.wrong == "installs over one that is open":
+                (self.app / "machopo.exe").write_bytes(b"newer")
+                return dist.CANT_PROCEED
+            if self.wrong == "ends one that is open":
+                self.open = False
+            return 0 if self.wrong == "says it installed" else dist.CANT_PROCEED
+        if self.wrong != "keeps what is old":
+            shutil.rmtree(self.app / "licenses", ignore_errors=True)
+        for name, body in self.files.items():
+            (self.app / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.app / name).write_bytes(body)
+        if self.wrong == "leaves one out":
+            (self.app / "README.txt").unlink()
+        if self.wrong == "changes one":
+            (self.app / "README.txt").write_bytes(b"READ ME")
+        (self.app / "unins000.exe").write_bytes(b"")
+        if self.wrong != "makes no shortcut":
+            self.shortcut.write_bytes(b"")
+        if self.wrong != "isn't listed":
+            self.entry = {"DisplayName": dist.APP, "DisplayVersion": "2027-01-02 (48773b8d)",
+                          "InstallLocation": f"{self.app}\\" if os.name == "nt" else f"{self.app}/",
+                          "UninstallString": f'"{self.app / "unins000.exe"}"'}
+        return 0
+
+    def remove(self) -> int:
+        if self.open:
+            return 0 if self.wrong == "says it removed one that is open" else 1
+        if self.wrong == "isn't removed":
+            return 1
+        if self.wrong != "leaves the folder":
+            shutil.rmtree(self.app, ignore_errors=True)
+        if self.wrong != "leaves the shortcut":
+            self.shortcut.unlink(missing_ok=True)
+        if self.wrong == "takes the profile":
+            shutil.rmtree(self.profile)
+        if self.wrong != "stays listed":
+            self.entry = {}
+        return 0
+
+
+class SmokeInstaller(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def smoke(self, wrong: str = "", runs: int = 0, before=lambda windows: None) -> tuple[int, str, Windows]:
+        folder = Path(tempfile.mkdtemp(dir=self.folder))
+        windows = Windows(folder, wrong)
+        windows.setup.write_bytes(b"")
+        before(windows)
+        until_gone = dist.until_gone
+        said = io.StringIO()
+        with (mock.patch.multiple(dist, app_entry=windows.app_entry, unseen=windows.unseen, start=windows.start,
+                                  smoke_binary=lambda binary: runs,
+                                  until_gone=lambda folder: until_gone(folder, 0)),
+              mock.patch.dict(os.environ, {"APPDATA": str(folder / "Roaming"), "LOCALAPPDATA": str(folder / "Local")}),
+              contextlib.redirect_stdout(said)):
+            code = dist.cmd_smoke(argparse.Namespace(file=windows.setup))
+        return code, said.getvalue(), windows
+
+    def test_one_that_is_right(self):
+        code, said, windows = self.smoke()
+        self.assertEqual(code, 0, said)
+        self.assertIn("installs Machopo Nightly 2027-01-02 (48773b8d)", said)
+        self.assertEqual(windows.installs, 3)
+        # The one it made to see that it stays.
+        self.assertFalse(windows.profile.parent.exists())
+
+    def test_what_is_wrong(self):
+        for wrong, said_to_be in {
+            "fails": "ended with 1, and Machopo Nightly is not installed",
+            "isn't listed": "ended with 0, and Machopo Nightly is not installed",
+            "leaves one out": r"installed, its folder .*README\.txt",
+            "changes one": r"installed, its folder .*README\.txt",
+            "makes no shortcut": r"there is no .*Machopo Nightly\.lnk",
+            "installs over one that is open": r"over one that is open, its folder .*machopo\.exe",
+            "says it installed": "over a machopo that is open it ended with 0, not 7",
+            "ends one that is open": "machopo ended",
+            "says it removed one that is open": "the uninstaller says that it removed",
+            "fails again": "over the one before it ended with 1",
+            "keeps what is old": r"installed again, its folder .*no-longer-in-it\.txt",
+            "isn't removed": "the uninstaller ended with 1",
+            "leaves the folder": r"it leaves .*unins000\.exe",
+            "leaves the shortcut": r"it leaves .*Machopo Nightly\.lnk",
+            "stays listed": "it leaves .*its entry among the apps",
+            "takes the profile": "the profile went with it",
+        }.items():
+            with self.subTest(wrong):
+                code, said, _ = self.smoke(wrong)
+                self.assertEqual(code, 1)
+                self.assertRegex(said, f"FAILED: .*{said_to_be}")
+
+    def test_one_that_doesnt_run_is_removed(self):
+        code, said, windows = self.smoke(runs=1)
+        self.assertEqual(code, 1)
+        self.assertIn("what it installed doesn't run", said)
+        self.assertFalse(windows.app.exists())
+
+    def test_one_that_is_installed_is_somebodys(self):
+        code, said, windows = self.smoke(before=lambda windows: windows.entry.update(DisplayName=dist.APP))
+        self.assertEqual(code, 2)
+        self.assertEqual(windows.installs, 0)
+
+    def test_a_profile_is_somebodys(self):
+        def before(windows: Windows) -> None:
+            windows.profile.mkdir(parents=True)
+            (windows.profile / "Cookies").write_bytes(b"theirs")
+
+        code, said, windows = self.smoke(before=before)
+        self.assertEqual(code, 0, said)
+        self.assertEqual([path.name for path in windows.profile.iterdir()], ["Cookies"])
 
 
 IDENTITY = "0123456789ABCDEF0123456789ABCDEF01234567"

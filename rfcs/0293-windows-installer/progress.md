@@ -1,0 +1,39 @@
+# RFC 0293 的進度：Windows 的安裝程式
+
+開始日期：2027-01-02
+
+## 步驟
+
+| 步驟 | 狀態 | 完成日期 |
+| --- | --- | --- |
+| 1. 在開發機上裝得起來：`installer.iss`、`dist.py installer`、安裝程式的 `smoke`；試 sandbox 和 Restart Manager | ✅ 完成 | 2027-01-02 |
+| 2. 每天發佈：workflow、Release 的說明、下載頁 | ⬜ 未開始 | |
+
+## 驗收
+
+| 項目 | 怎麼驗證 |
+| --- | --- |
+| 點兩下、按「安裝」就裝好，從開始功能表打得開 | 第 1 段：人在這台電腦上按一次 |
+| 新的一版蓋過舊的，舊版才有的授權檔不見，個人資料沒動 | `dist.py smoke <setup.exe>` |
+| 移除之後只剩個人資料 | `dist.py smoke <setup.exe>` |
+| 安靜地裝，machopo 開著時失敗、不動到它 | `dist.py smoke <setup.exe>` |
+| 裝不起來的那天不發佈 | 第 2 段：workflow 的步驟 |
+| 從下載頁下載、裝起來 | 第 2 段：第一次發佈之後人裝一次 |
+
+## 做過的檢查
+
+### 第 1 段（2027-01-02，Windows 11，Radeon RX 7900 XTX）
+
+- **做出來的**：`MACHOPO_NIGHTLY=2027-01-02 MACHOPO_COMMIT=48773b8d` 打包的 zip 61,308,107 bytes，安裝程式 45,591,430 bytes，做一次 23 秒，安靜地裝一次 3 秒。Inno Setup 由 `dist.py` 下載、比對、解開，2 秒，不登記到 Windows。
+- **真的裝過**：`dist.py smoke <setup.exe>` 五個步驟都過，跑完資料夾、捷徑和登記都不在。在終端機分頁裡跑，因為開發用的 app 自己的 process 寫的登記只有它自己看得到。
+- **sandbox**：從安裝的位置開視窗，看每個 process 的 token：GPU process 和 renderer 都在 AppContainer 裡，integrity 是 untrusted（0x0），Browser 是 medium。
+- **Restart Manager**：網頁每 0.1 秒把數字寫進 cookie、localStorage 和 IndexedDB，讓它關，重開後看剩下多少。
+  - `CloseApplications=yes`：machopo 0.15 秒內以 0 結束，三種資料都是最後一個數字；但是它把沒有視窗的 renderer 和 GPU process 算成關不掉，安裝取消，回傳 5。
+  - `force`：四次都裝成功，三種 process 都以 0 結束，資料都完整。
+  - 但是第二次用畫面裝時，「清查與相容性評估服務」也在讀剛換上的 `machopo.exe`，`RmGetList` 說沒有權限，Inno Setup 就跳過那一頁直接裝，刪了 `licenses/` 才停在「存取被拒」。因此改成自己檢查、請人關掉。
+- **關掉之後檔案多久才打得開**：剛裝好、跑 1 到 3 秒再關，連續看 4 秒，看到結果的五次裡有一次在 0.45 秒時打不開一下（不到 0.05 秒），所以連續一秒都打不開才算開著。
+- **畫面**：用腳本按按鈕並截圖，五種語言的安裝頁、「還開著」、移除完的說明都看過；開著時安裝和移除都停下來、什麼都沒動，關掉之後再按一次就接下去。完成頁的「啟動」沒有按，它會用平常的個人資料。
+- **手動**：使用者在這台電腦上照清單試過（按「安裝」、從開始功能表打開、開著時再裝、移除），回報正常。檔案不是下載來的，所以沒有看到 SmartScreen 的警告。
+- **測試**：`dist_test.py` 48 個（新的 10 個）。
+- **mutation test**：`mutants.toml` 19 個全抓到。`.iss` 另外弄壞五種，做成真的安裝程式跑 `dist.py smoke`，都抓到：開著照裝、開著照移除、不刪舊的授權檔、少一個檔案、沒有捷徑。句子和畫面上的按鈕 `smoke` 看不到（`docs/test-gaps.md`）。
+- **沒有跑的**：這一段沒有改 Rust，所以沒有跑 `cargo test`、clippy 和 `cargo fmt`。

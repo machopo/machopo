@@ -43,7 +43,7 @@ Inno Setup 的授權要保留它的版權聲明，已經在它產生的程式的
 
 Inno Setup 的 `AppMutex` 在安裝和移除開始時看某個具名的 mutex 在不在，要程式自己建。machopo 沒有，要加的話是 `viz_platform` 裡的一處 `unsafe`。改成看 `machopo.exe` 能不能用可以寫入的方式打開：Windows 不准寫入正在執行的映像，所以打不開就是還有 process 在用它，renderer 和 GPU process 也算，不用改 machopo。
 
-VS Code 用 `CloseApplications=force`，註解說明是因為更新時關不掉的情形變多，而它的更新程式已經先確定可以關。Zed 也用 `force`。我們不用：強制關掉時正在填的表單會不見。
+VS Code 用 `CloseApplications=force`，註解說明是因為更新時關不掉的情形變多，而它的更新程式已經先確定可以關。Zed 也用 `force`。我們不用：強制關掉時正在填的表單會不見，而且實測靠不住（`README.md` 的「machopo 還開著的時候」）。
 
 ## 自動更新時的做法（留給之後參考）
 

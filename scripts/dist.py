@@ -3,6 +3,7 @@
 builds it every day):
 
     python3 scripts/dist.py package         # what this platform's people download, into target/dist/
+    python3 scripts/dist.py installer FILE.zip  # the installer that has what Windows's .zip has
     python3 scripts/dist.py smoke FILE      # whether that, or an executable, runs at all
     python3 scripts/dist.py sign FILE.dmg   # signs macOS's as ours, and has Apple check it
     python3 scripts/dist.py sources         # the source it was built from, into target/dist/
@@ -13,12 +14,19 @@ debug info, and puts what it needs and every license beside it: a `.dmg` with
 `MACHOPO_NIGHTLY` (a day) and `MACHOPO_COMMIT` in the environment are what it
 then says it is.
 
+`installer` puts a `.zip` that `package` made into an installer beside it, with
+Inno Setup, which it downloads once: the two have the same files. What it does
+on the machine it is run on is in `resources/windows/installer.iss`.
+
 `smoke` unpacks a download first, and starts the machopo in it, with what it
 came with rather than what is in `target/`. It has its sandboxes and its GPU
 process, as its users have it, but no window (`--headless`), and opens a page
 of JS and one whose script is WebAssembly. It says what the pages hold and
 what was drawn, rather than that there was a screenshot: one of a page whose
-renderer crashed is a fine screenshot, of "This page crashed".
+renderer crashed is a fine screenshot, of "This page crashed". Of an installer
+it says more: that it installs what the `.zip` beside it has, leaves a machopo
+that is open alone, replaces the one before, and removes all it installed. It
+doesn't try one where machopo is installed already, which would be replaced.
 
 `sign` puts our signature (a Developer ID) in place of no one's on the
 `Machopo.app` in a `.dmg`, has Apple notarize it, and only then writes it
@@ -38,6 +46,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import hashlib
 import json
 import os
 import plistlib
@@ -117,6 +126,18 @@ SIGNING = ["MACHOPO_SIGNING_CERTIFICATE", "MACHOPO_SIGNING_PASSWORD",
 # What the Windows executable needs that Windows doesn't have: Microsoft's C
 # runtime, which it lets anyone give out with their program.
 WINDOWS_RUNTIME = ["vcruntime140.dll", "vcruntime140_1.dll"]
+# The installer that is made of Windows's download, and what makes it: Inno
+# Setup's own installer, which is of the version the .iss is written for and
+# has the messages in every language machopo has.
+SETUP = "machopo-x86_64-pc-windows-msvc-setup.exe"
+INNO_SETUP = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"
+INNO_SETUP_SHA256 = "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0"
+# What an installer made by Inno Setup, and its uninstaller, are told to run
+# unseen and unasked, and the exit code of one that leaves all as it was.
+UNSEEN = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+CANT_PROCEED = 7
+# What it installs is named, in the Start menu and to Windows.
+APP = "Machopo Nightly"
 # Our FFmpeg's source, at a tag, and what a source must have for README.txt
 # to be right about it: how to build it, and with what.
 GREMPREG = "https://github.com/machopo/grempreg/archive/refs/tags/"
@@ -651,6 +672,61 @@ def cmd_sources(_: argparse.Namespace) -> int:
     return 0
 
 
+def inno_setup() -> Path:
+    """Inno Setup's compiler, downloaded once, into `target/`: in its portable
+    mode it leaves nothing elsewhere on the machine."""
+    folder = ROOT / "target" / Path(INNO_SETUP).stem
+    if not (folder / "ISCC.exe").is_file():
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=folder.parent) as name:
+            setup, unpacked = Path(name) / "setup.exe", Path(name) / "unpacked"
+            run(["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "5", "--output", setup,
+                 INNO_SETUP])
+            check_inno_setup(setup.read_bytes())
+            run([setup, "/PORTABLE=1", "/CURRENTUSER", *UNSEEN, f"/DIR={unpacked}"])
+            # One that was cut short last time has no compiler.
+            shutil.rmtree(folder, ignore_errors=True)
+            unpacked.rename(folder)
+    return folder / "ISCC.exe"
+
+
+def check_inno_setup(setup: bytes) -> None:
+    """Before it is run: it then writes every installer that we give out."""
+    found = hashlib.sha256(setup).hexdigest()
+    if found != INNO_SETUP_SHA256:
+        raise RuntimeError(f"Inno Setup's hash is {found}, not {INNO_SETUP_SHA256}")
+
+
+def installer_version(said: str) -> tuple[str, str]:
+    """What the installer says it installs, and the same as four numbers, from
+    what `machopo --version` said. Later days have the larger numbers."""
+    found = re.search(r"\(nightly (\d{4})-(\d\d)-(\d\d), (\w+)\)", said)
+    if not found:
+        raise RuntimeError(f"{said.strip()!r} is no nightly: build it with MACHOPO_NIGHTLY and MACHOPO_COMMIT")
+    year, month, day, commit = found.groups()
+    return f"{year}-{month}-{day} ({commit})", f"{int(year)}.{int(month)}.{int(day)}.0"
+
+
+def cmd_installer(args: argparse.Namespace) -> int:
+    file = args.file.resolve()
+    if file.suffix != ".zip" or not file.is_file():
+        print(f"no .zip at {file}")
+        return 2
+    try:
+        with tempfile.TemporaryDirectory(dir=file.parent) as folder:
+            machopo = unpack(file, Path(folder))
+            said = subprocess.run([str(machopo), "--version"], check=True, capture_output=True, text=True).stdout
+            version, numbers = installer_version(said)
+            run([inno_setup(), "/Qp", f"/DFiles={machopo.parent}", f"/DOut={file.parent}",
+                 f"/DName={Path(SETUP).stem}", f"/DVersion={version}", f"/DNumbers={numbers}",
+                 RESOURCES / "windows" / "installer.iss"])
+    except (RuntimeError, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
+        print(f"FAILED: {error}")
+        return 1
+    print(f"{SETUP}: {version}, {(file.parent / SETUP).stat().st_size:,} bytes")
+    return 0
+
+
 def cmd_sign(args: argparse.Namespace) -> int:
     file = args.file.resolve()
     if file.suffix != ".dmg" or not file.is_file():
@@ -693,20 +769,27 @@ def cmd_smoke(args: argparse.Namespace) -> int:
     if not file.is_file():
         print(f"no machopo at {file}")
         return 2
+    if file.name == SETUP:
+        return smoke_installer(file)
     if not file.name.endswith((".zip", ".tar.gz", ".dmg")):
         return smoke_binary(file)
     with tempfile.TemporaryDirectory(prefix="machopo-dist-", ignore_cleanup_errors=True) as folder:
         return smoke_binary(unpack(file, Path(folder)))
 
 
+def start(binary: Path, log: typing.IO[bytes]) -> common.CdpPipe:
+    process, to_browser, from_browser = common.start_with_pipe(
+        [str(binary), "--remote-debugging-pipe", "--headless"],
+        stdin=subprocess.DEVNULL, stdout=log, stderr=log, env={**os.environ, "NO_COLOR": "1"})
+    pipe = common.CdpPipe(process, to_browser, from_browser)
+    pipe.name = "machopo"
+    return pipe
+
+
 def smoke_binary(binary: Path) -> int:
     started = time.monotonic()
     with tempfile.TemporaryFile() as log:
-        process, to_browser, from_browser = common.start_with_pipe(
-            [str(binary), "--remote-debugging-pipe", "--headless"],
-            stdin=subprocess.DEVNULL, stdout=log, stderr=log, env={**os.environ, "NO_COLOR": "1"})
-        pipe = common.CdpPipe(process, to_browser, from_browser)
-        pipe.name = "machopo"
+        pipe = start(binary, log)
         failure = None
         try:
             for line in smoke(pipe):
@@ -714,8 +797,8 @@ def smoke_binary(binary: Path) -> int:
         except RuntimeError as error:
             failure = str(error)
         pipe.close()
-        if failure is None and process.returncode != 0:
-            failure = f"machopo ended with {process.returncode}"
+        if failure is None and pipe.process.returncode != 0:
+            failure = f"machopo ended with {pipe.process.returncode}"
         if failure is None:
             print(f"{binary.name} runs ({time.monotonic() - started:.0f} s)")
             return 0
@@ -725,13 +808,146 @@ def smoke_binary(binary: Path) -> int:
         return 1
 
 
+def app_entry() -> dict[str, str]:
+    """What Windows lists of the installed `APP` (Settings, Apps), by name;
+    nothing where it isn't installed."""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            rf"Software\Microsoft\Windows\CurrentVersion\Uninstall\{APP}_is1") as key:
+            values = [winreg.EnumValue(key, at) for at in range(winreg.QueryInfoKey(key)[1])]
+    except FileNotFoundError:
+        return {}
+    return {name: str(value) for name, value, _ in values}
+
+
+def unseen(program: str | Path) -> int:
+    """Runs an installer, or its uninstaller, with no window; its exit code."""
+    return subprocess.run([str(program), *UNSEEN], stdin=subprocess.DEVNULL, timeout=5 * LIMIT).returncode
+
+
+def check_files(folder: Path, files: dict[str, int], when: str) -> None:
+    """Whether `folder` has `files`, by their CRC, and the uninstaller, and
+    nothing else."""
+    found = {path.relative_to(folder).as_posix(): zlib.crc32(path.read_bytes())
+             for path in folder.rglob("*") if path.is_file() and not re.fullmatch(r"unins\d+\.\w+", path.name)}
+    differ = sorted(name for name in {*found, *files} if found.get(name) != files.get(name))
+    if differ:
+        raise RuntimeError(f"{when}, its folder is missing, or has too much, or has another of: {differ}")
+
+
+def smoke_installer(setup: Path) -> int:
+    """Installs what the .zip beside `setup` has, tries it, installs over it
+    while it is open and then closed, and removes it."""
+    if app_entry():
+        print(f"{APP} is installed here: this would replace it, and then remove it")
+        return 2
+    shortcut = Path(os.environ["APPDATA"], "Microsoft", "Windows", "Start Menu", "Programs", f"{APP}.lnk")
+    profile = Path(os.environ["LOCALAPPDATA"], "machopo", "User Data")
+    # One that is there is somebody's: nothing is written into it.
+    ours = not profile.exists()
+    try:
+        if ours:
+            profile.mkdir(parents=True)
+        with zipfile.ZipFile(setup.with_name(ARCHIVES["x86_64-pc-windows-msvc"])) as archive:
+            files = {entry.filename.removeprefix("machopo/"): entry.CRC
+                     for entry in archive.infolist() if not entry.is_dir()}
+        for line in install_and_remove(setup, files, shortcut):
+            print(f"  {line}")
+        if not profile.exists():
+            raise RuntimeError("the profile went with it")
+    except (RuntimeError, OSError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
+        print(f"FAILED: {error}")
+        entry = app_entry()
+        if entry:
+            unseen(entry["UninstallString"].strip('"'))
+        return 1
+    finally:
+        # Only while they are empty.
+        if ours:
+            with contextlib.suppress(OSError):
+                profile.rmdir()
+                profile.parent.rmdir()
+    print(f"{setup.name} installs and removes it")
+    return 0
+
+
+def install_and_remove(setup: Path, files: dict[str, int], shortcut: Path) -> typing.Iterator[str]:
+    """What is right of the installer, a line each; `RuntimeError` at the
+    first thing that isn't."""
+    started = time.monotonic()
+    code = unseen(setup)
+    entry = app_entry()
+    if code != 0 or not entry:
+        raise RuntimeError(f"it ended with {code}, and {APP} is {'' if entry else 'not '}installed")
+    folder = Path(entry["InstallLocation"])
+    machopo, uninstaller = folder / "machopo.exe", entry["UninstallString"].strip('"')
+    check_files(folder, files, "installed")
+    if not shortcut.is_file():
+        raise RuntimeError(f"there is no {shortcut}")
+    yield f"installs {entry['DisplayName']} {entry['DisplayVersion']} in {time.monotonic() - started:.0f} s"
+
+    if smoke_binary(machopo) != 0:
+        raise RuntimeError("what it installed doesn't run")
+
+    # As one of the day before would have left it.
+    old = "licenses/of-what-is-no-longer-in-it.txt"
+    (folder / old).write_bytes(b"old")
+    with_old = {**files, old: zlib.crc32(b"old")}
+    with tempfile.TemporaryFile() as log:
+        pipe = start(machopo, log)
+        try:
+            pipe.call("Browser.getVersion")
+            code = unseen(setup)
+            if code != CANT_PROCEED:
+                raise RuntimeError(f"over a machopo that is open it ended with {code}, not {CANT_PROCEED}")
+            check_files(folder, with_old, "after it was to install over one that is open")
+            pipe.call("Browser.getVersion")
+            if unseen(uninstaller) == 0:
+                raise RuntimeError("the uninstaller says that it removed a machopo that is open")
+            check_files(folder, with_old, "after one that is open was to be removed")
+            pipe.call("Browser.getVersion")
+        finally:
+            pipe.close()
+    yield "leaves one that is open alone"
+
+    code = unseen(setup)
+    if code != 0:
+        raise RuntimeError(f"over the one before it ended with {code}")
+    check_files(folder, files, "after it was installed again")
+    yield "replaces the one before"
+
+    code = unseen(uninstaller)
+    if code != 0:
+        raise RuntimeError(f"the uninstaller ended with {code}")
+    # It has ended before its copy, which removes it, has.
+    until_gone(folder)
+    left = [what for what, there in ((str(shortcut), shortcut.exists()), ("its entry among the apps", app_entry()))
+            if there]
+    if left:
+        raise RuntimeError(f"removed, it leaves {left}")
+    yield "removes all that it installed"
+
+
+def until_gone(folder: Path, limit: float = LIMIT) -> None:
+    deadline = time.monotonic() + limit
+    while folder.exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"removed, it leaves {sorted(path.name for path in folder.rglob('*')) or folder}")
+        time.sleep(0.1)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("package", help="builds and packs what this platform's people download").set_defaults(run=cmd_package)
-    smoke_parser = sub.add_parser("smoke", help="whether a machopo runs: JS, a WebAssembly script, drawing")
+    smoke_parser = sub.add_parser("smoke", help="whether a machopo runs: JS, a WebAssembly script, drawing; "
+                                                "and whether an installer installs and removes it")
     smoke_parser.add_argument("file", type=Path, help="a download, or a machopo")
     smoke_parser.set_defaults(run=cmd_smoke)
+    installer_parser = sub.add_parser("installer", help="makes the installer of a .zip that `package` packed (Windows)")
+    installer_parser.add_argument("file", type=Path, help="the .zip; the installer is put beside it")
+    installer_parser.set_defaults(run=cmd_installer)
     sign_parser = sub.add_parser("sign", help="signs a .dmg as ours and has Apple notarize it (macOS)")
     sign_parser.add_argument("file", type=Path, help="the .dmg, which is replaced")
     sign_parser.set_defaults(run=cmd_sign)

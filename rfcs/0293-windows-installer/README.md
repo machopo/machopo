@@ -1,7 +1,7 @@
 # RFC 0293：Windows 的安裝程式
 
 - 開始日期：2027-01-02
-- 狀態：👍 已接受：2027-01-02
+- 狀態：🚧 已排程：2027-01-02
 - 細節：`details.md`
 
 ## 摘要
@@ -41,9 +41,10 @@
 
 **要找哪一天開始壞的人**照舊用 zip：每一天解開在自己的資料夾，不會互相蓋掉。
 
-**開發 machopo 的人**在 Windows 上跑：
+**開發 machopo 的人**在 Windows 上跑（日期和 commit 是 workflow 平常給的；沒有就不是每日版，不做安裝程式）：
 
 ```sh
+export MACHOPO_NIGHTLY=2027-01-02 MACHOPO_COMMIT=48773b8d
 python3 scripts/dist.py package
 python3 scripts/dist.py installer target/dist/machopo-x86_64-pc-windows-msvc.zip
 ```
@@ -52,9 +53,9 @@ python3 scripts/dist.py installer target/dist/machopo-x86_64-pc-windows-msvc.zip
 
 ### 安裝程式怎麼做出來
 
-設定檔是 `resources/windows/` 底下新的 `installer.iss`。`scripts/dist.py` 多一個 `installer <zip>`：解開 zip，把整個資料夾交給 Inno Setup 的編譯器 `ISCC.exe`。從 zip 做而不是另外收集檔案，兩種下載檔的內容才一定相同；之後有簽章時，也是先簽好 `machopo.exe` 再做這兩個。
+設定檔是 `resources/windows/installer.iss`。`scripts/dist.py` 多一個 `installer <zip>`：解開 zip，把整個資料夾交給 Inno Setup 的編譯器 `ISCC.exe`。從 zip 做而不是另外收集檔案，兩種下載檔的內容才一定相同；之後有簽章時，也是先簽好 `machopo.exe` 再做這兩個。
 
-Inno Setup 用 7.1.1，CI 從它的 GitHub Release 下載（13.6 MB），比對 SHA-256 之後才用。不用 runner 內建的那一份：現在是 6.7.1，沒有官方的中文，而且會跟著 runner 的映像換版本。
+Inno Setup 用 7.1.1，`dist.py` 從它的 GitHub Release 下載（13.6 MB），比對 SHA-256 之後才用，用它的 portable 模式解開在 `target/` 底下，不登記到 Windows，也不用管理員的權限。CI 和開發機走同一條路。不用 runner 內建的那一份：現在是 6.7.1，沒有官方的中文，而且會跟著 runner 的映像換版本。
 
 ### 裝了什麼
 
@@ -80,9 +81,10 @@ Inno Setup 用 7.1.1，CI 從它的 GitHub Release 下載（13.6 MB），比對 
 
 Windows 不讓人覆蓋正在執行的程式。
 
-- **安裝**：先用 Inno Setup 內建的做法（`CloseApplications`，它用 Windows 的 Restart Manager）：列出開著的 machopo，問過之後幫忙關掉。machopo 的 renderer 和 GPU process 也是同一個執行檔、沒有視窗，Restart Manager 關不關得乾淨沒有試過，第 1 段先試。不行的話改用下面那種檢查，請使用者自己關。
-- **移除**：Inno Setup 的移除程式不會去關別的程式。它先試著用可以寫入的方式打開 `machopo.exe`，打不開就是還在執行，請使用者關掉再繼續。這樣不用改 machopo。Zed 和 VS Code 用的是 `AppMutex`，程式開著時要自己建一個具名的 mutex，我們不需要為了這件事多一處 `unsafe`。
-- **安靜地裝**：machopo 開著就失敗、回傳錯誤碼，不強制關掉。正在填的表單不能因為背景的更新不見；之後的自動更新等 machopo 關了才裝。
+- **怎麼知道還開著**：試著用可以寫入的方式打開 `machopo.exe`，打不開就是還在執行，renderer 和 GPU process 是同一個執行檔，也算在內。防毒和 Windows 自己有時會讀它一下，所以連續一秒都打不開才算。這樣不用改 machopo。Zed 和 VS Code 用的是 `AppMutex`，程式開著時要自己建一個具名的 mutex，我們不需要為了這件事多一處 `unsafe`。
+- **安裝和移除**：還開著就請使用者關掉再繼續，這時什麼都還沒有動。Firefox 和 VS Code 也是請使用者自己關。
+- **安靜地裝和移除**：還開著就失敗、回傳錯誤碼，不強制關掉。正在填的表單不能因為背景的更新不見；之後的自動更新等 machopo 關了才裝。
+- **不用 Windows 的 Restart Manager**（Inno Setup 的 `CloseApplications`，會列出開著的程式，幫忙關掉）：試過，關得乾淨，個人資料也寫完了，但是靠不住。剛換上的 `machopo.exe` 第一次跑時，Windows 自己的「清查與相容性評估服務」也會讀它；Restart Manager 沒有權限關系統的服務，就整個放棄，Inno Setup 於是什麼都不問、直接蓋過還開著的 machopo，刪掉 `licenses/` 之後才停在「存取被拒」。
 
 ### 移除
 
@@ -90,7 +92,7 @@ Windows 不讓人覆蓋正在執行的程式。
 
 ### sandbox
 
-renderer 和 GPU process 在 AppContainer 裡。從「下載」資料夾跑沒有問題，安裝的位置一樣只有使用者自己的權限，應該也可以【推論】，第 1 段確認。
+renderer 和 GPU process 在 AppContainer 裡。從「下載」資料夾跑沒有問題，安裝的位置一樣只有使用者自己的權限，試過也一樣：兩種 process 都在 AppContainer 裡，integrity 是 untrusted。
 
 ### 發佈
 
@@ -98,25 +100,25 @@ renderer 和 GPU process 在 AppContainer 裡。從「下載」資料夾跑沒�
 
 ### 測試
 
-- **`dist.py smoke <setup.exe>`**，只在 CI 的 runner 上跑，照順序：
+- **`dist.py smoke <setup.exe>`**，CI 每天跑，開發機上也能跑，照順序：
   1. 安靜地裝，看檔案和 zip 一樣、有捷徑、登記了移除。
   2. 跑現有的 `smoke`（JS、WebAssembly、影音、畫面、GPU process）。
-  3. machopo 開著時再裝一次，要失敗，而且開著的那個沒有受影響。
+  3. machopo 開著時再裝一次、移除一次，都要失敗，而且檔案和開著的那個都沒有受影響。
   4. 關掉再裝一次，預先放進去的舊的授權檔要不見。
   5. 安靜地移除，資料夾、捷徑和登記都不見，個人資料還在。
 
   電腦上已經裝了 machopo 就不跑：識別碼相同，會蓋掉使用者自己的那份。
-- **`scripts/dist_test.py`**：找不到 `ISCC.exe`、版本數字怎麼換、zip 少了檔案，用假的編譯器。
-- **只能手動確認**：警告的樣子、五種語言的畫面、從開始功能表打開、開著時安裝的對話框。
+- **`scripts/dist_test.py`**：不是說好的 Inno Setup 就不跑、版本數字怎麼換、不是每日版就不做，用假的編譯器；試裝看不看得出每一種裝壞，用假的安裝程式。
+- **只能手動確認**：警告的樣子、五種語言的畫面、從開始功能表打開、開著時安裝和移除的對話框。
 
 ### 分階段
 
-1. **在開發機上裝得起來**：`.iss`、`dist.py installer` 和 `smoke`。先試兩件事：安裝的位置裡 sandbox 跑不跑得起來、Restart Manager 關不關得掉。要在這台電腦上下載並安裝 Inno Setup，到時候先問。
+1. **在開發機上裝得起來**：`.iss`、`dist.py installer` 和 `smoke`。要在這台電腦上下載 Inno Setup，到時候先問。
 2. **每天發佈**：workflow、Release 的說明、下載頁。第一次真的發佈之後，從下載頁下載裝一次。
 
 ## 缺點
 
-- 每天多一個檔案要做、要試，Windows 的 job 久一點（時間和大小第 1 段量）。
+- 每天多一個檔案（45.6 MB，zip 是 61.3 MB）要做、要試，Windows 的 job 久一點：在開發機上做要 23 秒，試裝十幾秒。
 - 多一個第三方工具要顧：Inno Setup 換版本時要改 SHA-256。
 - 同一版有兩種裝法，下載頁要多解釋一句。
 - **警告不會變少**：沒有簽章的安裝程式，SmartScreen 一樣會警告，開著 Smart App Control 的電腦一樣打不開（`docs/limitations.md`）。
@@ -157,10 +159,7 @@ renderer 和 GPU process 在 AppContainer 裡。從「下載」資料夾跑沒�
 
 ## 待決定
 
-第 1 段要用實測回答的：
-
-- 在安裝的位置，renderer 和 GPU process 的 sandbox 跑不跑得起來。
-- Restart Manager 能不能把開著的 machopo 連同它的子 process 關乾淨，個人資料有沒有寫完。
+無。第 1 段用實測回答了兩件：安裝的位置裡 sandbox 跑得起來；開著時請使用者自己關，不用 Restart Manager（「machopo 還開著的時候」）。
 
 ## 之後的可能
 
