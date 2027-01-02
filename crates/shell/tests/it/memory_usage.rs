@@ -324,6 +324,8 @@ fn the_gpus_and_shared_memory_are_of_kinds() {
         ("Video", 1),
         // The picture that is shown, and the one that is drawn on.
         ("WebGL", 400 * 300 * 4 * 2),
+        // wgpu asks Metal for nothing ahead.
+        ("Reserved", u64::from(!cfg!(target_os = "macos"))),
     ];
     let start = Instant::now();
     loop {
@@ -340,7 +342,7 @@ fn the_gpus_and_shared_memory_are_of_kinds() {
         let gpu = of(&|process| process["type"] == "GPU");
         let renderer = of(&|process| process["site"] == "http://127.0.0.1");
         let has = |kinds: &BTreeMap<_, _>, name: &str, least: u64| {
-            kinds.get(name).is_some_and(|bytes| *bytes >= least)
+            least == 0 || kinds.get(name).is_some_and(|bytes| *bytes >= least)
         };
         let (in_use, of_gpu) = kinds(gpu, "GPU");
         let mut is = gpus.iter().all(|(name, least)| has(&of_gpu, name, *least));

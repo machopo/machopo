@@ -97,6 +97,8 @@ pub enum Kind {
     Video,
     /// The GPU's: what the pages' WebGL contexts have, their canvases too.
     WebGl,
+    /// The GPU's: what was asked of the driver ahead, and nothing is in yet.
+    Reserved,
     /// Shared: large messages between the browser and another process.
     Messages,
     /// Shared: large messages between two that aren't the browser, as a
@@ -108,7 +110,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, each at its own number.
-    pub const ALL: [Kind; 12] = [
+    pub const ALL: [Kind; 13] = [
         Kind::Tiles,
         Kind::Canvases,
         Kind::Raster,
@@ -118,6 +120,7 @@ impl Kind {
         Kind::Window,
         Kind::Video,
         Kind::WebGl,
+        Kind::Reserved,
         Kind::Messages,
         Kind::DirectMessages,
         Kind::DataPipes,
@@ -135,6 +138,7 @@ impl Kind {
             Kind::Window => "Window",
             Kind::Video => "Video",
             Kind::WebGl => "WebGL",
+            Kind::Reserved => "Reserved",
             Kind::Messages => "Messages",
             Kind::DirectMessages => "Direct messages",
             Kind::DataPipes => "Data pipes",
@@ -152,7 +156,8 @@ impl Kind {
             | Kind::RenderPasses
             | Kind::Window
             | Kind::Video
-            | Kind::WebGl => Source::Gpu,
+            | Kind::WebGl
+            | Kind::Reserved => Source::Gpu,
             Kind::Messages | Kind::DirectMessages | Kind::DataPipes => Source::SharedMemory,
         }
     }
@@ -717,7 +722,7 @@ mod tests {
             dump.of_kinds(Source::Gpu),
             dump.of_kinds(Source::SharedMemory),
         );
-        assert_eq!((gpu, shared), (2 * 45, 2 * (10 + 11 + 12)));
+        assert_eq!((gpu, shared), (2 * 55, 2 * (11 + 12 + 13)));
         assert_eq!(dump.of_kinds(Source::Rust), 0);
         assert_eq!(dump.kinds_by_name(Source::Rust), []);
         dump.add_kind(Kind::Tiles, u64::MAX);

@@ -1,6 +1,7 @@
 //! The GPUs the machine has, as DXGI lists them: whether one is there that
 //! Direct3D 12 made no device on, which wgpu passes over without a word.
 
+use windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG, DXGI_ADAPTER_FLAG_SOFTWARE,
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
@@ -60,6 +61,23 @@ pub fn gpu_memory_in_use(adapter: &wgpu::Adapter) -> Option<u64> {
         unsafe { hal.raw_adapter().QueryVideoMemoryInfo(0, group, &mut info) }.ok()?;
         Some(sum.saturating_add(info.CurrentUsage))
     })
+}
+
+/// How many bytes of the driver's memory are `device`'s table of descriptors, which wgpu makes
+/// with the device, for as many as its limits let there be (`max_non_sampler_bindings`),
+/// however few are ever in it. WARP's is none of what [`gpu_memory_in_use`] says. None if it
+/// isn't one of Direct3D's.
+pub fn descriptor_table_memory(device: &wgpu::Device) -> Option<u64> {
+    // SAFETY: only what the device says of itself is asked, which it is alive for.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }?;
+    if device.adapter_info().device_type == wgpu::DeviceType::Cpu {
+        return Some(0);
+    }
+    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    // SAFETY: `raw_device` is a valid `ID3D12Device` COM object, and `kind` one of its heaps'.
+    let each = unsafe { hal.raw_device().GetDescriptorHandleIncrementSize(kind) };
+    let all = u64::from(device.limits().max_non_sampler_bindings);
+    Some(all.saturating_mul(each.into()))
 }
 
 fn is_a_gpu(desc: &DXGI_ADAPTER_DESC1) -> bool {
@@ -154,6 +172,49 @@ mod tests {
             });
             let after = gpu_memory_in_use(&adapter).unwrap();
             assert!(after >= before + (64 << 20), "{name}: {before} to {after}");
+        }
+    }
+
+    /// Devices whose tables are larger have as much more as their tables are said to be. Other
+    /// tests' come and go meanwhile, so it is looked at again until none did.
+    #[test]
+    fn a_devices_table_is_in_use_from_the_start() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        for adapter in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12)) {
+            // What two have more of than before them, and how large their tables are.
+            let made_with = |max_non_sampler_bindings| {
+                let descriptor = wgpu::DeviceDescriptor {
+                    required_limits: wgpu::Limits {
+                        max_non_sampler_bindings,
+                        ..wgpu::Limits::default()
+                    },
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    ..Default::default()
+                };
+                let before = gpu_memory_in_use(&adapter).unwrap();
+                let made = [(); 2].map(|()| {
+                    let made = adapter.request_device(&descriptor);
+                    pollster::block_on(made).unwrap().0
+                });
+                let after = gpu_memory_in_use(&adapter).unwrap();
+                let tables = made.each_ref().map(descriptor_table_memory);
+                let tables = tables.map(Option::unwrap).iter().sum::<u64>();
+                (after.saturating_sub(before), tables)
+            };
+            let info = adapter.get_info();
+            let mut seen = Vec::new();
+            let as_said = (0..20).any(|_| {
+                let ((large, said), (small, said_small)) =
+                    (made_with(1_000_000), made_with(10_000));
+                let (more, said) = (large.saturating_sub(small), said - said_small);
+                assert_eq!(said == 0, info.device_type == wgpu::DeviceType::Cpu);
+                seen.push((more, said));
+                more.abs_diff(said) < 4 << 20
+            });
+            assert!(as_said, "{}: {seen:?}", info.name);
         }
     }
 }

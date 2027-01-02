@@ -36,6 +36,7 @@
 | `windows/adapters.rs` | `gpu_listed` | `CreateDXGIFactory1`、`EnumAdapters1`、`GetDesc1` | 透過 `dxgi.dll`（延遲載入；GPU process 裡 wgpu 建 device 時已經載入）；factory 和 adapter 只在這個函式裡用，COM 介面由 `windows-rs` 自動管理參考計數，`EnumAdapters1` 過了最後一個就回錯誤 |
 | `windows/adapters.rs` | `gpu_memory`（`Adapter::as_hal`、`GetDesc`） | 問 adapter 有多少記憶體 | 只讀：不銷毀任何東西，adapter 在呼叫的期間活著；`raw_adapter` 是 wgpu 自己拿著的 COM 介面，`GetDesc` 寫進 `windows-rs` 的區域變數 |
 | `windows/adapters.rs` | `gpu_memory_in_use`（`Adapter::as_hal`、`QueryVideoMemoryInfo`） | 問驅動替這個 process 拿著多少 | 和 `gpu_memory` 一樣只讀；結果寫進活到呼叫結束的區域變數 |
+| `windows/adapters.rs` | `descriptor_table_memory`（`Device::as_hal`、`GetDescriptorHandleIncrementSize`） | 問 device 一格 descriptor 多大 | 只讀：不銷毀任何東西，device 在呼叫的期間活著；`raw_device` 是 wgpu 自己拿著的 COM 介面，這個函式只回一個數字，種類是系統定義的常數 |
 | `windows/scheme_handlers.rs` | `application_name_for_scheme` | `AssocQueryStringW` | scheme 是網頁給的文字，由 `HSTRING` 補上 NUL、活過呼叫；中間有 NUL 時只是查到前半段。輸出的 buffer 和它的長度是同一個常數，太長的名稱系統回錯誤、不寫出去；讀的時候只看到第一個 NUL，不用系統回的長度。`shlwapi.dll` 延遲載入，每條 thread 都能叫 |
 | `windows/scheme_handlers.rs` | `open_url` | `GetSystemDirectoryW`、`CoInitializeEx`、`ShellExecuteW`、`CoUninitialize` | 資料夾的 buffer 全是 0，系統回的長度比它短才用，所以一定有結尾的 NUL；網址由 `HSTRING` 補上 NUL；兩者都活過呼叫。COM 只在這次呼叫期間初始化成 apartment，成功了才在同一條 thread 上結束，這條 thread 上沒有留下 COM 物件；thread 已經是別種時不動它。回傳值只當成數字比，不是 handle |
 | `windows/animation_settings.rs` | `client_area_animation` | `SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)` | 這個動作只寫一個 `BOOL`，寫進同樣型別、活過呼叫的區域變數；只讀設定，不改（`fWinIni` 是 0）。失敗時不看寫了什麼 |

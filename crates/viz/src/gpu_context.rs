@@ -14,10 +14,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-use base::memory_dump::{self, Amount, Answer, Kind, MemoryDumpProvider, Source};
+use base::memory_dump::{self, Amount, Answer, Counted, Kind, MemoryDumpProvider, Source};
 use gfx::{PredefinedColorSpace, Size};
 use protocol::SharedBuffer;
 use protocol::viz::{BlendMode, I420Layout, MAX_TEXTURE_SIZE, chroma_size};
@@ -328,7 +328,7 @@ pub(crate) fn report(
     error: &wgpu::Error,
     what: &str,
     lost: &AtomicBool,
-    pool: &std::sync::Weak<TexturePool>,
+    pool: &Weak<TexturePool>,
 ) -> GpuError {
     match error {
         // What is made on a lost device is invalid from the start, whatever was
@@ -719,7 +719,13 @@ use viz_platform::linux::{gpu_memory_in_use, request_device_exporting_sync_files
 #[cfg(target_os = "macos")]
 use viz_platform::macos::gpu_memory_in_use;
 #[cfg(windows)]
-use viz_platform::windows::gpu_memory_in_use;
+use viz_platform::windows::{descriptor_table_memory, gpu_memory_in_use};
+
+/// Only Direct3D's devices have such a table.
+#[cfg(not(windows))]
+fn descriptor_table_memory(_: &wgpu::Device) -> Option<u64> {
+    None
+}
 
 /// Only Linux has a sync_file of a submission's end: what a Wayland window drawn in a GPU
 /// process needs, and what another driver's pictures come with.
@@ -747,22 +753,42 @@ struct Shared {
 
 impl Shared {
     fn new(context: Arc<GpuContext>) -> Self {
-        let adapter = context.adapter.clone();
+        let driver = DriverMemory::new(&context);
         Self {
             context,
-            _counted: memory_dump::register(Arc::new(DriverMemory(adapter))),
+            _counted: memory_dump::register(Arc::new(driver)),
         }
     }
 }
 
 /// Says how much memory the driver has for this process, for the GPU to use
 /// (Chromium's `SharedContextState` and its `gpu/` allocator dumps, which add
-/// up what each made; the driver's own is in this too).
-struct DriverMemory(wgpu::Adapter);
+/// up what each made; the driver's own is in this too), and how much of it nothing is in.
+struct DriverMemory {
+    adapter: wgpu::Adapter,
+    /// Not kept by this: whoever asks has this for as long as others take to answer.
+    context: Weak<GpuContext>,
+    /// As much as it was when last asked.
+    reserved: Mutex<Counted>,
+}
+
+impl DriverMemory {
+    fn new(context: &Arc<GpuContext>) -> Self {
+        Self {
+            adapter: context.adapter.clone(),
+            context: Arc::downgrade(context),
+            reserved: Mutex::new(Counted::new(Kind::Reserved, 0)),
+        }
+    }
+}
 
 impl MemoryDumpProvider for DriverMemory {
     fn on_memory_dump(&self, answer: Answer) {
-        let bytes = gpu_memory_in_use(&self.0);
+        let bytes = gpu_memory_in_use(&self.adapter);
+        let reserved = self.context.upgrade().map_or(0, |gpu| gpu.reserved());
+        let mut counted = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        counted.resize(reserved);
+        drop(counted);
         // Of Metal's and Direct3D's, the system says what the process has (the
         // executable's `allocator`): a driver may have what isn't in it, on a
         // GPU with memory of its own. Vulkan's is the one to ask.
@@ -1157,6 +1183,18 @@ impl GpuContext {
             }
         }
         (made, worst)
+    }
+
+    /// How many bytes of the driver's memory wgpu has for what there may come to be: the rest
+    /// of the blocks that it asks for, and its table of descriptors, next to all of which is
+    /// empty. wgpu's Metal has neither.
+    fn reserved(&self) -> u64 {
+        let blocks = self.device.generate_allocator_report().map_or(0, |report| {
+            report
+                .total_reserved_bytes
+                .saturating_sub(report.total_allocated_bytes)
+        });
+        blocks.saturating_add(descriptor_table_memory(&self.device).unwrap_or(0))
     }
 
     pub(crate) fn is_lost(&self) -> bool {
@@ -1973,6 +2011,45 @@ mod tests {
                 "{said}, {driver}"
             );
         }
+    }
+
+    /// What wgpu asks for ahead is reserved until something is in it, a table from the start.
+    /// It is said as it is each time, and there is none once the device is gone.
+    #[test]
+    fn what_nothing_is_in_yet_is_reserved() {
+        let gpu = Arc::new(own_gpu());
+        let driver = Arc::new(DriverMemory::new(&gpu));
+        let asked: [Arc<dyn MemoryDumpProvider>; 1] = [driver.clone()];
+        let said = || {
+            memory_dump::ask(&asked, std::time::Duration::from_secs(60));
+            let counted = driver.reserved.lock().unwrap();
+            assert_eq!(counted.kind(), Kind::Reserved);
+            counted.bytes()
+        };
+        let table = descriptor_table_memory(&gpu.device).unwrap_or(0);
+        let on_a_gpu = gpu.adapter.get_info().device_type != Cpu;
+        assert_eq!(table > 0, cfg!(windows) && on_a_gpu);
+        // 256 KiB, and a bind group's little. The first has a block made, which there is room
+        // in for the other.
+        let tile = || gpu.tile(Size::new(256, 256));
+        let first = tile();
+        let before = said();
+        if gpu.device.generate_allocator_report().is_none() {
+            assert_eq!(before, table);
+            return;
+        }
+        assert!(
+            before >= table + (1 << 20),
+            "{before} bytes, {table} of the table"
+        );
+        let second = tile();
+        let taken = before - said();
+        assert!(((256 << 10)..(512 << 10)).contains(&taken), "{taken}");
+        drop(second);
+        gpu.finish();
+        assert_eq!(said(), before);
+        drop((first, gpu));
+        assert_eq!(said(), 0);
     }
 
     /// Whoever makes a texture says what it is for; the pool's are for nothing
