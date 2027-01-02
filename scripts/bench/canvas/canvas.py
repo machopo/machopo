@@ -50,9 +50,10 @@ PAGE = Path(__file__).resolve().parent / "page.html"
 KINDS = ("blank", "chart", "shapes", "sprites", "fills", "lighter", "multiply", "darken", "canvas", "webgl", "texture",
          "worker", "bitmap", "video")
 
-# machopo's window, CSS px, and Chrome's, whose page is as large: what is above it is higher.
+# machopo's window, CSS px, and the page in it, which Chrome's is made as large as: what its
+# window has around a page isn't the same everywhere.
 WINDOW = (1280, 800)
-CHROME_WINDOW = (1280, 869)
+PAGE_SIZE = (1280, 726)
 # Before a page is measured, s: its shaders are compiled by then, and its canvas is the GPU's.
 SETTLE = 2.5
 
@@ -114,6 +115,22 @@ def gpu_use(root: int, proc: Path = Path("/proc")) -> tuple[float, int] | None:
     return sum(busy for busy, _ in clients.values()) / 1e9, sum(memory for _, memory in clients.values())
 
 
+def make_page_as_large(chrome: common.CdpPipe) -> None:
+    """Resizes `chrome`'s window till its page is of `PAGE_SIZE`."""
+    session = chrome.navigate("about:blank")
+    window = chrome.call("Browser.getWindowForTarget", session=session)
+    deadline = time.monotonic() + 10
+    while (size := chrome.evaluate("[innerWidth, innerHeight]", session)) != list(PAGE_SIZE):
+        if time.monotonic() > deadline:
+            raise SystemExit(f"Chrome's page is {size}, not {PAGE_SIZE}")
+        bounds = chrome.call("Browser.getWindowBounds", {"windowId": window["windowId"]})["bounds"]
+        larger = {name: bounds[name] + wanted - has
+                  for name, wanted, has in zip(("width", "height"), PAGE_SIZE, size)}
+        chrome.call("Browser.setWindowBounds", {"windowId": window["windowId"], "bounds": larger})
+        # The page hears of it later.
+        time.sleep(0.2)
+
+
 def measure(browser: str, binary: Path, kind: str, scale: float, seconds: float, video: Path | None = None) -> dict:
     """`kind` in a new `browser`: its frames a second, and what one took."""
     env = {**os.environ, "RUST_LOG": LOG, "NO_COLOR": "1"}
@@ -122,7 +139,7 @@ def measure(browser: str, binary: Path, kind: str, scale: float, seconds: float,
             tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
         if browser == CHROME:
             arguments = [*CHROME_SWITCHES, f"--user-data-dir={made}", f"--force-device-scale-factor={scale:g}",
-                         f"--window-size={CHROME_WINDOW[0]},{CHROME_WINDOW[1]}"]
+                         f"--window-size={WINDOW[0]},{WINDOW[1]}"]
         else:
             arguments = ["--headless", "--gpu-process", "--scale", f"{scale:g}", *SWITCHES[browser]]
         process, to_browser, from_browser = common.start_with_pipe(
@@ -131,7 +148,9 @@ def measure(browser: str, binary: Path, kind: str, scale: float, seconds: float,
         pipe = common.CdpPipe(process, to_browser, from_browser)
         pipe.name = browser
         try:
-            if browser != CHROME:
+            if browser == CHROME:
+                make_page_as_large(pipe)
+            else:
                 bounds = {"width": WINDOW[0], "height": WINDOW[1]}
                 pipe.call("Browser.setWindowBounds", {"windowId": 1, "bounds": bounds})
             session = pipe.navigate(f"{PAGE.as_uri()}#{urllib.parse.quote(drawn)}")
@@ -141,6 +160,8 @@ def measure(browser: str, binary: Path, kind: str, scale: float, seconds: float,
                 return (time.monotonic(), pipe.evaluate("frames", session), common.process_tree_cpu(process.pid),
                         gpu_use(process.pid))
 
+            # The CPU draws till the GPU process has its shaders, and reads what it draws with.
+            start = log.seek(0, os.SEEK_END)
             before = now()
             time.sleep(seconds)
             after = now()
@@ -149,7 +170,7 @@ def measure(browser: str, binary: Path, kind: str, scale: float, seconds: float,
                 status = pipe.call("SystemInfo.getInfo")["gpu"]["featureStatus"]["2d_canvas"]
                 on_gpu, should_be = status.startswith("enabled"), True
             else:
-                log.seek(0)
+                log.seek(start)
                 logged = log.read()
                 on_gpu, should_be = ON_GPU.search(logged) is not None, "--gpu-canvas" in arguments
                 if should_be and READ.search(logged):
