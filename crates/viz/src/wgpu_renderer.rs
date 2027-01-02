@@ -2919,6 +2919,12 @@ impl WgpuRenderer {
         if let Some(Output::Surface { presenter }) = &mut self.output {
             presenter.present(&self.context.queue, target, &self.context.submit_lock);
         }
+        // wgpu lets go of a texture only once it has seen that the GPU is
+        // done with it, and looks only as something is submitted or the
+        // device polled. Nothing may be drawn for long after this frame (the
+        // last of a tab that is closed): it is looked at till the GPU has
+        // drawn this one.
+        self.context.drop_once_read(());
         Ok(readback.and_then(|readback| readback.read(&self.context.device)))
     }
 
@@ -5604,6 +5610,38 @@ pub(crate) mod drawing_tests {
         assert_eq!(pooled(), before);
         drop(display);
         assert_eq!(pooled(), before + 1);
+    }
+
+    /// A frame has the GPU looked at till it has drawn it, with nothing else
+    /// drawn: what only that frame had is given back then.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_gpu_is_looked_at_till_it_has_drawn_a_frame() {
+        #[cfg(target_os = "linux")]
+        use viz_platform::linux::test_decoder::HeldQueue;
+        #[cfg(target_os = "macos")]
+        use viz_platform::macos::test_decoder::HeldQueue;
+        #[cfg(windows)]
+        use viz_platform::windows::test_decoder::HeldQueue;
+        let _gpu = gpu();
+        let size = Size::new(8, 8);
+        let mut display = display(size);
+        let page = frame(size, SharedQuadState::default(), vec![]);
+        display.submit_compositor_frame(SINK, LocalSurfaceId::default(), page);
+        // What is uploaded once is, by the first.
+        assert!(display.draw_and_swap());
+        let gpu = display.renderer().context.clone();
+        gpu.finish();
+        assert!(!display.renderer().still_reads(), "the first is drawn");
+        let held = HeldQueue::new(&gpu.queue).unwrap();
+        assert!(display.draw_and_swap());
+        assert!(display.renderer().still_reads());
+        drop(held);
+        let started = Instant::now();
+        while display.renderer().still_reads() {
+            assert!(started.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Pixels that came in memory shared with whoever drew them are what
