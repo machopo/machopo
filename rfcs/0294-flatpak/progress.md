@@ -10,7 +10,7 @@
 | 1. 裝得起來：在 GitHub 的 `ubuntu-24.04` 上試 | ✅ 完成 | 2027-01-02 |
 | 2. 每天發佈：合併三天的庫（`dist.py flatpak-site`），workflow 分成簽、試、發佈、放上 Pages | ✅ 完成 | 2027-01-02 |
 | 2. 每天發佈：鑰匙、Pages 的網域、DNS | ✅ 完成 | 2027-01-02 |
-| 2. 每天發佈：拿掉 `.tar.gz`（已決定的事項第 4 條） | ✅ 寫完，在 GitHub 上試過之後 merge | 2027-01-02 |
+| 2. 每天發佈：拿掉 `.tar.gz`（已決定的事項第 4 條） | ✅ 完成 | 2027-01-02 |
 | 2. 每天發佈：`nightly.yml`、第一次真的發佈、下載頁 | 進行中：都上線了、裝得起來；隔天的更新還沒有試 | |
 | 3. 實機：SteamOS、NVIDIA | 未開始 | |
 
@@ -71,4 +71,5 @@
 - **裝舊的一天**：Release 的說明裡的兩行，沒裝過、蓋過從另一個庫裝的、換回那個庫的，都成功。
 - **家目錄的檔案**：Flatpak 裡開 `file:` 的頁面會說找不到；加 `--filesystem=home:ro` 就打得開。
 - **同時開兩個**：第二個的 `--user-data-dir` 要在 `~/.var/app/org.machopo.Machopo.Nightly/` 底下，試過。
-- **測試**：`dist_test.py` 78 個通過；mutation test 40 個全抓到。還沒有在 GitHub 上跑，編的機器換成 `ubuntu-24.04` 也是。
+- **測試**：`dist_test.py` 78 個通過；mutation test 40 個全抓到。
+- **在 GitHub 上**（53304819505，`0294`，不發佈）：Linux 在 `ubuntu-24.04` 上編好、打包好。macOS 等了 15 分鐘排不到機器，被 GitHub 取消，後面的兩個 job 就沒有跑；拿那一次編好的，在乾淨的 Ubuntu 24.04 容器裡跑同樣的兩行指令（`flatpak --throwaway-key`、`try-flatpak`），全過。
