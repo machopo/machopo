@@ -122,14 +122,14 @@ fn zeroed_overlapped() -> OVERLAPPED {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+enum Direction {
     Read,
     Write,
 }
 
 /// What a read or a write has the kernel's hands on while it goes on:
 /// where the kernel says how it went, and the bytes. An end has one of
-/// each kind, made with it and freed with it, and each stays where it
+/// each direction, made with it and freed with it, and each stays where it
 /// is: a completion names its operation by the address of `overlapped`.
 ///
 /// While one goes on, the kernel writes `overlapped` (and a read's
@@ -138,7 +138,7 @@ enum Kind {
 struct Operation {
     /// First, so its address is the operation's.
     overlapped: OVERLAPPED,
-    kind: Kind,
+    direction: Direction,
     /// The end this is an operation of: set once, before the end is
     /// anyone else's. An operation going on holds the end, by one count
     /// of its `Arc`, until its completion is taken off the port: the
@@ -147,10 +147,10 @@ struct Operation {
     buffer: Box<[u8]>,
 }
 
-fn operation(kind: Kind) -> *mut Operation {
+fn operation(direction: Direction) -> *mut Operation {
     Box::into_raw(Box::new(Operation {
         overlapped: zeroed_overlapped(),
-        kind,
+        direction,
         end: null(),
         buffer: vec![0; RECORD_MAX].into_boxed_slice(),
     }))
@@ -529,8 +529,8 @@ impl Channel {
                 blocked: false,
             }),
             reading: Mutex::new(Reading { start: 0, end: 0 }),
-            read: operation(Kind::Read),
-            write: operation(Kind::Write),
+            read: operation(Direction::Read),
+            write: operation(Direction::Write),
         });
         let held = Arc::into_raw(Arc::clone(&end));
         // SAFETY: nothing else has the operations yet. The pointer is
@@ -1270,10 +1270,11 @@ impl Waiter<Channel> for IocpWaiter {
             // The two fields never change once the end is made. The
             // operation held its end by one count since it started, and
             // each has one completion: the count is taken over here.
-            let (kind, end) = unsafe { ((*operation).kind, Arc::from_raw((*operation).end)) };
+            let (direction, end) =
+                unsafe { ((*operation).direction, Arc::from_raw((*operation).end)) };
             let transferred = usize::try_from(transferred).unwrap_or(usize::MAX);
-            let key = match kind {
-                Kind::Write => {
+            let key = match direction {
+                Direction::Write => {
                     let mut writing = lock(&end.writing);
                     writing.going = false;
                     let whole = done && transferred == writing.len;
@@ -1291,7 +1292,7 @@ impl Waiter<Channel> for IocpWaiter {
                     }
                     continue;
                 }
-                Kind::Read => {
+                Direction::Read => {
                     let Some(key) = self.serving(port_key, &end) else {
                         continue;
                     };
