@@ -697,6 +697,16 @@ impl LayerTreeImpl {
         self.layers.iter().any(is_video)
     }
 
+    /// Whether it has canvases that the GPU process draws.
+    fn has_canvases(&self) -> bool {
+        self.layers.iter().any(|layer| match layer {
+            LayerImpl::Texture(TextureLayerImpl { layer, .. }) => {
+                matches!(layer.texture, Some(Texture::Image { .. }))
+            }
+            _ => false,
+        })
+    }
+
     /// The canvases it has that are shown past the page.
     fn presented(&self) -> impl Iterator<Item = &PresentedTexture> {
         self.layers.iter().filter_map(|layer| match layer {
@@ -3760,6 +3770,12 @@ impl LayerTreeHostImpl {
             return (true, skipped);
         }
         (false, Vec::new())
+    }
+
+    /// Whether the active tree has canvases that the GPU process draws.
+    pub(crate) fn shows_canvases(&self) -> bool {
+        let tree = self.active_tree.as_ref();
+        tree.is_some_and(LayerTreeImpl::has_canvases)
     }
 
     /// The document of the last frame submitted, if any was.
