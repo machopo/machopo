@@ -384,6 +384,7 @@ fn a_window_is_shown_ticked_by_the_compositor_and_resized_without_error() {
     };
     gpu.configure(&mut presenter);
     assert_eq!(presenter.size(), Size::new(800, 600));
+    assert!(presenter.buffers() > 1, "one is shown as the next is drawn");
 
     // Frames, until the compositor's callbacks tick: they come only once
     // the host's surface is mapped (the backdrop on it, committed) with the
@@ -588,6 +589,7 @@ fn a_gpu_processs_buffers_are_taken_by_the_compositor() {
     // Three, made as they are needed, and then none free.
     for id in 1..=3 {
         assert_eq!(window.frame(), (vec![id], Some(id)));
+        assert_eq!(window.presenter.buffers(), id);
         host.assert_healthy();
     }
     assert_eq!(window.frame(), (vec![], None));
