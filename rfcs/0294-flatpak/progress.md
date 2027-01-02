@@ -57,7 +57,7 @@
 - **workflow**：`actionlint` 剩下的是它不認得的 `job.workflow_*` 和一條原本就有的建議。分開之後的還沒有在 GitHub 上跑。
 - **產生鑰匙的步驟**：產生、備份、從備份還原，用一把丟掉的鑰匙和假的密碼視窗照著跑過；`gh` 的那幾行沒有。原本的寫法在讀回備份時不會再問密碼，所以加了 `--no-symkey-cache`。
 - **鑰匙**：使用者照步驟做好，指紋 `A3EE C078 A07F 1578 770A  A9AC EB92 E081 471B 71ED`。匯出的檔案裡沒有私鑰，`linux-signing` 只准 `main` 用。
-- **網域**：先在 `nightly-builds` 的 Pages 設 `pkg.machopo.org`，再加 DNS；`http://pkg.machopo.org/` 由 GitHub 回答（404，還沒有東西）。
+- **網域**：先在 `nightly-builds` 的 Pages 設 `pkg.machopo.org`，再加 DNS；`http://pkg.machopo.org/` 由 GitHub 回答（404，還沒有東西）。憑證等了 27 分鐘沒有發：GitHub 只在設網域的那一刻查 DNS，那時還沒有。把網域拿掉、再設一次同樣的，不到半分鐘就發了（Let's Encrypt，2027-04-02 到期）。下次先加 DNS 再設網域。
 - **下載頁**：在本機編過，寬和窄的各截圖看過一次。裡面的 `.flatpakref` 是用 `dist.py` 的 `flatpakref` 和使用者給的公鑰做的，第一次真的簽出來時要和那一份比。
 - **測試**：`dist_test.py` 79 個通過；mutation test 35 個（第 1 段的 26 個和新的 9 個）全抓到。
 - **rebase 到 `main`（`c41fb3a94`）**：RFC 0293 同一天拿掉了 Windows 的 zip，`dist.py` 和 workflow 有衝突，解完再用真的 Flatpak 跑一次 `try-flatpak`，全過。`cargo test --workspace` 12960 個全過（在 `9d0df5d9c` 上跑的，之後的兩個 commit 沒有動 Rust）；clippy、fmt、八項 `sanity.py`、`protocol_overview.py --check` 都過。clippy 先抓到一個 `main` 上就有的：一個測試建的 texture 沒有註明不用算，補了。
