@@ -41,7 +41,7 @@ use crate::codec::{self, Place, Resolve};
 pub use crate::core::channel::Wake;
 use crate::core::channel::{self, Gone, Receiver, SendError as ChannelError, Sender, Transport};
 use crate::core::control::{CONTROL_DESTINATION, Control};
-use crate::core::frame::{BadMessage, Message};
+use crate::core::frame::{BUFFER_KEPT, BadMessage, Message};
 use crate::core::getter::part;
 use crate::core::pipe::{Incoming, Outgoing, ReadReport};
 use crate::core::region::{Given, Memory, Pool, Rings, Table, class_len};
@@ -373,7 +373,8 @@ struct Out<P: Platform> {
     /// Regions asked for the peer to write into, for the IO thread to make
     /// (their mappings are its table's).
     to_grant: Vec<usize>,
-    /// Where a message is put together, kept from one to the next.
+    /// Where a message is put together, kept from one to the next, but for
+    /// a long one's ([`BUFFER_KEPT`]).
     scratch: Vec<u8>,
     /// The regions of the lanes this end writes in: what the peer made
     /// for this end to write and one other peer of its own to read.
@@ -1046,6 +1047,14 @@ impl<P: Platform> Clone for Link<P> {
     }
 }
 
+/// What a message was put together in, emptied for the next by who writes
+/// it: a long one's is let go of instead.
+fn keep_no_long_ones(scratch: &mut Vec<u8>) {
+    if scratch.capacity() > BUFFER_KEPT {
+        *scratch = Vec::new();
+    }
+}
+
 impl<P: Platform> Link<P> {
     /// Sends `message` to the peer's `destination`, without waiting. Its
     /// large bytes go by a region when there is one (when there is none,
@@ -1135,6 +1144,7 @@ impl<P: Platform> Link<P> {
             // What was placed for it is free again; what was pended for
             // it goes, after the lock.
             let let_go = std::mem::take(&mut placing.let_go);
+            keep_no_long_ones(scratch);
             drop(out);
             self.0.freed();
             drop(let_go);
@@ -1142,6 +1152,7 @@ impl<P: Platform> Link<P> {
         }
         let handles = std::mem::take(&mut placing.handles);
         let sent = self.0.sender.send(destination, scratch, handles);
+        keep_no_long_ones(scratch);
         if sent.is_err() {
             // The peer gets no message that names what was placed for
             // this one, or the pipes opened for it: nobody will read
@@ -3121,5 +3132,48 @@ impl<P: Platform> Pull for Inner<P> {
 
     fn unique(&self) -> u64 {
         self.id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::channel::MAX_QUEUED_BYTES;
+    use crate::local;
+
+    /// The buffer a message is put together in is kept for the next, but
+    /// not a long message's, sent or not.
+    #[test]
+    fn a_long_messages_buffer_isnt_kept() {
+        let config = Config {
+            peer_may_attach: false,
+            ..DirectConfig {
+                destinations: 1,
+                regions: Limits {
+                    bytes: 0,
+                    large: None,
+                },
+                queue_limit: MAX_QUEUED_BYTES,
+            }
+            .config(false)
+        };
+        let (this, _peer) = local::pair(None);
+        let (link, _endpoint) = endpoint(this, config);
+        let kept = || link.0.out().scratch.capacity();
+        link.send(0, "a short one").unwrap();
+        let short = kept();
+        assert!((1..=BUFFER_KEPT).contains(&short));
+        link.send(0, &"x".repeat(BUFFER_KEPT * 2)).unwrap();
+        assert_eq!(kept(), 0);
+        /// As long, and then something that can't be sent.
+        struct Fails;
+        impl Serialize for Fails {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("fails"))
+            }
+        }
+        link.send(0, &("x".repeat(BUFFER_KEPT * 2), Fails))
+            .unwrap_err();
+        assert_eq!(kept(), 0);
     }
 }

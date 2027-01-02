@@ -60,7 +60,7 @@ pub struct DirectConfig {
 }
 
 impl DirectConfig {
-    const fn config(self, writes: bool) -> Config {
+    pub(super) const fn config(self, writes: bool) -> Config {
         Config {
             destinations: self.destinations,
             may_attach: false,

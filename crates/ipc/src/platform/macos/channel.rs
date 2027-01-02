@@ -40,9 +40,10 @@ use crate::core::channel::{Transport, WriteError};
 use crate::core::frame::{HEADER_LEN, MAX_PAYLOAD_LEN};
 use crate::endpoint::{Event, Key, Platform, Waited, Waiter, Wake};
 
-/// The longest message that goes in the Mach message itself: past it the
-/// kernel's mapping of the sender's pages costs less than copying them in
-/// and out.
+/// The longest message that goes in the Mach message itself. From here on
+/// one out of line, copied into memory of its own and mapped into the
+/// receiver, takes no longer than one the kernel copies in and out; and
+/// every buffer to send and receive in is as long as this.
 pub const INLINE_MAX: usize = 64 << 10;
 
 /// `msgh_id` of one of the core's messages, and of a waiter's wake.

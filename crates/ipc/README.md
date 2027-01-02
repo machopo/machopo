@@ -121,7 +121,7 @@ sender.flush(); // 傳輸又有空間時
 - **收的一側**：`feed` 把到齊的訊息照順序交給 `sink`；目的地不在 `Config::destinations` 以內的、`sink` 回 `BadMessage::Rejected` 的（內容解不出來）、`core::frame` 擋下來的，都是壞訊息，通道關掉，同一批位元組裡後面的不交出去。
 - **結束只報告一次**：`feed`、`peer_gone`、`woken` 都可能回 `Some(Gone)`，整條通道只有一次、由 IO thread 拿到；理由是第一個發生的（`PeerClosed`、`BadMessage`、`QueueFull`、這一端自己的 `Closed`）。報告之後不再交出訊息，讀到一半的訊息和它的 handle 當場丟掉；`send` 從通道關掉那一刻起就回 `SendError::Gone`。
 - **這一端自己的錯不關通道**：太長、太多 handle（`SendError::Encode`）、沒有權限卻附了 handle（`HandlesNotAllowed`），什麼都不送、不佔序號。
-- 組訊息的緩衝區留著給下一則用，超過 64 KiB 的不留。
+- 組訊息的緩衝區、把到了一半的訊息接起來的緩衝區（`frame::Decoder`）都留著給下一則用，超過 64 KiB 的不留（`BUFFER_KEPT`）；端點序列化用的那一個也是。
 - 同步呼叫等回答的位置不在這裡：它在 renderer 的 scheduler 裡。
 
 ### `core::region`：共用記憶體
@@ -602,7 +602,7 @@ let received = message::receive(&mut buffer, port.name(), timeout)?;
 - **誰送的是 kernel 說的**：每一則收到的訊息都帶 audit token，`Sender::pid()` 是送的那個 process，kernel 自己是 0。送的一方改不了。
 - **right 不會掉**：送出去的歸 kernel；沒送成的（對方的 port 死了、佇列滿了又不等、太大）當場放掉。收到的歸收的一方，包成會自己放掉的型別。
 - **排法不對的訊息整則毀掉**：body 聲稱比訊息長、out-of-line 的記憶體或 port 陣列、不是 send 也不是 receive 的 right、超過 16 個 right、不是「回一次」的 reply right，都是 `Malformed`，它帶來的 right 和記憶體全部放掉（`mach_msg_destroy`），不會先拿一半。
-- **body 內嵌或 out-of-line**：`Buffer::for_body(n)` 只收發內嵌的，上限就是 `n`。`Buffer::with_out_of_line(inline, most)` 的 body 超過 `inline` 時走 out-of-line（kernel 把送的一方的那幾頁用 copy-on-write map 進收的一方，不複製內容），最多 `most`；收到超過 `most` 的、兩塊的、內嵌和 out-of-line 同時有的，都是 `Malformed`。收到的那一塊是收的一方自己的（送的一方之後改不到），跟著 `Received` 一起解除。
+- **body 內嵌或 out-of-line**：`Buffer::for_body(n)` 只收發內嵌的，上限就是 `n`。`Buffer::with_out_of_line(inline, most)` 的 body 超過 `inline` 時走 out-of-line，最多 `most`：body 先複製進只裝這一則的記憶體（`mach_vm_allocate`），kernel 把那一塊 map 進收的一方，送完就從送的一方解除。不直接 map 呼叫的人的記憶體（Chromium 的 `ChannelMac` 是直接 map）：map 出去過的記憶體，它所在的那一整塊之後用 `MADV_FREE_REUSABLE` 還不掉（呼叫成功，但什麼都沒還），mimalloc 的一塊是 128 MiB，等於送一則大訊息，那一塊裡之後空出來的都留到 process 結束。收到超過 `most` 的、兩塊的、內嵌和 out-of-line 同時有的，都是 `Malformed`。收到的那一塊是收的一方自己的（送的一方之後改不到），跟著 `Received` 一起解除。
 - **`try_send`**：不等的送，send right 用複製的，receive right 用搬的（它沒有複本）。送出去了，right 都是訊息的，給的 vector 清空。佇列滿了回 `TimedOut`，right 都還是呼叫的人的，照原來的順序留在 vector 裡。kernel 在送失敗時會把訊息「退回」成收到的樣子（每個 right 多一個計數、搬的 right 在這個 task 裡重新取名字、out-of-line 的記憶體重新 map 一份）：receive right 照退回的訊息上的名字包回來、在訊息裡改成空的名字，再對緩衝區呼叫 `mach_msg_destroy`，把其餘退回來的放掉。對方的 port 已經死了時 kernel 什麼都沒拿，訊息原樣，receive right 還是原來的名字；`mach_msg_destroy` 不放複製的 right。
 - 比緩衝區長的訊息：kernel 從 port 上拿掉、毀掉，回 `TooLarge`。
 - `Received::port`：訊息到的是哪一個 port（在 port set 上收的時候用）。
@@ -622,7 +622,7 @@ let rights = rendezvous::fetch(host_pid, wait)?;
 let channel = Channel::from_rights(rights, host_pid)?;
 ```
 
-- **核心的一則訊息是一則 Mach 訊息**，整則或沒有：64 KiB（`INLINE_MAX`）以下內嵌，以上 out-of-line。不切。handle 是 `Right`：send right（region 的 memory entry、檔案的 fileport、一端通往對方的 right），或一端的 port（receive right）。
+- **核心的一則訊息是一則 Mach 訊息**，整則或沒有：64 KiB（`INLINE_MAX`）以下內嵌，以上 out-of-line。從這個長度起兩種一樣快（2027-01-02 在 Apple M4 上量，送出、收到、讀完一次：64 KiB 8.0 和 8.6 µs，1 MiB 都是 98 µs），所以內嵌的不用再長：每個收送的緩衝區都和它一樣大。不切。handle 是 `Right`：send right（region 的 memory entry、檔案的 fileport、一端通往對方的 right），或一端的 port（receive right）。
 - **IO thread 等一個 port set**（`PortWaiter`，這個平台的 `Waiter`）：每條通道這一端的 port（對方的訊息和 kernel 關於它的通知都到這裡）都加進去，再加一個只有自己能寫的叫醒用的 port。收到的訊息說它到的是哪一個 port，就知道是哪一條通道的。叫醒是先設旗標、再送一則到叫醒的 port；每次等之前先看旗標，所以叫醒的 port 滿了也不會漏。接收的緩衝區整條 thread 一個。
 - 比緩衝區長的內嵌訊息被 kernel 毀掉時不知道是哪一條通道的，略過；那條通道之後的訊息序號不連續，那時才關掉。只有惡意的對端會送（我們自己超過 64 KiB 的走 out-of-line）。
 - **送不等**：佇列滿了（port 的佇列開到 1024 則）就回 `WouldBlock`，並請 kernel 在有空間時通知（`MACH_NOTIFY_SEND_POSSIBLE`；登記的當下已經有空間的話它立刻通知），通知到了是 `Event::Writable`。
@@ -761,7 +761,7 @@ let child = Channel::child(client);                 // 在 child 裡
 cargo test -p ipc
 ```
 
-`src/core/frame.rs` 的單元測試：開頭的每個欄位在哪裡；三則訊息（有 handle 的、空的、兩個 handle 的）一次餵完、在每一個位置切成兩段、一次一個位元組，交出來的都一樣；只留沒到齊的那一則；長度的上限只看開頭就擋（剛好在上限的不擋）；謊報的長度不佔記憶體；序號跳號和重複；沒有權限的一端留不下任何 handle（開頭說有、開頭說沒有但附了、開頭說有但沒附）；handle 太多（一則的、堆著沒認領的）和不夠；壞訊息之後什麼都不留、答案不變；最後一個序號之後沒有下一則；`Encoder` 擋掉的不佔序號；兩條 thread 經過一個隨意切位元組的假傳輸（`core/fake.rs`，只在測試裡），收到的照順序、各一次。
+`src/core/frame.rs` 的單元測試：開頭的每個欄位在哪裡；三則訊息（有 handle 的、空的、兩個 handle 的）一次餵完、在每一個位置切成兩段、一次一個位元組，交出來的都一樣；只留沒到齊的那一則；長度的上限只看開頭就擋（剛好在上限的不擋）；謊報的長度不佔記憶體；長的訊息分很多段到時不會每一段都搬一次，到齊之後接它的緩衝區不留；序號跳號和重複；沒有權限的一端留不下任何 handle（開頭說有、開頭說沒有但附了、開頭說有但沒附）；handle 太多（一則的、堆著沒認領的）和不夠；壞訊息之後什麼都不留、答案不變；最後一個序號之後沒有下一則；`Encoder` 擋掉的不佔序號；兩條 thread 經過一個隨意切位元組的假傳輸（`core/fake.rs`，只在測試裡），收到的照順序、各一次。
 
 `src/core/channel.rs` 的單元測試（用一個記下寫了什麼、照給的空間收的假傳輸）：收得下的當場寫；收不下的照順序等、從停下來的地方接著寫，之後送的排在後面；`flush` 寫到沒有空間為止；一次 `write` 只有一則訊息；佇列剛好到上限可以、超過就關（等著的和 handle 丟掉、IO thread 被叫醒、只聽到一次）；寫的時候對方不在了；這一端自己的錯不動通道；大訊息的緩衝區不留；收到的照順序、帶目的地；不認得的目的地、`sink` 拒絕的、框架擋下來的都關掉通道，後面的不交出去；結束只報告一次、理由是第一個。
 
@@ -820,7 +820,7 @@ python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的六個 TLA+ 模型（T
 `src/platform/windows/channel.rs` 的單元測試（兩端在同一個 process 裡，各有自己的 `IocpWaiter`，host 的「child」是這個 process；每個測試自己設 10 秒的時限）：一端寫的另一端拿到；長的訊息一次只收一次寫入放得下的（host 的少一個表頭），一段一段照順序到；pipe 有空間時兩個方向各連寫 20 筆都不用等、也不在 port 留下東西；pipe 滿了才有一筆在進行，這時再寫被拒絕，對方讀走、通知取走時收到 `Writable`，沒被拒絕過的不收；交給迴圈之前的寫入被拒絕、加入時被告知、之後寫得出去；0 個位元組什麼都不寫；handle 跟著訊息、送出去之後不在寫的人手上、照順序、各是原本的權限、不被繼承、map 得到同一塊；2000 則帶 handle 的送完 process 的 handle 沒有變多；對方不在時 2000 次送不出去，handle 還在寫的人手上、child 裡一個都沒留；child 被交的 handle 被放掉、host 一個都沒收到，child 寫的像表頭的位元組（數值是 host 自己的 pipe）host 當成位元組、那個 handle 還開著；host 的三筆寫入在一次讀裡，各借出去一次；最長的寫入兩筆；一個位元組一個位元組到的表頭和內容接得起來，一筆之後跟著半筆也不掉；六種不合理的表頭都是對方不在了、之前合理的照樣借出去；打斷 20 次只報一次、之後下一件事照常、另一條 thread 打斷得了；一個 waiter 等四條通道分得出各是哪一條（加入之前就到的也收得到），一條的對方不在了只有那一條被告知，關掉的、已經加入過的加不進去；拿掉的那一端有位元組、被拒絕過、或加入前被拒絕過，都不再報；關掉的一端送不出去，對方先收到關之前送的、再被告知一次，自己那一端被取消的讀什麼都不報；值丟掉就是對方不在了；讀和寫都失敗時也只報一次；host 留的 process handle 問不到 process 的狀態；送的 thread 結束之後它還在進行的寫入照樣到；300 條通道用過放掉之後 process 的 handle 沒有變多（留著時有）；進行中的讀、進行中的寫各自讓通道的內部狀態活著、通知取走之後才釋放，當場完成的讀寫不拿著它（值丟掉就釋放）；一條通道一次讀到 1000 筆要借出去時，另一條通道的訊息最多等 9 筆就輪到，那 1000 筆的順序不亂；關掉之後 pipe 和 child 的 process handle 都不在了；第二條通道只有 host 那一端開得了，交給 child 的只有一個 pipe，沒有、一個檔案、一塊 region、一個 process、pipe 旁邊再一個 process（兩種順序）、兩個 pipe 都不是一端（直接通道的也一樣），是的那個變成通道之後，host 把檔案放進 child 的 process、child 讀得到內容，child 寫的沒有表頭；pipe 的兩端不被繼承、第二個 client 連不上、每條的名字不同；變數指到的不是 pipe（空的、0、不是數字、一個開著的檔案）就沒有通道、那個檔案還開著；拿到的那一端被設回不可繼承、變數清掉，再設一次也拿不到第二次。
 `src/platform/windows/job.rs` 的單元測試（child 是 `cmd.exe`）：兩個 child 在同一個 job，job 開著時活著、關掉時都結束；job 的 handle 不被繼承；job 收不了的 child 拿到另一個，原本的留著，全部關掉時都結束；已經結束的、正在結束的 child 不是錯、結束的代碼不變、不多留 job；還在跑而放不進去的是錯誤。
 
-`src/platform/macos/message.rs` 另外為 out-of-line 和不等的送：長的 body 走 out-of-line、到的一樣；送出去之後送的一方再改，收的一方那一份不變；不收 out-of-line 的緩衝區、上限比較小的緩衝區都拒絕，剛好到上限的收；收了又丟、被拒絕的各 2 GiB 之後位址空間沒有長大；佇列滿時帶著 right 和 16 MiB 的 body 連送 64 次，位址空間和 right 都不變，有空間之後同一個呼叫送得出去；佇列滿時帶著 receive right 連送 64 次，每次它都回到呼叫的人手上、是同一個 port（送給它的收得到），有空間之後送得出去，收的一方拿到那個 port，呼叫的人手上不留；這個 task 沒有那個 port 的別的 right 時（名字跟著它走），每次回來的都是這個 task 的 receive right、用得了；送到死掉的 port 時 receive right 還是呼叫的人的，放掉一次 port 就死了；kernel 在有空間時通知、佇列開到 1024 則、port 死掉時通知（在 port set 上也收得到，知道是哪一個 port）。
+`src/platform/macos/message.rs` 另外為 out-of-line 和不等的送：長的 body 走 out-of-line、到的一樣；送出去之後送的一方再改，收的一方那一份不變；不收 out-of-line 的緩衝區、上限比較小的緩衝區都拒絕，剛好到上限的收；收了又丟、被拒絕的各 2 GiB 之後位址空間沒有長大；送過一則之後，呼叫的人那塊記憶體照樣整塊還得掉（訊息還在路上時、收走之後，問 kernel 每一頁還算不算這個 process 的）；送出去的那一塊有自己的 tag，不會和配置器的接成一塊；送到死掉的 port 64 次、每次 16 MiB，位址空間沒有長大、呼叫的人的內容不變；佇列滿時帶著 right 和 16 MiB 的 body 連送 64 次，位址空間和 right 都不變，有空間之後同一個呼叫送得出去；佇列滿時帶著 receive right 連送 64 次，每次它都回到呼叫的人手上、是同一個 port（送給它的收得到），有空間之後送得出去，收的一方拿到那個 port，呼叫的人手上不留；這個 task 沒有那個 port 的別的 right 時（名字跟著它走），每次回來的都是這個 task 的 receive right、用得了；送到死掉的 port 時 receive right 還是呼叫的人的，放掉一次 port 就死了；kernel 在有空間時通知、佇列開到 1024 則、port 死掉時通知（在 port set 上也收得到，知道是哪一個 port）。
 
 `src/platform/macos/channel.rs` 的單元測試（兩端在同一個 process 裡，各有自己的 `PortWaiter`；每個測試自己設 10 秒的時限）：一個 `PortWaiter` 等四條通道，分得出各是哪一條的（加入之前就到的也收得到），一條的對方不在了只有那一條被告知，拿掉之後到它的 port 的不算，關掉的一端加不進去；還沒加入迴圈的一端叫醒沒有作用；一端寫的另一端整則拿到（內嵌和 out-of-line 的長度都有）；handle 跟著訊息、送出去之後不在寫的人手上、收的一端 map 得到同一塊；叫醒 20 次只報一次、之後下一件事照常；關掉的一端送不出去、對方先收到關之前送的、再被告知；一端 drop 就是對方不在了；佇列滿了回 `WouldBlock`、帶的 handle 還在、對方讀走一則就收到 `Writable`、同一個寫入成功；只有對方的 port 死了、或只有通往這一端的 right 都沒了，各自都是對方不在了；dead-name 通知多給的計數有放掉；收到的 receive right 也是 handle（照順序在 send right 後面，是送的那個 port、只在這裡），但 map 不成 region、變不成檔案；right 的形狀不對、host 先走了，都建不起一端；交給兩個對端的一端在對方已經不在時變成的通道，第一件事是對方不在了、寫不出去，等之前就從 waiter 拿掉的不算，對方在時兩個方向都通、一個 drop 另一個聽到。
 
@@ -849,6 +849,8 @@ python3 scripts/test.py ipc tla      # crates/ipc/tla/ 的六個 TLA+ 模型（T
 `src/platform/macos/rendezvous.rs` 的單元測試：不是問題的訊息（id 不對、沒有回答用的 port、有內容）不被回答、回答的 right 被放掉，登記的東西還在；真的問題拿得到，而且只有一次。
 
 `tests/it/rendezvous.rs`（只在 macOS；測試把自己再執行一次當成 child，用環境變數告訴它做什麼）：child 照順序拿到登記的 right，而且真的能用（它寫到測試的 port，kernel 說寫的人是 child 的 pid；搬給它的 receive right 收得到測試送的，它看到送的人是 host）；比登記早問的，登記時拿到；回答過的再問被拒絕；沒登記的 process 拿不到（同時有別的 child 登記著也一樣）；登記之後收回，child 拿不到、right 被放掉；同一個 process 的第二個問題擠掉第一個；沒有 server 的 host 是 `NoServer`；一個 process 只能有一個 server。這一組重複跑 30 次、整個整合測試 15 次都過。
+
+`src/endpoint.rs` 的單元測試：序列化用的緩衝區短的訊息之後留著，長的送出去之後、序列化到一半失敗之後都不留。
 
 `tests/it/endpoint.rs`（兩個端點接在 `local` 上，一端是能建 region 的 host、一端是 child）：訊息照順序到各自的目的地；host 的大位元組走它自己建的 region、對方讀完再用、同時送兩筆就多一塊；到了上限就放在訊息裡；child 不建 region、拿到 host 給的之後才用；管道的位元組照順序、讀的一端不讀就只送容量那麼多、讀了才繼續；讀的一端走了來源就停、通道照常；傳輸沒有空間時什麼都不會永遠卡住；關掉之後兩端都結束、送不出去、放進 region 的還回來。亂送的 child（一條裸的通道，送什麼由測試決定）：不認得的目的地、解不出來的值、還沒寫過或還兩次的 region、提到沒給過它的 region、超過長度、自己附 handle、沒有 handle 的 `Granted`、開管道、對沒開過的管道回報取消送資料、回報超過、提到沒有的管道、不是 `Control` 的內容，host 都關掉通道、說出理由，之後不再交出任何訊息。亂送的 host 對 child 也一樣（超過容量的資料、重開的編號、長度不對或重複的 region）。兩個迴圈各在一條 thread 上、各管一端（端點交給迴圈之前送的也到），三條 thread 同時送訊息和大位元組、加一條 900 KiB 的管道，全部到齊之後 host 關掉，兩邊的 `handler` 各被告知一次，理由是 `Closed` 和 `PeerClosed`。一個迴圈管五條通道（另一個迴圈管它們的另一端）：每條通道自己的訊息照順序到、互不相干，大資料各走各的 region；關掉其中一條只有那一條的兩端被告知，其他的照常；迴圈停下來時剩下的每一條都關掉、各被告知一次。端點交給迴圈之前做的事（開了管道、餵完、結束；關掉通道）那時叫醒不了誰，交給迴圈時才做：管道的位元組到對方、兩端各被告知結束。這三個測試自己設 30 秒的時限。一步一步推的那幾個測試自己接叫醒（`Link::on_wake`）。
 

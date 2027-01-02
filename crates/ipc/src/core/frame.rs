@@ -27,6 +27,12 @@ pub const MAX_PAYLOAD_LEN: u32 = 128 << 20;
 /// The most handles one message brings: a region or two is what one does.
 pub const MAX_HANDLES: u32 = 16;
 
+/// A buffer for messages, kept from one to the next, is no larger than
+/// this between them: what a longer one needed is let go of with it, or
+/// every channel would hold as much as its longest message for as long as
+/// it is open.
+pub(crate) const BUFFER_KEPT: usize = 64 << 10;
+
 /// What a peer did that a working one doesn't: its channel is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadMessage {
@@ -353,6 +359,11 @@ impl<H> Decoder<H> {
             let rest = self.take_messages(&partial, sink)?.len();
             let taken = partial.len().saturating_sub(rest);
             partial.drain(..taken);
+            // Not while a long message is still coming: what it has grown
+            // to is what the rest of it is added to.
+            if taken > 0 {
+                partial.shrink_to(BUFFER_KEPT);
+            }
             self.partial = partial;
         }
         Ok(())
@@ -616,6 +627,42 @@ mod tests {
         assert_eq!(got, expected[..1]);
         assert_eq!(decoder.buffered(), 10);
         assert_eq!(decoder.handles_held(), 0);
+    }
+
+    /// What a long message's pieces were put together in goes with it, and
+    /// the start of the next is kept; while it is coming, what there is
+    /// isn't moved for each piece.
+    #[test]
+    fn a_long_messages_buffer_isnt_kept() {
+        const PIECE: usize = BUFFER_KEPT / 4;
+        let mut decoder = Decoder::<TestHandle>::new(false);
+        let payload = vec![7u8; PIECE * 64];
+        let mut bytes = Vec::new();
+        let mut encoder = Encoder::new();
+        encoder.encode(0, &payload, 0, &mut bytes).unwrap();
+        encoder.encode(1, b"next", 0, &mut bytes).unwrap();
+        let (first, last) = bytes.split_at(bytes.len() - 1);
+        let mut got = Vec::new();
+        let mut moved = 0;
+        for piece in first.chunks(PIECE) {
+            let was = decoder.partial.capacity();
+            decoder
+                .feed(piece, [], |message| {
+                    got.push((message.destination, message.payload.len()));
+                })
+                .unwrap();
+            moved += usize::from(got.is_empty() && decoder.partial.capacity() != was);
+        }
+        assert_eq!(got, [(0, payload.len())]);
+        assert!(moved < 16, "moved {moved} times");
+        assert_eq!(decoder.buffered(), HEADER_LEN + 3);
+        assert!(decoder.partial.capacity() <= BUFFER_KEPT);
+        decoder
+            .feed(last, [], |message| {
+                got.push((message.destination, message.payload.len()));
+            })
+            .unwrap();
+        assert_eq!(got, [(0, payload.len()), (1, 4)]);
     }
 
     /// The header is checked when it is there, before its payload is: a

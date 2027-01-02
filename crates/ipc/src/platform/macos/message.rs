@@ -8,11 +8,12 @@
 //! right and at most one of memory; then its body: a length and that
 //! many bytes, padded to a word. A body longer than the buffer is for
 //! goes out of line where the buffer allows it ([`Buffer::with_out_of_line`],
-//! as Chromium's `ChannelMac` does): the kernel maps the sender's pages
-//! into the receiver, copy on write, where an inline body is copied in and
-//! out. A message that brings a descriptor of another kind, memory where
-//! none is allowed or more than is allowed, is destroyed whole and
-//! refused.
+//! as Chromium's `ChannelMac` does): the kernel maps the pages it is in
+//! into the receiver. Those are never the caller's own, which Chromium's
+//! are: the body is first copied into memory that is only the message's
+//! ([`Mapped::copy_of`]). A message that brings a descriptor of another
+//! kind, memory where none is allowed or more than is allowed, is destroyed
+//! whole and refused.
 //!
 //! Every message received comes with the kernel's word on who sent it
 //! (the audit trailer): a pid the sender can't choose, 0 for the kernel
@@ -21,6 +22,7 @@
 use std::ops::Range;
 use std::time::Duration;
 
+use mach2::kern_return::{KERN_SUCCESS, kern_return_t};
 use mach2::message::{
     MACH_MSG_OOL_DESCRIPTOR, MACH_MSG_PORT_DESCRIPTOR, MACH_MSG_SUCCESS, MACH_MSG_TIMEOUT_NONE,
     MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE, MACH_MSG_TYPE_MOVE_RECEIVE,
@@ -31,7 +33,8 @@ use mach2::message::{
 };
 use mach2::port::{MACH_PORT_DEAD, MACH_PORT_NULL, mach_port_t};
 use mach2::traps::mach_task_self;
-use mach2::vm::mach_vm_deallocate;
+use mach2::vm::{mach_vm_allocate, mach_vm_deallocate};
+use mach2::vm_statistics::{VM_FLAGS_ANYWHERE, VM_MEMORY_MACH_MSG, vm_make_tag};
 
 use super::port::{ReceiveRight, Right, SendOnceRight, SendRight};
 
@@ -327,18 +330,70 @@ enum Body {
     OutOfLine(Mapped),
 }
 
-/// Memory a message brought out of line: this task's own, unmapped when
-/// dropped.
+/// Memory a message brings out of line, or goes out with: this task's own,
+/// unmapped when dropped.
 #[derive(Debug)]
 struct Mapped {
     address: u64,
     len: usize,
 }
 
+impl Mapped {
+    /// `bytes`, copied into new memory that holds nothing else.
+    ///
+    /// What is mapped out of this task is shared with the receiver copy on
+    /// write, and with that the kernel stops taking back any page of the
+    /// piece of memory it is in: `MADV_FREE_REUSABLE`, which an allocator
+    /// gives unused pages back with, succeeds and frees nothing. Of
+    /// mimalloc's that piece is 128 MiB, so one message sent straight from
+    /// the heap has the process keep all it frees there until it ends. (The
+    /// kernel may join new memory to what is next to it; not to an
+    /// allocator's, whose tag is another.)
+    ///
+    /// An error when the task has no room for it: the message is then as
+    /// one the kernel refused, and the caller's channel over. Sending from
+    /// `bytes` instead would be a second way, for when nothing else can be
+    /// allocated either.
+    fn copy_of(bytes: &[u8]) -> Result<Self, kern_return_t> {
+        let _copy = crate::trace::copy_span!("ipc::CopyOutOfLine", bytes.len());
+        let mut address = 0;
+        // SAFETY: the kernel picks where (`VM_FLAGS_ANYWHERE`), over
+        // nothing this task has, and writes the address to a local that is
+        // alive for the call.
+        let result = unsafe {
+            mach_vm_allocate(
+                mach_task_self(),
+                &raw mut address,
+                bytes.len() as u64,
+                VM_FLAGS_ANYWHERE | vm_make_tag(VM_MEMORY_MACH_MSG),
+            )
+        };
+        if result != KERN_SUCCESS {
+            return Err(result);
+        }
+        let mapped = Self {
+            address,
+            len: bytes.len(),
+        };
+        // SAFETY: the range was just mapped, readable and writable, for at
+        // least `len` bytes, and nothing else knows of it, `bytes` least of
+        // all; any byte may be written there.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                std::ptr::with_exposed_provenance_mut(usize::try_from(address).unwrap_or(0)),
+                bytes.len(),
+            );
+        }
+        Ok(mapped)
+    }
+}
+
 impl Drop for Mapped {
     fn drop(&mut self) {
-        // SAFETY: the range the kernel mapped for the message, unmapped
-        // once; `len` came from a `u32`.
+        // SAFETY: the range the kernel mapped for the message, or made for
+        // `copy_of`, unmapped once; `len` fits a `u32`, or is that of a
+        // slice.
         unsafe { mach_vm_deallocate(mach_task_self(), self.address, self.len as u64) };
     }
 }
@@ -538,13 +593,14 @@ fn parse(words: &[u32], out_of_line: usize) -> Option<Parsed> {
     })
 }
 
-/// Sends one message to `to` without waiting, its body out of line when
-/// it is longer than the buffer holds inline, and with `rights`: a copy
-/// of each send right, and each receive right moved (it has no copy).
-/// Sent, the rights are the message's, and the vector is emptied. Not
-/// sent, every one is still the caller's, in the vector in its order;
-/// a receive right maybe under another name, the one the kernel gave it
-/// back by. [`SendError::TimedOut`] says the port's queue is full.
+/// Sends one message to `to` without waiting, its body out of line (a copy
+/// of it, [`Mapped::copy_of`]) when it is longer than the buffer holds
+/// inline, and with `rights`: a copy of each send right, and each receive
+/// right moved (it has no copy). Sent, the rights are the message's, and
+/// the vector is emptied. Not sent, every one is still the caller's, in
+/// the vector in its order; a receive right maybe under another name, the
+/// one the kernel gave it back by. [`SendError::TimedOut`] says the port's
+/// queue is full.
 pub fn try_send(
     buffer: &mut Buffer,
     to: &SendRight,
@@ -557,6 +613,13 @@ pub fn try_send(
         return Err(SendError::TooLarge);
     }
     let body_len = u32::try_from(body.len()).map_err(|_| SendError::TooLarge)?;
+    // This task's until this returns, whether the message goes or not: what
+    // goes with it is mapped from here, not moved.
+    let copied = if inline {
+        None
+    } else {
+        Some(Mapped::copy_of(body).map_err(SendError::Kernel)?)
+    };
     let descriptors = rights.len().saturating_add(usize::from(!inline));
     let complex = descriptors > 0;
     let mut words = Vec::with_capacity(
@@ -590,17 +653,17 @@ pub fn try_send(
                 (disposition << 16) | (MACH_MSG_PORT_DESCRIPTOR << 24),
             ]);
         }
-        if !inline {
-            let address = body.as_ptr().expose_provenance() as u64;
+        if let Some(Mapped { address, .. }) = copied {
             // The low and high halves of the address.
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "each half of a `u64` is a `u32`"
             )]
             let (low, high) = (address as u32, (address >> 32) as u32);
-            // Not deallocated from this task (the bytes are the caller's),
-            // and copied on write: what the receiver gets is the bytes as
-            // they are now.
+            // Not deallocated from this task by the kernel: a send that
+            // fails would leave it to the error whether they still are
+            // this task's. `copied` lets go of them, and the receiver's is
+            // then the only mapping.
             words.extend([
                 low,
                 high,
@@ -647,9 +710,9 @@ pub fn try_send(
     let header = buffer.words.as_mut_ptr().cast::<mach_msg_header_t>();
     // SAFETY: the buffer holds a whole message of `size` bytes, aligned
     // as a header is; the rights it names are the caller's, send rights
-    // copied and receive rights moved; the memory it names is `body`,
-    // alive for the call, which the kernel copies (on write) and leaves
-    // mapped here.
+    // copied and receive rights moved; the memory it names is `copied`,
+    // alive for the call, which the kernel maps into the message (copy on
+    // write) and leaves mapped here.
     let result = unsafe {
         mach_msg(
             header,
@@ -740,6 +803,11 @@ fn take_back(words: &mut [u32], rights: &mut Vec<Right>) {
 
 #[cfg(test)]
 mod tests {
+    use mach2::vm_region::{VM_REGION_EXTENDED_INFO, vm_region_extended_info};
+    use mach2::vm_statistics::{
+        VM_PAGE_QUERY_PAGE_DIRTY, VM_PAGE_QUERY_PAGE_PAGED_OUT, VM_PAGE_QUERY_PAGE_REUSABLE,
+    };
+
     use super::*;
 
     const ID: i32 = 0x1234;
@@ -1185,6 +1253,160 @@ mod tests {
         }
         let grew = virtual_size().saturating_sub(before);
         assert!(grew < 256 << 20, "the address space grew by {grew} bytes");
+    }
+
+    #[test]
+    fn a_long_body_to_a_dead_port_leaves_nothing_mapped() {
+        let (receive, to) = port();
+        drop(receive);
+        let mut buffer = Buffer::with_out_of_line(64, 16 << 20);
+        let body = vec![5u8; 16 << 20];
+        let before = virtual_size();
+        for _ in 0..64 {
+            assert!(matches!(
+                try_send(&mut buffer, &to, ID, &body, &mut Vec::new()),
+                Err(SendError::Kernel(_))
+            ));
+        }
+        let grew = virtual_size().saturating_sub(before);
+        assert!(grew < 256 << 20, "the address space grew by {grew} bytes");
+        assert!(body.iter().all(|byte| *byte == 5), "the caller's own");
+    }
+
+    /// A piece of memory as an allocator has one: pages of its own, some
+    /// of which a message's body is in.
+    struct Heap(Mapped);
+
+    impl Heap {
+        const LEN: usize = 4 << 20;
+        /// `VM_MEMORY_APPLICATION_SPECIFIC_1`: nobody else's here, so the
+        /// kernel joins it to no other memory.
+        const TAG: u32 = 240;
+
+        fn new() -> Self {
+            let mut address = 0;
+            // SAFETY: as in `Mapped::copy_of`.
+            let result = unsafe {
+                mach_vm_allocate(
+                    mach_task_self(),
+                    &raw mut address,
+                    Self::LEN as u64,
+                    VM_FLAGS_ANYWHERE | vm_make_tag(Self::TAG),
+                )
+            };
+            assert_eq!(result, KERN_SUCCESS);
+            let mut heap = Self(Mapped {
+                address,
+                len: Self::LEN,
+            });
+            heap.bytes().fill(1);
+            heap
+        }
+
+        fn bytes(&mut self) -> &mut [u8] {
+            // SAFETY: mapped to read and write, zeroed by the kernel, and
+            // reached through `self` alone.
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    std::ptr::with_exposed_provenance_mut(self.0.address as usize),
+                    self.0.len,
+                )
+            }
+        }
+
+        /// Gives every page back, as mimalloc does.
+        fn give_back(&mut self) {
+            let bytes = self.bytes();
+            // SAFETY: the range is this value's, and may hold anything
+            // after: bytes are any bytes.
+            let result = unsafe {
+                libc::madvise(
+                    bytes.as_mut_ptr().cast(),
+                    bytes.len(),
+                    libc::MADV_FREE_REUSABLE,
+                )
+            };
+            assert_eq!(result, 0);
+        }
+
+        /// How many bytes of it the kernel has as this task's.
+        fn kept(&self) -> usize {
+            const PAGE: usize = 4096;
+            (0..self.0.len)
+                .step_by(PAGE)
+                .filter(|at| {
+                    let (mut is, mut references) = (0, 0);
+                    // SAFETY: the call writes the two locals, alive for it.
+                    let result = unsafe {
+                        mach2::vm::mach_vm_page_query(
+                            mach_task_self(),
+                            self.0.address + *at as u64,
+                            &raw mut is,
+                            &raw mut references,
+                        )
+                    };
+                    assert_eq!(result, KERN_SUCCESS);
+                    is & (VM_PAGE_QUERY_PAGE_DIRTY | VM_PAGE_QUERY_PAGE_PAGED_OUT) != 0
+                        && is & VM_PAGE_QUERY_PAGE_REUSABLE == 0
+                })
+                .count()
+                * PAGE
+        }
+    }
+
+    /// By its tag: with an allocator's, or with none, the kernel could make
+    /// it one with memory that isn't the message's.
+    #[test]
+    fn what_a_long_body_goes_out_with_is_a_messages() {
+        let copied = Mapped::copy_of(&[9; 100_000]).unwrap();
+        let (mut address, mut size) = (copied.address, 0);
+        let mut info = vm_region_extended_info::default();
+        let mut count = vm_region_extended_info::count();
+        let mut object = MACH_PORT_NULL;
+        // SAFETY: every pointer is to a local alive for the call, and `info`
+        // is as long as `count` says.
+        let result = unsafe {
+            mach2::vm::mach_vm_region(
+                mach_task_self(),
+                &raw mut address,
+                &raw mut size,
+                VM_REGION_EXTENDED_INFO,
+                (&raw mut info).cast(),
+                &raw mut count,
+                &raw mut object,
+            )
+        };
+        assert_eq!(result, KERN_SUCCESS);
+        assert!(address <= copied.address);
+        assert_eq!(info.user_tag, VM_MEMORY_MACH_MSG);
+    }
+
+    #[test]
+    fn the_memory_a_long_body_was_in_can_still_be_given_back() {
+        let (receive, to) = port();
+        let mut buffer = Buffer::with_out_of_line(64, 1 << 20);
+        // Each time in new memory: what was given back once stays marked so
+        // when it is written again.
+        let mut heap = Heap::new();
+        assert_eq!(heap.kept(), Heap::LEN);
+        heap.give_back();
+        assert_eq!(heap.kept(), 0, "nothing was sent from it");
+        let mut sent = || {
+            let mut heap = Heap::new();
+            let body = &heap.bytes()[100_000..300_000];
+            try_send(&mut buffer, &to, ID, body, &mut Vec::new()).unwrap();
+            heap
+        };
+        let mut waits = sent();
+        waits.give_back();
+        assert_eq!(waits.kept(), 0, "with the message on its way");
+        let mut arrives = sent();
+        for _ in 0..2 {
+            let received = receive_one(&mut buffer, &receive);
+            assert!(buffer.body(&received) == [1u8; 200_000]);
+        }
+        arrives.give_back();
+        assert_eq!(arrives.kept(), 0, "with the message gone");
     }
 
     #[test]

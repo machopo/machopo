@@ -227,7 +227,7 @@ fn little_is_nobodys() {
         // What the page has it keep.
         ("browser", "Storage", 100_000),
         ("browser", "DevTools", 5_000),
-        ("GPU", "IPC", 1_000_000),
+        ("GPU", "IPC", 100_000),
         ("GPU", "Raster", 500_000),
         ("GPU", "Viz", 150_000),
         // What it draws the one of them with that isn't read. That is drawn to again and

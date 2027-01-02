@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 
 use super::control::CONTROL_DESTINATION;
-use super::frame::{BadMessage, Decoder, EncodeError, Encoder, HEADER_LEN, Message};
+use super::frame::{BUFFER_KEPT, BadMessage, Decoder, EncodeError, Encoder, HEADER_LEN, Message};
 use super::sync::{Arc, Mutex, MutexGuard, lock};
 
 /// The most memory that messages waiting to be written take before the peer
@@ -29,10 +29,6 @@ pub const fn waiting_len(payload: usize) -> usize {
         .saturating_add(HEADER_LEN)
         .saturating_add(payload)
 }
-
-/// A send buffer kept between messages is no larger than this: a large
-/// message's is let go.
-const SCRATCH_KEPT: usize = 64 << 10;
 
 /// Why a channel is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,7 +242,7 @@ impl<T: Transport> Sender<T> {
                 }
             }
             if written == bytes.len() {
-                if bytes.capacity() <= SCRATCH_KEPT {
+                if bytes.capacity() <= BUFFER_KEPT {
                     outgoing.scratch = bytes;
                 }
                 return Ok(());
@@ -817,9 +813,9 @@ mod tests {
         let (sender, _receiver) = pair(usize::MAX, CONFIG);
         sender.send(0, &[0; 100], Vec::new()).unwrap();
         let small = sender.0.outgoing().scratch.capacity();
-        assert!((HEADER_LEN + 100..=SCRATCH_KEPT).contains(&small));
+        assert!((HEADER_LEN + 100..=BUFFER_KEPT).contains(&small));
         sender
-            .send(0, &vec![0; SCRATCH_KEPT * 2], Vec::new())
+            .send(0, &vec![0; BUFFER_KEPT * 2], Vec::new())
             .unwrap();
         assert_eq!(sender.0.outgoing().scratch.capacity(), 0);
     }
