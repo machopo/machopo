@@ -8,7 +8,7 @@ It is the executable's [application manifest](https://learn.microsoft.com/en-us/
 
 ## `installer.iss`
 
-What `scripts/dist.py installer` has [Inno Setup](https://jrsoftware.org/isinfo.php) make the installer of: where machopo is put, what is in the Start menu, what is said in each language, and what is done while it is open.
+What `scripts/dist.py package` has [Inno Setup](https://jrsoftware.org/isinfo.php) make the installer of: where machopo is put, what is in the Start menu, what is said in each language, and what is done while it is open.
 
 - **The folder, the `AppId` and the name** are how an installer finds the one before it. They stay as they are: with another, people have two machopos, and the old one is never updated.
 - **A file that machopo no longer comes with** has to be named in `[InstallDelete]`, or it stays where the one before is replaced. All of `licenses/` is removed each time already. The trial of an installer doesn't see this: it installs the same one twice.

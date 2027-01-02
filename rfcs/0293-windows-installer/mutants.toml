@@ -1,4 +1,4 @@
-# What `dist.py installer` does, and what its trial (`dist.py smoke` on a
+# How `dist.py package` makes the installer, and what its trial (`dist.py smoke` on a
 # setup.exe) looks at.
 test = ["python3", "scripts/dist_test.py", "-k", "nstaller", "-k", "Release"]
 timeout = 60
@@ -154,13 +154,34 @@ from = """          | Windows 11, x86-64 | \\`machopo-x86_64-pc-windows-msvc-set
 to = ""
 
 [[mutant]]
-name = "the-installer-is-not-made"
+name = "windows-has-another-download"
 file = ".github/workflows/nightly-release.yml"
-from = """scripts/dist.py installer "target"""
-to = """scripts/dist.py smoke "target"""
+from = """            file: machopo-x86_64-pc-windows-msvc-setup.exe
+"""
+to = """            file: machopo-x86_64-pc-windows-msvc.zip
+"""
 
 [[mutant]]
-name = "the-installer-is-not-tried"
+name = "what-is-made-is-not-tried"
 file = ".github/workflows/nightly-release.yml"
-from = """smoke target/dist/machopo-x86_64-pc-windows-msvc-setup.exe"""
-to = """smoke target/dist/machopo-x86_64-pc-windows-msvc.zip"""
+from = """dist.py smoke "target/dist/${{ matrix.file }}"'"""
+to = """dist.py smoke target/perf/machopo'"""
+
+[[mutant]]
+name = "one-that-is-no-nightly-is-built"
+file = "scripts/dist.py"
+from = """    if target.endswith("msvc") and not (day and commit):"""
+to = """    if target.endswith("msvc") and not (day or commit):"""
+
+[[mutant]]
+name = "what-the-one-before-had-stays-beside-it"
+file = "scripts/dist.py"
+from = """    shutil.rmtree(installed, ignore_errors=True)
+    shutil.copytree(stage, installed)"""
+to = """    shutil.copytree(stage, installed, dirs_exist_ok=True)"""
+
+[[mutant]]
+name = "one-that-nothing-is-said-of-is-tried"
+file = "scripts/dist.py"
+from = "    if not files:\n"
+to = "    if False:\n"

@@ -1,7 +1,7 @@
 ; machopo's installer for Windows, compiled by Inno Setup as
-; `scripts/dist.py installer` runs it, which defines:
+; `scripts/dist.py package` runs it, which defines:
 ;
-;   Files    the folder with what is installed: the .zip's, unpacked
+;   Files    the folder with what is installed
 ;   Out      the folder, and Name the name without .exe, of what is made
 ;   Version  the day and the commit, as `machopo --version` says them
 ;   Numbers  the day, as the four numbers Windows has for a version

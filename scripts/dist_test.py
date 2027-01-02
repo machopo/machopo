@@ -32,7 +32,6 @@ import sys
 import tarfile
 import tempfile
 import unittest
-import zipfile
 import zlib
 from pathlib import Path
 from unittest import mock
@@ -293,14 +292,6 @@ class Package(unittest.TestCase):
                 self.assertIn("GREMPREG_DIR", said)
                 self.assertLessEqual(max(map(len, said.splitlines())), 80)
 
-    def test_a_zip(self):
-        archive = self.folder / "machopo.zip"
-        dist.zip_folder(self.stage, archive)
-        with zipfile.ZipFile(archive) as file:
-            self.assertIn("machopo/licenses/V8.txt", file.namelist())
-        machopo = dist.unpack(archive, self.folder / "out")
-        self.assertEqual(machopo.read_text(encoding="utf-8"), "machopo.exe")
-
     def test_a_tar(self):
         archive = self.folder / "machopo.tar.gz"
         dist.tar_folder(self.stage, archive)
@@ -488,9 +479,14 @@ class Installer(unittest.TestCase):
         self.assertEqual(ran, ["curl", "setup.exe"])
 
     def test_what_the_compiler_is_given(self):
-        archive = self.folder / dist.ARCHIVES["x86_64-pc-windows-msvc"]
-        with zipfile.ZipFile(archive, "w") as file:
-            file.writestr("machopo/machopo.exe", "")
+        """And what it is given is left beside the installer, without what the
+        one before had."""
+        stage, out = self.folder / "stage", self.folder / "out"
+        (stage / "licenses").mkdir(parents=True)
+        for name in ("machopo.exe", "licenses/V8.txt"):
+            (stage / name).write_text(name, encoding="utf-8")
+        (out / dist.INSTALLED / "licenses").mkdir(parents=True)
+        (out / dist.INSTALLED / "licenses" / "old.txt").write_text("old", encoding="utf-8")
         compiled = []
 
         def run(command: list) -> None:
@@ -500,17 +496,24 @@ class Installer(unittest.TestCase):
             compiled.append(given)
             Path(given["Out"], given["Name"] + ".exe").write_text("setup", encoding="utf-8")
 
-        said = mock.Mock(stdout="machopo 0.0.1 (nightly 2027-01-02, 48773b8d)\n")
-        with (mock.patch.object(dist, "inno_setup", lambda: Path("ISCC.exe")), mock.patch.object(dist, "run", run),
-              mock.patch.object(dist.subprocess, "run", return_value=said), contextlib.redirect_stdout(io.StringIO())):
-            self.assertEqual(dist.cmd_installer(argparse.Namespace(file=archive)), 0)
+        with mock.patch.object(dist, "inno_setup", lambda: Path("ISCC.exe")), mock.patch.object(dist, "run", run):
+            dist.pack_setup(stage, out / dist.SETUP, "machopo 0.0.1 (nightly 2027-01-02, 48773b8d)")
         self.assertEqual((compiled[0]["Version"], compiled[0]["Numbers"]), ("2027-01-02 (48773b8d)", "2027.1.2.0"))
-        self.assertTrue((self.folder / dist.SETUP).is_file())
+        self.assertTrue((out / dist.SETUP).is_file())
+        self.assertEqual(dist.files_in(out / dist.INSTALLED), dist.files_in(stage))
 
-    def test_what_is_no_zip(self):
-        for name in ("machopo.zip", "machopo.exe"):
-            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(dist.cmd_installer(argparse.Namespace(file=self.folder / name)), 2)
+    def test_what_is_no_nightly_isnt_built(self):
+        """Its installer would have no version, which is seen only once all is
+        built."""
+        for given in ({}, {"MACHOPO_NIGHTLY": "2027-01-02"}, {"MACHOPO_COMMIT": "48773b8d"}):
+            with (self.subTest(given), mock.patch.dict(os.environ, given),
+                  mock.patch.object(dist, "host", lambda: "x86_64-pc-windows-msvc"),
+                  mock.patch.object(dist, "build", side_effect=AssertionError("it is built")),
+                  contextlib.redirect_stdout(io.StringIO()) as said):
+                for name in {"MACHOPO_NIGHTLY", "MACHOPO_COMMIT"} - given.keys():
+                    os.environ.pop(name, None)
+                self.assertEqual(dist.cmd_package(argparse.Namespace()), 2)
+                self.assertIn("MACHOPO_NIGHTLY and MACHOPO_COMMIT", said.getvalue())
 
 
 class Release(unittest.TestCase):
@@ -521,18 +524,19 @@ class Release(unittest.TestCase):
 
     def test_it_waits_for_every_file(self):
         expected = re.search(r"cat > \.\./expected <<'END'\n(.*?)\n +END\n", self.workflow, re.DOTALL)[1].split()
-        symbols = "machopo-x86_64-pc-windows-msvc-symbols.zip"
         # In the order of `LC_ALL=C sort`, which they are compared in.
-        self.assertEqual(expected, sorted([*dist.ARCHIVES.values(), dist.SETUP, symbols, *dist.SOURCES]))
+        self.assertEqual(expected, sorted([*dist.ARCHIVES.values(), dist.SYMBOLS, *dist.SOURCES]))
 
     def test_it_says_which_is_for_whom(self):
         notes = re.search(r"cat > notes\.md <<END\n(.*?)\n +END\n", self.workflow, re.DOTALL)[1]
         rows = re.findall(r"^ +\| .* \| \\`(\S+)\\` \|$", notes, re.MULTILINE)
-        self.assertCountEqual(rows, [*dist.ARCHIVES.values(), dist.SETUP])
+        self.assertCountEqual(rows, dist.ARCHIVES.values())
 
-    def test_the_installer_is_made_and_tried(self):
+    def test_every_one_is_made_and_tried(self):
+        files = dict(re.findall(r"- target: (\S+)\n.*\n +file: (\S+)\n", self.workflow))
+        self.assertEqual(files, dist.ARCHIVES)
         made, tried = (self.workflow.find(f"scripts/dist.py {what}") for what in
-                       ('installer "target/dist/${{ matrix.file }}"', f"smoke target/dist/{dist.SETUP}"))
+                       ("package", 'smoke "target/dist/${{ matrix.file }}"'))
         self.assertTrue(0 < made < tried < self.workflow.find("name: machopo-${{ matrix.target }}"))
 
 
@@ -549,10 +553,10 @@ class Windows:
         self.profile = folder / "Local" / "machopo" / "User Data"
         self.setup = folder / dist.SETUP
         self.files = {"machopo.exe": b"machopo", "README.txt": b"read me", "licenses/V8.txt": b"V8"}
-        with zipfile.ZipFile(folder / dist.ARCHIVES["x86_64-pc-windows-msvc"], "w") as archive:
-            archive.writestr("machopo/", b"")
-            for name, body in self.files.items():
-                archive.writestr(f"machopo/{name}", body)
+        for name, body in self.files.items():
+            path = folder / dist.INSTALLED / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
         self.entry, self.open, self.installs = {}, False, 0
 
     def app_entry(self) -> dict[str, str]:
@@ -682,6 +686,13 @@ class SmokeInstaller(unittest.TestCase):
     def test_one_that_is_installed_is_somebodys(self):
         code, said, windows = self.smoke(before=lambda windows: windows.entry.update(DisplayName=dist.APP))
         self.assertEqual(code, 2)
+        self.assertEqual(windows.installs, 0)
+
+    def test_one_that_nothing_is_said_of(self):
+        """Without what was put in it, anything that it installs would do."""
+        code, said, windows = self.smoke(before=lambda windows: shutil.rmtree(windows.setup.with_name(dist.INSTALLED)))
+        self.assertEqual(code, 2)
+        self.assertIn("doesn't say what it is to install", said)
         self.assertEqual(windows.installs, 0)
 
     def test_a_profile_is_somebodys(self):

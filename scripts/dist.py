@@ -3,20 +3,20 @@
 builds it every day):
 
     python3 scripts/dist.py package         # what this platform's people download, into target/dist/
-    python3 scripts/dist.py installer FILE.zip  # the installer that has what Windows's .zip has
     python3 scripts/dist.py smoke FILE      # whether that, or an executable, runs at all
     python3 scripts/dist.py sign FILE.dmg   # signs macOS's as ours, and has Apple check it
     python3 scripts/dist.py sources         # the source it was built from, into target/dist/
 
 `package` builds machopo as it is measured (the `perf` profile), without its
 debug info, and puts what it needs and every license beside it: a `.dmg` with
-`Machopo.app` on macOS, a `.zip` on Windows, a `.tar.gz` on Linux.
+`Machopo.app` on macOS, an installer on Windows, a `.tar.gz` on Linux.
 `MACHOPO_NIGHTLY` (a day) and `MACHOPO_COMMIT` in the environment are what it
 then says it is.
 
-`installer` puts a `.zip` that `package` made into an installer beside it, with
-Inno Setup, which it downloads once: the two have the same files. What it does
-on the machine it is run on is in `resources/windows/installer.iss`.
+Inno Setup makes the installer, which `package` downloads once. What it does on
+the machine it is run on is in `resources/windows/installer.iss`. It is of a
+nightly only: its version is a day's. What it installs is left beside it too, in
+a folder, for `smoke` to compare with.
 
 `smoke` unpacks a download first, and starts the machopo in it, with what it
 came with rather than what is in `target/`. It has its sandboxes and its GPU
@@ -24,8 +24,8 @@ process, as its users have it, but no window (`--headless`), and opens a page
 of JS and one whose script is WebAssembly. It says what the pages hold and
 what was drawn, rather than that there was a screenshot: one of a page whose
 renderer crashed is a fine screenshot, of "This page crashed". Of an installer
-it says more: that it installs what the `.zip` beside it has, leaves a machopo
-that is open alone, replaces the one before, and removes all it installed. It
+it says more: that it installs what was put in it, leaves a machopo that is
+open alone, replaces the one before, and removes all it installed. It
 doesn't try one where machopo is installed already, which would be replaced.
 
 `sign` puts our signature (a Developer ID) in place of no one's on the
@@ -113,7 +113,7 @@ RESOURCES = ROOT / "resources"
 # What each platform's file is named: with no date in it, so that a link to
 # the newest never changes.
 ARCHIVES = {"aarch64-apple-darwin": "machopo-aarch64-apple-darwin.dmg",
-            "x86_64-pc-windows-msvc": "machopo-x86_64-pc-windows-msvc.zip",
+            "x86_64-pc-windows-msvc": "machopo-x86_64-pc-windows-msvc-setup.exe",
             "x86_64-unknown-linux-gnu": "machopo-x86_64-unknown-linux-gnu.tar.gz"}
 # What macOS lets `Machopo.app` do that its hardened runtime doesn't.
 ENTITLEMENTS = RESOURCES / "macos" / "machopo.entitlements"
@@ -126,16 +126,20 @@ SIGNING = ["MACHOPO_SIGNING_CERTIFICATE", "MACHOPO_SIGNING_PASSWORD",
 # What the Windows executable needs that Windows doesn't have: Microsoft's C
 # runtime, which it lets anyone give out with their program.
 WINDOWS_RUNTIME = ["vcruntime140.dll", "vcruntime140_1.dll"]
-# The installer that is made of Windows's download, and what makes it: Inno
+# Windows's download, which is an installer, and what makes it: Inno
 # Setup's own installer, which is of the version the .iss is written for and
 # has the messages in every language machopo has.
-SETUP = "machopo-x86_64-pc-windows-msvc-setup.exe"
+SETUP = ARCHIVES["x86_64-pc-windows-msvc"]
 INNO_SETUP = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"
 INNO_SETUP_SHA256 = "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0"
 # What an installer made by Inno Setup, and its uninstaller, are told to run
 # unseen and unasked, and the exit code of one that leaves all as it was.
 UNSEEN = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
 CANT_PROCEED = 7
+# Beside the installer: the folder with what was put in it, and what names the
+# functions in a crash's backtrace on Windows.
+INSTALLED = "installed"
+SYMBOLS = "machopo-x86_64-pc-windows-msvc-symbols.zip"
 # What it installs is named, in the Start menu and to Windows.
 APP = "Machopo Nightly"
 # Our FFmpeg's source, at a tag, and what a source must have for README.txt
@@ -537,7 +541,7 @@ def windows_resources(executable: Path) -> set[int]:
     return found
 
 
-def pack_windows(stage: Path, archive: Path, built: Built) -> None:
+def pack_windows(stage: Path, archive: Path, built: Built, said: str) -> None:
     # Its debug info is in a file of its own already.
     shutil.copy(built.executable, stage / "machopo.exe")
     if windows_resources(stage / "machopo.exe") != {3, 14, 24}:
@@ -546,19 +550,19 @@ def pack_windows(stage: Path, archive: Path, built: Built) -> None:
     runtime = windows_runtime()
     for name in WINDOWS_RUNTIME:
         shutil.copy(runtime / name, stage / name)
-    zip_folder(stage, archive)
-    # What names the functions in a crash's backtrace here.
-    symbols = built.executable.with_suffix(".pdb")
-    with zipfile.ZipFile(archive.with_name(f"{archive.stem}-symbols.zip"), "w", zipfile.ZIP_DEFLATED,
-                         compresslevel=9) as file:
-        file.write(symbols, "machopo.pdb")
+    pack_setup(stage, archive, said)
+    with zipfile.ZipFile(archive.with_name(SYMBOLS), "w", zipfile.ZIP_DEFLATED, compresslevel=9) as file:
+        file.write(built.executable.with_suffix(".pdb"), "machopo.pdb")
 
 
-def zip_folder(stage: Path, archive: Path) -> None:
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as file:
-        for path in sorted(stage.rglob("*")):
-            if path.is_file():
-                file.write(path, Path("machopo") / path.relative_to(stage))
+def pack_setup(stage: Path, setup: Path, said: str) -> None:
+    """Makes the installer of what is in `stage`, and leaves that beside it."""
+    version, numbers = installer_version(said)
+    run([inno_setup(), "/Qp", f"/DFiles={stage}", f"/DOut={setup.parent}", f"/DName={setup.stem}",
+         f"/DVersion={version}", f"/DNumbers={numbers}", RESOURCES / "windows" / "installer.iss"])
+    installed = setup.with_name(INSTALLED)
+    shutil.rmtree(installed, ignore_errors=True)
+    shutil.copytree(stage, installed)
 
 
 def pack_linux(stage: Path, archive: Path, built: Built) -> None:
@@ -585,10 +589,6 @@ def tar_folder(stage: Path, archive: Path) -> None:
 
 def unpack(archive: Path, folder: Path) -> Path:
     """Unpacks a download as its people do; the machopo in it."""
-    if archive.suffix == ".zip":
-        with zipfile.ZipFile(archive) as file:
-            file.extractall(folder)
-        return folder / "machopo" / "machopo.exe"
     if archive.name.endswith(".tar.gz"):
         with tarfile.open(archive) as file:
             file.extractall(folder, filter="data")
@@ -613,6 +613,9 @@ def cmd_package(_: argparse.Namespace) -> int:
         print(f"nothing is packed for {target}")
         return 2
     day, commit = os.environ.get("MACHOPO_NIGHTLY", ""), os.environ.get("MACHOPO_COMMIT", "")
+    if target.endswith("msvc") and not (day and commit):
+        print("an installer is of a nightly: give MACHOPO_NIGHTLY and MACHOPO_COMMIT")
+        return 2
     try:
         built = build()
         said = subprocess.run([str(built.executable), "--version"], check=True, capture_output=True, text=True).stdout
@@ -628,7 +631,7 @@ def cmd_package(_: argparse.Namespace) -> int:
             if target.endswith("darwin"):
                 pack_macos(stage, archive, built, version, day)
             elif target.endswith("msvc"):
-                pack_windows(stage, archive, built)
+                pack_windows(stage, archive, built, version)
             else:
                 pack_linux(stage, archive, built)
     except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as error:
@@ -707,26 +710,6 @@ def installer_version(said: str) -> tuple[str, str]:
     return f"{year}-{month}-{day} ({commit})", f"{int(year)}.{int(month)}.{int(day)}.0"
 
 
-def cmd_installer(args: argparse.Namespace) -> int:
-    file = args.file.resolve()
-    if file.suffix != ".zip" or not file.is_file():
-        print(f"no .zip at {file}")
-        return 2
-    try:
-        with tempfile.TemporaryDirectory(dir=file.parent) as folder:
-            machopo = unpack(file, Path(folder))
-            said = subprocess.run([str(machopo), "--version"], check=True, capture_output=True, text=True).stdout
-            version, numbers = installer_version(said)
-            run([inno_setup(), "/Qp", f"/DFiles={machopo.parent}", f"/DOut={file.parent}",
-                 f"/DName={Path(SETUP).stem}", f"/DVersion={version}", f"/DNumbers={numbers}",
-                 RESOURCES / "windows" / "installer.iss"])
-    except (RuntimeError, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
-        print(f"FAILED: {error}")
-        return 1
-    print(f"{SETUP}: {version}, {(file.parent / SETUP).stat().st_size:,} bytes")
-    return 0
-
-
 def cmd_sign(args: argparse.Namespace) -> int:
     file = args.file.resolve()
     if file.suffix != ".dmg" or not file.is_file():
@@ -771,7 +754,7 @@ def cmd_smoke(args: argparse.Namespace) -> int:
         return 2
     if file.name == SETUP:
         return smoke_installer(file)
-    if not file.name.endswith((".zip", ".tar.gz", ".dmg")):
+    if not file.name.endswith((".tar.gz", ".dmg")):
         return smoke_binary(file)
     with tempfile.TemporaryDirectory(prefix="machopo-dist-", ignore_cleanup_errors=True) as folder:
         return smoke_binary(unpack(file, Path(folder)))
@@ -826,21 +809,30 @@ def unseen(program: str | Path) -> int:
     return subprocess.run([str(program), *UNSEEN], stdin=subprocess.DEVNULL, timeout=5 * LIMIT).returncode
 
 
+def files_in(folder: Path) -> dict[str, int]:
+    """The CRC of each file in it, but for the uninstaller's."""
+    return {path.relative_to(folder).as_posix(): zlib.crc32(path.read_bytes())
+            for path in folder.rglob("*") if path.is_file() and not re.fullmatch(r"unins\d+\.\w+", path.name)}
+
+
 def check_files(folder: Path, files: dict[str, int], when: str) -> None:
-    """Whether `folder` has `files`, by their CRC, and the uninstaller, and
-    nothing else."""
-    found = {path.relative_to(folder).as_posix(): zlib.crc32(path.read_bytes())
-             for path in folder.rglob("*") if path.is_file() and not re.fullmatch(r"unins\d+\.\w+", path.name)}
+    """Whether `folder` has `files`, and the uninstaller, and nothing else."""
+    found = files_in(folder)
     differ = sorted(name for name in {*found, *files} if found.get(name) != files.get(name))
     if differ:
         raise RuntimeError(f"{when}, its folder is missing, or has too much, or has another of: {differ}")
 
 
 def smoke_installer(setup: Path) -> int:
-    """Installs what the .zip beside `setup` has, tries it, installs over it
-    while it is open and then closed, and removes it."""
+    """Installs it, tries what is installed, which is to be what the folder
+    beside `setup` has, installs over it while it is open and then closed, and
+    removes it."""
     if app_entry():
         print(f"{APP} is installed here: this would replace it, and then remove it")
+        return 2
+    files = files_in(setup.with_name(INSTALLED))
+    if not files:
+        print(f"{setup.with_name(INSTALLED)} doesn't say what it is to install: `package` leaves it there")
         return 2
     shortcut = Path(os.environ["APPDATA"], "Microsoft", "Windows", "Start Menu", "Programs", f"{APP}.lnk")
     profile = Path(os.environ["LOCALAPPDATA"], "machopo", "User Data")
@@ -849,14 +841,11 @@ def smoke_installer(setup: Path) -> int:
     try:
         if ours:
             profile.mkdir(parents=True)
-        with zipfile.ZipFile(setup.with_name(ARCHIVES["x86_64-pc-windows-msvc"])) as archive:
-            files = {entry.filename.removeprefix("machopo/"): entry.CRC
-                     for entry in archive.infolist() if not entry.is_dir()}
         for line in install_and_remove(setup, files, shortcut):
             print(f"  {line}")
         if not profile.exists():
             raise RuntimeError("the profile went with it")
-    except (RuntimeError, OSError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
         print(f"FAILED: {error}")
         entry = app_entry()
         if entry:
@@ -945,9 +934,6 @@ def main() -> int:
                                                 "and whether an installer installs and removes it")
     smoke_parser.add_argument("file", type=Path, help="a download, or a machopo")
     smoke_parser.set_defaults(run=cmd_smoke)
-    installer_parser = sub.add_parser("installer", help="makes the installer of a .zip that `package` packed (Windows)")
-    installer_parser.add_argument("file", type=Path, help="the .zip; the installer is put beside it")
-    installer_parser.set_defaults(run=cmd_installer)
     sign_parser = sub.add_parser("sign", help="signs a .dmg as ours and has Apple notarize it (macOS)")
     sign_parser.add_argument("file", type=Path, help="the .dmg, which is replaced")
     sign_parser.set_defaults(run=cmd_sign)
