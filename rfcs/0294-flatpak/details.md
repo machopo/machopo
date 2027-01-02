@@ -134,7 +134,7 @@ Chromium 在 `content/browser/child_process_host_impl.cc` 從 `/proc/self/exe` �
 
 ### 產生鑰匙
 
-由使用者在自己的 Linux 電腦上做，一次。鑰匙放在記憶體裡的暫時資料夾，不進平常用的 `~/.gnupg`，做完就沒有了。下面的指令 2027-01-02 用一把丟掉的鑰匙試過（`gh` 的兩行沒有）。
+由使用者在自己的 Linux 電腦上做，一次，六步都在同一個終端機視窗。鑰匙放在記憶體裡的暫時資料夾，不進平常用的 `~/.gnupg`，做完就沒有了。下面的指令 2027-01-02 用一把丟掉的鑰匙試過（第 4 步沒有）。
 
 1. 產生鑰匙：
 
@@ -146,14 +146,14 @@ Chromium 在 `content/browser/child_process_host_impl.cc` 從 `/proc/self/exe` �
 2. 做離線的備份。會請你設一個密碼，密碼和檔案分開收。檔案放進隨身碟或密碼管理程式，不放上任何網站：
 
    ```sh
-   gpg --armor --export-secret-keys | gpg --symmetric --output ~/machopo-nightly-key.gpg
+   gpg --armor --export-secret-keys | gpg --no-symkey-cache --symmetric --output ~/machopo-nightly-key.gpg
    ```
 
-3. 確認備份讀得回來。它會再問一次密碼，最後一行要是 `secret keys imported: 1`：
+3. 確認備份讀得回來。它會再問一次密碼（沒有 `--no-symkey-cache` 就不問，密碼記錯了也不會發現），最後一行要是 `secret keys imported: 1`：
 
    ```sh
    mkdir -m 700 "$GNUPGHOME/check"
-   gpg --decrypt ~/machopo-nightly-key.gpg | GNUPGHOME="$GNUPGHOME/check" gpg --import
+   gpg --no-symkey-cache --decrypt ~/machopo-nightly-key.gpg | GNUPGHOME="$GNUPGHOME/check" gpg --import
    ```
 
 4. 放進 `nightly-builds` 的 `linux-signing` environment，只准 `main` 用，和 macOS 的 `signing` 一樣：
