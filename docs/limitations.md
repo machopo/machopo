@@ -526,7 +526,7 @@
 - compositor 在 commit 時就放掉 active tree 裡 pending tree 沒接手的 tile（raster 是同步的，commit、raster、activate 在同一個呼叫裡，active tree 不會再被畫）：改成非同步的 raster（GPU raster 在 Viz 那一側時多半會）時，active tree 在 pending tree raster 的期間照樣要畫，要拿掉這一步，tile 的記憶體改成兩棵樹一起分（cc 的 `TileManager`），否則改視窗大小時一個分頁會用到預算的兩倍。
 - 一個 frame 最多 262,144 個 quad（`protocol::viz::MAX_QUADS`）：超過時 renderer 的 compositor 丟掉最底下的（記一筆警告），Chromium 沒有這個上限（它的 Viz 不把一個 frame 的頂點放在一個 buffer 裡）。誠實的 frame 一個可見的 tile 一個 quad，幾千個。
 - device 遺失到 compositor 送來新的 frame 之間，舊 device 上的 tile 不畫，露出背景色，可能閃一兩個 frame。
-- `machopo` 的 Rust 那一側用 mimalloc，空出來的記憶體預設留 10 ms（arena 的再乘 10）才還給系統：Speedometer 的記憶體峰值比平台的 allocator 多約 13%（macOS，phys footprint；TodoMVC-jQuery 多約 40%）。`MIMALLOC_PURGE_DELAY=0` 立刻歸還，峰值只多約 6%，時間慢約 2.7%。Linux 和 Windows 上還沒量。C++ 那一側（V8）照舊用平台的 `malloc`。
+- `machopo` 的 Rust 那一側用 mimalloc，空出來的記憶體預設留 1 秒才還給系統，而且要之後有一條 thread 又空出一頁或整理自己的頁才會還，所以停著的 process 會一直握著；一條 thread 閒著時，別的 thread 替它釋放的也要等它下次配置才收。以前留得比較短（10 ms，arena 的再乘 10）時，Speedometer 的記憶體峰值比平台的 allocator 多約 13%（macOS，phys footprint；TodoMVC-jQuery 多約 40%）。`MIMALLOC_PURGE_DELAY=0` 立刻歸還，峰值只多約 6%，時間慢約 2.7%。Linux 和 Windows 上還沒量。C++ 那一側（V8）照舊用平台的 `malloc`。
 - mimalloc 延後的歸還落在當時那一次配置或釋放裡：剛釋放大量記憶體之後，一次普通的配置可能在 kernel 裡花 1.5 到 4.4 ms（以前 `gc_bench` 重播讀完幾 GB 的錄製之後，GC 的 scavenge 停頓因此偶爾有一次這麼長；`MIMALLOC_PURGE_DELAY=-1` 時沒有）。總成本不變，只是落在誰身上；還沒改成在 idle 時歸還。
 - `about:memory` 和 `bench.py memory` 看不到的：
   - Windows 說不出共用記憶體碰過多少。C 的 `malloc` 只有 process 自己的那一個 heap：顯示卡的驅動另外開的，和它直接向系統要的，都在「沒算到的」裡，所以 GPU process 的超過一成。

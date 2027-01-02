@@ -67,6 +67,7 @@ match memory::usage() {
 - **Linux 不靠區段的名字認 mimalloc**：匿名記憶體的名字要 kernel 開了 `CONFIG_ANON_VMA_NAME` 才有，Fedora 的沒有開。mimalloc 一次向系統要 1 GiB，和別人的區段隔開，所以區段裡只要有一個位址是它的，整段都是它的。有名字的 kernel 上也這樣問，兩種走同一條路。
 - `smaps` 一行一行讀：整份讀進來的話，讀的時候自己就多佔了 Rust 的記憶體。
 - **標籤 241 是我們選的**：mimalloc 預設的 100 和顯示卡的驅動一樣，分不開。在第一次配置之前設好。
+- **Windows 上 mimalloc 的頁用到哪裡、向系統要到哪裡**（`mi_option_page_commit_on_demand`；mimalloc 預設整頁先要足）：每條 thread 的每種大小各有自己的頁，放 84 到 512 KB 的一頁是 4 MB，而 Windows 把要了的都算進去，碰過沒有都一樣。另外兩個平台只算碰過的，不用設。`MIMALLOC_PAGE_COMMIT_ON_DEMAND=0` 改回整頁先要足。升級 mimalloc 時選項的號碼可能會變，變了就編不過（`PAGE_COMMIT_ON_DEMAND`）。
 - macOS 和 Windows 上走一遍所有區段，macOS 的 renderer 有上萬個，要幾毫秒，所以在收集的 thread 上做。
 - **Windows 的區段沒有名字**，照它怎麼來的分。總量（private bytes）把要了的都算進去，寫過沒有都一樣，所以這裡也是。
 

@@ -51,7 +51,7 @@ Rust 交回來的指標不一定管得到整塊。`Box<T>` 的指標照 Stacked 
 
 | 在哪裡 | 為什麼成立 |
 | --- | --- |
-| `name_blocks` 的 `mi_option_set` | 寫 mimalloc 的一個選項。在第一次配置裡、交給 mimalloc 之前叫一次，那時沒有別的 thread 在讀它（E1） |
+| `set_options` 的 `mi_option_set`、`mi_option_set_default` | 各寫 mimalloc 的一個選項。在第一次配置裡、交給 mimalloc 之前叫一次，那時沒有別的 thread 在讀它（E1）。號碼超出範圍時 mimalloc 什麼都不寫 |
 | `macos::of_mappings` 的 `sysconf` | 只回答 |
 | `macos::of_mappings` 的 `mach_vm_region_recurse` | 五個指標都指著活到呼叫結束的區域變數，`count` 是 `info` 有幾個 word，kernel 不會寫超過；只讀這個 process 自己的 map |
 | `macos::gpu` 的 `task_info` | 同上：`count` 是 `task_vm_info` 的長度。比較舊的系統少寫幾個 word，剩下的是 0 |

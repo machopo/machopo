@@ -77,7 +77,7 @@ fn read_environment() -> bool {
     if kept {
         memory::keep();
     }
-    usage::name_blocks();
+    usage::set_options();
     LEDGER.store(if kept { ON } else { OFF }, Ordering::Relaxed);
     kept
 }

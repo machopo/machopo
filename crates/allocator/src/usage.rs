@@ -120,19 +120,37 @@ impl Provider {
 #[cfg(target_os = "macos")]
 const RUST_TAG: std::ffi::c_int = 241;
 
-/// Names mimalloc's memory. Before its first block: what it has by then keeps
-/// the name it was made with.
+/// mimalloc's `mi_option_page_commit_on_demand`, which `libmimalloc-sys` has no
+/// name for: its place in the C enum.
+#[cfg(all(windows, not(miri)))]
+const PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
+// Another version may have moved it.
+#[cfg(all(windows, not(miri)))]
+const _: () = assert!(libmimalloc_sys::_mi_option_last == 47);
+
+/// Sets mimalloc's options. Before its first block: what it has by then stays
+/// as it was made.
 #[cfg(not(miri))]
-pub(crate) fn name_blocks() {
+pub(crate) fn set_options() {
     #[cfg(target_os = "macos")]
     // SAFETY: it writes one number, which only mimalloc reads, as it asks the
     // system for memory: no other thread is in it yet (E1).
     unsafe {
         libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_os_tag, RUST_TAG.into());
     }
+    // Windows counts what is committed, touched or not, against what the
+    // machine has, and a page of mimalloc's, which each thread has of each
+    // size, may be 4 MiB for the one block in it. (The others count what is
+    // touched, and mimalloc commits all it has there at once.) The default: the
+    // environment's own, `MIMALLOC_PAGE_COMMIT_ON_DEMAND`, goes before it.
+    #[cfg(windows)]
+    // SAFETY: as above (E1).
+    unsafe {
+        libmimalloc_sys::mi_option_set_default(PAGE_COMMIT_ON_DEMAND, 1);
+    }
 }
 #[cfg(miri)]
-pub(crate) fn name_blocks() {}
+pub(crate) fn set_options() {}
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -402,7 +420,7 @@ fn windows_malloc() -> Amount {
 /// isn't, and asking makes a system call, `getrusage`, that a process in its
 /// sandbox ends by.)
 #[cfg(any(all(test, not(miri)), windows))]
-fn committed() -> Option<u64> {
+pub(crate) fn committed() -> Option<u64> {
     let statistics = mimalloc::MiMalloc::stats_json().ok()?;
     committed_of(statistics.to_str().ok()?)
 }

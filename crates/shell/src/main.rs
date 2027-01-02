@@ -323,7 +323,7 @@ environment):
                            GC), nursery=BYTES (default: none).
   MIMALLOC_PURGE_DELAY     How long machopo's allocator (mimalloc, for the Rust
                            side) keeps freed memory before giving it back to
-                           the system, in ms (default 10); 0 gives it back at
+                           the system, in ms (default 1000); 0 gives it back at
                            once: less memory at its peak, a little slower.
   MACHOPO_MEMORY_PARTS         1 has about:memory say what Rust's memory is used for,
                            part by part, and how much of it is in use; it

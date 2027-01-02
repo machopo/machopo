@@ -25,12 +25,17 @@ fn with_ledger(name: &str, test: impl FnOnce()) {
         assert!(kept, "asked for a ledger, and none is kept");
         return test();
     }
-    let child = Command::new(std::env::current_exe().expect("this test's executable"))
+    passes_in_child(name, |child| child.env("MACHOPO_MEMORY_PARTS", "1"));
+}
+
+/// Runs the test called `name` in a process of its own, started as `with` has
+/// it.
+fn passes_in_child(name: &str, with: impl FnOnce(&mut Command) -> &mut Command) {
+    let mut child = Command::new(std::env::current_exe().expect("this test's executable"));
+    child
         .args(["--exact", &format!("tests::{name}"), "--nocapture"])
-        .env("MACHOPO_MEMORY_PARTS", "1")
-        .env(IN_CHILD, "1")
-        .output()
-        .expect("started");
+        .env(IN_CHILD, "1");
+    let child = with(&mut child).output().expect("started");
     let said = String::from_utf8_lossy(&child.stdout);
     assert!(
         child.status.success() && said.contains("1 passed"),
@@ -301,5 +306,32 @@ fn another_value_is_no_ledger() {
             child.status.success() && said.contains("1 passed"),
             "{said}"
         );
+    }
+}
+
+/// The first block of a page takes what it needs of the system, and not the
+/// page's 4 MiB; but for who starts the process with mimalloc's own variable
+/// for it. In processes of their own: other tests' blocks come and go.
+#[cfg(windows)]
+#[test]
+fn a_page_is_committed_as_it_fills() {
+    const VARIABLE: &str = "MIMALLOC_PAGE_COMMIT_ON_DEMAND";
+    if std::env::var_os(IN_CHILD).is_none() {
+        let name = "a_page_is_committed_as_it_fills";
+        passes_in_child(name, |child| child.env_remove(VARIABLE));
+        return passes_in_child(name, |child| child.env(VARIABLE, "0"));
+    }
+    let committed = || usage::committed().expect("said");
+    // What it says it in has its place from here on.
+    committed();
+    let before = committed();
+    // Of four sizes, whose pages are their own.
+    let blocks = [100, 200, 300, 400].map(|kib| vec![1_u8; kib << 10]);
+    let more = committed() - before;
+    drop(std::hint::black_box(blocks));
+    if std::env::var_os(VARIABLE).is_some() {
+        assert!(more >= 16 << 20, "{more}");
+    } else {
+        assert!((1_000 << 10..2 << 20).contains(&more), "{more}");
     }
 }
