@@ -1754,11 +1754,18 @@ mod tests {
     use super::*;
     use wgpu::DeviceType::*;
 
+    /// A device of the test's own. One is made at a time, as in `shared`: two
+    /// that look for EGL's adapters at once are in each other's way.
+    fn own_gpu() -> GpuContext {
+        let _making = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        GpuContext::new(None, &DeviceNeeds::default(), 0).unwrap()
+    }
+
     /// Large textures have no more of the driver's memory than they take, and give back that of
     /// each that goes, whichever stay. Only what wgpu's Metal has isn't told.
     #[test]
     fn large_textures_have_only_the_memory_that_they_take() {
-        let gpu = GpuContext::new(None, &DeviceNeeds::default(), 0).unwrap();
+        let gpu = own_gpu();
         let has = || {
             let report = gpu.device.generate_allocator_report()?;
             Some((report.total_reserved_bytes, report.total_allocated_bytes))
@@ -1877,11 +1884,7 @@ mod tests {
     /// machine's: a device with next to nothing takes little.
     #[test]
     fn a_device_takes_no_more_of_the_drivers_memory_than_it_may_soon_use() {
-        // One is made at a time, as in `shared`: two that look for EGL's
-        // adapters at once are in each other's way.
-        let making = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        let gpu = GpuContext::new(None, &DeviceNeeds::default(), 0).unwrap();
-        drop(making);
+        let gpu = own_gpu();
         let _texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
