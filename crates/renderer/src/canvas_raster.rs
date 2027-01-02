@@ -107,7 +107,7 @@ struct BacklogState {
     /// Script's batches' ops.
     ops: usize,
     frames: usize,
-    /// The thread is gone (or going): nobody waits for it.
+    /// The thread is gone: nobody waits for it.
     closed: bool,
 }
 
@@ -163,10 +163,6 @@ impl Backlog {
     fn close(&self) {
         self.state().closed = true;
         self.changed.notify_all();
-    }
-
-    fn is_closed(&self) -> bool {
-        self.state().closed
     }
 }
 
@@ -602,8 +598,9 @@ impl Drop for CanvasRaster {
         let Some(mut thread) = self.thread.take() else {
             return;
         };
-        // What is still queued isn't drawn: nobody will see it.
-        thread.backlog.close();
+        // What is still queued is drawn before it ends (in Chromium it is in the GPU process's
+        // hands by now): another window, or a worker's page, may have an image of it yet. It is
+        // no more than script waits for at times as it is.
         drop(thread.sender.take());
         if let Some(handle) = thread.handle.take() {
             drop(handle.join());
@@ -628,9 +625,6 @@ fn run(
     let _close = CloseOnExit(backlog.clone());
     let mut bitmaps: HashMap<u64, Bitmap> = HashMap::new();
     while let Ok(batch) = receiver.recv() {
-        if backlog.is_closed() {
-            return;
-        }
         let _span = trace_event::trace_event!("CanvasRaster::batch", ops = batch.ops);
         // Those after each other go to the GPU process as one.
         let mut on_gpu = Vec::new();
@@ -770,6 +764,8 @@ fn filled(size: Size, background: [u8; 4]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::time::{Duration, Instant};
+
     use compositor::GpuRasterLink;
     use compositor_paint::{FilterQuality, PaintFlags};
     use gfx::{Affine, Color, ImageData, RectF};
@@ -850,7 +846,6 @@ pub(crate) mod tests {
         for _ in 0..=MAX_FRAMES_BEHIND {
             backlog.add(0, true);
         }
-        assert!(backlog.is_closed());
     }
 
     /// What is sent is drawn in order, on the thread, pixels written
@@ -1428,15 +1423,36 @@ pub(crate) mod tests {
         assert!(!snapshot(&mut raster, id).wait_ready());
     }
 
-    /// A thread that is gone draws nothing more: the snapshots sent to it
-    /// never come, and nobody waits.
+    /// What was sent is drawn though its window is closed before it was: another may have an
+    /// image of it.
     #[test]
-    fn a_closed_thread_drops_what_it_is_sent() {
-        let mut raster = CanvasRaster::default();
+    fn what_was_sent_is_drawn_though_its_window_is_closed() {
+        let (mut raster, _, sent) = on_gpu();
         let (_resource, id) = bitmap(&mut raster);
-        raster.wait_for_idle_for_testing();
-        raster.thread.as_ref().expect("started").backlog.close();
-        // Seen closed when it takes the next batch, which it drops.
-        assert!(!snapshot(&mut raster, id).wait_ready());
+        let there = raster.new_resource_on_gpu(WANTED, ON_GPU).unwrap();
+        let resume = pause(&mut raster);
+        let ops = fill(Color::rgb(255, 0, 0));
+        raster.send(vec![Item::Draw { id, ops }], false);
+        let red = snapshot(&mut raster, id);
+        let mut items = Vec::new();
+        raster.draw(there.id(), fill(Color::BLACK), INFO, WANTED, &mut items);
+        let _image = raster.snapshot(there.id(), INFO, &mut items);
+        raster.send(items, false);
+
+        // The thread goes on once the window is closing, which would be heard at once if what
+        // is queued weren't to be drawn.
+        let backlog = raster.thread.as_ref().expect("started").backlog.clone();
+        let resumer = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !backlog.state().closed && start.elapsed() < Duration::from_millis(50) {
+                std::thread::yield_now();
+            }
+            resume.send(()).unwrap();
+        });
+        assert_eq!(*sent.lock().unwrap(), 0);
+        drop(raster);
+        resumer.join().unwrap();
+        assert_eq!(read(&red), [255, 0, 0, 255, 0, 0, 0, 0]);
+        assert!(*sent.lock().unwrap() > 0);
     }
 }
