@@ -7,7 +7,7 @@
 | 步驟 | 狀態 | 完成日期 |
 | --- | --- | --- |
 | 1. 裝得起來：`dist.py flatpak` 和 `try-flatpak`、app ID、聲音直接接、那句提醒；本機試 | ✅ 完成 | 2027-01-02 |
-| 1. 裝得起來：在 GitHub 的 `ubuntu-24.04` 上試 | 未開始 | |
+| 1. 裝得起來：在 GitHub 的 `ubuntu-24.04` 上試 | ✅ 完成 | 2027-01-02 |
 | 2. 每天發佈：鑰匙、DNS、workflow、Pages、下載頁 | 未開始 | |
 | 3. 實機：SteamOS、NVIDIA | 未開始 | |
 
@@ -32,9 +32,10 @@
 
 - **做出來的**：`MACHOPO_NIGHTLY=2027-01-02 MACHOPO_COMMIT=ebddab58` 打包的 `.tar.gz` 69,491,708 bytes，Flatpak 的庫 71,710,720 bytes，做一次約 3 秒。
 - **真的試過**：`dist.py try-flatpak` 全過。第一次要下載 runtime，這次的網路 15 秒；之後一次約 30 秒。
-- **Ubuntu 24.04 的容器**（Flatpak 1.14.6，gnome-keyring，沒有顯示卡，用 runtime 的 llvmpipe）：全過，50 秒，用的是 2027-01-01 的每日版。容器有特權，所以 GitHub 上 Flatpak 開不開得了 namespace 還沒有答案。
+- **Ubuntu 24.04 的容器**（Flatpak 1.14.6，gnome-keyring，沒有顯示卡，用 runtime 的 llvmpipe）：全過，50 秒，用的是 2027-01-01 的每日版。容器有特權，所以 GitHub 上開不開得了 namespace 要另外看（下一條）。
   - Ubuntu 上要另外裝 `librsvg2-common`：沒有它，Flatpak 看不懂 SVG 的圖示，不肯做。
   - Flatpak 安裝程式時要連 system bus，容器裡要自己開一個。
+- **GitHub**（`ubuntu-24.04`，`nightly-release.yml` 在 `0294` 的 `2f2a43916` 手動跑，不發佈）：全過。Flatpak 開得了 namespace，沒有顯示卡也能跑，不用改系統的設定。整個 job 2 分鐘：裝工具 32 秒，做 10 秒，試 76 秒（含下載 runtime）。三個平台的打包和同一個 commit 的 CI（lint、test）也都過。
 - **試裝抓不抓得到**：真的做出兩種壞的。沒有鑰匙圈的權限：重開之後 cookie 不見。沒有網路的權限：wasm 的頁面載入不了。
 - **聲音**：開視窗播 `flash-and-beep.mp4`，系統說播的是 `cpal-pulseaudio`；之前是 `ALSA plug-in [machopo]`。給不給 cookie 各跑一次，只差在這裡。
 - **視窗**：`WAYLAND_DEBUG=1` 看到 Flatpak 裡 `set_app_id("org.machopo.Machopo.Nightly")`，直接跑是 `set_app_id("machopo")`。終端機印的是 Flatpak 的那一句。
