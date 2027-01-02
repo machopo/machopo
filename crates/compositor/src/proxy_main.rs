@@ -667,7 +667,12 @@ impl CompositorRunner {
                     generation,
                 } => {
                     if let Some(proxy) = proxies.get_mut(&local_root) {
+                        let was_visible = proxy.is_visible();
                         proxy.on_image_decode_finished(kind, generation, &mut gpu);
+                        // It may have been what the page was to be hidden after.
+                        if was_visible && !proxies.values().any(ProxyImpl::is_visible) {
+                            gpu.hidden();
+                        }
                     }
                 }
             }

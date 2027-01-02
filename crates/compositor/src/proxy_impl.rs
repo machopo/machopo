@@ -216,6 +216,8 @@ pub(crate) struct ProxyImpl {
     /// Main-frame commit waiting for visible image decodes, or for canvases' pictures,
     /// before activating.
     pending_commit: Option<PendingCommit>,
+    /// It is to be hidden once that is drawn.
+    hides_once_drawn: bool,
     /// In-flight offscreen prepaint image decode batch (at most one per local
     /// root).
     pending_prepaint: Option<PendingDecode>,
@@ -320,6 +322,7 @@ impl ProxyImpl {
             notify_decode_done,
             next_decode_generation: SequenceNumber::starting_at(1),
             pending_commit: None,
+            hides_once_drawn: false,
             pending_prepaint: None,
             prepaint_attempted: HashSet::new(),
             pending_checker: None,
@@ -457,9 +460,19 @@ impl ProxyImpl {
     /// `Scheduler::SetVisible`: hidden, it asks for no `BeginFrame`s, and
     /// the input acks waiting for a frame are answered without one; shown
     /// again, it draws what it has at the next one.
+    ///
+    /// A commit whose canvases are on their way to the GPU process is drawn before it is
+    /// hidden ([`Self::draw_canvases_as_they_are`]), and not waited for here, where other
+    /// pages are drawn too: it stays shown that long.
     pub(crate) fn set_visible(&mut self, visible: bool, gpu: &mut GpuRaster) {
-        if visible == self.visible {
+        let waits_for_canvases = |pending: &PendingCommit| pending.cancel.is_none();
+        self.hides_once_drawn =
+            !visible && self.pending_commit.as_ref().is_some_and(waits_for_canvases);
+        if visible == self.visible || self.hides_once_drawn {
             return;
+        }
+        if !visible {
+            self.draw_canvases_as_they_are(gpu);
         }
         self.visible = visible;
         self.host_impl.set_visible(visible);
@@ -483,6 +496,16 @@ impl ProxyImpl {
         }
         self.break_input_acks_if_hidden();
         self.update_needs_begin_frame();
+    }
+
+    /// Before the tab is hidden, a frame shows what its canvases were drawn as last, if none
+    /// does yet: Viz keeps the last frame till the tab is shown again, so the pictures in it
+    /// are to be the ones that the canvases keep, not others beside them.
+    fn draw_canvases_as_they_are(&mut self, gpu: &mut GpuRaster) {
+        if self.needs_redraw && self.host_impl.shows_canvases() {
+            self.begin_frame_pending = false;
+            self.draw_or_answer(gpu);
+        }
     }
 
     /// A hidden tab draws no frame for an input ack to wait for.
@@ -988,6 +1011,9 @@ impl ProxyImpl {
                 }
                 if let Some(state) = self.unless_canvases_are_to_come(*pending.state) {
                     self.finish_commit_at(state, now, gpu);
+                    if self.hides_once_drawn {
+                        self.set_visible(false, gpu);
+                    }
                 }
             }
             DecodeKind::Prepaint => {
@@ -4283,24 +4309,111 @@ pub(crate) mod tests {
         assert_eq!(canvases_drawn(&s.viz), Some(2));
     }
 
-    /// Nor is one held that isn't drawn, as the page is hidden, or once it is.
+    /// What Viz keeps of a hidden tab has its canvases as they were drawn last: what is
+    /// committed and not drawn yet is, as the tab is hidden. Not if it was, or has none.
+    #[test]
+    fn a_hidden_tab_was_drawn_with_its_canvases_last_pictures() {
+        let (mut s, _, _) = setup_async_decode(false, None);
+        let page = || layer(display_list(Color::rgb(0, 200, 0)));
+        let now = Instant::now();
+        let committed = |s: &mut Setup| {
+            s.proxy.send_begin_main_frame(args(0));
+            s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);
+            s.viz.take();
+        };
+        drop(show_canvases_to_come(&mut s, page(), 2));
+        committed(&mut s);
+        assert_eq!(canvases_drawn(&s.viz), None, "no frame is due");
+        s.proxy.set_visible(false);
+        assert_eq!(canvases_drawn(&s.viz), Some(2));
+        let sent = s.viz.take();
+        assert!(matches!(sent[0], ToViz::Frame { .. }), "{sent:?}");
+        assert!(!sent.contains(&ToViz::DidNotProduceFrame), "{sent:?}");
+
+        // Drawn since, as it was shown again.
+        s.proxy.set_visible(true);
+        s.proxy.begin_frame_at(args(1), now);
+        assert_eq!(canvases_drawn(&s.viz), Some(2));
+        s.viz.take();
+        s.proxy.set_visible(false);
+        assert_eq!(canvases_drawn(&s.viz), None);
+        let sent = s.viz.take();
+        assert!(!sent.contains(&ToViz::DidNotProduceFrame), "{sent:?}");
+
+        s.proxy.set_visible(true);
+        s.host.set_layers([page()], Default::default());
+        committed(&mut s);
+        s.proxy.set_visible(false);
+        assert_eq!(canvases_drawn(&s.viz), None, "no canvas is shown");
+    }
+
+    /// That frame is what a `BeginFrame` that waits for the main thread gets: no other.
+    #[test]
+    fn a_begin_frame_is_answered_once_as_a_tab_is_hidden() {
+        let (mut s, _, _) = setup_async_decode(false, Some(Duration::from_secs(1)));
+        let page = layer(display_list(Color::rgb(0, 200, 0)));
+        let now = Instant::now();
+        drop(show_canvases_to_come(&mut s, page, 1));
+        s.proxy.send_begin_main_frame(args(0));
+        s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);
+        s.proxy.begin_frame_at(args(1), now);
+        s.proxy.set_needs_begin_main_frame(true);
+        s.proxy.begin_frame_at(args(2), now);
+        assert!(s.proxy.commit_deadline().is_some());
+        // As what is scrolled while it waits.
+        s.proxy.needs_redraw = true;
+        s.viz.take();
+        s.proxy.set_visible(false);
+        let answers = |sent: &ToViz| !matches!(sent, ToViz::NeedsBeginFrame(_));
+        let sent = s.viz.take();
+        assert_eq!(
+            sent.iter().filter(|sent| answers(sent)).count(),
+            1,
+            "{sent:?}"
+        );
+        assert!(s.proxy.commit_deadline().is_none());
+        // Nor as the main thread does without that frame.
+        s.proxy.begin_main_frame_aborted();
+        let sent = s.viz.take();
+        assert!(!sent.iter().any(answers), "{sent:?}");
+    }
+
+    /// A page is hidden while its commit waits for its canvases: once they have all come and
+    /// are drawn. Not if it is shown again before.
+    #[test]
+    fn a_page_is_hidden_once_the_canvases_it_waits_for_are_drawn() {
+        for shown_again in [false, true] {
+            let (mut s, _, notified) = setup_async_decode(false, None);
+            let page = layer(display_list(Color::rgb(0, 200, 0)));
+            let now = Instant::now();
+            let mut to_come = show_canvases_to_come(&mut s, page, 2);
+            s.proxy.send_begin_main_frame(args(0));
+            s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);
+            s.proxy.set_visible(false);
+            if shown_again {
+                s.proxy.set_visible(true);
+            }
+            while let Some(canvas) = to_come.pop() {
+                assert!(s.proxy.is_visible() && s.proxy.pending_commit.is_some());
+                drop(canvas);
+                for (kind, generation) in std::mem::take(&mut *notified.lock().unwrap()) {
+                    s.proxy.on_image_decode_finished_at(kind, generation, now);
+                }
+            }
+            assert!(s.proxy.pending_commit.is_none());
+            assert_eq!(s.proxy.is_visible(), shown_again);
+            let drawn = (!shown_again).then_some(2);
+            assert_eq!(canvases_drawn(&s.viz), drawn);
+        }
+    }
+
+    /// Nor is a commit held that isn't drawn, as the page is hidden.
     #[test]
     fn a_hidden_pages_commit_waits_for_no_canvas() {
         let (mut s, _, notified) = setup_async_decode(false, None);
         let page = || layer(display_list(Color::rgb(0, 200, 0)));
         let now = Instant::now();
-        let to_come = show_canvases_to_come(&mut s, page(), 1);
-        s.proxy.send_begin_main_frame(args(0));
-        s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);
-        assert!(s.proxy.pending_commit.is_some());
         s.proxy.set_visible(false);
-        assert!(s.proxy.pending_commit.is_none());
-        drop(to_come);
-        let told = std::mem::take(&mut *notified.lock().unwrap());
-        for (kind, generation) in told {
-            s.proxy.on_image_decode_finished_at(kind, generation, now);
-        }
-
         let _to_come = show_canvases_to_come(&mut s, page(), 1);
         s.proxy.send_begin_main_frame(args(0));
         s.proxy.commit_at(commit(&mut s.host, Vec::new()), now);

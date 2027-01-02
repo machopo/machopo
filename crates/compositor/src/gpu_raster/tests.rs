@@ -31,8 +31,8 @@ use crate::fake_gpu::FakeGpu;
 use crate::layer_tree_host_impl::LayerTreeHostImpl;
 use crate::proxy_impl::tests::large_test_png;
 use crate::{
-    ClientSharedImage, CompositorHandle, CompositorSender, LayerId, LayerTreeFrameSink,
-    LayerTreeHost, LayerTreeSettings, PictureLayer, ProxyMain,
+    ClientSharedImage, CompositorHandle, CompositorSender, Layer, LayerId, LayerTreeFrameSink,
+    LayerTreeHost, LayerTreeSettings, PictureLayer, ProxyMain, Texture, TextureLayer,
 };
 
 const SINK: FrameSinkId = FrameSinkId {
@@ -1929,4 +1929,48 @@ fn what_canvases_are_drawn_with_goes_as_the_last_page_is_hidden() {
     process.pages[0].host.set_needs_begin_main_frame(true);
     process.settle();
     assert!(process.of_canvases.take().is_empty());
+}
+
+/// And as the last is hidden later, since a canvas of its is on its way.
+#[test]
+fn what_canvases_are_drawn_with_goes_as_the_last_page_is_hidden_late() {
+    let mut process = Process::new();
+    process.says(GpuRasterClientMsg::On {
+        image_bytes: 0,
+        canvas_bytes: 1 << 30,
+    });
+    process.open_with(page(100.0), false);
+    let size = Size::new(128, 128);
+    let canvas = process.canvases.canvas(size).unwrap();
+    let (_shown, picture) = canvas.next_picture();
+    let drawn = crate::CanvasToDraw {
+        picture,
+        over: None,
+        ops: Vec::new(),
+        opaque: true,
+    };
+    process.canvases.draw(vec![drawn], &RasterCache::default());
+    assert_eq!(process.of_canvases.batches().len(), 1);
+
+    let (image, to_come) = process.canvases.to_come(());
+    let texture = TextureLayer {
+        id: LayerId(2),
+        bounds: size.to_f32(),
+        texture: Some(Texture::Image { image, size }),
+        nearest_neighbor: false,
+        properties: Default::default(),
+    };
+    let shown = &mut process.pages[0];
+    let layers = [Layer::from(page(100.0)), Layer::Texture(texture)];
+    shown.host.set_layers(layers, Default::default());
+    shown.host.set_needs_begin_main_frame(true);
+    assert_eq!(shown.to_viz.recv_timeout(TIMEOUT), Ok(ToViz::Needs(true)));
+    process.begin_frame(&process.pages[0]);
+    process.pages[0].host.commit(Vec::new());
+    process.pages[0].host.set_visible(false);
+    process.settle();
+    assert!(process.of_canvases.take().is_empty(), "it is shown yet");
+    drop(to_come);
+    process.settle();
+    assert!(process.of_canvases.lets_go());
 }
