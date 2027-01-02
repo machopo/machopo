@@ -377,8 +377,9 @@ read-fonts = "0.47"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Rust's allocator in the `machopo` executable (`allocator`): mimalloc v3, built with
 # `cc`, as Chromium's allocations go through PartitionAlloc; the platform's
-# malloc stays C++'s (V8, Skia).
-mimalloc = "0.1.52"
+# malloc stays C++'s (V8, Skia). `no_thp`: on Linux it would else ask for huge
+# pages, and each of its many pages with a few blocks in it then takes 2 MiB.
+mimalloc = { version = "0.1.52", features = ["no_thp"] }
 # Its options, which `mimalloc` has no function for.
 libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 # FxHash, for tables keyed by machopo's own ids or a fixed set of names, where a

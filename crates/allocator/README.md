@@ -68,6 +68,7 @@ match memory::usage() {
 - `smaps` 一行一行讀：整份讀進來的話，讀的時候自己就多佔了 Rust 的記憶體。
 - **標籤 241 是我們選的**：mimalloc 預設的 100 和顯示卡的驅動一樣，分不開。在第一次配置之前設好。
 - **Windows 上 mimalloc 的頁用到哪裡、向系統要到哪裡**（`mi_option_page_commit_on_demand`；mimalloc 預設整頁先要足）：每條 thread 的每種大小各有自己的頁，放 84 到 512 KB 的一頁是 4 MB，而 Windows 把要了的都算進去，碰過沒有都一樣。另外兩個平台只算碰過的，不用設。`MIMALLOC_PAGE_COMMIT_ON_DEMAND=0` 改回整頁先要足。升級 mimalloc 時選項的號碼可能會變，變了就編不過（`PAGE_COMMIT_ON_DEMAND`）。
+- **Linux 上不跟系統要 2 MB 的大頁**（mimalloc 的 `no_thp`；它預設會要）：要了的話，一頁裡只有幾個 byte 也佔 2 MB，空白頁的三個 process 因此多佔約 50 MB。Chromium、Firefox 和 WebKit 的 allocator 也不要。系統設成一律給的（`/sys/kernel/mm/transparent_hugepage/enabled` 是 `always`）照樣會給，那時用 `MIMALLOC_ALLOW_THP=0` 關掉。
 - macOS 和 Windows 上走一遍所有區段，macOS 的 renderer 有上萬個，要幾毫秒，所以在收集的 thread 上做。
 - **Windows 的區段沒有名字**，照它怎麼來的分。總量（private bytes）把要了的都算進去，寫過沒有都一樣，所以這裡也是。
 

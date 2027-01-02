@@ -309,6 +309,28 @@ fn another_value_is_no_ledger() {
     }
 }
 
+/// Linux is not asked for huge pages: a block of a few bytes would take 2 MiB
+/// where nothing else is yet, which is so in each process for most sizes.
+#[cfg(all(target_os = "linux", not(miri)))]
+#[test]
+fn no_huge_pages_are_asked_for() {
+    let block = std::hint::black_box(Box::new(1_u64));
+    let address = std::ptr::from_ref(&*block).addr();
+    let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read");
+    let has_it = |line: &str| {
+        let (start, end) = line.split_once(' ')?.0.split_once('-')?;
+        let at = |hex| usize::from_str_radix(hex, 16).ok();
+        Some((at(start)?..at(end)?).contains(&address))
+    };
+    let flags = smaps
+        .lines()
+        .skip_while(|line| has_it(line) != Some(true))
+        .find_map(|line| line.strip_prefix("VmFlags:"))
+        .expect("the block's mapping");
+    // `hg` is `MADV_HUGEPAGE`'s.
+    assert!(flags.split_whitespace().all(|flag| flag != "hg"), "{flags}");
+}
+
 /// The first block of a page takes what it needs of the system, and not the
 /// page's 4 MiB; but for who starts the process with mimalloc's own variable
 /// for it. In processes of their own: other tests' blocks come and go.
