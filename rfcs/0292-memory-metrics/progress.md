@@ -15,6 +15,9 @@
 | 　1c-2 Windows | ✅ | 2027-01-01 |
 | 2. 總帳的標，所有 process | ✅ macOS | 2027-01-01 |
 | 3. 顯示卡和共用記憶體的種類 | ✅ macOS | 2027-01-02 |
+| 第 2、3 段在另外兩個平台上跑，照「2 和 3，Linux 和 Windows」的步驟 | 🔄 | |
+| 　Linux | | |
+| 　Windows | | |
 
 ## 驗收
 
@@ -347,3 +350,24 @@
 
 - Linux 和 Windows 沒有編過、跑過：`ipc` 兩個平台的 `memory.rs` 和 `channel.rs`、`viz_platform` 的 `PlatformPresenter::buffers`。種類的基準數字也還沒有。
 - 真的視窗沒有開過：表裡的都是 headless 的，視窗只有一張。
+
+### 2 和 3，Linux 和 Windows
+
+2027-01-02 把 branch 接到 `main` 的 `7cf96ff39`，讓兩台可以開始。**這兩段在這兩個平台上沒有編過**，第一步可能就要修。兩台各做下面的步驟，結果寫在這一節，各平台一段；找到的錯和修法也寫在這裡，一件事一個改動。作法有得選的，先列選項問過再做。
+
+branch 重寫過歷史，本機有舊的要 `git fetch` 之後 `git reset --hard origin/0292`，先確認沒有自己未提交的東西。`vello` 的 fork 也換了 commit，Cargo 會自己抓。
+
+只有這兩個平台會編、這兩段改過的程式：`crates/ipc/src/platform/{linux,windows}/{memory,channel}.rs`、`crates/ipc/tests/it/linux_channel.rs`、`crates/viz_platform/src/linux/{dmabuf,wayland}.rs`、`crates/viz_platform/src/windows/dcomp.rs`。
+
+1. **編得過**：`cargo clippy --workspace --all-targets -- -D warnings`。
+2. **測試**：`cargo test --workspace`。先看這幾個，失敗時是平台的程式錯了，還是門檻只適合 macOS，要分清楚：
+   - `shell` 的 `memory_usage` 的三個：已知大小的東西算給它的部分，每個 process 的「其他」不到百分之一；顯示卡和共用記憶體的每一種都有。門檻是在 macOS 上定的。過了之後連跑 12 次：`cargo test -p shell --test it memory_usage`。
+   - `viz` 的 `counted`：每一種 texture 算成它的種類。
+   - `ipc` 的 `a_host_and_a_child_talk`、`direct_between`：共用記憶體的種類。
+3. **Rust 的「其他」**（第 2 段的驗收）：`python3 scripts/bench.py memory youtube`，每個 process 的「其他」不到 Rust 在用的一成。一個一個 process 的在 `target/bench/memory/memory.json`。
+4. **顯示卡的種類**（第 3 段的驗收），機器空著：`python3 scripts/bench.py memory hackernews --seconds 10`，再換成 `github`、`mdn`、`wikipedia`、`youtube`、`stripe`、`cnn` 各跑一次。每份報告（`target/bench/memory/memory.md`，下一次會蓋掉）都有一欄是空白頁的。錄檔不在 repo 裡，從 macOS 那台複製 `../third_party/recorded_pages/`，或用 `bench.py raster --record` 自己錄。像 `details.md` 的「錄好的七頁」那樣列表。
+   - Windows：顯示卡在用的裡，「Other」要不到兩成。空白頁的也列：驅動自己要的比 macOS 多（第 1 段量到空白頁的 GPU process 就握著 76 MB），`wgpu` 在 D3D12 上又是一大塊一大塊要的，所以可能過不了。過不了時說得出剩下的是什麼，再決定要不要補、或改驗收。
+   - Windows：`cnn` 有影片，看「Video」有沒有超過驅動說的，也就是「Other」是 0：macOS 上因為兩個數字不是同時讀的，偶爾差一張畫面；每次都是 0 就是算了兩次。
+   - Linux：AMD 的驅動說不出在用多少，所以沒有「Other」，只看每一種合不合理，和 macOS 的差在哪裡。有別的顯示卡能說時，和 Windows 一樣看。
+   - 兩台都看「Raster」：它是 `vello` 自己說的，每頁應該和 macOS 的差不多（8 到 13 MB）。
+5. **真的視窗**：`python3 scripts/bench.py memory --watch about:memory`，開一個網站，改視窗的大小，回來重新整理。「Window」要跟著變，大約是視窗的像素 × 4 bytes × 張數；關掉分頁之後，「Tiles」和「Raster」要降下來。
