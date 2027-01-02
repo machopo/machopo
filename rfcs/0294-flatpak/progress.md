@@ -9,7 +9,8 @@
 | 1. 裝得起來：`dist.py flatpak` 和 `try-flatpak`、app ID、聲音直接接、那句提醒；本機試 | ✅ 完成 | 2027-01-02 |
 | 1. 裝得起來：在 GitHub 的 `ubuntu-24.04` 上試 | ✅ 完成 | 2027-01-02 |
 | 2. 每天發佈：合併三天的庫（`dist.py flatpak-site`），workflow 分成簽、試、發佈、放上 Pages | ✅ 寫完，還沒有在 GitHub 上跑 | 2027-01-02 |
-| 2. 每天發佈：鑰匙、Pages 的網域、DNS、`nightly.yml`、下載頁 | 未開始 | |
+| 2. 每天發佈：鑰匙、Pages 的網域、DNS | ✅ 完成 | 2027-01-02 |
+| 2. 每天發佈：`nightly.yml`、第一次真的發佈、下載頁 | 進行中：`nightly.yml` 的權限給了，下載頁寫好了、還沒有放上去 | |
 | 3. 實機：SteamOS、NVIDIA | 未開始 | |
 
 ## 驗收
@@ -54,4 +55,8 @@
 - **合併三天的庫**：做了三天份的，`dist.py flatpak-site` 合成一個 213,710,924 bytes 的網站，從本機的伺服器給 Flatpak。從第 1 天更新得到第 3 天；第 2 天和第 1 天也都退得回去。只放第 3 天的話，要第 2 天的會得到 404。
 - **workflow**：`actionlint` 剩下的是它不認得的 `job.workflow_*` 和一條原本就有的建議。分開之後的還沒有在 GitHub 上跑。
 - **產生鑰匙的步驟**：產生、備份、從備份還原，用一把丟掉的鑰匙和假的密碼視窗照著跑過；`gh` 的那幾行沒有。原本的寫法在讀回備份時不會再問密碼，所以加了 `--no-symkey-cache`。
-- **測試**：`dist_test.py` 78 個通過；mutation test 33 個（第 1 段的 26 個和新的 7 個）全抓到；八項 `sanity.py`、fmt 通過。
+- **鑰匙**：使用者照步驟做好，指紋 `A3EE C078 A07F 1578 770A  A9AC EB92 E081 471B 71ED`。匯出的檔案裡沒有私鑰，`linux-signing` 只准 `main` 用。
+- **網域**：先在 `nightly-builds` 的 Pages 設 `pkg.machopo.org`，再加 DNS；`http://pkg.machopo.org/` 由 GitHub 回答（404，還沒有東西）。
+- **下載頁**：在本機編過，寬和窄的各截圖看過一次。裡面的 `.flatpakref` 是用 `dist.py` 的 `flatpakref` 和使用者給的公鑰做的，第一次真的簽出來時要和那一份比。
+- **測試**：`dist_test.py` 79 個通過；mutation test 35 個（第 1 段的 26 個和新的 9 個）全抓到。
+- **rebase 到 `main`（`c41fb3a94`）**：RFC 0293 同一天拿掉了 Windows 的 zip，`dist.py` 和 workflow 有衝突，解完再用真的 Flatpak 跑一次 `try-flatpak`，全過。`cargo test --workspace` 12960 個全過（在 `9d0df5d9c` 上跑的，之後的兩個 commit 沒有動 Rust）；clippy、fmt、八項 `sanity.py`、`protocol_overview.py --check` 都過。clippy 先抓到一個 `main` 上就有的：一個測試建的 texture 沒有註明不用算，補了。

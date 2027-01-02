@@ -59,7 +59,7 @@ flatpak install https://machopo.org/download/machopo-nightly.flatpakref
 
 ### 怎麼做出來
 
-`scripts/dist.py` 多一個 `flatpak <tar.gz>`：解開 `.tar.gz`，照下面的樣子擺好，用 `flatpak build-finish`、`build-export`、`build-update-repo` 做成一個庫，打包成一個 `.tar`，旁邊放 `.flatpakref`。從 `.tar.gz` 做，兩種下載檔的內容才一定相同，和 Windows 的安裝程式從 zip 做是同一個理由。Firefox 官方的也是這樣把編好的包起來。不用 `flatpak-builder`：它是給從原始碼編的人用的。
+`scripts/dist.py` 多一個 `flatpak <tar.gz>`：解開 `.tar.gz`，照下面的樣子擺好，用 `flatpak build-finish`、`build-export`、`build-update-repo` 做成一個庫，打包成一個 `.tar`，旁邊放 `.flatpakref`。從 `.tar.gz` 做，兩種下載檔的內容才一定相同。Firefox 官方的也是這樣把編好的包起來。不用 `flatpak-builder`：它是給從原始碼編的人用的。
 
 有兩件事 Flatpak 的工具要先裝 SDK（1 GB 以上）才肯做，我們自己寫，簽章的那台機器就只要 `flatpak` 和 `gpg`：開頭四行的 `metadata`（`build-init` 的工作），和 Discover、「軟體」讀的那份目錄（`appstreamcli compose` 的工作，就是說明加上兩種大小的圖示）。
 
