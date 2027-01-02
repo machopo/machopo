@@ -14,8 +14,7 @@ names and has no file of.
 `write` fails when a crate's license has no text, or isn't one of `ALLOWED`:
 someone has to read it before anyone downloads it.
 
-Standard library only, and of Python 3.10, which the Linux runner that builds
-the download has.
+Standard library only, and of Python 3.12, which the Linux runners have.
 """
 
 from __future__ import annotations

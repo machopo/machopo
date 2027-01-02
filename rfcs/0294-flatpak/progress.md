@@ -10,6 +10,7 @@
 | 1. 裝得起來：在 GitHub 的 `ubuntu-24.04` 上試 | ✅ 完成 | 2027-01-02 |
 | 2. 每天發佈：合併三天的庫（`dist.py flatpak-site`），workflow 分成簽、試、發佈、放上 Pages | ✅ 寫完，還沒有在 GitHub 上跑 | 2027-01-02 |
 | 2. 每天發佈：鑰匙、Pages 的網域、DNS | ✅ 完成 | 2027-01-02 |
+| 2. 每天發佈：拿掉 `.tar.gz`（已決定的事項第 4 條） | ✅ 寫完，第一次真的發佈之後才 merge | 2027-01-02 |
 | 2. 每天發佈：`nightly.yml`、第一次真的發佈、下載頁 | 進行中：`nightly.yml` 的權限給了，下載頁寫好了、還沒有放上去 | |
 | 3. 實機：SteamOS、NVIDIA | 未開始 | |
 
@@ -23,7 +24,7 @@
 | 開著時更新得到，照樣開得了新的分頁 | `dist.py try-flatpak` |
 | 換鑰匙不中斷；別人簽的和被改過的不收 | `dist.py try-flatpak` |
 | 移除得掉 | `dist.py try-flatpak` |
-| 權限就是說好的五個，內容和 `.tar.gz` 一樣 | `dist_test.py`（`LayOut`） |
+| 權限就是說好的五個，內容就是編出來的 | `dist_test.py`（`LayOut`） |
 | 聲音直接接 PulseAudio | 第 1 段：開視窗播，看系統說是誰在播 |
 | 視窗的 app ID 是 Flatpak 的名稱 | `shell` 的 `windows_are_named_as_their_desktop_entry`；第 1 段開視窗看過 |
 | 裝不起來的那天不發佈 | `dist_test.py`（`Release`：`publish` 等 `try-flatpak`） |
@@ -60,3 +61,11 @@
 - **下載頁**：在本機編過，寬和窄的各截圖看過一次。裡面的 `.flatpakref` 是用 `dist.py` 的 `flatpakref` 和使用者給的公鑰做的，第一次真的簽出來時要和那一份比。
 - **測試**：`dist_test.py` 79 個通過；mutation test 35 個（第 1 段的 26 個和新的 9 個）全抓到。
 - **rebase 到 `main`（`c41fb3a94`）**：RFC 0293 同一天拿掉了 Windows 的 zip，`dist.py` 和 workflow 有衝突，解完再用真的 Flatpak 跑一次 `try-flatpak`，全過。`cargo test --workspace` 12960 個全過（在 `9d0df5d9c` 上跑的，之後的兩個 commit 沒有動 Rust）；clippy、fmt、八項 `sanity.py`、`protocol_overview.py --check` 都過。clippy 先抓到一個 `main` 上就有的：一個測試建的 texture 沒有註明不用算，補了。
+
+### 拿掉 `.tar.gz`（2027-01-02）
+
+- **真的做一次**（`9e854913f` 加上這次的改動）：`dist.py package` 編 5 分 38 秒，交給簽的那一包 222,300,160 bytes，Flatpak 的庫 75,028,480 bytes；`try-flatpak` 全過。
+- **裝舊的一天**：Release 的說明裡的兩行，沒裝過、蓋過從另一個庫裝的、換回那個庫的，都成功。
+- **家目錄的檔案**：Flatpak 裡開 `file:` 的頁面會說找不到；加 `--filesystem=home:ro` 就打得開。
+- **同時開兩個**：第二個的 `--user-data-dir` 要在 `~/.var/app/org.machopo.Machopo.Nightly/` 底下，試過。
+- **測試**：`dist_test.py` 78 個通過；mutation test 40 個全抓到。還沒有在 GitHub 上跑，編的機器換成 `ubuntu-24.04` 也是。

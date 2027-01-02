@@ -2,23 +2,25 @@
 """The machopo that is built for people to download (`nightly-release.yml`
 builds it every day):
 
-    python3 scripts/dist.py package         # what this platform's people download, into target/dist/
+    python3 scripts/dist.py package         # what this platform's people download, or what it is made of
     python3 scripts/dist.py smoke FILE      # whether that, or an executable, runs at all
     python3 scripts/dist.py sign FILE.dmg   # signs macOS's as ours, and has Apple check it
-    python3 scripts/dist.py flatpak FILE.tar.gz  # the Flatpak that has what Linux's .tar.gz has
+    python3 scripts/dist.py flatpak FILE.tar  # the Flatpak of what `package` packed on Linux
     python3 scripts/dist.py try-flatpak FILE.tar  # whether that installs, runs, is updated and removed
     python3 scripts/dist.py flatpak-site FILE.tar …  # what is served of the last days', into target/dist/
     python3 scripts/dist.py sources         # the source it was built from, into target/dist/
 
 `package` builds machopo as it is measured (the `perf` profile), without its
 debug info, and puts what it needs and every license beside it: a `.dmg` with
-`Machopo.app` on macOS, an installer on Windows, a `.tar.gz` on Linux.
+`Machopo.app` on macOS, an installer on Windows, and on Linux what a Flatpak
+has, which is made and signed somewhere else: nothing that builds machopo is to
+have the key.
 `MACHOPO_NIGHTLY` (a day) and `MACHOPO_COMMIT` in the environment are what it
 then says it is.
 
 Inno Setup makes the installer, which `package` downloads once. What it does on
 the machine it is run on is in `resources/windows/installer.iss`. It is of a
-nightly only: its version is a day's. What it installs is left beside it too, in
+nightly only, as a Flatpak is: its version is a day's. What it installs is left beside it too, in
 a folder, for `smoke` to compare with.
 
 `smoke` unpacks a download first, and starts the machopo in it, with what it
@@ -37,16 +39,16 @@ over the one it was given. What it needs is in the environment (`SIGNING`
 below), for this command alone: nothing that builds or tries machopo is to be
 given it.
 
-`flatpak` puts a `.tar.gz` that `package` made into a repository of Flatpak's,
-packed beside it as it is to be served, with the `.flatpakref` that people
+`flatpak` puts what `package` packed on Linux into a repository of Flatpak's,
+itself packed beside it as it is to be served, with the `.flatpakref` that people
 install it by. It is signed with the key in the environment (`FLATPAK_KEY`
 below), for this command alone, as `sign`'s are; `--throwaway-key` makes one
 instead, for a repository that is only tried. It runs nothing of machopo's.
 
 `try-flatpak` serves that on this machine and has Flatpak install it, as its
 users do, then goes through what is ahead of them: the next day's while
-machopo is open, one that isn't ours, another key. Those it makes of the
-`.tar.gz` beside it, with keys of its own. Nothing of the user's is touched:
+machopo is open, one that isn't ours, another key. Those it makes of what the
+Flatpak was made of, beside it, with keys of its own. Nothing of the user's is touched:
 Flatpak has a folder in `target/`, which keeps the runtime it downloads, and
 machopo a home and a keyring that are gone afterwards.
 
@@ -57,8 +59,7 @@ what that index names.
 `sources` packs machopo's and our FFmpeg's, which the LGPL has us give out in
 the place the downloads are given out in.
 
-Standard library only, and of Python 3.10, which the Linux runner that builds
-the download has. Exits non-zero on failure.
+Standard library only, and of Python 3.12, which the Linux runners have. Exits non-zero on failure.
 """
 
 from __future__ import annotations
@@ -139,7 +140,7 @@ RESOURCES = ROOT / "resources"
 # the newest never changes.
 ARCHIVES = {"aarch64-apple-darwin": "machopo-aarch64-apple-darwin.dmg",
             "x86_64-pc-windows-msvc": "machopo-x86_64-pc-windows-msvc-setup.exe",
-            "x86_64-unknown-linux-gnu": "machopo-x86_64-unknown-linux-gnu.tar.gz"}
+            "x86_64-unknown-linux-gnu": "machopo-x86_64-unknown-linux-gnu-flatpak.tar"}
 # What macOS lets `Machopo.app` do that its hardened runtime doesn't.
 ENTITLEMENTS = RESOURCES / "macos" / "machopo.entitlements"
 # What `sign` reads in the environment: the certificate with its key (a
@@ -166,10 +167,10 @@ CANT_PROCEED = 7
 INSTALLED = "installed"
 SYMBOLS = "machopo-x86_64-pc-windows-msvc-symbols.zip"
 # What the installer and the Flatpak install is named, to Windows and in every
-# desktop's menu.
+# desktop's menu (the `.desktop` in `resources/linux/` has it too).
 APP = "Machopo Nightly"
-# The Flatpak that is made of Linux's download: its name, and which of
-# Flathub's runtimes it runs on (`org.freedesktop.Platform`).
+# Linux's Flatpak: its name, and which of Flathub's runtimes it runs on
+# (`org.freedesktop.Platform`).
 FLATPAK, BRANCH, RUNTIME = "org.machopo.Machopo.Nightly", "nightly", "26.08"
 # All it may do outside of its sandbox. The last is for the system's keyring,
 # which has the key that its cookies are encrypted with.
@@ -180,8 +181,10 @@ PERMISSIONS = ["--share=network", "--socket=wayland", "--socket=pulseaudio", "--
 # lets in whom it has given its socket. PulseAudio's own client sends zeros
 # then; the one machopo is built with sends nothing, and is turned away.
 PULSE_COOKIE = "share/machopo/pulse-cookie"
-# Its repository, packed, and what installs it from where that is served.
-REPOSITORY = "machopo-x86_64-unknown-linux-gnu-flatpak.tar"
+# What it is made of, which nobody but `flatpak` is given; its repository,
+# packed; and what installs it from where that is served.
+UNSIGNED = "machopo-x86_64-unknown-linux-gnu-unsigned.tar"
+REPOSITORY = ARCHIVES["x86_64-unknown-linux-gnu"]
 FLATPAKREF = "machopo-nightly.flatpakref"
 SERVED_AT = "https://pkg.machopo.org/flatpak/"
 # The key that whoever installed it knows, by its fingerprint: nobody's Flatpak
@@ -383,12 +386,13 @@ def read_me(version: str, target: str) -> str:
         "aarch64-apple-darwin": "A Mac with Apple silicon. It is built for macOS 11 or later, and tried on 15.",
         "x86_64-pc-windows-msvc": "Windows 11 (x86-64). Before 24H2, a console window opens with it. The two DLLs\n"
                                   "beside machopo.exe are Microsoft's C runtime, which it needs.",
-        "x86_64-unknown-linux-gnu": "x86-64, glibc 2.35 or later, a Wayland desktop, and the system's\n"
-                                    "libasound, libfontconfig and libgcc_s. H.264 and AAC need FFmpeg's\n"
-                                    "libavcodec, version 60 or later, from your distribution.",
+        "x86_64-unknown-linux-gnu": "x86-64 and a Wayland desktop. All else is in the Flatpak's runtime.",
     }[target]
-    where = ("in `Machopo.app`, in `Contents/Resources/licenses`" if target.endswith("darwin")
-             else "in the folder `licenses`")
+    where = {
+        "aarch64-apple-darwin": "in `Machopo.app`, in `Contents/Resources/licenses`",
+        "x86_64-pc-windows-msvc": "in the folder `licenses`",
+        "x86_64-unknown-linux-gnu": "in the Flatpak, in `/app/share/licenses`",
+    }[target]
     return f"""{version}
 
 An experimental web browser: https://machopo.org
@@ -629,46 +633,45 @@ def pack_setup(stage: Path, setup: Path, said: str) -> None:
     shutil.copytree(stage, installed)
 
 
-def pack_linux(stage: Path, archive: Path, built: Built) -> None:
+def pack_linux(stage: Path, archive: Path, built: Built, said: str) -> None:
     shutil.copy(built.executable, stage / "machopo")
     run(["strip", "--strip-debug", stage / "machopo"])
-    shutil.copyfile(RESOURCES / "linux" / "machopo.desktop", stage / "machopo.desktop")
-    for name in ("machopo.svg", "machopo.png"):
-        shutil.copyfile(RESOURCES / "icon" / name, stage / name)
-    tar_folder(stage, archive)
+    build = stage.with_name("build")
+    lay_out(stage, build, said)
+    tar_folder(build, archive)
 
 
-def tar_folder(stage: Path, archive: Path) -> None:
-    def nobodys(entry: tarfile.TarInfo) -> tarfile.TarInfo:
+def tar_folder(folder: Path, archive: Path, without: typing.Container[str] = ()) -> None:
+    """Packs what is in `folder`, but for what is named in `without`."""
+    def nobodys(entry: tarfile.TarInfo) -> tarfile.TarInfo | None:
         """Not whoever packed it, whom nobody else's system knows; and the
         executable runs, wherever it was packed."""
+        if entry.name.split("/")[0] in without:
+            return None
         entry.uid = entry.gid = 0
         entry.uname = entry.gname = "root"
-        entry.mode = 0o755 if entry.isdir() or entry.name == "machopo/machopo" else 0o644
+        entry.mode = 0o755 if entry.isdir() or entry.name == "files/bin/machopo" else 0o644
         return entry
 
-    with tarfile.open(archive, "w:gz", compresslevel=9) as file:
-        file.add(stage, "machopo", filter=nobodys)
+    # Not compressed: what is large in a repository is, and the other is only
+    # handed on.
+    with tarfile.open(archive, "w") as file:
+        for path in sorted(folder.iterdir()):
+            file.add(path, path.name, filter=nobodys)
 
 
-def unpack(archive: Path, folder: Path) -> Path:
-    """Unpacks a download as its people do; the machopo in it."""
-    if archive.name.endswith(".tar.gz"):
-        with tarfile.open(archive) as file:
-            file.extractall(folder, filter="data")
-        return folder / "machopo" / "machopo"
-    if archive.suffix == ".dmg":
-        disk = folder / "disk"
-        disk.mkdir()
-        run(["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", disk, archive])
-        try:
-            # Off the disk image, as into Applications: `ditto` keeps what
-            # the signature covers.
-            run(["ditto", disk / "Machopo.app", folder / "Machopo.app"])
-        finally:
-            run(["hdiutil", "detach", disk])
-        return folder / "Machopo.app" / "Contents" / "MacOS" / "machopo"
-    raise RuntimeError(f"{archive.name}: no download of machopo")
+def unpack(dmg: Path, folder: Path) -> Path:
+    """Unpacks macOS's download as its people do; the machopo in it."""
+    disk = folder / "disk"
+    disk.mkdir()
+    run(["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", disk, dmg])
+    try:
+        # Off the disk image, as into Applications: `ditto` keeps what the
+        # signature covers.
+        run(["ditto", disk / "Machopo.app", folder / "Machopo.app"])
+    finally:
+        run(["hdiutil", "detach", disk])
+    return folder / "Machopo.app" / "Contents" / "MacOS" / "machopo"
 
 
 def cmd_package(_: argparse.Namespace) -> int:
@@ -677,8 +680,8 @@ def cmd_package(_: argparse.Namespace) -> int:
         print(f"nothing is packed for {target}")
         return 2
     day, commit = os.environ.get("MACHOPO_NIGHTLY", ""), os.environ.get("MACHOPO_COMMIT", "")
-    if target.endswith("msvc") and not (day and commit):
-        print("an installer is of a nightly: give MACHOPO_NIGHTLY and MACHOPO_COMMIT")
+    if not target.endswith("darwin") and not (day and commit):
+        print("an installer or a Flatpak is of a nightly: give MACHOPO_NIGHTLY and MACHOPO_COMMIT")
         return 2
     try:
         built = build()
@@ -697,7 +700,7 @@ def cmd_package(_: argparse.Namespace) -> int:
             elif target.endswith("msvc"):
                 pack_windows(stage, archive, built, version)
             else:
-                pack_linux(stage, archive, built)
+                pack_linux(stage, archive.with_name(UNSIGNED), built, version)
     except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as error:
         print(f"FAILED: {error}")
         return 1
@@ -774,16 +777,6 @@ def installer_version(said: str) -> tuple[str, str]:
     return f"{year}-{month}-{day} ({commit})", f"{int(year)}.{int(month)}.{int(day)}.0"
 
 
-def app_desktop_entry(entry: str) -> str:
-    """`resources/linux/machopo.desktop` as the Flatpak's: a desktop finds it,
-    and its icon, by the Flatpak's name."""
-    for key, value in (("Name", APP), ("Icon", FLATPAK), ("StartupWMClass", FLATPAK)):
-        entry, found = re.subn(rf"^{key}=.*$", f"{key}={value}", entry, flags=re.MULTILINE)
-        if found != 1:
-            raise RuntimeError(f"machopo.desktop has {found} of {key}")
-    return entry
-
-
 def metainfo(version: str) -> xml.etree.ElementTree.Element:
     """What the software centers say of the Flatpak of `version`."""
     said, _ = installer_version(version)
@@ -814,9 +807,9 @@ def write_catalog(component: xml.etree.ElementTree.Element, folder: Path) -> Non
         write_xml(catalog, file)
 
 
-def lay_out(download: Path, build: Path) -> None:
-    """Puts what Linux's download has, unpacked in `download`, where a Flatpak
-    has it: `flatpak build-export` takes `build`."""
+def lay_out(stage: Path, build: Path, version: str) -> None:
+    """Puts what is in `stage`, of the machopo that says it is `version`, and
+    what a desktop reads where a Flatpak has it, in `build`."""
     files = build / "files"
     share = files / "share"
     # `flatpak build-init` writes this too, but only where the SDK is.
@@ -825,25 +818,30 @@ def lay_out(download: Path, build: Path) -> None:
         f"[Application]\nname={FLATPAK}\nruntime=org.freedesktop.Platform/x86_64/{RUNTIME}\n"
         f"sdk=org.freedesktop.Sdk/x86_64/{RUNTIME}\n", encoding="utf-8", newline="\n")
     (build / "var").mkdir()
-    for file, to in (("machopo", files / "bin" / "machopo"),
-                     ("README.txt", share / "doc" / "machopo" / "README.txt"),
-                     ("machopo.svg", share / "icons/hicolor/scalable/apps" / f"{FLATPAK}.svg"),
-                     ("machopo.png", share / "icons/hicolor/256x256/apps" / f"{FLATPAK}.png"),
-                     ("machopo.desktop", share / "applications" / f"{FLATPAK}.desktop")):
+    # Flatpak lets a program give the desktop only files that have its name.
+    for file, to in ((stage / "machopo", files / "bin" / "machopo"),
+                     (stage / "README.txt", share / "doc" / "machopo" / "README.txt"),
+                     (RESOURCES / "icon" / "machopo.svg", share / "icons/hicolor/scalable/apps" / f"{FLATPAK}.svg"),
+                     (RESOURCES / "icon" / "machopo.png", share / "icons/hicolor/256x256/apps" / f"{FLATPAK}.png"),
+                     (RESOURCES / "linux" / f"{FLATPAK}.desktop", share / "applications" / f"{FLATPAK}.desktop")):
         to.parent.mkdir(parents=True)
-        shutil.copy(download / file, to)
-    shutil.copytree(download / "licenses", share / "licenses")
-    entry = share / "applications" / f"{FLATPAK}.desktop"
-    entry.write_text(app_desktop_entry(entry.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
+        shutil.copy(file, to)
+    shutil.copytree(stage / "licenses", share / "licenses")
     cookie = files / PULSE_COOKIE
     cookie.parent.mkdir()
     cookie.write_bytes(bytes(256))
-    # Its first line is what `machopo --version` says, which isn't run here.
-    component = metainfo((download / "README.txt").read_text(encoding="utf-8").splitlines()[0])
+    component = metainfo(version)
     (share / "metainfo").mkdir()
     with (share / "metainfo" / f"{FLATPAK}.metainfo.xml").open("wb") as file:
         write_xml(component, file)
     write_catalog(component, share / "app-info")
+
+
+def unpack_build(archive: Path, build: Path) -> None:
+    """Unpacks what `package` packed on Linux, and says what it may do:
+    `flatpak build-export` takes `build` then."""
+    with tarfile.open(archive) as file:
+        file.extractall(build, filter="data")
     run(["flatpak", "build-finish", build, "--command=machopo", *PERMISSIONS,
          f"--env=PULSE_COOKIE=/app/{PULSE_COOKIE}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -932,20 +930,8 @@ GPGKey={base64.b64encode(key).decode()}
 
 
 def pack_repository(repository: Path, archive: Path) -> None:
-    def served(entry: tarfile.TarInfo) -> tarfile.TarInfo | None:
-        """Nobody's, as `tar_folder`'s are, and not what only who writes it
-        reads."""
-        if entry.name.split("/")[0] in ("tmp", "state", ".lock"):
-            return None
-        entry.uid = entry.gid = 0
-        entry.uname = entry.gname = "root"
-        entry.mode = 0o755 if entry.isdir() else 0o644
-        return entry
-
-    # Not compressed: what is large in it is.
-    with tarfile.open(archive, "w") as file:
-        for path in sorted(repository.iterdir()):
-            file.add(path, path.name, filter=served)
+    # Those are only for who writes it.
+    tar_folder(repository, archive, without=("tmp", "state", ".lock"))
 
 
 def merge_repositories(archives: list[Path], folder: Path) -> None:
@@ -984,8 +970,8 @@ def cmd_flatpak_site(args: argparse.Namespace) -> int:
 
 def cmd_flatpak(args: argparse.Namespace) -> int:
     file = args.file.resolve()
-    if not file.name.endswith(".tar.gz") or not file.is_file():
-        print(f"no .tar.gz at {file}")
+    if file.name != UNSIGNED or not file.is_file():
+        print(f"no {UNSIGNED} at {file}")
         return 2
     # Taken out of the environment: none of the programs below is given it.
     key = os.environ.pop(FLATPAK_KEY, "")
@@ -997,7 +983,7 @@ def cmd_flatpak(args: argparse.Namespace) -> int:
     try:
         with tempfile.TemporaryDirectory(dir=file.parent) as name:
             folder = Path(name)
-            lay_out(unpack(file, folder).parent, folder / "build")
+            unpack_build(file, folder / "build")
             keys = Keys(folder / "keys")
             try:
                 signer = keys.take(key) if key else keys.make(f"{APP} (throwaway)")
@@ -1060,7 +1046,10 @@ def cmd_smoke(args: argparse.Namespace) -> int:
         return 2
     if file.name == SETUP:
         return smoke_installer(file)
-    if not file.name.endswith((".tar.gz", ".dmg")):
+    if file.suffix == ".tar":
+        print("a Flatpak has `try-flatpak`")
+        return 2
+    if file.suffix != ".dmg":
         return smoke_binary(file)
     with tempfile.TemporaryDirectory(prefix="machopo-dist-", ignore_cleanup_errors=True) as folder:
         return smoke_binary(unpack(file, Path(folder)))
@@ -1405,8 +1394,8 @@ def serve(pages: Pages, repository: Path) -> None:
 
 def cmd_try_flatpak(args: argparse.Namespace) -> int:
     file = args.file.resolve()
-    download = file.with_name(ARCHIVES["x86_64-unknown-linux-gnu"])
-    missing = [str(path) for path in (file, file.with_name(FLATPAKREF), download) if not path.is_file()]
+    unsigned = file.with_name(UNSIGNED)
+    missing = [str(path) for path in (file, file.with_name(FLATPAKREF), unsigned) if not path.is_file()]
     if missing or file.name != REPOSITORY:
         print(f"no Flatpak to try: {', '.join(missing) or file}")
         return 2
@@ -1418,7 +1407,7 @@ def cmd_try_flatpak(args: argparse.Namespace) -> int:
                 installed = Installed(pages, env)
                 # What a try that was ended left.
                 installed.remove()
-                for line in try_flatpak(installed, file, download, folder):
+                for line in try_flatpak(installed, file, unsigned, folder):
                     print(f"  {line}", flush=True)
     except (RuntimeError, OSError, tarfile.TarError, subprocess.SubprocessError) as error:
         print(f"FAILED: {error}")
@@ -1427,7 +1416,7 @@ def cmd_try_flatpak(args: argparse.Namespace) -> int:
     return 0
 
 
-def try_flatpak(installed: Installed, archive: Path, download: Path, folder: Path) -> typing.Iterator[str]:
+def try_flatpak(installed: Installed, archive: Path, unsigned: Path, folder: Path) -> typing.Iterator[str]:
     """What is right of the Flatpak, a line each; `RuntimeError` at the first
     thing that isn't."""
     given = folder / "given"
@@ -1447,7 +1436,7 @@ def try_flatpak(installed: Installed, archive: Path, download: Path, folder: Pat
     check_profile(installed)
     yield "keeps a cookie and localStorage"
     installed.remove()
-    yield from try_updates(installed, download, folder)
+    yield from try_updates(installed, unsigned, folder)
     check_commit(installed, "", "removed")
     left = [str(path) for path in (ROOT / "target" / "flatpak" / "exports").rglob(f"{FLATPAK}*")]
     if left:
@@ -1493,12 +1482,10 @@ def check_profile(installed: Installed) -> None:
             raise RuntimeError(f"at {path} the cookie and localStorage are {said}, not {expected}")
 
 
-def try_updates(installed: Installed, download: Path, folder: Path) -> typing.Iterator[str]:
+def try_updates(installed: Installed, unsigned: Path, folder: Path) -> typing.Iterator[str]:
     """The days after: each is a repository of its own, as every day's is."""
-    with tarfile.open(download) as file:
-        file.extractall(folder, filter="data")
     build = folder / "build"
-    lay_out(folder / "machopo", build)
+    unpack_build(unsigned, build)
     keys = Keys(folder / "keys")
     try:
         ours, next_, strangers = (keys.make(name) for name in ("ours", "the next", "a stranger's"))
@@ -1565,14 +1552,16 @@ def change_a_byte(repository: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("package", help="builds and packs what this platform's people download").set_defaults(run=cmd_package)
+    package_parser = sub.add_parser("package",
+                                    help="builds and packs what this platform's people download, or what it is made of")
+    package_parser.set_defaults(run=cmd_package)
     smoke_parser = sub.add_parser("smoke", help="whether a machopo runs: JS, a WebAssembly script, drawing; "
                                                 "and whether an installer installs and removes it")
     smoke_parser.add_argument("file", type=Path, help="a download, or a machopo")
     smoke_parser.set_defaults(run=cmd_smoke)
-    flatpak_parser = sub.add_parser("flatpak", help="makes the Flatpak of a .tar.gz that `package` packed (Linux)")
+    flatpak_parser = sub.add_parser("flatpak", help="makes the Flatpak of what `package` packed (Linux)")
     flatpak_parser.add_argument("file", type=Path,
-                                help="the .tar.gz; the repository and the .flatpakref are put beside it")
+                                help="that; the repository and the .flatpakref are put beside it")
     flatpak_parser.add_argument("--throwaway-key", action="store_true",
                                 help="signs it with a key made for it, to try it")
     flatpak_parser.set_defaults(run=cmd_flatpak)

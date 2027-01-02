@@ -18,6 +18,7 @@
 - **同一個 profile 同時只能開一個 machopo**：已經有一個開著時，再開的那個在終端機印出原因就結束，不像 Chrome 交給開著的那個開新分頁。從檔案總管、Finder 或桌面打開的看不到那一行，看起來什麼都沒發生；其他啟動失敗的原因也一樣，要從終端機跑才看得到。要同時開兩個，用 `--user-data-dir` 給其中一個別的資料夾。編給人下載的和自己編的用同一個 profile，也算在內。
 - Windows 11 24H2 之前，從檔案總管打開 machopo 時會多一個 console 視窗，關掉它 machopo 也跟著結束：讓它不出現的設定（執行檔的 manifest 的 `consoleAllocationPolicy`）舊的系統不認得。
 - 編給人下載的 machopo 不會自己更新，也不會說有新的版本：要到 https://machopo.org/download/ 再下載一次（Windows 上裝起來的也是，再裝一次會蓋過舊的）。只有 Linux 的 Flatpak 會和系統的其他程式一起更新；更新時開著的 machopo 照舊是舊的那一版，關掉再開才是新的。不是每天都有新的：三個平台有一個沒編成的那天就沒有，多半是排不到 GitHub 的 macOS 機器。
+- 編給 Linux 上的人下載的 machopo 只有 Flatpak：電腦上沒有 Flatpak 的要自己編。在 Flatpak 裡看不到家目錄的檔案，打不開自己電腦上的 `.html`（`file:`）；要的話自己加權限：`flatpak override --user --filesystem=home:ro org.machopo.Machopo.Nightly`。
 - 編給 Windows 上的人下載的 machopo，安裝程式和它裝的都沒有開發者的簽章（macOS 的有，Apple 也公證過）：SmartScreen 會警告，要選「仍要執行」；Windows 11 開著 Smart App Control（智慧型應用程式控制）時直接擋下來，不能只放行它一個。自己編的在 Smart App Control 底下也可能被擋。
 - 編給 macOS 上的人下載的 machopo 有 hardened runtime，但是整個執行檔都准許把寫好的記憶體改成能執行的（`resources/macos/README.md`），Browser 也是：machopo 的各個 process 是同一個執行檔。Chromium 只給 renderer 和 GPU process 比較嚴的那一種（`allow-jit`），主程式沒有。
 - 編給人下載的 machopo 在 Windows 上，panic 的 backtrace 沒有函式的名字（在另外的 `.pdb` 裡）；檔案和行號照樣有。

@@ -26,22 +26,20 @@ to = '''    cookie.write_bytes(bytes(255))'''
 [[mutant]]
 name = "no-licenses"
 file = "scripts/dist.py"
-from = '''    shutil.copytree(download / "licenses", share / "licenses")'''
+from = '''    shutil.copytree(stage / "licenses", share / "licenses")'''
 to = '''    (share / "licenses").mkdir()'''
 
 [[mutant]]
-name = "entry-is-of-another-name"
-file = "scripts/dist.py"
-from = '''    entry.write_text(app_desktop_entry(entry.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")'''
-to = '''    pass'''
+name = "entry-has-another-icon"
+file = "resources/linux/org.machopo.Machopo.Nightly.desktop"
+from = '''Icon=org.machopo.Machopo.Nightly'''
+to = '''Icon=machopo'''
 
 [[mutant]]
-name = "entry-lacks-a-key"
-file = "scripts/dist.py"
-from = '''        if found != 1:
-            raise RuntimeError(f"machopo.desktop has'''
-to = '''        if False:
-            raise RuntimeError(f"machopo.desktop has'''
+name = "entry-is-not-the-windows"
+file = "resources/linux/org.machopo.Machopo.Nightly.desktop"
+from = '''StartupWMClass=org.machopo.Machopo.Nightly'''
+to = '''StartupWMClass=machopo'''
 
 [[mutant]]
 name = "no-release-is-said"
@@ -112,8 +110,8 @@ to = '''    if len(signers) > 2:'''
 [[mutant]]
 name = "packs-what-is-not-served"
 file = "scripts/dist.py"
-from = '''        if entry.name.split("/")[0] in ("tmp", "state", ".lock"):'''
-to = '''        if entry.name.split("/")[0] in ("tmp", ".lock"):'''
+from = '''without=("tmp", "state", ".lock"))'''
+to = '''without=("tmp", ".lock"))'''
 
 [[mutant]]
 name = "it-plays-no-h264"
@@ -226,8 +224,8 @@ test = ["python3", "scripts/dist_test.py", "-k", "Release"]
 [[mutant]]
 name = "its-key-is-with-the-program"
 file = ".github/workflows/nightly-release.yml"
-from = '''      - run: rm files/machopo-nightly.flatpakref'''
-to = '''      - run: ls files/machopo-nightly.flatpakref'''
+from = '''      - run: rm files/machopo-nightly.flatpakref files'''
+to = '''      - run: rm files'''
 test = ["python3", "scripts/dist_test.py", "-k", "Release"]
 
 [[mutant]]
@@ -243,3 +241,37 @@ file = "scripts/dist.py"
 from = '''if key and signer != SIGNER:'''
 to = '''if signer != SIGNER:'''
 test = ["python3", "scripts/dist_test.py", "-k", "MakeFlatpak"]
+
+[[mutant]]
+name = "the-executable-doesnt-run"
+file = "scripts/dist.py"
+from = '''entry.isdir() or entry.name == "files/bin/machopo"'''
+to = '''entry.isdir()'''
+test = ["python3", "scripts/dist_test.py", "-k", "Package"]
+
+[[mutant]]
+name = "with-its-debug-info"
+file = "scripts/dist.py"
+from = '''    run(["strip", "--strip-debug", stage / "machopo"])'''
+to = '''    pass'''
+test = ["python3", "scripts/dist_test.py", "-k", "Package"]
+
+[[mutant]]
+name = "a-flatpak-of-no-day"
+file = "scripts/dist.py"
+from = '''    if not target.endswith("darwin") and not (day and commit):'''
+to = '''    if target.endswith("msvc") and not (day and commit):'''
+test = ["python3", "scripts/dist_test.py", "-k", "nightly"]
+
+[[mutant]]
+name = "smoke-runs-a-tar"
+file = "scripts/dist.py"
+from = '''    if file.suffix == ".tar":'''
+to = '''    if False:'''
+
+[[mutant]]
+name = "what-it-was-made-of-is-given-out"
+file = ".github/workflows/nightly-release.yml"
+from = '''rm files/machopo-nightly.flatpakref files/machopo-x86_64-unknown-linux-gnu-unsigned.tar'''
+to = '''rm files/machopo-nightly.flatpakref'''
+test = ["python3", "scripts/dist_test.py", "-k", "Release"]

@@ -24,6 +24,7 @@ import gzip
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import plistlib
@@ -312,21 +313,33 @@ class Package(unittest.TestCase):
                 self.assertLessEqual(max(map(len, said.splitlines())), 80)
 
     def test_a_tar(self):
-        archive = self.folder / "machopo.tar.gz"
-        dist.tar_folder(self.stage, archive)
+        """What `flatpak` is given: nobody's, with an executable that runs and
+        has no debug info."""
+        built = self.folder / "perf" / "machopo"
+        built.parent.mkdir()
+        built.write_bytes(b"machopo with its debug info")
+        (self.stage / "machopo").unlink()
+        (self.stage / "README.txt").write_text("words", encoding="utf-8")
+        ran = []
+
+        def strip(command: list) -> None:
+            ran.append(command[:-1])
+            command[-1].write_bytes(b"machopo")
+
+        archive = self.folder / dist.UNSIGNED
+        with mock.patch.object(dist, "run", strip):
+            dist.pack_linux(self.stage, archive, dist.Built(built, {}), NIGHTLY)
+        self.assertEqual(ran, [["strip", "--strip-debug"]])
+        self.assertEqual(built.read_bytes(), b"machopo with its debug info")
         with tarfile.open(archive) as file:
             entries = {entry.name: entry for entry in file.getmembers()}
-        self.assertEqual(entries["machopo/machopo"].mode, 0o755)
-        self.assertEqual(entries["machopo/licenses"].mode, 0o755)
-        self.assertEqual(entries["machopo/licenses/V8.txt"].mode, 0o644)
+            self.assertEqual(file.extractfile("files/bin/machopo").read(), b"machopo")
+        self.assertEqual(entries["files/bin/machopo"].mode, 0o755)
+        self.assertEqual(entries["files/share/licenses"].mode, 0o755)
+        self.assertEqual(entries["files/share/licenses/V8.txt"].mode, 0o644)
+        self.assertIn("metadata", entries)
         self.assertEqual({(entry.uid, entry.gid, entry.uname, entry.gname) for entry in entries.values()},
                          {(0, 0, "root", "root")})
-        machopo = dist.unpack(archive, self.folder / "out")
-        self.assertEqual(machopo.read_text(encoding="utf-8"), "machopo")
-
-    def test_what_is_no_download(self):
-        with self.assertRaisesRegex(RuntimeError, "no download"):
-            dist.unpack(self.folder / "machopo.rar", self.folder)
 
     def test_a_source_that_is_all_there(self):
         for name, needs in dist.SOURCES.items():
@@ -446,12 +459,6 @@ class Package(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "no C runtime"):
             dist.newest([])
 
-    def test_what_a_linux_desktop_reads(self):
-        """The names it uses are those of the files beside it."""
-        desktop = (dist.RESOURCES / "linux" / "machopo.desktop").read_text(encoding="utf-8")
-        self.assertIn("\nExec=machopo %u\n", desktop)
-        self.assertIn("\nIcon=machopo\n", desktop)
-
 
 class Installer(unittest.TestCase):
     def setUp(self) -> None:
@@ -522,11 +529,12 @@ class Installer(unittest.TestCase):
         self.assertEqual(dist.files_in(out / dist.INSTALLED), dist.files_in(stage))
 
     def test_what_is_no_nightly_isnt_built(self):
-        """Its installer would have no version, which is seen only once all is
-        built."""
-        for given in ({}, {"MACHOPO_NIGHTLY": "2027-01-02"}, {"MACHOPO_COMMIT": "48773b8d"}):
-            with (self.subTest(given), mock.patch.dict(os.environ, given),
-                  mock.patch.object(dist, "host", lambda: "x86_64-pc-windows-msvc"),
+        """Its installer or its Flatpak would have no version, which is seen
+        only once all is built."""
+        for target, given in itertools.product(("x86_64-pc-windows-msvc", LINUX), (
+                {}, {"MACHOPO_NIGHTLY": "2027-01-02"}, {"MACHOPO_COMMIT": "48773b8d"})):
+            with (self.subTest(target=target, given=given), mock.patch.dict(os.environ, given),
+                  mock.patch.object(dist, "host", lambda: target),
                   mock.patch.object(dist, "build", side_effect=AssertionError("it is built")),
                   contextlib.redirect_stdout(io.StringIO()) as said):
                 for name in {"MACHOPO_NIGHTLY", "MACHOPO_COMMIT"} - given.keys():
@@ -536,6 +544,7 @@ class Installer(unittest.TestCase):
 
 
 LINUX = "x86_64-unknown-linux-gnu"
+NIGHTLY = "machopo 0.0.1 (nightly 2027-01-02, 48773b8d)"
 
 
 class Release(unittest.TestCase):
@@ -547,7 +556,7 @@ class Release(unittest.TestCase):
     def test_it_waits_for_every_file(self):
         expected = re.search(r"cat > \.\./expected <<'END'\n(.*?)\n +END\n", self.workflow, re.DOTALL)[1].split()
         # In the order of `LC_ALL=C sort`, which they are compared in.
-        self.assertEqual(expected, sorted([*dist.ARCHIVES.values(), dist.REPOSITORY, dist.SYMBOLS, *dist.SOURCES]))
+        self.assertEqual(expected, sorted([*dist.ARCHIVES.values(), dist.SYMBOLS, *dist.SOURCES]))
 
     def test_it_says_which_is_for_whom(self):
         notes = re.search(r"cat > notes\.md <<END\n(.*?)\n +END\n", self.workflow, re.DOTALL)[1]
@@ -555,8 +564,11 @@ class Release(unittest.TestCase):
         self.assertCountEqual(rows, dist.ARCHIVES.values())
 
     def test_every_one_is_made_and_tried(self):
+        """Linux's as the Flatpak, which is signed on another machine first."""
         files = dict(re.findall(r"- target: (\S+)\n.*\n +file: (\S+)\n", self.workflow))
-        self.assertEqual(files, dist.ARCHIVES)
+        self.assertEqual(files | {LINUX: dist.REPOSITORY}, dist.ARCHIVES)
+        self.assertNotIn(LINUX, files)
+        self.assertIn(f"- target: {LINUX}\n", self.workflow)
         made, tried = (self.workflow.find(f"scripts/dist.py {what}") for what in
                        ("package", 'smoke "target/dist/${{ matrix.file }}"'))
         self.assertTrue(0 < made < tried < self.workflow.find("name: machopo-${{ matrix.target }}"))
@@ -564,13 +576,13 @@ class Release(unittest.TestCase):
     def test_the_flatpak_is_made_and_tried(self):
         """And only then is anything published; what is served is what is."""
         flatpak, tried, publish, pages = (self.job(name) for name in ("flatpak", "try-flatpak", "publish", "pages"))
-        self.assertIn(f"target/dist/{dist.ARCHIVES[LINUX]}\n", flatpak)
+        self.assertIn(f"target/dist/{dist.UNSIGNED}\n", flatpak)
         for name in (dist.REPOSITORY, dist.FLATPAKREF):
             self.assertIn(f"            target/dist/{name}\n", flatpak)
         self.assertIn(f"scripts/dist.py try-flatpak target/dist/{dist.REPOSITORY}\n", tried)
         self.assertIn("needs: [prepare, flatpak]\n", tried)
         self.assertIn("needs: [prepare, build, try-flatpak]\n", publish)
-        self.assertIn(f"rm files/{dist.FLATPAKREF}\n", publish)
+        self.assertIn(f"rm files/{dist.FLATPAKREF} files/{dist.UNSIGNED}\n", publish)
         self.assertIn("needs: [prepare, publish]\n", pages)
         self.assertIn(f"name={dist.REPOSITORY}\n", pages)
         self.assertIn(f"path: target/dist/{dist.SITE}\n", pages)
@@ -772,53 +784,60 @@ fpr:::::::::3333000033330000333300003333CCCC0000CCCC0000:
 FIRST, SECOND = "1111000011110000111100001111AAAA0000AAAA0000", "3333000033330000333300003333CCCC0000CCCC0000"
 
 
-def linux_download(folder: Path) -> None:
-    """What `package` packs for Linux, unpacked, in `folder`."""
+def linux_stage(folder: Path) -> None:
+    """What `package` puts together for Linux, in `folder`."""
     (folder / "licenses").mkdir(parents=True)
-    for name in ("machopo", "machopo.svg", "machopo.png", "licenses/V8.txt", "licenses/ANGLE.txt"):
+    for name in ("machopo", "README.txt", "licenses/V8.txt", "licenses/ANGLE.txt"):
         (folder / name).write_bytes(name.encode() * 50)
-    (folder / "README.txt").write_text("machopo 0.0.1 (nightly 2027-01-02, 48773b8d)\n\nwords\n", encoding="utf-8")
-    shutil.copyfile(dist.RESOURCES / "linux" / "machopo.desktop", folder / "machopo.desktop")
+
+
+def unsigned(archive: Path) -> None:
+    """What `package` packs of that, at `archive`."""
+    with tempfile.TemporaryDirectory() as name:
+        linux_stage(Path(name, "machopo"))
+        dist.lay_out(Path(name, "machopo"), Path(name, "build"), NIGHTLY)
+        dist.tar_folder(Path(name, "build"), archive)
 
 
 class LayOut(unittest.TestCase):
-    """Where a Flatpak has what the download has."""
+    """Where a Flatpak has what was built."""
 
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.download, self.build = Path(folder.name, "machopo"), Path(folder.name, "build")
-        linux_download(self.download)
-        self.ran: list[list[str]] = []
+        self.folder = Path(folder.name)
+        self.stage, self.build = self.folder / "machopo", self.folder / "build"
+        linux_stage(self.stage)
 
-    def lay_out(self) -> Path:
+    def lay_out(self, version: str = NIGHTLY) -> Path:
         shutil.rmtree(self.build, ignore_errors=True)
-        runs = lambda command, **_: self.ran.append([str(part) for part in command])  # noqa: E731
-        with mock.patch.object(dist, "run", runs):
-            dist.lay_out(self.download, self.build)
+        dist.lay_out(self.stage, self.build, version)
         return self.build / "files"
 
-    def test_it_has_what_the_download_has(self):
+    def test_it_has_what_was_built(self):
         files = self.lay_out()
         has = {path.read_bytes() for path in files.rglob("*") if path.is_file()}
-        for path in self.download.rglob("*"):
-            if path.is_file() and path.name != "machopo.desktop":
+        for path in self.stage.rglob("*"):
+            if path.is_file():
                 self.assertIn(path.read_bytes(), has, path)
-        self.assertEqual((files / "bin/machopo").read_bytes(), (self.download / "machopo").read_bytes())
+        self.assertEqual((files / "bin/machopo").read_bytes(), (self.stage / "machopo").read_bytes())
         self.assertTrue((files / "share/licenses/V8.txt").is_file())
 
     def test_one_that_lacks_something(self):
-        for name in ("machopo", "README.txt", "machopo.svg", "machopo.png", "machopo.desktop", "licenses"):
+        for name in ("machopo", "README.txt", "licenses"):
             with self.subTest(name):
-                (self.download / name).rename(self.download.parent / "away")
+                (self.stage / name).rename(self.folder / "away")
                 with self.assertRaises(OSError):
                     self.lay_out()
-                (self.download.parent / "away").rename(self.download / name)
+                (self.folder / "away").rename(self.stage / name)
 
     def test_what_it_may_do(self):
         """No more than what it says it needs, whatever is added one day."""
-        self.lay_out()
-        (flatpak, finish, build, *options), = self.ran
+        ran: list[list[str]] = []
+        unsigned(self.folder / dist.UNSIGNED)
+        with mock.patch.object(dist, "run", lambda command, **_: ran.append([str(part) for part in command])):
+            dist.unpack_build(self.folder / dist.UNSIGNED, self.build)
+        (flatpak, finish, build, *options), = ran
         self.assertEqual((flatpak, finish, build), ("flatpak", "build-finish", str(self.build)))
         self.assertCountEqual(options, [
             "--command=machopo", "--share=network", "--socket=wayland", "--socket=pulseaudio", "--device=dri",
@@ -841,8 +860,6 @@ class LayOut(unittest.TestCase):
             self.assertIn(line, entry)
         self.assertTrue((share / "icons/hicolor/scalable/apps/org.machopo.Machopo.Nightly.svg").is_file())
         self.assertTrue((share / "icons/hicolor/256x256/apps/org.machopo.Machopo.Nightly.png").is_file())
-        with self.assertRaisesRegex(RuntimeError, "0 of Icon"):
-            dist.app_desktop_entry("[Desktop Entry]\nName=Machopo\n")
 
     def test_what_a_software_center_reads(self):
         share = self.lay_out() / "share"
@@ -863,9 +880,8 @@ class LayOut(unittest.TestCase):
         self.assertEqual([icon.get("height") for icon in told.findall("icon")], ["64", "128"])
 
     def test_one_that_is_no_nightly(self):
-        (self.download / "README.txt").write_text("machopo 0.0.1\n", encoding="utf-8")
         with self.assertRaisesRegex(RuntimeError, "is no nightly"):
-            self.lay_out()
+            self.lay_out("machopo 0.0.1")
 
 
 class Signing:
@@ -926,18 +942,16 @@ class MakeFlatpak(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name).resolve()
-        self.download = self.folder / dist.ARCHIVES[LINUX]
-        with tempfile.TemporaryDirectory() as name:
-            linux_download(Path(name, "machopo"))
-            dist.tar_folder(Path(name, "machopo"), self.download)
+        self.unsigned = self.folder / dist.UNSIGNED
+        unsigned(self.unsigned)
 
     def make(self, tools: Signing, key: str = "", throwaway: bool = False) -> tuple[int, str]:
         said = io.StringIO()
         with (mock.patch.object(dist.subprocess, "run", tools.call), contextlib.redirect_stdout(said),
               mock.patch.object(dist, "SIGNER", FIRST), mock.patch.dict(os.environ, {dist.FLATPAK_KEY: key})):
-            code = dist.cmd_flatpak(argparse.Namespace(file=self.download, throwaway_key=throwaway))
+            code = dist.cmd_flatpak(argparse.Namespace(file=self.unsigned, throwaway_key=throwaway))
         # Whatever came of it, no key is left, and none was said.
-        left = {self.download.name} if code else {self.download.name, dist.REPOSITORY, dist.FLATPAKREF}
+        left = {self.unsigned.name} if code else {self.unsigned.name, dist.REPOSITORY, dist.FLATPAKREF}
         self.assertEqual({path.name for path in self.folder.iterdir()}, left, said.getvalue())
         if key:
             self.assertNotIn(key, said.getvalue())
@@ -1013,7 +1027,7 @@ class MakeFlatpak(unittest.TestCase):
     def test_what_is_no_tar(self):
         said = io.StringIO()
         with mock.patch.object(dist.subprocess, "run") as run, contextlib.redirect_stdout(said):
-            for file in (self.folder / "another.tar.gz", Path(__file__)):
+            for file in (self.folder / "another" / dist.UNSIGNED, Path(__file__)):
                 self.assertEqual(dist.cmd_flatpak(argparse.Namespace(file=file, throwaway_key=True)), 2)
         run.assert_not_called()
 
@@ -1193,12 +1207,11 @@ class TryFlatpak(unittest.TestCase):
         self.folder = Path(folder.name).resolve()
         self.dist = self.folder / "target" / "dist"
         self.dist.mkdir(parents=True)
-        linux_download(self.folder / "machopo")
-        download = self.dist / dist.ARCHIVES[LINUX]
-        dist.tar_folder(self.folder / "machopo", download)
+        unsigned(self.dist / dist.UNSIGNED)
         with (mock.patch.object(dist.subprocess, "run", Signing().call), contextlib.redirect_stdout(io.StringIO()),
               mock.patch.object(dist, "SIGNER", FIRST), mock.patch.dict(os.environ, {dist.FLATPAK_KEY: "the key"})):
-            self.assertEqual(dist.cmd_flatpak(argparse.Namespace(file=download, throwaway_key=False)), 0)
+            given = argparse.Namespace(file=self.dist / dist.UNSIGNED, throwaway_key=False)
+            self.assertEqual(dist.cmd_flatpak(given), 0)
         self.runs = 0
 
     def smoke_started(self, name, starts, wasm_page: str, needs) -> int:
@@ -1267,10 +1280,17 @@ class TryFlatpak(unittest.TestCase):
         self.assertIn(f"removed, it leaves {[str(exported)]}", said)
 
     def test_what_it_was_made_of_isnt_there(self):
-        (self.dist / dist.ARCHIVES[LINUX]).unlink()
+        (self.dist / dist.UNSIGNED).unlink()
         code, said = self.try_it()
         self.assertEqual(code, 2)
         self.assertIn("no Flatpak to try", said)
+
+    def test_smoke_isnt_for_it(self):
+        """Which would run the file."""
+        for name in (dist.UNSIGNED, dist.REPOSITORY):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(dist.cmd_smoke(argparse.Namespace(file=self.dist / name)), 2)
+                self.assertIn("try-flatpak", said.getvalue())
 
     def test_what_is_served(self):
         pages = dist.Pages(self.folder / "pages")

@@ -42,10 +42,7 @@ runs:
       env:
         GPU: ${{ inputs.gpu }}
       run: |
-        packages=(libfontconfig1-dev libasound2-dev)
-        # 22.04's libavcodec is older than any that machopo opens.
-        . /etc/os-release
-        if [ "$VERSION_ID" != 22.04 ]; then packages+=(libavcodec60); fi
+        packages=(libfontconfig1-dev libasound2-dev libavcodec60)
         if [ "$GPU" = true ]; then
           packages+=(libvulkan1 mesa-vulkan-drivers)
         fi

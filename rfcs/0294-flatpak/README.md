@@ -7,11 +7,11 @@
 
 ## 摘要
 
-每天的 Linux 下載檔多一個 Flatpak，內容和 `.tar.gz` 一樣，`.tar.gz` 照舊。庫自己架，用我們自己的鑰匙簽：在下載頁點一次連結，從 Discover 或 GNOME 的「軟體」裝好，之後跟著系統的其他程式一起更新。一種格式給所有的發行版用，包括 SteamOS。
+每天給 Linux 的從 `.tar.gz` 換成 Flatpak。庫自己架，用我們自己的鑰匙簽：在下載頁點一次連結，從 Discover 或 GNOME 的「軟體」裝好，之後跟著系統的其他程式一起更新。一種格式給所有的發行版用，包括 SteamOS。
 
 ## 動機
 
-現在 Linux 上只有 `.tar.gz`（[RFC 0271](../0271-nightly-builds/README.md) 刻意先不做套件）：
+原本 Linux 上只有 `.tar.gz`（[RFC 0271](../0271-nightly-builds/README.md) 刻意先不做套件）：
 
 - 要自己解開、自己放 `.desktop` 和圖示，應用程式選單裡才找得到。
 - 更新是再下載一份，沒有東西會說有新的。
@@ -51,15 +51,15 @@ flatpak install https://machopo.org/download/machopo-nightly.flatpakref
 
 **第一次下載**除了 machopo 的 71 MB，還有 Flatpak 共用的部分，約 450 MB（NVIDIA 的再多一份驅動）；電腦裡有別的程式用同一版時不用再下載。
 
-**個人資料**在 `~/.var/app/org.machopo.Machopo.Nightly/`，移除時預設留著。它和 `.tar.gz` 的是分開的兩份，不會自動搬過去。
+**個人資料**在 `~/.var/app/org.machopo.Machopo.Nightly/`，移除時預設留著。之前用 `.tar.gz` 的人的在 `~/.config/machopo`，不會自動搬過去。
 
-**不想裝的人、要找哪一天開始壞的人**照舊用 `.tar.gz`：每一天解開在自己的資料夾，不會互相蓋掉。
+**要找哪一天開始壞的人**從那一天的 Release 下載 `flatpak.tar`，解開之後裝，會換掉現在裝的那一份，再一行指令換回最新的。Release 的說明寫著這兩行，都試過。Windows 的安裝程式也是這樣。
 
 ## 詳細設計
 
 ### 怎麼做出來
 
-`scripts/dist.py` 多一個 `flatpak <tar.gz>`：解開 `.tar.gz`，照下面的樣子擺好，用 `flatpak build-finish`、`build-export`、`build-update-repo` 做成一個庫，打包成一個 `.tar`，旁邊放 `.flatpakref`。從 `.tar.gz` 做，兩種下載檔的內容才一定相同。Firefox 官方的也是這樣把編好的包起來。不用 `flatpak-builder`：它是給從原始碼編的人用的。
+`scripts/dist.py package` 在 Linux 上把編好的照下面的樣子擺好，打包成 `machopo-x86_64-unknown-linux-gnu-unsigned.tar`：這一包只在 workflow 裡從編的機器交給簽的機器，不發佈。`scripts/dist.py flatpak` 解開它，用 `flatpak build-finish`、`build-export`、`build-update-repo` 做成一個庫，再打包成 `machopo-x86_64-unknown-linux-gnu-flatpak.tar`，旁邊放 `.flatpakref`。Firefox 官方的也是這樣把編好的包起來。不用 `flatpak-builder`：它是給從原始碼編的人用的。
 
 有兩件事 Flatpak 的工具要先裝 SDK（1 GB 以上）才肯做，我們自己寫，簽章的那台機器就只要 `flatpak` 和 `gpg`：開頭四行的 `metadata`（`build-init` 的工作），和 Discover、「軟體」讀的那份目錄（`appstreamcli compose` 的工作，就是說明加上兩種大小的圖示）。
 
@@ -73,7 +73,9 @@ flatpak install https://machopo.org/download/machopo-nightly.flatpakref
 | `.desktop`、圖示、說明（metainfo） | 檔名都是上面的名稱，Discover 和「軟體」照它們顯示 |
 | 授權 | `/app/share/licenses/` |
 
-**視窗的 app ID**：Wayland 的桌面用它找 `.desktop`，所以在 Flatpak 裡要是上面的名稱，不能是現在的 `machopo`。Flatpak 會設 `FLATPAK_ID`，`shell` 的 `window` 有它就用它。這樣 `.tar.gz` 和 Flatpak 的執行檔還是同一個。
+**視窗的 app ID**：Wayland 的桌面用它找 `.desktop`，所以在 Flatpak 裡要是上面的名稱，不能是現在的 `machopo`。Flatpak 會設 `FLATPAK_ID`，`shell` 的 `window` 有它就用它；自己編的照舊是 `machopo`，才不會和裝的那一份混在一起。
+
+**編的機器**從 `ubuntu-22.04` 換成 `ubuntu-24.04`：22.04 是為了讓 `.tar.gz` 在舊的 glibc 上也能跑，Flatpak 用的是 runtime 的，比兩個都新。
 
 ### 權限
 
@@ -97,13 +99,13 @@ flatpak install https://machopo.org/download/machopo-nightly.flatpakref
 
 ### 聲音
 
-直接接 PulseAudio，和 `.tar.gz` 一樣。
+直接接 PulseAudio，和不在 Flatpak 裡時一樣。
 
-試做時走的是 ALSA 的轉接，聽得到，但多一層。原因是 PulseAudio 的伺服器要每個程式出示一份 256 bytes 的 cookie，Flatpak 裡沒有這個檔案。PulseAudio 自己的 client 這時送 256 個零，伺服器照樣收（它認的是誰拿得到 socket）；我們用的（`cpal` 裡的 `pulseaudio`）什麼都不送，被拒絕之後退到 ALSA。所以在 Flatpak 裡放一個 256 個零的檔案，用 `PULSE_COOKIE` 指過去。`.tar.gz` 沒有這個問題：桌面上別的程式早就做好那個檔案了。
+試做時走的是 ALSA 的轉接，聽得到，但多一層。原因是 PulseAudio 的伺服器要每個程式出示一份 256 bytes 的 cookie，Flatpak 裡沒有這個檔案。PulseAudio 自己的 client 這時送 256 個零，伺服器照樣收（它認的是誰拿得到 socket）；我們用的（`cpal` 裡的 `pulseaudio`）什麼都不送，被拒絕之後退到 ALSA。所以在 Flatpak 裡放一個 256 個零的檔案，用 `PULSE_COOKIE` 指過去。不在 Flatpak 裡時沒有這個問題：桌面上別的程式早就做好那個檔案了。
 
 ### sandbox
 
-Flatpak 不讓裡面的程式再開 user namespace，也不能 `chroot`。所以 renderer 沒有自己的 user 和 network namespace，剩 Landlock 和 seccomp。Ubuntu 預設的設定下，`.tar.gz` 已經是這樣；**在 Fedora 這種允許的系統上，Flatpak 版比 `.tar.gz` 少一層**。
+Flatpak 不讓裡面的程式再開 user namespace，也不能 `chroot`。所以 renderer 沒有自己的 user 和 network namespace，剩 Landlock 和 seccomp。Ubuntu 預設的設定下，不在 Flatpak 裡也已經是這樣；**在 Fedora 這種允許的系統上，Flatpak 裡少一層**。
 
 - 少掉的是第二道：renderer 連不出去，靠的還是 seccomp 不給開 socket。擋不住的是它看得到檔案在不在、多大（讀不到內容），而 Flatpak 裡看得到的本來就只有 runtime、machopo 自己和它的個人資料，看不到使用者的其他檔案。
 - Firefox 的 Flatpak 也是少這一層。Chromium 的用 zypak，改請 Flatpak 開一個更小的沙盒來補（「之後的可能」）。
@@ -149,7 +151,7 @@ prepare ── build（三個平台）── sign Flatpak ── try Flatpak ─
 
 三個平台是同一個 job 的三份，後面的 job 只能等它們全部做完。試一次大約一分鐘，所以沒有拆開。
 
-- **sign Flatpak**：只有它拿得到鑰匙。下載上一步的 `.tar.gz`，做成庫，簽好。不編譯、不執行 machopo：編 machopo 會跑幾百個依賴的 build script，鑰匙不能和它們在同一台機器上。
+- **sign Flatpak**：只有它拿得到鑰匙。下載編的那一台打包的，做成庫，簽好。不編譯、不執行 machopo：編 machopo 會跑幾百個依賴的 build script，鑰匙不能和它們在同一台機器上。
 - **try Flatpak**：沒有鑰匙，照使用者的樣子裝（下面的「測試」）。
 - **publish**：除了現在的，多放打包好的庫。`.flatpakref` 不放：它在 machopo.org。
 - **Pages**：Release 發佈之後，把最近三天的庫合起來，換掉網站。這一步失敗時，大家停在前一天的，不會壞掉。
@@ -164,12 +166,12 @@ prepare ── build（三個平台）── sign Flatpak ── try Flatpak ─
 ### 測試
 
 - **`dist.py try-flatpak`**，在 CI 上跑。用本機的伺服器當 Pages。第 1、2 步用要發佈的那一份，之後的幾天用當場做的鑰匙簽，因為這裡沒有真的那把。家目錄、D-Bus 和鑰匙圈都是暫時的，不碰跑它的人的。照順序：
-  1. 從 `.flatpakref` 安裝，Discover 和「軟體」讀的名稱、說明和圖示都在，跑現有的 `smoke`（JS、WebAssembly、影音、畫面、GPU process）。H.264 和 AAC 一定要有，不像 `.tar.gz` 的看系統。
+  1. 從 `.flatpakref` 安裝，Discover 和「軟體」讀的名稱、說明和圖示都在，跑現有的 `smoke`（JS、WebAssembly、影音、畫面、GPU process）。H.264 和 AAC 一定要有。
   2. cookie 和 localStorage 在關掉再開之後還在（用一個暫時的鑰匙圈）。
   3. 換成「隔天」的一版，開著時更新，照樣開得了新的分頁。
   4. 照「換鑰匙」的步驟換一把，更新還是得到；用不認識的鑰匙簽的、簽完之後改過一個 byte 的，都要停在原來的版本。
   5. 移除。
-- **`scripts/dist_test.py`**：少了檔案就停、三天的庫合起來時索引是最新的那一份而且舊的檔案還在、Flatpak 裡的檔案和 `.tar.gz` 一樣、權限就是上面那幾個。
+- **`scripts/dist_test.py`**：少了檔案就停、三天的庫合起來時索引是最新的那一份而且舊的檔案還在、Flatpak 裡的檔案就是編出來的那些、權限就是上面那幾個。
 - **`shell` 的測試**：有 `FLATPAK_ID` 時視窗的 app ID 是它。
 - **只能手動確認**：Discover 和「軟體」裡的樣子、應用程式選單的圖示、聲音、SteamOS 的桌面模式和遊戲模式、NVIDIA。
 
@@ -222,9 +224,11 @@ prepare ── build（三個平台）── sign Flatpak ── try Flatpak ─
 
 ## 已決定的事項
 
-1. **做 Flatpak，庫自己架，`.tar.gz` 照舊**（2027-01-02）。一種格式所有的發行版都能用，包括 SteamOS。不選 `.deb` 和 `.rpm`（同一天先選了它們，實際試過 Flatpak 之後改掉）、兩種都做、只發 `.tar.gz`，理由在「理由和其他做法」。代價是 Discover 裡搜不到、Ubuntu 要先裝 Flatpak，還有要保管簽章的鑰匙。
+1. **做 Flatpak，庫自己架**（2027-01-02）。當時 `.tar.gz` 照舊，同一天由第 4 條改掉。一種格式所有的發行版都能用，包括 SteamOS。不選 `.deb` 和 `.rpm`（同一天先選了它們，實際試過 Flatpak 之後改掉）、兩種都做、只發 `.tar.gz`，理由在「理由和其他做法」。代價是 Discover 裡搜不到、Ubuntu 要先裝 Flatpak，還有要保管簽章的鑰匙。
 2. **用自己的一把鑰匙，在 GitHub Actions 上由一個只負責簽的 job 自動簽，離線留一份備份；公鑰放在 machopo.org、和程式分開**（2027-01-02）。不選簽章服務：太重。不選手動簽：每天都要有人簽。原本還要第二把離線備用，因為 `apt` 和 `dnf` 換鑰匙時使用者要自己下指令（Firefox 2026-08 就是）；改成 Flatpak 之後新的公鑰會自動送到，同一天改成一把。代價是 GitHub 的帳號被盜時鑰匙可能外洩，那時才產生新的。
 3. **庫全部放在 GitHub Pages，網址是自己的 `pkg.machopo.org`**（2027-01-02）。免費、最簡單，Flatpak 的說明文件就教這樣做，GitHub 的 `gh` 的套件庫也是。不選一開始就把大檔案分到 Release：沒有找到 Flatpak 的庫這樣做，現在的下載量也用不到。不選租空間：要付費，多一組鑰匙。不選 container registry：索引和簽章的方式不同，沒有試過。代價是人多了要改；因為網址是自己的，改的時候使用者不用動。
+
+4. **不再給 `.tar.gz`**（2027-01-02，改掉第 1 條的「照舊」）。只剩一種格式要做、試和說明，和 Windows 同一天拿掉 zip 一樣；GNOME Web 的每日版也只有 Flatpak。不選留在 Release 裡、下載頁不寫：每天照樣要做、要試。不選兩種都給（Firefox、Zen）：下載頁要解釋兩次，那一天的 `.tar.gz` 只有 3 次下載。代價有四個：沒有 Flatpak 的電腦要自己編；Fedora 這類系統上 renderer 的隔離少一層；看不到家目錄的檔案；裝舊的一天會換掉現在的那一份。在第一次真的發佈、確認裝得起來之後才 merge，不然那次失敗時 Linux 沒有東西可以下載。
 
 ## 待決定
 
@@ -235,5 +239,4 @@ prepare ── build（三個平台）── sign Flatpak ── try Flatpak ─
 - **請 Flatpak 幫 renderer 開更小的沙盒**，把少掉的那一層補回來，像 Chromium 的 zypak。
 - **有穩定版之後放上 Flathub**，Discover 裡就搜得到。
 - **提示「重新啟動就是新的一版」**：三個平台可以一起做。
-- **`.tar.gz` 解開蓋掉正在開著的那一份**時，開著的再也開不了新的分頁（`details.md` 的「更新時還開著」）。Flatpak 沒有這個問題。
 - arm64。

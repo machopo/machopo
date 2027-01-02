@@ -12,7 +12,8 @@ pub fn id(var: impl Fn(&str) -> Option<OsString>) -> Option<String> {
 
 /// The `app_id` of its windows, which a Wayland desktop finds their icon and
 /// their entry among the applications by: the name of the `.desktop` file,
-/// `resources/linux/machopo.desktop` or, as Flatpak has it, the application's.
+/// which in a Flatpak is the application's. Elsewhere it has none, but for what
+/// whoever built it writes: another name keeps that apart from the Flatpak.
 pub fn app_id(var: impl Fn(&str) -> Option<OsString>) -> String {
     id(var).unwrap_or_else(|| "machopo".to_owned())
 }

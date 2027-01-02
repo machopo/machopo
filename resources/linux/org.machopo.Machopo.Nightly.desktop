@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=Machopo
+Name=Machopo Nightly
 GenericName=Web Browser
 Comment=An experimental web browser
 Exec=machopo %u
-Icon=machopo
+Icon=org.machopo.Machopo.Nightly
 Terminal=false
 Categories=Network;WebBrowser;
-StartupWMClass=machopo
+StartupWMClass=org.machopo.Machopo.Nightly
