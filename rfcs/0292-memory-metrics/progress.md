@@ -16,7 +16,7 @@
 | 2. 總帳的標，所有 process | ✅ macOS | 2027-01-01 |
 | 3. 顯示卡和共用記憶體的種類 | ✅ macOS | 2027-01-02 |
 | 第 2、3 段在另外兩個平台上跑，照「2 和 3，Linux 和 Windows」的步驟 | 🔄 | |
-| 　Linux | | |
+| 　Linux | ✅ | 2027-01-02 |
 | 　Windows | | |
 
 ## 驗收
@@ -374,7 +374,7 @@ branch 重寫過歷史，本機有舊的要 `git fetch` 之後 `git reset --hard
    - 兩台都看「Raster」：它是 `vello` 自己說的，每頁應該和 macOS 的差不多（8 到 13 MB）。
 5. **真的視窗**：`python3 scripts/bench.py memory --watch about:memory`，開一個網站，改視窗的大小，回來重新整理。「Window」要跟著變，大約是視窗的像素 × 4 bytes × 張數；關掉分頁之後，「Tiles」和「Raster」要降下來。
 
-**Linux**（2027-01-02，Fedora 45，kernel 7.3.9-300.fc45，Ryzen AI 9 HX 370 的 Radeon 890M，Mesa 26.3.2；錄檔用這台 2026-12-29 自己錄的那一份，不是 macOS 的）。第 1 到 4 步做完了，第 5 步要人操作視窗，還沒做。
+**Linux**（2027-01-02，Fedora 45，kernel 7.3.9-300.fc45，Ryzen AI 9 HX 370 的 Radeon 890M，Mesa 26.3.2；錄檔用這台 2026-12-29 自己錄的那一份，不是 macOS 的）。五步都做完了。
 
 - **先修的那一個**：照 Mesa 的原始碼確認了，推論是對的。llvmpipe 的 `VK_EXT_memory_budget` 說的「在用」，26.2 以前是整台電腦用了多少（總量減掉 `MemAvailable`；CI 的是 25.2.8），26.3 起改成這個 process 的整個 C heap（`mallinfo2`）加上它自己拿來當顯示記憶體的檔案，和「C 的 `malloc`」重複。兩種都不是顯示卡的，所以照建議的修法，在 CPU 上畫的 adapter 回 `None`。原本的測試只看有沒有增加，改成也確認這種 adapter 說不出來。
 - **第 1 步**：clippy 沒有警告，平台的程式不用改就編得過。
@@ -422,7 +422,13 @@ branch 重寫過歷史，本機有舊的要 `git fetch` 之後 `git reset --hard
   - **CNN 的 C 的 `malloc` 在用 295 MB，macOS 是 68**。多的在 cnn.com 的 renderer（233 MB），是它的幾部 H.264 影片：這台用 CPU 解，Fedora 的 `libavcodec` 交給 OpenH264。用一個記下每一塊的呼叫堆疊的小工具看（關掉 sandbox 跑一次，沒有留下），那時還在的 222 MB 裡，OpenH264 自己的有 162（6 個解碼的 context，各留著自己的畫面），`libavcodec` 交出來的畫面 52。macOS 由系統在 GPU process 裡解，所以沒有。離開那一頁就放掉。
   - CNN 的直接通道 map 了 304 MB（兩端各算一次），比 macOS 的多：cnn.com 的 renderer 是 52 MB，其他 25 個各 4 MB。多的 48 MB 應該是 CPU 解出來的畫面送去 GPU process 用的【推論，沒有逐塊看】。
   - CNN 有 25 個小的 renderer「沒算到的」超過一成，都是負的 3 到 6 MB，看起來和第 1 段時 google.com 的那一個同一個原因。
-- **問一次要多久**：七頁的中位數 6 到 12 ms，最慢的一次是 CNN 的 203 ms，每一次都有回答。
+- **第 5 步**（使用者操作視窗，從 `about:memory` 開 YouTube、改大小、最大化、再回來關掉它的分頁；螢幕 2256 × 1504，scale 1.33）：355 秒每秒都有記到，中位數 8 ms，最慢 66 ms，關掉視窗後有 `watch.md`。
+  - **「Window」跟著大小和張數變**：一開始每張 5.3 MB（1365 × 1024），兩張時 10.7，三張時 16.0；最大化時兩張 24.4；改小之後三張 14.2。
+  - **關掉 YouTube 的分頁之後，「Tiles」從 68.3 降到 28.9 MB，總量從 589 降到 222**。最後還有 24.7，比一開始的 12.0 多，是 `about:memory` 自己捲動過：headless 用錄好的 YouTube 照樣做一次，捲動讓它從 9.4 變成 15.1，關掉 YouTube 再重新整理就回到 9.4。
+  - **「Raster」在關掉時沒有變，因為切到別的分頁那時就放掉了**：10.0 降到 6.2，剩下的是看得到的那一頁的。
+  - 「留著再用的 texture」關掉之後還有 24 到 32 MB，不會隨時間變少，是已經知道的限制（`docs/limitations.md` 的「Viz、GPU 和記憶體」）。
+  - 改過大小之後，沒算到的：browser 和 GPU process 最多 4%，YouTube 的 renderer 3%，google.com 的 13%（33 MB 裡 4.1），`about:memory` 的有一秒 16%，都是負的，原因和第 1 段一樣。剛開的 renderer 有幾秒「其他」是 19%，那時它的 Rust 一共只有 0.4 MB。
+- **問一次要多久**：headless 的七頁，中位數 6 到 12 ms，最慢的一次是 CNN 的 203 ms，每一次都有回答。
 - **mutation test**：`python3 scripts/test.py mutate rfcs/0292-memory-metrics/mutants-3-linux.toml`，6 個都抓到。dmabuf 的視窗「有幾張」原本沒有測試，補在 `a_gpu_processs_buffers_are_taken_by_the_compositor`。
 - **找到的 bug**，修好了：
   - **驅動說不出用了多少時，「GPU」整列都不見，底下的種類也跟著不見**，所以第 3 段做的在 AMD 的 Linux 上一個都看不到。種類本來就有回報，是 `about:memory`、`Machopo.getMemory` 和 `bench.py memory` 各自看到總數沒有就略過。改成照樣列出來，總數是「–」，沒有「Other」。
