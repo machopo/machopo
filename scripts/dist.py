@@ -184,6 +184,9 @@ PULSE_COOKIE = "share/machopo/pulse-cookie"
 REPOSITORY = "machopo-x86_64-unknown-linux-gnu-flatpak.tar"
 FLATPAKREF = "machopo-nightly.flatpakref"
 SERVED_AT = "https://pkg.machopo.org/flatpak/"
+# The key that whoever installed it knows, by its fingerprint: nobody's Flatpak
+# would take what another has signed.
+SIGNER = "A3EEC078A07F1578770AA9ACEB92E081471B71ED"
 FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"
 # The site that has it, and what its front page says.
 SITE = "flatpak-site"
@@ -998,6 +1001,8 @@ def cmd_flatpak(args: argparse.Namespace) -> int:
             keys = Keys(folder / "keys")
             try:
                 signer = keys.take(key) if key else keys.make(f"{APP} (throwaway)")
+                if key and signer != SIGNER:
+                    raise RuntimeError(f"the key in {FLATPAK_KEY} is {signer}, which isn't ours, {SIGNER}")
                 make_repository(folder / "build", folder / "repository", keys, [signer])
                 public = keys.public(signer)
             finally:

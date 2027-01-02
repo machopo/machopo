@@ -934,7 +934,7 @@ class MakeFlatpak(unittest.TestCase):
     def make(self, tools: Signing, key: str = "", throwaway: bool = False) -> tuple[int, str]:
         said = io.StringIO()
         with (mock.patch.object(dist.subprocess, "run", tools.call), contextlib.redirect_stdout(said),
-              mock.patch.dict(os.environ, {dist.FLATPAK_KEY: key})):
+              mock.patch.object(dist, "SIGNER", FIRST), mock.patch.dict(os.environ, {dist.FLATPAK_KEY: key})):
             code = dist.cmd_flatpak(argparse.Namespace(file=self.download, throwaway_key=throwaway))
         # Whatever came of it, no key is left, and none was said.
         left = {self.download.name} if code else {self.download.name, dist.REPOSITORY, dist.FLATPAKREF}
@@ -984,6 +984,14 @@ class MakeFlatpak(unittest.TestCase):
                 code, said = self.make(tools, key=key, throwaway=throwaway)
                 self.assertEqual((code, tools.ran), (1, []))
                 self.assertIn(dist.FLATPAK_KEY, said)
+
+    def test_it_isnt_our_key(self):
+        """Nobody's Flatpak would take what it signs: it signs nothing."""
+        tools = Signing(SECRET_KEYS.replace("1111", "2222").partition("sec:u:4096:1:CCCC")[0])
+        code, said = self.make(tools, key="another key")
+        self.assertEqual(code, 1)
+        self.assertIn(f"which isn't ours, {FIRST}", said)
+        self.assertFalse([command for command in tools.ran if "build-export" in command])
 
     def test_it_isnt_one_key(self):
         code, said = self.make(Signing(SECRET_KEYS), key="two keys")
@@ -1189,7 +1197,7 @@ class TryFlatpak(unittest.TestCase):
         download = self.dist / dist.ARCHIVES[LINUX]
         dist.tar_folder(self.folder / "machopo", download)
         with (mock.patch.object(dist.subprocess, "run", Signing().call), contextlib.redirect_stdout(io.StringIO()),
-              mock.patch.dict(os.environ, {dist.FLATPAK_KEY: "the key"})):
+              mock.patch.object(dist, "SIGNER", FIRST), mock.patch.dict(os.environ, {dist.FLATPAK_KEY: "the key"})):
             self.assertEqual(dist.cmd_flatpak(argparse.Namespace(file=download, throwaway_key=False)), 0)
         self.runs = 0
 
