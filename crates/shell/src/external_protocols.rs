@@ -13,7 +13,10 @@ use std::{
 use browser::ExternalProtocolDelegate;
 
 #[cfg(not(any(target_os = "macos", windows)))]
-use crate::desktop_entry::{self, DesktopEntry};
+use crate::{
+    desktop_entry::{self, DesktopEntry},
+    flatpak,
+};
 
 /// The system's (Chromium's `shell_integration::GetApplicationNameForScheme`
 /// and `platform_util::OpenExternal`).
@@ -68,7 +71,7 @@ impl ExternalProtocolDelegate for SystemApplications {
 }
 
 /// By the two tools of xdg-utils, which know every desktop's ways; with neither
-/// there, no program is.
+/// there, no program is. A Flatpak has the second alone, which asks its portal.
 #[cfg(not(any(target_os = "macos", windows)))]
 impl ExternalProtocolDelegate for SystemApplications {
     fn application_name(&self, url: &str) -> Option<String> {
@@ -98,6 +101,12 @@ fn application_name_by(
     var: impl Fn(&str) -> Option<OsString>,
 ) -> Option<String> {
     let (scheme, _) = url.split_once(':')?;
+    // What is installed is not for it to see: the portal finds the program, or says
+    // that there is none. (Chromium asks the portal whether there is one, and names
+    // `xdg-open` all the same.)
+    if flatpak::id(&var).is_some() {
+        return Some(scheme.to_owned());
+    }
     let of = format!("x-scheme-handler/{scheme}");
     let asked = xdg_mime.args(["query", "default", &of]);
     let said = asked.stdin(Stdio::null()).output().ok()?.stdout;
@@ -241,6 +250,16 @@ mod tests {
 
         let missing = Command::new(&nowhere);
         assert_eq!(application_name_by("test-one:a", missing, var), None);
+    }
+
+    /// Nothing there knows the programs: `xdg-mime` isn't asked.
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn in_a_flatpak_a_scheme_goes_by_its_own_name() {
+        let var = |name: &str| (name == "FLATPAK_ID").then(|| "org.example.App".into());
+        let name = |url: &str| application_name_by(url, Command::new("/nowhere"), var);
+        assert_eq!(name("mailto:a@b").as_deref(), Some("mailto"));
+        assert_eq!(name("no scheme"), None);
     }
 
     /// Though Windows has a program for it, and its name.

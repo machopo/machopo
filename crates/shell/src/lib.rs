@@ -32,6 +32,8 @@ pub mod external_protocol_bubble;
 pub mod external_protocol_dialog;
 pub mod external_protocols;
 pub mod fd_limit;
+#[cfg(not(any(target_os = "macos", windows)))]
+pub mod flatpak;
 pub mod fullscreen_bubble;
 pub mod gpu_sandbox;
 pub mod gpu_watchdog;

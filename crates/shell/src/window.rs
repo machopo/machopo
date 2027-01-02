@@ -541,12 +541,11 @@ impl App {
             let icon = winit::window::Icon::from_resource(1, None).ok();
             attrs = attrs.with_window_icon(icon.clone()).with_taskbar_icon(icon);
         }
-        // What a Wayland desktop finds the window's icon by: the name of
-        // `resources/linux/machopo.desktop`.
         #[cfg(target_os = "linux")]
         {
             use winit::platform::wayland::WindowAttributesExtWayland as _;
-            attrs = attrs.with_name("machopo", "machopo");
+            let app_id = shell::flatpak::app_id(|name| std::env::var_os(name));
+            attrs = attrs.with_name(app_id, "machopo");
         }
         // On Windows, Viz presents through a DirectComposition visual tree
         // (unless `WGPU_DX12_PRESENTATION_SYSTEM=hwnd` is set for capture

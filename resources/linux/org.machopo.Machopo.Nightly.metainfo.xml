@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What Discover and GNOME's Software say of the Flatpak. Its releases are
+     added as it is made, by `scripts/dist.py flatpak`. -->
+<component type="desktop-application">
+  <id>org.machopo.Machopo.Nightly</id>
+  <name>Machopo Nightly</name>
+  <summary>An experimental web browser</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <developer id="org.machopo">
+    <name>Machopo</name>
+  </developer>
+  <description>
+    <p>Machopo is a web browser written in Rust, whose pages may have scripts of WebAssembly as well as of JavaScript.</p>
+    <p>It is an experiment, built every day from what its developers have that day, and tried only for whether it runs. Don't use it as your main browser.</p>
+  </description>
+  <launchable type="desktop-id">org.machopo.Machopo.Nightly.desktop</launchable>
+  <url type="homepage">https://machopo.org</url>
+  <url type="bugtracker">https://github.com/machopo/machopo/issues</url>
+  <url type="vcs-browser">https://github.com/machopo/machopo</url>
+  <branding>
+    <color type="primary" scheme_preference="light">#ffcfb8</color>
+    <color type="primary" scheme_preference="dark">#d9531e</color>
+  </branding>
+  <content_rating type="oars-1.1"/>
+</component>

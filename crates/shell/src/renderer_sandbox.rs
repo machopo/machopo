@@ -868,15 +868,27 @@ pub mod linux {
                 if namespaces.available() {
                     return Some(namespaces);
                 }
-                eprintln!(
-                    "machopo: renderers are sandboxed without user and network namespaces of \
-                     their own: this machine doesn't let a program that isn't privileged make \
-                     them (on Ubuntu, `sysctl kernel.apparmor_restrict_unprivileged_userns=0`, \
-                     or an AppArmor profile for machopo that allows `userns`, does)"
-                );
+                let in_flatpak = crate::flatpak::id(|name| std::env::var_os(name)).is_some();
+                eprintln!("{}", without_namespaces(in_flatpak));
                 None
             })
             .as_ref()
+    }
+
+    /// What the browser says of it, in one write: whose doing it is, and what
+    /// can be done.
+    pub fn without_namespaces(in_flatpak: bool) -> String {
+        let why = if in_flatpak {
+            "Flatpak lets nothing that runs in it make them"
+        } else {
+            "this machine doesn't let a program that isn't privileged make them (on Ubuntu, \
+             `sysctl kernel.apparmor_restrict_unprivileged_userns=0`, or an AppArmor profile \
+             for machopo that allows `userns`, does)"
+        };
+        format!(
+            "machopo: renderers are sandboxed without user and network namespaces of their \
+             own: {why}"
+        )
     }
 
     /// Where the system says its time zone is: a link into the zone files
@@ -1429,6 +1441,25 @@ mod tests {
                 pair("MACHOPO_V8_FLAGS", "--trace-gc"),
                 pair("TZ", "Asia/Tokyo"),
             ]
+        );
+    }
+
+    /// What can be done of it is the machine's, and isn't in a Flatpak.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_flatpak_isnt_told_to_change_the_machine() {
+        let machine = linux::without_namespaces(false);
+        let flatpak = linux::without_namespaces(true);
+        for said in [&machine, &flatpak] {
+            assert!(
+                said.contains("without user and network namespaces"),
+                "{said}"
+            );
+        }
+        assert!(machine.contains("sysctl"), "{machine}");
+        assert!(
+            flatpak.contains("Flatpak") && !flatpak.contains("sysctl"),
+            "{flatpak}"
         );
     }
 

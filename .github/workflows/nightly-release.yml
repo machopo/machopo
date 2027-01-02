@@ -220,6 +220,40 @@ jobs:
           retention-days: 7
           overwrite: true
 
+  # Of the .tar.gz that runs, so that the two have the same files. Not where
+  # it was built: the runner that builds has the oldest glibc there is, and a
+  # Flatpak of that age.
+  flatpak:
+    name: The Flatpak
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      MACHOPO_COMMIT: ${{ needs.prepare.outputs.commit }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: machopo-x86_64-unknown-linux-gnu
+          path: target/dist
+      - name: Install Flatpak, and a keyring to try it with
+        run: |
+          sudo apt-get update -q
+          # The last is what Flatpak looks at an icon that is an SVG with.
+          sudo apt-get install -y -q --no-install-recommends \
+            flatpak gnome-keyring dbus-daemon libglib2.0-bin librsvg2-common
+      - name: Make it
+        run: python3 scripts/dist.py flatpak --throwaway-key target/dist/machopo-x86_64-unknown-linux-gnu.tar.gz
+      - name: Try it
+        run: python3 scripts/dist.py try-flatpak target/dist/machopo-x86_64-unknown-linux-gnu-flatpak.tar
+
   # Only when every platform's is there, and as one: a release that is seen
   # has all of its files. This job alone may write to the repository, so it
   # runs nothing of machopo's.

@@ -5,6 +5,8 @@ builds it every day):
     python3 scripts/dist.py package         # what this platform's people download, into target/dist/
     python3 scripts/dist.py smoke FILE      # whether that, or an executable, runs at all
     python3 scripts/dist.py sign FILE.dmg   # signs macOS's as ours, and has Apple check it
+    python3 scripts/dist.py flatpak FILE.tar.gz  # the Flatpak that has what Linux's .tar.gz has
+    python3 scripts/dist.py try-flatpak FILE.tar  # whether that installs, runs, is updated and removed
     python3 scripts/dist.py sources         # the source it was built from, into target/dist/
 
 `package` builds machopo as it is measured (the `perf` profile), without its
@@ -34,6 +36,19 @@ over the one it was given. What it needs is in the environment (`SIGNING`
 below), for this command alone: nothing that builds or tries machopo is to be
 given it.
 
+`flatpak` puts a `.tar.gz` that `package` made into a repository of Flatpak's,
+packed beside it as it is to be served, with the `.flatpakref` that people
+install it by. It is signed with the key in the environment (`FLATPAK_KEY`
+below), for this command alone, as `sign`'s are; `--throwaway-key` makes one
+instead, for a repository that is only tried. It runs nothing of machopo's.
+
+`try-flatpak` serves that on this machine and has Flatpak install it, as its
+users do, then goes through what is ahead of them: the next day's while
+machopo is open, one that isn't ours, another key. Those it makes of the
+`.tar.gz` beside it, with keys of its own. Nothing of the user's is touched:
+Flatpak has a folder in `target/`, which keeps the runtime it downloads, and
+machopo a home and a keyring that are gone afterwards.
+
 `sources` packs machopo's and our FFmpeg's, which the LGPL has us give out in
 the place the downloads are given out in.
 
@@ -46,7 +61,9 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import gzip
 import hashlib
+import http.server
 import json
 import os
 import plistlib
@@ -59,9 +76,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import typing
 import urllib.parse
+import xml.etree.ElementTree
 import zipfile
 import zlib
 from pathlib import Path
@@ -70,6 +89,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "scripts" / "bench"), str(ROOT / "scripts")]
 
 import common  # noqa: E402  (scripts/bench/common.py)
+import icon  # noqa: E402  (scripts/icon.py)
 import licenses  # noqa: E402  (scripts/licenses.py)
 
 # What each step waits at most, seconds: far longer than any takes, on a
@@ -140,8 +160,29 @@ CANT_PROCEED = 7
 # functions in a crash's backtrace on Windows.
 INSTALLED = "installed"
 SYMBOLS = "machopo-x86_64-pc-windows-msvc-symbols.zip"
-# What it installs is named, in the Start menu and to Windows.
+# What the installer and the Flatpak install is named, to Windows and in every
+# desktop's menu.
 APP = "Machopo Nightly"
+# The Flatpak that is made of Linux's download: its name, and which of
+# Flathub's runtimes it runs on (`org.freedesktop.Platform`).
+FLATPAK, BRANCH, RUNTIME = "org.machopo.Machopo.Nightly", "nightly", "26.08"
+# All it may do outside of its sandbox. The last is for the system's keyring,
+# which has the key that its cookies are encrypted with.
+PERMISSIONS = ["--share=network", "--socket=wayland", "--socket=pulseaudio", "--device=dri",
+               "--talk-name=org.freedesktop.secrets"]
+# The cookie that PulseAudio's clients show its server: in a Flatpak there is
+# none to read, and the server asks for the 256 bytes all the same, though it
+# lets in whom it has given its socket. PulseAudio's own client sends zeros
+# then; the one machopo is built with sends nothing, and is turned away.
+PULSE_COOKIE = "share/machopo/pulse-cookie"
+# Its repository, packed, and what installs it from where that is served.
+REPOSITORY = "machopo-x86_64-unknown-linux-gnu-flatpak.tar"
+FLATPAKREF = "machopo-nightly.flatpakref"
+SERVED_AT = "https://pkg.machopo.org/flatpak/"
+FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+# What `flatpak` reads in the environment: the key that signs it, as
+# `gpg --armor --export-secret-keys` writes it.
+FLATPAK_KEY = "MACHOPO_FLATPAK_KEY"
 # Our FFmpeg's source, at a tag, and what a source must have for README.txt
 # to be right about it: how to build it, and with what.
 GREMPREG = "https://github.com/machopo/grempreg/archive/refs/tags/"
@@ -211,9 +252,11 @@ def gpu_process(pipe) -> int | None:
     return next((process["id"] for process in processes if process["type"] == "GPU"), None)
 
 
-def smoke(pipe, limit: float = LIMIT) -> list[str]:
+def smoke(pipe, limit: float = LIMIT, wasm_page: str = WASM_PAGE.as_uri(), needs: typing.Iterable[str] = ()
+          ) -> list[str]:
     """What the machopo behind `pipe` did right, a line each; `RuntimeError`
-    at the first thing it doesn't."""
+    at the first thing it doesn't. `wasm_page` is where it finds `WASM_PAGE`;
+    `needs` are those of `SYSTEM_MEDIA` that its system has for sure."""
     version = pipe.call("Browser.getVersion")
     commit = os.environ.get("MACHOPO_COMMIT", "")
     if commit not in version["revision"]:
@@ -233,6 +276,9 @@ def smoke(pipe, limit: float = LIMIT) -> list[str]:
     own, system = plays[:len(OWN_MEDIA)], dict(zip(SYSTEM_MEDIA, plays[len(OWN_MEDIA):]))
     if not all(own):
         raise RuntimeError(f"it can't play what it decodes itself: {dict(zip(OWN_MEDIA, own))}")
+    missing = [name for name in needs if not system[name]]
+    if missing:
+        raise RuntimeError(f"it can't play {', '.join(missing)}, which its system decodes")
     said = ", ".join(f"{name}: {'yes' if answer else 'no'}" for name, answer in system.items())
     done.append(f"plays VP9 and Opus; what the system decodes: {said}")
 
@@ -244,7 +290,7 @@ def smoke(pipe, limit: float = LIMIT) -> list[str]:
     gpu = gpu_process(pipe)
     done.append(f"draws, in {'a GPU process' if gpu is not None else 'its own process (no GPU process)'}")
 
-    session = pipe.navigate(WASM_PAGE.as_uri())
+    session = pipe.navigate(wasm_page)
     until(pipe, "the script that is WebAssembly adds its text",
           lambda: WASM_TEXT in json.dumps(pipe.call("DOM.getDocument", {"depth": -1}, session)), limit)
     done.append("runs a script that is WebAssembly")
@@ -396,8 +442,8 @@ def info_plist(said: str, day: str) -> dict:
     }
 
 
-def run(command: list[str | Path]) -> None:
-    subprocess.run([str(part) for part in command], check=True)
+def run(command: list[str | Path], **options) -> None:
+    subprocess.run([str(part) for part in command], check=True, **options)
 
 
 def quietly(command: list[str | Path]) -> str:
@@ -710,6 +756,212 @@ def installer_version(said: str) -> tuple[str, str]:
     return f"{year}-{month}-{day} ({commit})", f"{int(year)}.{int(month)}.{int(day)}.0"
 
 
+def app_desktop_entry(entry: str) -> str:
+    """`resources/linux/machopo.desktop` as the Flatpak's: a desktop finds it,
+    and its icon, by the Flatpak's name."""
+    for key, value in (("Name", APP), ("Icon", FLATPAK), ("StartupWMClass", FLATPAK)):
+        entry, found = re.subn(rf"^{key}=.*$", f"{key}={value}", entry, flags=re.MULTILINE)
+        if found != 1:
+            raise RuntimeError(f"machopo.desktop has {found} of {key}")
+    return entry
+
+
+def metainfo(version: str) -> xml.etree.ElementTree.Element:
+    """What the software centers say of the Flatpak of `version`."""
+    said, _ = installer_version(version)
+    component = xml.etree.ElementTree.parse(RESOURCES / "linux" / f"{FLATPAK}.metainfo.xml").getroot()
+    releases = xml.etree.ElementTree.SubElement(component, "releases")
+    xml.etree.ElementTree.SubElement(releases, "release", version=said, date=said.split()[0], type="development")
+    return component
+
+
+def write_xml(root: xml.etree.ElementTree.Element, file: typing.IO[bytes]) -> None:
+    xml.etree.ElementTree.ElementTree(root).write(file, encoding="utf-8", xml_declaration=True)
+
+
+def write_catalog(component: xml.etree.ElementTree.Element, folder: Path) -> None:
+    """Puts `component` and its icons where `flatpak build-update-repo` reads
+    what the software centers are told: what `appstreamcli compose` does,
+    which is in the SDK, of more than a gigabyte."""
+    catalog = xml.etree.ElementTree.Element("components", version="0.8", origin=FLATPAK)
+    catalog.append(component)
+    for size in (64, 128):
+        images = folder / "icons" / "flatpak" / f"{size}x{size}"
+        images.mkdir(parents=True)
+        (images / f"{FLATPAK}.png").write_bytes(icon.png(size, icon.draw(size)))
+        which = xml.etree.ElementTree.SubElement(component, "icon", type="cached", width=str(size), height=str(size))
+        which.text = f"{FLATPAK}.png"
+    (folder / "xmls").mkdir()
+    with gzip.open(folder / "xmls" / f"{FLATPAK}.xml.gz", "wb") as file:
+        write_xml(catalog, file)
+
+
+def lay_out(download: Path, build: Path) -> None:
+    """Puts what Linux's download has, unpacked in `download`, where a Flatpak
+    has it: `flatpak build-export` takes `build`."""
+    files = build / "files"
+    share = files / "share"
+    # `flatpak build-init` writes this too, but only where the SDK is.
+    build.mkdir()
+    (build / "metadata").write_text(
+        f"[Application]\nname={FLATPAK}\nruntime=org.freedesktop.Platform/x86_64/{RUNTIME}\n"
+        f"sdk=org.freedesktop.Sdk/x86_64/{RUNTIME}\n", encoding="utf-8", newline="\n")
+    (build / "var").mkdir()
+    for file, to in (("machopo", files / "bin" / "machopo"),
+                     ("README.txt", share / "doc" / "machopo" / "README.txt"),
+                     ("machopo.svg", share / "icons/hicolor/scalable/apps" / f"{FLATPAK}.svg"),
+                     ("machopo.png", share / "icons/hicolor/256x256/apps" / f"{FLATPAK}.png"),
+                     ("machopo.desktop", share / "applications" / f"{FLATPAK}.desktop")):
+        to.parent.mkdir(parents=True)
+        shutil.copy(download / file, to)
+    shutil.copytree(download / "licenses", share / "licenses")
+    entry = share / "applications" / f"{FLATPAK}.desktop"
+    entry.write_text(app_desktop_entry(entry.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
+    cookie = files / PULSE_COOKIE
+    cookie.parent.mkdir()
+    cookie.write_bytes(bytes(256))
+    # Its first line is what `machopo --version` says, which isn't run here.
+    component = metainfo((download / "README.txt").read_text(encoding="utf-8").splitlines()[0])
+    (share / "metainfo").mkdir()
+    with (share / "metainfo" / f"{FLATPAK}.metainfo.xml").open("wb") as file:
+        write_xml(component, file)
+    write_catalog(component, share / "app-info")
+    run(["flatpak", "build-finish", build, "--command=machopo", *PERMISSIONS,
+         f"--env=PULSE_COOKIE=/app/{PULSE_COOKIE}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class Keys:
+    """The keys that a repository is signed with, in a GnuPG of its own in
+    `folder`, which is private and goes with them."""
+
+    def __init__(self, folder: Path) -> None:
+        self.home = folder
+        self.home.mkdir(mode=0o700)
+
+    def gpg(self, *args: str, given: bytes = b"") -> bytes:
+        result = subprocess.run(["gpg", "--homedir", str(self.home), "--batch", "--quiet", *args], input=given,
+                                capture_output=True)
+        if result.returncode:
+            raise RuntimeError(f"`gpg {args[0]}` failed: {result.stderr.decode(errors='replace').strip()}")
+        return result.stdout
+
+    def secret(self) -> list[str]:
+        """The fingerprints of those it can sign with."""
+        said = self.gpg("--list-secret-keys", "--with-colons").decode()
+        # Each `sec`'s own is the first `fpr` after it: others are of subkeys.
+        return re.findall(r"^sec:.*\n(?:(?!sec:|fpr:).*\n)*fpr:+(\w+):", said, re.MULTILINE)
+
+    def take(self, key: str) -> str:
+        """Takes `key`, the text of one, and returns its fingerprint."""
+        self.gpg("--import", given=key.encode())
+        found = self.secret()
+        if len(found) != 1:
+            raise RuntimeError(f"{FLATPAK_KEY} has {len(found)} keys to sign with, not one")
+        return found[0]
+
+    def make(self, name: str) -> str:
+        """Makes one that is for a try."""
+        before = self.secret()
+        self.gpg("--passphrase", "", "--quick-generate-key", name, "rsa2048", "sign", "never")
+        made, = (key for key in self.secret() if key not in before)
+        return made
+
+    def public(self, key: str) -> bytes:
+        return self.gpg("--export", key)
+
+    def close(self) -> None:
+        """Ends the agent that `gpg` started, which has them in memory."""
+        subprocess.run(["gpgconf", "--homedir", str(self.home), "--kill", "all"], check=True)
+
+
+def make_repository(build: Path, repository: Path, keys: Keys, signers: list[str]) -> str:
+    """A new repository with what is laid out in `build`, alone, signed with
+    each of `signers`; the commit it has of it. Whoever updates from it is
+    given the public keys too, if they are more than one: how another key
+    takes the place of the one that they have."""
+    signs = [f"--gpg-homedir={keys.home}", *(f"--gpg-sign={key}" for key in signers)]
+    run(["flatpak", "build-export", *signs, repository, build, BRANCH], stdout=subprocess.DEVNULL)
+    gives = []
+    if len(signers) > 1:
+        for key in signers:
+            file = keys.home / f"{key}.gpg"
+            file.write_bytes(keys.public(key))
+            gives.append(f"--gpg-import={file}")
+    run(["flatpak", "build-update-repo", *signs, *gives, f"--title={APP}", "--homepage=https://machopo.org",
+         f"--default-branch={BRANCH}", repository], stdout=subprocess.DEVNULL)
+    return commit_in(repository)
+
+
+def commit_in(repository: Path) -> str:
+    return (repository / "refs" / "heads" / "app" / FLATPAK / "x86_64" / BRANCH).read_text(encoding="ascii").strip()
+
+
+def flatpakref(url: str, key: bytes) -> str:
+    """What people open to install it from `url`, and to have its updates from
+    there, if they are signed with `key`."""
+    return f"""[Flatpak Ref]
+Version=1
+Name={FLATPAK}
+Branch={BRANCH}
+Title={APP}
+Homepage=https://machopo.org
+IsRuntime=false
+Url={url}
+SuggestRemoteName=machopo-nightly
+RuntimeRepo={FLATHUB}
+GPGKey={base64.b64encode(key).decode()}
+"""
+
+
+def pack_repository(repository: Path, archive: Path) -> None:
+    def served(entry: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        """Nobody's, as `tar_folder`'s are, and not what only who writes it
+        reads."""
+        if entry.name.split("/")[0] in ("tmp", "state", ".lock"):
+            return None
+        entry.uid = entry.gid = 0
+        entry.uname = entry.gname = "root"
+        entry.mode = 0o755 if entry.isdir() else 0o644
+        return entry
+
+    # Not compressed: what is large in it is.
+    with tarfile.open(archive, "w") as file:
+        for path in sorted(repository.iterdir()):
+            file.add(path, path.name, filter=served)
+
+
+def cmd_flatpak(args: argparse.Namespace) -> int:
+    file = args.file.resolve()
+    if not file.name.endswith(".tar.gz") or not file.is_file():
+        print(f"no .tar.gz at {file}")
+        return 2
+    # Taken out of the environment: none of the programs below is given it.
+    key = os.environ.pop(FLATPAK_KEY, "")
+    if bool(key) == args.throwaway_key:
+        print(f"FAILED: {FLATPAK_KEY} is {'' if key else 'not '}in the environment, and a throwaway key is "
+              f"{'' if args.throwaway_key else 'not '}asked for")
+        return 1
+    archive, ref = file.with_name(REPOSITORY), file.with_name(FLATPAKREF)
+    try:
+        with tempfile.TemporaryDirectory(dir=file.parent) as name:
+            folder = Path(name)
+            lay_out(unpack(file, folder).parent, folder / "build")
+            keys = Keys(folder / "keys")
+            try:
+                signer = keys.take(key) if key else keys.make(f"{APP} (throwaway)")
+                make_repository(folder / "build", folder / "repository", keys, [signer])
+                public = keys.public(signer)
+            finally:
+                keys.close()
+            pack_repository(folder / "repository", archive)
+            ref.write_text(flatpakref(SERVED_AT, public), encoding="utf-8", newline="\n")
+    except (RuntimeError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        print(f"FAILED: {error}")
+        return 1
+    print(f"{archive.name}: {archive.stat().st_size:,} bytes, signed by {signer}")
+    return 0
+
+
 def cmd_sign(args: argparse.Namespace) -> int:
     file = args.file.resolve()
     if file.suffix != ".dmg" or not file.is_file():
@@ -760,22 +1012,29 @@ def cmd_smoke(args: argparse.Namespace) -> int:
         return smoke_binary(unpack(file, Path(folder)))
 
 
-def start(binary: Path, log: typing.IO[bytes]) -> common.CdpPipe:
+def start(machopo: list[str | Path], log: typing.IO[bytes], env: dict[str, str] | None = None) -> common.CdpPipe:
+    """Starts `machopo`, a command, with no window."""
     process, to_browser, from_browser = common.start_with_pipe(
-        [str(binary), "--remote-debugging-pipe", "--headless"],
-        stdin=subprocess.DEVNULL, stdout=log, stderr=log, env={**os.environ, "NO_COLOR": "1"})
+        [*(str(part) for part in machopo), "--remote-debugging-pipe", "--headless"],
+        stdin=subprocess.DEVNULL, stdout=log, stderr=log, env={**(env or os.environ), "NO_COLOR": "1"})
     pipe = common.CdpPipe(process, to_browser, from_browser)
     pipe.name = "machopo"
     return pipe
 
 
 def smoke_binary(binary: Path) -> int:
+    return smoke_started(binary.name, lambda log: start([binary], log))
+
+
+def smoke_started(name: str, starts: typing.Callable[[typing.IO[bytes]], common.CdpPipe], **expected) -> int:
+    """Tries the machopo that `starts` starts with a log: `smoke`, which is
+    told what is `expected`, and that it ends as it should."""
     started = time.monotonic()
     with tempfile.TemporaryFile() as log:
-        pipe = start(binary, log)
+        pipe = starts(log)
         failure = None
         try:
-            for line in smoke(pipe):
+            for line in smoke(pipe, **expected):
                 print(f"  {line}")
         except RuntimeError as error:
             failure = str(error)
@@ -783,7 +1042,7 @@ def smoke_binary(binary: Path) -> int:
         if failure is None and pipe.process.returncode != 0:
             failure = f"machopo ended with {pipe.process.returncode}"
         if failure is None:
-            print(f"{binary.name} runs ({time.monotonic() - started:.0f} s)")
+            print(f"{name} runs ({time.monotonic() - started:.0f} s)")
             return 0
         print(f"FAILED: {failure}\n\nmachopo's log:")
         log.seek(0)
@@ -884,7 +1143,7 @@ def install_and_remove(setup: Path, files: dict[str, int], shortcut: Path) -> ty
     (folder / old).write_bytes(b"old")
     with_old = {**files, old: zlib.crc32(b"old")}
     with tempfile.TemporaryFile() as log:
-        pipe = start(machopo, log)
+        pipe = start([machopo], log)
         try:
             pipe.call("Browser.getVersion")
             code = unseen(setup)
@@ -926,6 +1185,329 @@ def until_gone(folder: Path, limit: float = LIMIT) -> None:
         time.sleep(0.1)
 
 
+class Pages(http.server.ThreadingHTTPServer):
+    """Serves what is in `folder` at `/flatpak/`, as GitHub Pages will, and
+    the pages that are opened: the repo's at `/repo/`, and one with a cookie."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        super().__init__(("127.0.0.1", 0), PagesHandler)
+        self.url = f"http://127.0.0.1:{self.server_port}"
+        threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
+
+    def close(self) -> None:
+        self.shutdown()
+        self.server_close()
+
+
+class PagesHandler(http.server.BaseHTTPRequestHandler):
+    server: Pages
+
+    def do_GET(self) -> None:
+        kind, body, cookie = "application/octet-stream", None, None
+        path = urllib.parse.unquote(self.path.split("?")[0])
+        if path.startswith("/login"):
+            kind, body = "text/html", b"<!DOCTYPE html>"
+            cookie = "login=yes; Max-Age=86400" if path == "/login" else None
+        else:
+            for start_, folder in (("/flatpak/", self.server.folder), ("/repo/", ROOT)):
+                file = folder / path.removeprefix(start_)
+                if path.startswith(start_) and ".." not in file.parts and file.is_file():
+                    body = file.read_bytes()
+                    kind = {".html": "text/html", ".wasm": "application/wasm"}.get(file.suffix, kind)
+        self.send_response(404 if body is None else 200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body or b"")))
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(body or b"")
+
+    def log_message(self, *_) -> None:
+        pass
+
+
+BUS = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path={socket}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
+
+
+@contextlib.contextmanager
+def session(folder: Path) -> typing.Iterator[dict[str, str]]:
+    """The environment of a desktop's session of its own, in `folder`: a home,
+    a D-Bus that starts nothing, and a keyring, for as long as it is used. The
+    one it is run in has all three already, and is left alone."""
+    home, runtime = folder / "home", folder / "run"
+    home.mkdir()
+    runtime.mkdir(mode=0o700)
+    config, socket = folder / "bus.conf", folder / "bus"
+    config.write_text(BUS.format(socket=socket), encoding="utf-8")
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith("XDG_") or name == "XDG_RUNTIME_DIR"}
+    env |= {"HOME": str(home), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={socket}", "LC_ALL": "C.UTF-8",
+            "FLATPAK_USER_DIR": str(ROOT / "target" / "flatpak")}
+    # It says each time that Flatpak has installed something.
+    started = [subprocess.Popen(["dbus-daemon", f"--config-file={config}", "--nofork"], env=env,
+                                stderr=subprocess.DEVNULL)]
+    try:
+        until_there(socket)
+        started.append(start_keyring(env, runtime))
+        run(["gdbus", "wait", "--session", f"--timeout={LIMIT}", "org.freedesktop.secrets"], env=env)
+        yield env
+    finally:
+        for process in reversed(started):
+            process.terminate()
+            process.wait(LIMIT)
+
+
+def start_keyring(env: dict[str, str], runtime: Path) -> subprocess.Popen:
+    """A desktop's keyring, empty and open, for the D-Bus of `env`."""
+    oo7 = Path("/usr/libexec/oo7-daemon")
+    if shutil.which("gnome-keyring-daemon"):
+        command = ["gnome-keyring-daemon", "--foreground", "--components=secrets", "--unlock"]
+        env = {**env, "XDG_RUNTIME_DIR": str(runtime)}
+    elif oo7.is_file():
+        # Its socket for the login's password is at a path of its own choice:
+        # it would take that of the keyring of whoever is logged in.
+        command = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", f"/run/user/{os.getuid()}", "--die-with-parent",
+                   str(oo7), "--login"]
+    else:
+        raise RuntimeError("there is no keyring to try it with: neither gnome-keyring-daemon nor oo7-daemon")
+    keyring = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    keyring.stdin.write(b"throwaway")
+    keyring.stdin.close()
+    return keyring
+
+
+def until_there(path: Path, limit: float = LIMIT) -> None:
+    deadline = time.monotonic() + limit
+    while not path.exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"no {path.name} in {limit} seconds")
+        time.sleep(0.02)
+
+
+class Installed:
+    """The Flatpak as somebody has it who installs it from `pages`."""
+
+    def __init__(self, pages: Pages, env: dict[str, str]) -> None:
+        self.pages, self.env = pages, env
+
+    def flatpak(self, *args: str, fails: bool = False) -> str:
+        """What `flatpak` says; with `fails`, whether or not it does."""
+        command = ["flatpak", args[0], "--user", *args[1:]]
+        result = subprocess.run(command, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+        if result.returncode and not fails:
+            raise RuntimeError(f"`{' '.join(command)}` failed: {result.stdout.strip()[-2000:]}")
+        return result.stdout.strip()
+
+    def install(self, key: bytes) -> None:
+        """Opens the `.flatpakref`, and says yes to all."""
+        (self.pages.folder / FLATPAKREF).write_text(flatpakref(f"{self.pages.url}/flatpak/", key), encoding="utf-8")
+        self.flatpak("install", "--assumeyes", "--noninteractive", f"{self.pages.url}/flatpak/{FLATPAKREF}")
+
+    def update(self) -> str:
+        return self.flatpak("update", "--assumeyes", "--noninteractive", FLATPAK, fails=True)
+
+    def remove(self) -> None:
+        """Removes it, if it is there, and where it came from, with the keys
+        that were known of that: Flatpak keeps those."""
+        if self.commit():
+            self.flatpak("uninstall", "--assumeyes", "--noninteractive", FLATPAK)
+        for remote in self.flatpak("remotes", "--columns=name").split():
+            if remote != "flathub":
+                self.flatpak("remote-delete", "--force", remote)
+
+    def commit(self) -> str:
+        """Which is installed: none is `""`."""
+        there = self.flatpak("list", "--app", "--columns=application").split()
+        return self.flatpak("info", "--show-commit", FLATPAK) if FLATPAK in there else ""
+
+    def profile(self) -> Path:
+        """Where it keeps what is the user's: Flatpak shows it no other."""
+        return Path(self.env["HOME"], ".var", "app", FLATPAK, "config", "machopo")
+
+    def start(self, log: typing.IO[bytes]) -> common.CdpPipe:
+        # Without a window it has a profile only where it is told of one.
+        return start(["flatpak", "run", "--user", FLATPAK, f"--user-data-dir={self.profile()}"], log, self.env)
+
+
+def serve(pages: Pages, repository: Path) -> None:
+    """Puts `repository` in the place of the one before."""
+    shutil.rmtree(pages.folder, ignore_errors=True)
+    shutil.copytree(repository, pages.folder, copy_function=os.link, ignore=shutil.ignore_patterns("tmp", "state"))
+
+
+def cmd_try_flatpak(args: argparse.Namespace) -> int:
+    file = args.file.resolve()
+    download = file.with_name(ARCHIVES["x86_64-unknown-linux-gnu"])
+    missing = [str(path) for path in (file, file.with_name(FLATPAKREF), download) if not path.is_file()]
+    if missing or file.name != REPOSITORY:
+        print(f"no Flatpak to try: {', '.join(missing) or file}")
+        return 2
+    try:
+        # In `target/`: a Flatpak has a `/tmp` of its own.
+        with tempfile.TemporaryDirectory(prefix="flatpak-", dir=OUT.parent, ignore_cleanup_errors=True) as name:
+            folder = Path(name)
+            with session(folder) as env, contextlib.closing(Pages(folder / "pages")) as pages:
+                installed = Installed(pages, env)
+                # What a try that was ended left.
+                installed.remove()
+                for line in try_flatpak(installed, file, download, folder):
+                    print(f"  {line}", flush=True)
+    except (RuntimeError, OSError, tarfile.TarError, subprocess.SubprocessError) as error:
+        print(f"FAILED: {error}")
+        return 1
+    print(f"{file.name} installs, runs, is updated and removed")
+    return 0
+
+
+def try_flatpak(installed: Installed, archive: Path, download: Path, folder: Path) -> typing.Iterator[str]:
+    """What is right of the Flatpak, a line each; `RuntimeError` at the first
+    thing that isn't."""
+    given = folder / "given"
+    with tarfile.open(archive) as file:
+        file.extractall(given, filter="data")
+    serve(installed.pages, given)
+    ref = archive.with_name(FLATPAKREF).read_text(encoding="utf-8")
+    started = time.monotonic()
+    installed.install(base64.b64decode(re.search(r"^GPGKey=(.+)$", ref, re.MULTILINE)[1]))
+    check_commit(installed, commit_in(given), "installed")
+    yield f"installs in {time.monotonic() - started:.0f} s"
+    yield from check_software_center(installed)
+
+    if smoke_started(FLATPAK, installed.start, wasm_page=f"{installed.pages.url}/repo/{WASM_PAGE.relative_to(ROOT)}",
+                     needs=SYSTEM_MEDIA) != 0:
+        raise RuntimeError("what it installed doesn't run")
+    check_profile(installed)
+    yield "keeps a cookie and localStorage"
+    installed.remove()
+    yield from try_updates(installed, download, folder)
+    check_commit(installed, "", "removed")
+    left = [str(path) for path in (ROOT / "target" / "flatpak" / "exports").rglob(f"{FLATPAK}*")]
+    if left:
+        raise RuntimeError(f"removed, it leaves {left}")
+    yield "removes it"
+
+
+def check_commit(installed: Installed, commit: str, when: str, said: str = "") -> None:
+    found = installed.commit()
+    if found != commit:
+        raise RuntimeError(f"{when}, there is {found or 'none'}, not {commit or 'none'}. {said}")
+
+
+def check_software_center(installed: Installed) -> typing.Iterator[str]:
+    """Whether what Discover and GNOME's Software show is there: both read
+    the same file."""
+    remote = installed.flatpak("info", "--show-origin", FLATPAK)
+    installed.flatpak("update", "--appstream", remote)
+    folder = ROOT / "target" / "flatpak" / "appstream" / remote / "x86_64" / "active"
+    component = xml.etree.ElementTree.parse(folder / "appstream.xml").getroot().find("component")
+    said = {part: component.findtext(part) for part in ("id", "name", "summary", "icon", "bundle")}
+    icons = [folder / "icons" / size / (said["icon"] or "none") for size in ("64x64", "128x128")]
+    if said["id"] != FLATPAK or not all(said.values()) or not all(path.is_file() for path in icons):
+        raise RuntimeError(f"a software center would be told {said}, with the icons {icons}")
+    yield f"is {said['name']!r} in the software centers: {said['summary']}"
+
+
+def check_profile(installed: Installed) -> None:
+    """Whether what a page leaves is there after machopo has ended."""
+    asks = "[document.cookie, localStorage.there]"
+    for path, expected in (("/login", ["login=yes", None]), ("/login/again", ["login=yes", "yes"])):
+        with tempfile.TemporaryFile() as log:
+            pipe = installed.start(log)
+            try:
+                page = pipe.navigate(installed.pages.url + path)
+                until(pipe, "the page with a cookie loads",
+                      lambda: pipe.evaluate("location.pathname + document.readyState", page) == f"{path}complete")
+                said = pipe.evaluate(asks, page)
+                pipe.evaluate("localStorage.there = 'yes'", page)
+            finally:
+                pipe.close()
+        if said != expected:
+            raise RuntimeError(f"at {path} the cookie and localStorage are {said}, not {expected}")
+
+
+def try_updates(installed: Installed, download: Path, folder: Path) -> typing.Iterator[str]:
+    """The days after: each is a repository of its own, as every day's is."""
+    with tarfile.open(download) as file:
+        file.extractall(folder, filter="data")
+    build = folder / "build"
+    lay_out(folder / "machopo", build)
+    keys = Keys(folder / "keys")
+    try:
+        ours, next_, strangers = (keys.make(name) for name in ("ours", "the next", "a stranger's"))
+
+        def day(name: str, *signers: str) -> Path:
+            """The repository of a day on which machopo is another."""
+            with (build / "files" / "bin" / "machopo").open("ab") as file:
+                file.write(name.encode())
+            make_repository(build, folder / name, keys, list(signers))
+            return folder / name
+
+        def updates(repository: Path, to: Path, when: str) -> None:
+            serve(installed.pages, repository)
+            said = installed.update()
+            check_commit(installed, commit_in(to), when, said)
+
+        first, second = day("first", ours), day("second", ours)
+        serve(installed.pages, first)
+        installed.install(keys.public(ours))
+        check_commit(installed, commit_in(first), "installed again")
+        with tempfile.TemporaryFile() as log:
+            pipe = installed.start(log)
+            try:
+                pipe.call("Browser.getVersion")
+                updates(second, second, "updated while machopo was open")
+                check_new_tab(pipe)
+            finally:
+                pipe.close()
+        yield "updates while it is open, which then still opens tabs"
+
+        updates(day("strangers", strangers), second, "after one signed with a stranger's key")
+        changed = day("changed", ours)
+        change_a_byte(changed)
+        updates(changed, second, "after one that was changed on its way")
+        yield "stays as it is where the next isn't signed with our key, or was changed after"
+
+        both = day("both", ours, next_)
+        updates(both, both, "signed with both keys")
+        alone = day("alone", next_)
+        updates(alone, alone, "signed with the next key alone")
+        yield "is updated on when another key takes the place of ours"
+        installed.remove()
+    finally:
+        keys.close()
+
+
+def check_new_tab(pipe: common.CdpPipe) -> None:
+    target = pipe.call("Target.createTarget", {"url": "data:text/html,<p>a new tab"})["targetId"]
+    page = pipe.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+    until(pipe, "a new tab opens",
+          lambda: pipe.evaluate("document.body ? document.body.innerText : ''", page) == "a new tab")
+
+
+def change_a_byte(repository: Path) -> None:
+    """Of the largest file that is served, which is machopo."""
+    largest = max(repository.rglob("*.filez"), key=lambda path: path.stat().st_size)
+    with largest.open("r+b") as file:
+        file.seek(-100, os.SEEK_END)
+        byte = file.read(1)[0]
+        file.seek(-100, os.SEEK_END)
+        file.write(bytes([byte ^ 1]))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -934,6 +1516,16 @@ def main() -> int:
                                                 "and whether an installer installs and removes it")
     smoke_parser.add_argument("file", type=Path, help="a download, or a machopo")
     smoke_parser.set_defaults(run=cmd_smoke)
+    flatpak_parser = sub.add_parser("flatpak", help="makes the Flatpak of a .tar.gz that `package` packed (Linux)")
+    flatpak_parser.add_argument("file", type=Path,
+                                help="the .tar.gz; the repository and the .flatpakref are put beside it")
+    flatpak_parser.add_argument("--throwaway-key", action="store_true",
+                                help="signs it with a key made for it, to try it")
+    flatpak_parser.set_defaults(run=cmd_flatpak)
+    try_parser = sub.add_parser("try-flatpak",
+                                help="whether the Flatpak installs, runs, is updated and removed (Linux)")
+    try_parser.add_argument("file", type=Path, help="the repository that `flatpak` packed, beside what it was made of")
+    try_parser.set_defaults(run=cmd_try_flatpak)
     sign_parser = sub.add_parser("sign", help="signs a .dmg as ours and has Apple notarize it (macOS)")
     sign_parser.add_argument("file", type=Path, help="the .dmg, which is replaced")
     sign_parser.set_defaults(run=cmd_sign)

@@ -1,0 +1,180 @@
+# What `dist.py flatpak` makes and `try-flatpak` looks at, and what machopo
+# does in a Flatpak that it doesn't elsewhere.
+test = ["python3", "scripts/dist_test.py", "-k", "LayOut", "-k", "MakeFlatpak", "-k", "TryFlatpak", "-k", "Smoke"]
+timeout = 60
+
+[[mutant]]
+name = "may-see-the-home-folder"
+file = "scripts/dist.py"
+from = '''"--socket=pulseaudio", "--device=dri",'''
+to = '''"--socket=pulseaudio", "--device=dri", "--filesystem=home",'''
+
+[[mutant]]
+name = "is-not-told-of-a-cookie"
+file = "scripts/dist.py"
+from = '''"--command=machopo", *PERMISSIONS,
+         f"--env=PULSE_COOKIE=/app/{PULSE_COOKIE}"]'''
+to = '''"--command=machopo", *PERMISSIONS
+         ]'''
+
+[[mutant]]
+name = "cookie-of-another-length"
+file = "scripts/dist.py"
+from = '''    cookie.write_bytes(bytes(256))'''
+to = '''    cookie.write_bytes(bytes(255))'''
+
+[[mutant]]
+name = "no-licenses"
+file = "scripts/dist.py"
+from = '''    shutil.copytree(download / "licenses", share / "licenses")'''
+to = '''    (share / "licenses").mkdir()'''
+
+[[mutant]]
+name = "entry-is-of-another-name"
+file = "scripts/dist.py"
+from = '''    entry.write_text(app_desktop_entry(entry.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")'''
+to = '''    pass'''
+
+[[mutant]]
+name = "entry-lacks-a-key"
+file = "scripts/dist.py"
+from = '''        if found != 1:
+            raise RuntimeError(f"machopo.desktop has'''
+to = '''        if False:
+            raise RuntimeError(f"machopo.desktop has'''
+
+[[mutant]]
+name = "no-release-is-said"
+file = "scripts/dist.py"
+from = '''version=said, date=said.split()[0], type="development")'''
+to = '''version=said, type="development")'''
+
+[[mutant]]
+name = "icons-are-of-one-size"
+file = "scripts/dist.py"
+from = '''.write_bytes(icon.png(size, icon.draw(size)))'''
+to = '''.write_bytes(icon.png(64, icon.draw(64)))'''
+
+[[mutant]]
+name = "programs-are-given-the-key"
+file = "scripts/dist.py"
+from = '''    key = os.environ.pop(FLATPAK_KEY, "")'''
+to = '''    key = os.environ.get(FLATPAK_KEY, "")'''
+
+[[mutant]]
+name = "a-throwaway-key-unasked"
+file = "scripts/dist.py"
+from = '''    if bool(key) == args.throwaway_key:'''
+to = '''    if False:'''
+
+[[mutant]]
+name = "signs-with-the-first-of-two"
+file = "scripts/dist.py"
+from = '''        if len(found) != 1:
+            raise RuntimeError(f"{FLATPAK_KEY} has'''
+to = '''        if not found:
+            raise RuntimeError(f"{FLATPAK_KEY} has'''
+
+[[mutant]]
+name = "a-subkeys-fingerprint"
+file = "scripts/dist.py"
+from = '''(r"^sec:.*\n(?:(?!sec:|fpr:).*\n)*fpr:+(\w+):", said, re.MULTILINE)'''
+to = '''(r"^(?:sec|ssb):.*\n(?:(?!sec:|fpr:).*\n)*fpr:+(\w+):", said, re.MULTILINE)'''
+
+[[mutant]]
+name = "the-agent-stays"
+file = "scripts/dist.py"
+from = '''                public = keys.public(signer)
+            finally:
+                keys.close()'''
+to = '''                public = keys.public(signer)
+            finally:
+                pass'''
+
+[[mutant]]
+name = "the-commit-is-not-signed"
+file = "scripts/dist.py"
+from = '''    run(["flatpak", "build-export", *signs, repository,'''
+to = '''    run(["flatpak", "build-export", repository,'''
+
+[[mutant]]
+name = "the-index-is-not-signed"
+file = "scripts/dist.py"
+from = '''    run(["flatpak", "build-update-repo", *signs, *gives,'''
+to = '''    run(["flatpak", "build-update-repo", *gives,'''
+
+[[mutant]]
+name = "the-next-key-is-not-given"
+file = "scripts/dist.py"
+from = '''    if len(signers) > 1:'''
+to = '''    if len(signers) > 2:'''
+
+[[mutant]]
+name = "packs-what-is-not-served"
+file = "scripts/dist.py"
+from = '''        if entry.name.split("/")[0] in ("tmp", "state", ".lock"):'''
+to = '''        if entry.name.split("/")[0] in ("tmp", ".lock"):'''
+
+[[mutant]]
+name = "it-plays-no-h264"
+file = "scripts/dist.py"
+from = '''    missing = [name for name in needs if not system[name]]'''
+to = '''    missing = []'''
+
+[[mutant]]
+name = "the-pages-serve-everything"
+file = "scripts/dist.py"
+from = '''if path.startswith(start_) and ".." not in file.parts and file.is_file():'''
+to = '''if path.startswith(start_) and file.is_file():'''
+
+[[mutant]]
+name = "what-was-there-before-stays"
+file = "scripts/dist.py"
+from = '''            if remote != "flathub":'''
+to = '''            if False:'''
+
+[[mutant]]
+name = "nobody-looks-for-what-is-left"
+file = "scripts/dist.py"
+from = '''    if left:
+        raise RuntimeError(f"removed, it leaves {left}")
+    yield "removes it"'''
+to = '''    yield "removes it"'''
+
+[[mutant]]
+name = "nothing-is-changed-on-its-way"
+file = "scripts/dist.py"
+from = '''        change_a_byte(changed)'''
+to = '''        pass'''
+
+[[mutant]]
+name = "the-window-is-always-machopo"
+file = "crates/shell/src/flatpak.rs"
+from = '''    id(var).unwrap_or_else(|| "machopo".to_owned())'''
+to = '''    id(var).map_or_else(|| "machopo".to_owned(), |_| "machopo".to_owned())'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "flatpak"]
+timeout = 600
+
+[[mutant]]
+name = "an-empty-name"
+file = "crates/shell/src/flatpak.rs"
+from = '''    (!id.is_empty()).then_some(id)'''
+to = '''    Some(id)'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "flatpak"]
+timeout = 600
+
+[[mutant]]
+name = "a-flatpak-asks-xdg-mime"
+file = "crates/shell/src/external_protocols.rs"
+from = '''    if flatpak::id(&var).is_some() {'''
+to = '''    if false && flatpak::id(&var).is_some() {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "flatpak"]
+timeout = 600
+
+[[mutant]]
+name = "a-flatpak-is-told-of-sysctl"
+file = "crates/shell/src/renderer_sandbox.rs"
+from = '''        let why = if in_flatpak {'''
+to = '''        let why = if false && in_flatpak {'''
+test = ["cargo", "test", "-q", "-p", "shell", "--lib", "--", "flatpak"]
+timeout = 600

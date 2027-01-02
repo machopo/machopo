@@ -7,7 +7,10 @@ source with something missing. `installer` runs no Inno Setup but the one it
 knows, and its trial sees what a wrong one leaves behind, or takes along:
 Windows is a stand-in there. `sign` leaves a download alone until Apple has
 accepted it, and leaves no key behind, whatever fails: macOS's tools are
-stand-ins, too. Nothing is built or downloaded here.
+stand-ins, too. `flatpak` puts all that the download has in the Flatpak, which
+may do no more than it says, and keeps its key to itself; `try-flatpak` sees
+what a wrong one does, with stand-ins for Flatpak and GnuPG. Nothing is built
+or downloaded here.
 
     python3 scripts/dist_test.py [-k NAME]
 """
@@ -17,6 +20,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -32,9 +36,12 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 import zlib
 from pathlib import Path
 from unittest import mock
+from xml.etree import ElementTree
 
 _spec = importlib.util.spec_from_file_location("machopo_dist_py", Path(__file__).resolve().parent / "dist.py")
 dist = importlib.util.module_from_spec(_spec)
@@ -124,6 +131,18 @@ class Smoke(unittest.TestCase):
                 machopo = Machopo()
                 machopo.plays = plays
                 self.fails(machopo, "can't play")
+
+    def test_what_its_system_decodes_for_sure(self):
+        machopo = Machopo()
+        machopo.plays = ["probably", "probably", "maybe", ""]
+        dist.smoke(machopo, limit=0.2, needs=["H.264"])
+        with self.assertRaisesRegex(RuntimeError, "can't play AAC, which its system decodes"):
+            dist.smoke(Machopo(), limit=0.2, needs=["H.264", "AAC"])
+
+    def test_the_wasm_page_from_elsewhere(self):
+        machopo = Machopo()
+        dist.smoke(machopo, limit=0.2, wasm_page="http://127.0.0.1:1/wasm-hello.html")
+        self.assertEqual(machopo.url, "http://127.0.0.1:1/wasm-hello.html")
 
     def test_the_commit_it_was_built_from(self):
         machopo = Machopo()
@@ -516,6 +535,9 @@ class Installer(unittest.TestCase):
                 self.assertIn("MACHOPO_NIGHTLY and MACHOPO_COMMIT", said.getvalue())
 
 
+LINUX = "x86_64-unknown-linux-gnu"
+
+
 class Release(unittest.TestCase):
     """What `nightly-release.yml` waits for and tells of is what is made."""
 
@@ -538,6 +560,11 @@ class Release(unittest.TestCase):
         made, tried = (self.workflow.find(f"scripts/dist.py {what}") for what in
                        ("package", 'smoke "target/dist/${{ matrix.file }}"'))
         self.assertTrue(0 < made < tried < self.workflow.find("name: machopo-${{ matrix.target }}"))
+
+    def test_the_flatpak_is_made_and_tried(self):
+        made = self.workflow.find(f"scripts/dist.py flatpak --throwaway-key target/dist/{dist.ARCHIVES[LINUX]}\n")
+        tried = self.workflow.find(f"scripts/dist.py try-flatpak target/dist/{dist.REPOSITORY}\n")
+        self.assertTrue(0 < made < tried)
 
 
 class Windows:
@@ -562,8 +589,8 @@ class Windows:
     def app_entry(self) -> dict[str, str]:
         return self.entry
 
-    def start(self, binary: Path, log) -> mock.Mock:
-        assert binary == self.app / "machopo.exe"
+    def start(self, machopo: list, log) -> mock.Mock:
+        assert machopo == [self.app / "machopo.exe"]
         self.open = True
         pipe = mock.Mock()
         pipe.close.side_effect = lambda: setattr(self, "open", False)
@@ -709,6 +736,466 @@ IDENTITY = "0123456789ABCDEF0123456789ABCDEF01234567"
 FOUND = f'''  1) {IDENTITY} "Developer ID Application: Someone (TEAM123456)"
      1 valid identities found
 '''
+
+
+# What `gpg --list-secret-keys --with-colons` says of two keys, the first with
+# a subkey.
+SECRET_KEYS = """sec:u:4096:1:AAAA0000AAAA0000:1767340000:::u:::scESC:::+:::23::0:
+fpr:::::::::1111000011110000111100001111AAAA0000AAAA0000:
+grp:::::::::5555555555555555555555555555555555555555:
+uid:u::::1767340000::666666666666::Machopo Nightly::::::::::0:
+ssb:u:4096:1:BBBB0000BBBB0000:1767340000::::::e:::+:::23:
+fpr:::::::::2222000022220000222200002222BBBB0000BBBB0000:
+grp:::::::::7777777777777777777777777777777777777777:
+sec:u:4096:1:CCCC0000CCCC0000:1767340000:::u:::scESC:::+:::23::0:
+fpr:::::::::3333000033330000333300003333CCCC0000CCCC0000:
+"""
+FIRST, SECOND = "1111000011110000111100001111AAAA0000AAAA0000", "3333000033330000333300003333CCCC0000CCCC0000"
+
+
+def linux_download(folder: Path) -> None:
+    """What `package` packs for Linux, unpacked, in `folder`."""
+    (folder / "licenses").mkdir(parents=True)
+    for name in ("machopo", "machopo.svg", "machopo.png", "licenses/V8.txt", "licenses/ANGLE.txt"):
+        (folder / name).write_bytes(name.encode() * 50)
+    (folder / "README.txt").write_text("machopo 0.0.1 (nightly 2027-01-02, 48773b8d)\n\nwords\n", encoding="utf-8")
+    shutil.copyfile(dist.RESOURCES / "linux" / "machopo.desktop", folder / "machopo.desktop")
+
+
+class LayOut(unittest.TestCase):
+    """Where a Flatpak has what the download has."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.download, self.build = Path(folder.name, "machopo"), Path(folder.name, "build")
+        linux_download(self.download)
+        self.ran: list[list[str]] = []
+
+    def lay_out(self) -> Path:
+        shutil.rmtree(self.build, ignore_errors=True)
+        runs = lambda command, **_: self.ran.append([str(part) for part in command])  # noqa: E731
+        with mock.patch.object(dist, "run", runs):
+            dist.lay_out(self.download, self.build)
+        return self.build / "files"
+
+    def test_it_has_what_the_download_has(self):
+        files = self.lay_out()
+        has = {path.read_bytes() for path in files.rglob("*") if path.is_file()}
+        for path in self.download.rglob("*"):
+            if path.is_file() and path.name != "machopo.desktop":
+                self.assertIn(path.read_bytes(), has, path)
+        self.assertEqual((files / "bin/machopo").read_bytes(), (self.download / "machopo").read_bytes())
+        self.assertTrue((files / "share/licenses/V8.txt").is_file())
+
+    def test_one_that_lacks_something(self):
+        for name in ("machopo", "README.txt", "machopo.svg", "machopo.png", "machopo.desktop", "licenses"):
+            with self.subTest(name):
+                (self.download / name).rename(self.download.parent / "away")
+                with self.assertRaises(OSError):
+                    self.lay_out()
+                (self.download.parent / "away").rename(self.download / name)
+
+    def test_what_it_may_do(self):
+        """No more than what it says it needs, whatever is added one day."""
+        self.lay_out()
+        (flatpak, finish, build, *options), = self.ran
+        self.assertEqual((flatpak, finish, build), ("flatpak", "build-finish", str(self.build)))
+        self.assertCountEqual(options, [
+            "--command=machopo", "--share=network", "--socket=wayland", "--socket=pulseaudio", "--device=dri",
+            "--talk-name=org.freedesktop.secrets", "--env=PULSE_COOKIE=/app/share/machopo/pulse-cookie"])
+        self.assertEqual((self.build / "files/share/machopo/pulse-cookie").read_bytes(), bytes(256))
+
+    def test_what_it_runs_on(self):
+        self.lay_out()
+        self.assertEqual((self.build / "metadata").read_text(encoding="utf-8").splitlines(), [
+            "[Application]", "name=org.machopo.Machopo.Nightly", "runtime=org.freedesktop.Platform/x86_64/26.08",
+            "sdk=org.freedesktop.Sdk/x86_64/26.08"])
+
+    def test_what_a_desktop_reads(self):
+        """Flatpak lets a program give the desktop only files of its name."""
+        share = self.lay_out() / "share"
+        entry = (share / "applications/org.machopo.Machopo.Nightly.desktop").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(entry[0], "[Desktop Entry]")
+        for line in ("Name=Machopo Nightly", "Exec=machopo %u", "Icon=org.machopo.Machopo.Nightly",
+                     "StartupWMClass=org.machopo.Machopo.Nightly"):
+            self.assertIn(line, entry)
+        self.assertTrue((share / "icons/hicolor/scalable/apps/org.machopo.Machopo.Nightly.svg").is_file())
+        self.assertTrue((share / "icons/hicolor/256x256/apps/org.machopo.Machopo.Nightly.png").is_file())
+        with self.assertRaisesRegex(RuntimeError, "0 of Icon"):
+            dist.app_desktop_entry("[Desktop Entry]\nName=Machopo\n")
+
+    def test_what_a_software_center_reads(self):
+        share = self.lay_out() / "share"
+        own = ElementTree.parse(share / "metainfo/org.machopo.Machopo.Nightly.metainfo.xml").getroot()
+        with gzip.open(share / "app-info/xmls/org.machopo.Machopo.Nightly.xml.gz") as file:
+            told, = ElementTree.parse(file).getroot()
+        for component in (own, told):
+            self.assertEqual(component.findtext("id"), "org.machopo.Machopo.Nightly")
+            self.assertEqual(component.findtext("launchable"), "org.machopo.Machopo.Nightly.desktop")
+            self.assertEqual(component.findtext("name"), dist.APP)
+            release, = component.find("releases")
+            self.assertEqual((release.get("version"), release.get("date")), ("2027-01-02 (48773b8d)", "2027-01-02"))
+        self.assertIsNone(own.find("icon"))
+        for icon in told.findall("icon"):
+            size = int(icon.get("width"))
+            drawn = (share / f"app-info/icons/flatpak/{size}x{size}" / icon.text).read_bytes()
+            self.assertEqual(struct.unpack(">II", drawn[16:24]), (size, size))
+        self.assertEqual([icon.get("height") for icon in told.findall("icon")], ["64", "128"])
+
+    def test_one_that_is_no_nightly(self):
+        (self.download / "README.txt").write_text("machopo 0.0.1\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "is no nightly"):
+            self.lay_out()
+
+
+class Signing:
+    """`gpg` and `flatpak`, as `flatpak` and `try-flatpak` call them: a
+    repository is a commit, a file that is served, and who signed it."""
+
+    def __init__(self, keys: str = "") -> None:
+        self.keys, self.made, self.given = keys, 0, b""
+        self.ran: list[list[str]] = []
+        self.env: list[dict] = []
+        self.fails: list[str] | None = None
+
+    def call(self, command: list, **options) -> subprocess.CompletedProcess:
+        command = [str(part) for part in command]
+        self.ran.append(command)
+        self.env.append(dict(os.environ))
+        failed = bool(self.fails) and set(self.fails) <= set(command)
+        if failed and options.get("check"):
+            raise subprocess.CalledProcessError(1, command)
+        return subprocess.CompletedProcess(command, int(failed), b"" if failed else self.does(command, options), b"no")
+
+    def does(self, command: list[str], options: dict) -> bytes:
+        if "--import" in command:
+            self.given = options["input"]
+            self.keys = SECRET_KEYS.partition("sec:u:4096:1:CCCC")[0] if not self.keys else self.keys
+        elif "--quick-generate-key" in command:
+            self.made += 1
+            self.keys += f"sec:u:2048:1:{self.made}::::::::\nfpr:::::::::{self.made:040}:\n"
+        elif "--list-secret-keys" in command:
+            return self.keys.encode()
+        elif "--export" in command:
+            return b"public " + command[-1].encode()
+        elif command[:2] == ["flatpak", "build-export"]:
+            repository, build = Path(command[-3]), Path(command[-2])
+            binary = (build / "files/bin/machopo").read_bytes()
+            commit = repository / "refs/heads/app/org.machopo.Machopo.Nightly/x86_64/nightly"
+            commit.parent.mkdir(parents=True)
+            commit.write_text(hashlib.sha256(binary).hexdigest() + "\n", encoding="ascii")
+            for name, body in {"objects/aa/1.filez": b"small", "objects/bb/2.filez": binary, "tmp/cache": b"",
+                               "state/x": b"", ".lock": b"", "config": b""}.items():
+                (repository / name).parent.mkdir(parents=True, exist_ok=True)
+                (repository / name).write_bytes(body)
+            (repository / "commit.sig").write_text(signers(command), encoding="ascii")
+        elif command[:2] == ["flatpak", "build-update-repo"]:
+            repository = Path(command[-1])
+            (repository / "summary.sig").write_text(signers(command), encoding="ascii")
+            gives = [Path(part.split("=")[1]).read_bytes() for part in command if part.startswith("--gpg-import=")]
+            (repository / "gives").write_bytes(b"\n".join(gives))
+        return b""
+
+
+def signers(command: list[str]) -> str:
+    return "\n".join(part.split("=")[1] for part in command if part.startswith("--gpg-sign="))
+
+
+class MakeFlatpak(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+        self.download = self.folder / dist.ARCHIVES[LINUX]
+        with tempfile.TemporaryDirectory() as name:
+            linux_download(Path(name, "machopo"))
+            dist.tar_folder(Path(name, "machopo"), self.download)
+
+    def make(self, tools: Signing, key: str = "", throwaway: bool = False) -> tuple[int, str]:
+        said = io.StringIO()
+        with (mock.patch.object(dist.subprocess, "run", tools.call), contextlib.redirect_stdout(said),
+              mock.patch.dict(os.environ, {dist.FLATPAK_KEY: key})):
+            code = dist.cmd_flatpak(argparse.Namespace(file=self.download, throwaway_key=throwaway))
+        # Whatever came of it, no key is left, and none was said.
+        left = {self.download.name} if code else {self.download.name, dist.REPOSITORY, dist.FLATPAKREF}
+        self.assertEqual({path.name for path in self.folder.iterdir()}, left, said.getvalue())
+        if key:
+            self.assertNotIn(key, said.getvalue())
+        return code, said.getvalue()
+
+    def test_signed_with_the_key_it_is_given(self):
+        tools = Signing()
+        code, said = self.make(tools, key="the key")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(tools.given, b"the key")
+        self.assertIn(FIRST, said)
+        with tarfile.open(self.folder / dist.REPOSITORY) as file:
+            entries = {entry.name: entry for entry in file.getmembers()}
+            signed = [file.extractfile(name).read().decode() for name in ("commit.sig", "summary.sig")]
+        self.assertEqual(signed, [FIRST, FIRST])
+        self.assertIn("objects/bb/2.filez", entries)
+        self.assertFalse({"tmp", "state", ".lock", "tmp/cache"} & set(entries))
+        self.assertEqual({(entry.uid, entry.uname, entry.mode) for entry in entries.values() if entry.isfile()},
+                         {(0, "root", 0o644)})
+        ref = (self.folder / dist.FLATPAKREF).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(ref[0], "[Flatpak Ref]")
+        for line in ("Name=org.machopo.Machopo.Nightly", "Branch=nightly", "IsRuntime=false",
+                     "Url=https://pkg.machopo.org/flatpak/",
+                     "GPGKey=" + base64.b64encode(b"public " + FIRST.encode()).decode()):
+            self.assertIn(line, ref)
+
+    def test_no_program_is_given_the_key(self):
+        """Nor is machopo run where it is."""
+        tools = Signing()
+        self.make(tools, key="the key")
+        for command, env in zip(tools.ran, tools.env):
+            self.assertNotIn(dist.FLATPAK_KEY, env, command)
+            self.assertNotIn("the key", " ".join(command))
+            self.assertIn(command[0], ("gpg", "gpgconf", "flatpak"))
+
+    def test_a_key_is_made_only_if_asked_for(self):
+        code, said = self.make(Signing(), throwaway=True)
+        self.assertEqual(code, 0, said)
+        for key, throwaway in (("", False), ("the key", True)):
+            with self.subTest(key):
+                for name in (dist.REPOSITORY, dist.FLATPAKREF):
+                    (self.folder / name).unlink(missing_ok=True)
+                tools = Signing()
+                code, said = self.make(tools, key=key, throwaway=throwaway)
+                self.assertEqual((code, tools.ran), (1, []))
+                self.assertIn(dist.FLATPAK_KEY, said)
+
+    def test_it_isnt_one_key(self):
+        code, said = self.make(Signing(SECRET_KEYS), key="two keys")
+        self.assertEqual(code, 1)
+        self.assertIn("has 2 keys to sign with, not one", said)
+
+    def test_whatever_fails(self):
+        for fails in (["--import"], ["build-finish"], ["build-export"], ["build-update-repo"], ["--export"]):
+            with self.subTest(fails):
+                tools = Signing()
+                tools.fails = fails
+                code, said = self.make(tools, key="the key")
+                self.assertEqual(code, 1)
+                self.assertIn("FAILED: ", said)
+                # The agent, which has the key, isn't left running.
+                if fails != ["build-finish"]:
+                    self.assertEqual(tools.ran[-1][0], "gpgconf")
+
+    def test_what_is_no_tar(self):
+        said = io.StringIO()
+        with mock.patch.object(dist.subprocess, "run") as run, contextlib.redirect_stdout(said):
+            for file in (self.folder / "another.tar.gz", Path(__file__)):
+                self.assertEqual(dist.cmd_flatpak(argparse.Namespace(file=file, throwaway_key=True)), 2)
+        run.assert_not_called()
+
+    def test_the_keys_it_has(self):
+        """A key's own fingerprint, not its subkey's."""
+        keys = dist.Keys(self.folder / "keys")
+        with mock.patch.object(dist.subprocess, "run", Signing(SECRET_KEYS).call):
+            self.assertEqual(keys.secret(), [FIRST, SECOND])
+
+
+class Somebodys(dist.Installed):
+    """Flatpak as it is on somebody's machine: it takes what one of the keys
+    it knows has signed, and every new key that comes with that. `wrong` is
+    what it, or the machopo it has, does that it shouldn't."""
+
+    wrong = ""
+
+    def __init__(self, pages, env) -> None:
+        super().__init__(pages, env)
+        self.has, self.known, self.remotes = "", [], {"flathub"}
+        self.cookies, self.storage, self.running = "", None, False
+
+    def flatpak(self, *args: str, fails: bool = False) -> str:
+        served = self.pages.folder
+        if args[0] == "list":
+            return dist.FLATPAK if self.has else ""
+        if args[0] == "info":
+            return self.has if "--show-commit" in args else "machopo-nightly"
+        if args[0] == "remotes":
+            return "\n".join(self.remotes)
+        if args[0] == "remote-delete":
+            self.remotes.remove(args[-1])
+        elif args[0] == "uninstall":
+            self.has = self.has if self.wrong == "isn't removed" else ""
+        elif args[0] == "install":
+            if self.has:
+                raise RuntimeError("it is installed already")
+            # With the keys of one that was there before, it would know those.
+            assert self.remotes == {"flathub"}
+            self.remotes.add("machopo-nightly")
+            ref = (served / dist.FLATPAKREF).read_text(encoding="utf-8")
+            assert f"\nUrl={self.pages.url}/flatpak/\n" in ref
+            self.known = [base64.b64decode(re.search("^GPGKey=(.*)$", ref, re.MULTILINE)[1])]
+            self.take(served)
+        elif args[:2] == ("update", "--appstream"):
+            self.write_catalog(dist.ROOT / "target/flatpak/appstream/machopo-nightly/x86_64/active")
+        elif args[0] == "update":
+            self.take(served)
+        return ""
+
+    def take(self, served: Path) -> None:
+        signed = {f"public {key}".encode() for key in (served / "summary.sig").read_text(encoding="ascii").split("\n")}
+        ours = signed & set(self.known) or self.wrong == "takes a stranger's"
+        commit = dist.commit_in(served)
+        whole = commit == hashlib.sha256((served / "objects/bb/2.filez").read_bytes()).hexdigest()
+        if not ours or not (whole or self.wrong == "takes a changed one"):
+            return
+        if self.wrong == "isn't updated while it is open" and self.running:
+            return
+        if self.wrong != "isn't given the next key":
+            self.known += (served / "gives").read_bytes().split(b"\n")
+        self.has = commit
+
+    def write_catalog(self, folder: Path) -> None:
+        shutil.rmtree(folder, ignore_errors=True)
+        for size in ("64x64", "128x128"):
+            (folder / "icons" / size).mkdir(parents=True)
+            if self.wrong != "has no icon":
+                (folder / "icons" / size / "i.png").write_bytes(b"")
+        name = "" if self.wrong == "has no name" else dist.APP
+        (folder / "appstream.xml").write_text(
+            f"<components><component><id>{dist.FLATPAK}</id><name>{name}</name><summary>A browser</summary>"
+            "<icon>i.png</icon><bundle>app/a</bundle></component></components>", encoding="utf-8")
+
+    def start(self, log) -> mock.Mock:
+        self.running = True
+        pipe, updated_from = mock.Mock(), self.has
+        pipe.events.get_nowait.side_effect = dist.queue.Empty
+        path = [""]
+
+        def navigate(url: str) -> str:
+            path[0] = url.removeprefix(self.pages.url)
+            if path[0] == "/login":
+                self.cookies = "login=yes"
+            return "a page"
+
+        def evaluate(script: str, _: str):
+            if "readyState" in script:
+                return f"{path[0]}complete"
+            if "innerText" in script:
+                old = self.wrong == "opens no tab once it was updated" and self.has != updated_from
+                return "" if old else "a new tab"
+            if script.startswith("localStorage.there ="):
+                self.storage = "yes"
+                return "yes"
+            return [self.cookies, self.storage]
+
+        def close() -> None:
+            self.running = False
+            self.cookies = "" if self.wrong == "keeps no cookie" else self.cookies
+            self.storage = None if self.wrong == "keeps no storage" else self.storage
+
+        pipe.navigate.side_effect, pipe.evaluate.side_effect, pipe.close.side_effect = navigate, evaluate, close
+        pipe.call.return_value = {"targetId": "a tab", "sessionId": "a page"}
+        return pipe
+
+
+class TryFlatpak(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+        self.dist = self.folder / "target" / "dist"
+        self.dist.mkdir(parents=True)
+        linux_download(self.folder / "machopo")
+        download = self.dist / dist.ARCHIVES[LINUX]
+        dist.tar_folder(self.folder / "machopo", download)
+        with (mock.patch.object(dist.subprocess, "run", Signing().call), contextlib.redirect_stdout(io.StringIO()),
+              mock.patch.dict(os.environ, {dist.FLATPAK_KEY: "the key"})):
+            self.assertEqual(dist.cmd_flatpak(argparse.Namespace(file=download, throwaway_key=False)), 0)
+        self.runs = 0
+
+    def smoke_started(self, name, starts, wasm_page: str, needs) -> int:
+        with urllib.request.urlopen(wasm_page) as page:
+            self.assertEqual(page.headers["Content-Type"], "text/html")
+            self.assertIn(b"application/wasm", page.read())
+        self.assertEqual(set(needs), {"H.264", "AAC"})
+        return self.runs
+
+    def try_it(self, wrong: str = "") -> tuple[int, str]:
+        said = io.StringIO()
+        real = dist.ROOT
+
+        class Served(dist.PagesHandler):
+            """The repo's pages are still those of the repo."""
+            def do_GET(self) -> None:
+                with mock.patch.object(dist, "ROOT", real):
+                    super().do_GET()
+
+        with (mock.patch.object(dist.subprocess, "run", Signing().call), contextlib.redirect_stdout(said),
+              mock.patch.object(dist, "session", lambda folder: contextlib.nullcontext({"HOME": str(folder)})),
+              mock.patch.object(dist, "Installed", type("Wrong", (Somebodys,), {"wrong": wrong})),
+              mock.patch.object(dist, "smoke_started", self.smoke_started),
+              mock.patch.object(dist, "PagesHandler", Served), mock.patch.object(dist, "OUT", self.dist),
+              mock.patch.object(dist, "WASM_PAGE", self.folder / dist.WASM_PAGE.relative_to(real)),
+              mock.patch.object(dist, "ROOT", self.folder), mock.patch.object(dist, "LIMIT", 0.2),
+              mock.patch.object(dist.until, "__defaults__", (0.2,))):
+            code = dist.cmd_try_flatpak(argparse.Namespace(file=self.dist / dist.REPOSITORY))
+        return code, said.getvalue()
+
+    def test_one_that_is_right(self):
+        code, said = self.try_it()
+        self.assertEqual(code, 0, said)
+        self.assertEqual(len(said.splitlines()), 8, said)
+        self.assertEqual({path.name for path in (self.folder / "target").iterdir()}, {"dist", "flatpak"})
+
+    def test_what_is_wrong(self):
+        for wrong, why in (
+                ("isn't removed", "it is installed already"),
+                ("takes a stranger's", "after one signed with a stranger's key, there is"),
+                ("takes a changed one", "after one that was changed on its way, there is"),
+                ("isn't updated while it is open", "updated while machopo was open, there is"),
+                ("opens no tab once it was updated", "a new tab opens: not in"),
+                ("isn't given the next key", "signed with the next key alone, there is"),
+                ("has no name", "a software center would be told"),
+                ("has no icon", "a software center would be told"),
+                ("keeps no cookie", r"at /login/again .* \['', 'yes'\]"),
+                ("keeps no storage", r"at /login/again .* \['login=yes', None\]")):
+            with self.subTest(wrong):
+                code, said = self.try_it(wrong)
+                self.assertEqual(code, 1, said)
+                self.assertRegex(said, f"FAILED: .*{why}")
+
+    def test_one_that_doesnt_run(self):
+        self.runs = 1
+        code, said = self.try_it()
+        self.assertEqual(code, 1)
+        self.assertIn("what it installed doesn't run", said)
+
+    def test_what_it_leaves_on_the_desktop(self):
+        exported = self.folder / "target/flatpak/exports/share/applications" / f"{dist.FLATPAK}.desktop"
+        exported.parent.mkdir(parents=True)
+        exported.write_bytes(b"")
+        code, said = self.try_it()
+        self.assertEqual(code, 1)
+        self.assertIn(f"removed, it leaves ['{exported}']", said)
+
+    def test_what_it_was_made_of_isnt_there(self):
+        (self.dist / dist.ARCHIVES[LINUX]).unlink()
+        code, said = self.try_it()
+        self.assertEqual(code, 2)
+        self.assertIn("no Flatpak to try", said)
+
+    def test_what_is_served(self):
+        pages = dist.Pages(self.folder / "pages")
+        self.addCleanup(pages.close)
+        (self.folder / "pages").mkdir()
+        (self.folder / "pages" / "summary").write_bytes(b"a summary")
+        with urllib.request.urlopen(f"{pages.url}/flatpak/summary") as answer:
+            self.assertEqual(answer.read(), b"a summary")
+        with urllib.request.urlopen(f"{pages.url}/login") as answer:
+            self.assertTrue(answer.headers["Set-Cookie"].startswith("login=yes; Max-Age="))
+        with urllib.request.urlopen(f"{pages.url}/login/again") as answer:
+            self.assertIsNone(answer.headers["Set-Cookie"])
+        for path in ("/flatpak/none", "/flatpak/%2E%2E/target/dist/" + dist.REPOSITORY, "/summary"):
+            with self.subTest(path), self.assertRaises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(pages.url + path)
+            self.assertEqual(error.exception.code, 404)
+            error.exception.close()
 
 
 class Mac:

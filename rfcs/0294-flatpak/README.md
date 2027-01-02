@@ -1,7 +1,8 @@
 # RFC 0294：Linux 的 Flatpak
 
 - 開始日期：2027-01-02
-- 狀態：📝 草稿
+- 狀態：🚧 已排程：2027-01-02
+- 進度：`progress.md`
 - 細節：`details.md`
 
 ## 摘要
@@ -58,7 +59,9 @@ flatpak install https://machopo.org/download/machopo-nightly.flatpakref
 
 ### 怎麼做出來
 
-`scripts/dist.py` 多一個 `flatpak <tar.gz>`：解開 `.tar.gz`，照下面的樣子擺好，用 `flatpak build-init`、`build-finish`、`build-export` 做成一個庫。從 `.tar.gz` 做，兩種下載檔的內容才一定相同，和 Windows 的安裝程式從 zip 做是同一個理由。Firefox 官方的也是這樣把編好的包起來。不用 `flatpak-builder`：它是給從原始碼編的人用的。
+`scripts/dist.py` 多一個 `flatpak <tar.gz>`：解開 `.tar.gz`，照下面的樣子擺好，用 `flatpak build-finish`、`build-export`、`build-update-repo` 做成一個庫，打包成一個 `.tar`，旁邊放 `.flatpakref`。從 `.tar.gz` 做，兩種下載檔的內容才一定相同，和 Windows 的安裝程式從 zip 做是同一個理由。Firefox 官方的也是這樣把編好的包起來。不用 `flatpak-builder`：它是給從原始碼編的人用的。
+
+有兩件事 Flatpak 的工具要先裝 SDK（1 GB 以上）才肯做，我們自己寫，簽章的那台機器就只要 `flatpak` 和 `gpg`：開頭四行的 `metadata`（`build-init` 的工作），和 Discover、「軟體」讀的那份目錄（`appstreamcli compose` 的工作，就是說明加上兩種大小的圖示）。
 
 每天做一個新的庫，裡面只有那一天的，不用留著前一天的接著做（試過，更新得到）。
 
@@ -94,7 +97,9 @@ flatpak install https://machopo.org/download/machopo-nightly.flatpakref
 
 ### 聲音
 
-在 Flatpak 裡走的是 ALSA 的轉接，不是直接接 PulseAudio。聽得到，但多一層，影音會不會對不上還沒有量。第 1 段查出為什麼，改成直接接。
+直接接 PulseAudio，和 `.tar.gz` 一樣。
+
+試做時走的是 ALSA 的轉接，聽得到，但多一層。原因是 PulseAudio 的伺服器要每個程式出示一份 256 bytes 的 cookie，Flatpak 裡沒有這個檔案。PulseAudio 自己的 client 這時送 256 個零，伺服器照樣收（它認的是誰拿得到 socket）；我們用的（`cpal` 裡的 `pulseaudio`）什麼都不送，被拒絕之後退到 ALSA。所以在 Flatpak 裡放一個 256 個零的檔案，用 `PULSE_COOKIE` 指過去。`.tar.gz` 沒有這個問題：桌面上別的程式早就做好那個檔案了。
 
 ### sandbox
 
@@ -102,7 +107,11 @@ Flatpak 不讓裡面的程式再開 user namespace，也不能 `chroot`。所以
 
 - 少掉的是第二道：renderer 連不出去，靠的還是 seccomp 不給開 socket。擋不住的是它看得到檔案在不在、多大（讀不到內容），而 Flatpak 裡看得到的本來就只有 runtime、machopo 自己和它的個人資料，看不到使用者的其他檔案。
 - Firefox 的 Flatpak 也是少這一層。Chromium 的用 zypak，改請 Flatpak 開一個更小的沙盒來補（「之後的可能」）。
-- 現在印在終端機的那句教人改 Ubuntu 的設定，在 Flatpak 裡沒有用，換一句。
+- 印在終端機的那句本來教人改 Ubuntu 的設定，在 Flatpak 裡沒有用，換成說是 Flatpak 不讓。
+
+### 別的程式開的連結
+
+`mailto:` 這類連結照舊先問再開。runtime 有 `xdg-open`（請桌面的 portal 開），沒有 `xdg-mime`，也看不到裝了哪些程式，所以問的時候寫的是 scheme（「用 mailto 開啟」），不是程式的名稱；沒有程式認得的也會問，按了之後由桌面說沒有。Chromium 在 Flatpak 裡也不知道名稱，寫的是 `xdg-open`，不過它會先問 portal 有沒有程式認得（`OpenURI.SchemeSupported`），沒有就不問使用者。我們先不做這一步，記成已知的限制。
 
 ### 簽章
 
@@ -121,7 +130,7 @@ Flatpak 不讓裡面的程式再開 user namespace，也不能 `chroot`。所以
 
 ### 庫放在哪裡
 
-全部放在 `nightly-builds` 的 GitHub Pages，網域是我們自己的 `pkg.machopo.org`（machopo.org 的 DNS 在 Cloudflare，加一筆指過去）。使用者的設定裡寫的是這個網址，所以以後要搬家，他們不用動。
+全部放在 `nightly-builds` 的 GitHub Pages，網域是我們自己的 `pkg.machopo.org`（machopo.org 的 DNS 在 Cloudflare，加一筆指過去）。庫在它底下的 `/flatpak/`。使用者的設定裡寫的是這個網址，所以以後要搬家，他們不用動。
 
 - **整個網站一次換掉**，索引和檔案不會有新舊混在一起的時候。
 - **留最近 3 天的檔案**：有人讀完索引、還沒下載完就換了一天，他要的那一個才還在。每天的庫另外打包放進那一天的 Release，做網站時拿最近三天的合在一起，索引用最新的那一份；不用從現在的網站把舊的抓回來。三天大約 210 MB，一個網站最多 1 GB。
@@ -134,10 +143,10 @@ Flatpak 不讓裡面的程式再開 user namespace，也不能 `chroot`。所以
 `nightly-release.yml` 現在的 `prepare` → `build` → `publish` 中間和後面各多一些：
 
 ```
-prepare ── build Linux ── sign Flatpak ── try Flatpak ──┐
-        ├─ build macOS ─────────────────────────────────┼─ publish ── Pages
-        └─ build Windows ───────────────────────────────┘
+prepare ── build（三個平台）── sign Flatpak ── try Flatpak ── publish ── Pages
 ```
+
+三個平台是同一個 job 的三份，後面的 job 只能等它們全部做完。試一次大約一分鐘，所以沒有拆開。
 
 - **sign Flatpak**：只有它拿得到鑰匙。下載上一步的 `.tar.gz`，做成庫，簽好。不編譯、不執行 machopo：編 machopo 會跑幾百個依賴的 build script，鑰匙不能和它們在同一台機器上。
 - **try Flatpak**：沒有鑰匙，照使用者的樣子裝（下面的「測試」）。
@@ -148,8 +157,8 @@ prepare ── build Linux ── sign Flatpak ── try Flatpak ──┐
 
 ### 測試
 
-- **`dist.py try-flatpak`**，在 CI 上跑。用本機的伺服器當 Pages，照順序：
-  1. 從 `.flatpakref` 安裝，跑現有的 `smoke`（JS、WebAssembly、影音、畫面、GPU process）。H.264 和 AAC 一定要有，不像 `.tar.gz` 的看系統。
+- **`dist.py try-flatpak`**，在 CI 上跑。用本機的伺服器當 Pages。第 1、2 步用要發佈的那一份，之後的幾天用當場做的鑰匙簽，因為這裡沒有真的那把。家目錄、D-Bus 和鑰匙圈都是暫時的，不碰跑它的人的。照順序：
+  1. 從 `.flatpakref` 安裝，Discover 和「軟體」讀的名稱、說明和圖示都在，跑現有的 `smoke`（JS、WebAssembly、影音、畫面、GPU process）。H.264 和 AAC 一定要有，不像 `.tar.gz` 的看系統。
   2. cookie 和 localStorage 在關掉再開之後還在（用一個暫時的鑰匙圈）。
   3. 換成「隔天」的一版，開著時更新，照樣開得了新的分頁。
   4. 照「換鑰匙」的步驟換一把，更新還是得到；用不認識的鑰匙簽的、簽完之後改過一個 byte 的，都要停在原來的版本。
@@ -214,12 +223,6 @@ prepare ── build Linux ── sign Flatpak ── try Flatpak ──┐
 ## 待決定
 
 1. **系統沒有鑰匙圈可用時，cookie 怎麼辦**。現在只留在記憶體，關掉就登出；Chromium 改用沒有保護的方式存，Firefox 本來就不加密。SteamOS 的遊戲模式有沒有鑰匙圈還不知道：第 3 段在實機上試，有的話這一題就不用決定。
-
-第 1 段要用實測回答的：
-
-- GitHub 的 `ubuntu-24.04` 上 Flatpak 跑不跑得起來（它自己要開 user namespace），沒有顯示卡時用它帶的 llvmpipe 行不行。
-- 不用 `flatpak-builder` 時，Discover 和「軟體」看不看得到名稱、說明和圖示。
-- `mailto:` 這類連結開不開得了：runtime 有 `xdg-open`，沒有 `xdg-mime`，所以問不到要用哪個程式開。
 
 ## 之後的可能
 

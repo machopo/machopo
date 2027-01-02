@@ -1,0 +1,48 @@
+# RFC 0294 的進度：Linux 的 Flatpak
+
+開始日期：2027-01-02
+
+## 步驟
+
+| 步驟 | 狀態 | 完成日期 |
+| --- | --- | --- |
+| 1. 裝得起來：`dist.py flatpak` 和 `try-flatpak`、app ID、聲音直接接、那句提醒；本機試 | ✅ 完成 | 2027-01-02 |
+| 1. 裝得起來：在 GitHub 的 `ubuntu-24.04` 上試 | 未開始 | |
+| 2. 每天發佈：鑰匙、DNS、workflow、Pages、下載頁 | 未開始 | |
+| 3. 實機：SteamOS、NVIDIA | 未開始 | |
+
+## 驗收
+
+| 項目 | 怎麼驗證 |
+| --- | --- |
+| 從 `.flatpakref` 裝得起來，JS、WebAssembly、H.264、AAC、VP9、Opus、GPU process 都好 | `dist.py try-flatpak` |
+| Discover 和「軟體」讀得到名稱、說明和圖示 | `dist.py try-flatpak` 看它們讀的檔案；樣子在第 2 段發佈之後人看一次 |
+| cookie 和 localStorage 關掉再開還在 | `dist.py try-flatpak` |
+| 開著時更新得到，照樣開得了新的分頁 | `dist.py try-flatpak` |
+| 換鑰匙不中斷；別人簽的和被改過的不收 | `dist.py try-flatpak` |
+| 移除得掉 | `dist.py try-flatpak` |
+| 權限就是說好的五個，內容和 `.tar.gz` 一樣 | `dist_test.py`（`LayOut`） |
+| 聲音直接接 PulseAudio | 第 1 段：開視窗播，看系統說是誰在播 |
+| 視窗的 app ID 是 Flatpak 的名稱 | `shell` 的 `windows_are_named_as_their_desktop_entry`；第 1 段開視窗看過 |
+| 裝不起來的那天不發佈 | 第 2 段 |
+
+## 做過的檢查
+
+### 第 1 段（2027-01-02，Fedora 45，Radeon 890M，Flatpak 1.18.6）
+
+- **做出來的**：`MACHOPO_NIGHTLY=2027-01-02 MACHOPO_COMMIT=ebddab58` 打包的 `.tar.gz` 69,491,708 bytes，Flatpak 的庫 71,710,720 bytes，做一次約 3 秒。
+- **真的試過**：`dist.py try-flatpak` 全過。第一次要下載 runtime，這次的網路 15 秒；之後一次約 30 秒。
+- **Ubuntu 24.04 的容器**（Flatpak 1.14.6，gnome-keyring，沒有顯示卡，用 runtime 的 llvmpipe）：全過，50 秒，用的是 2027-01-01 的每日版。容器有特權，所以 GitHub 上 Flatpak 開不開得了 namespace 還沒有答案。
+  - Ubuntu 上要另外裝 `librsvg2-common`：沒有它，Flatpak 看不懂 SVG 的圖示，不肯做。
+  - Flatpak 安裝程式時要連 system bus，容器裡要自己開一個。
+- **試裝抓不抓得到**：真的做出兩種壞的。沒有鑰匙圈的權限：重開之後 cookie 不見。沒有網路的權限：wasm 的頁面載入不了。
+- **聲音**：開視窗播 `flash-and-beep.mp4`，系統說播的是 `cpal-pulseaudio`；之前是 `ALSA plug-in [machopo]`。給不給 cookie 各跑一次，只差在這裡。
+- **視窗**：`WAYLAND_DEBUG=1` 看到 Flatpak 裡 `set_app_id("org.machopo.Machopo.Nightly")`，直接跑是 `set_app_id("machopo")`。終端機印的是 Flatpak 的那一句。
+- **`mailto:`**：用假的 portal 試，runtime 的 `xdg-open` 把 `mailto:a@example.com` 交給 `OpenURI`。沒有在 machopo 裡按過。
+- **Discover 和「軟體」**：它們讀的那份目錄在、`appstreamcli validate` 過、`flatpak search` 找得到。想把「軟體」畫進瀏覽器來看，視窗沒有出來，所以樣子還沒有看過。
+- **出過的錯**：
+  - 試鑰匙圈的第一個做法（還在寫草稿時）讓暫時的 `oo7-daemon` 佔走了登入的那一個的 socket。現在它在看不到 `/run/user` 的地方跑。
+  - 沒有視窗的 machopo 預設不寫個人資料，所以試 cookie 時要給 `--user-data-dir`。
+- **測試**：`dist_test.py` 74 個（新的 23 個），`shell` 新的 3 個。
+- **mutation test**：`mutants.toml` 26 個全抓到。
+- **跑過的檢查**：`cargo test --workspace` 12884 個全過；八個 `sanity.py`、fmt、clippy、`protocol_overview.py --check` 都過。`test.py scenarios --window` 154 個過 153 個，失敗的 `backgrounds` 在 `main` 上也失敗。
