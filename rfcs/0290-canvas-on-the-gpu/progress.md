@@ -325,4 +325,18 @@
   - 同一頁另外占著約 300 MiB 的系統記憶體（不用 GPU 畫時約 55 MiB），開關 7 次停在 300 到 370 MiB，不會一直長。看得到的約 76 MiB 像是 wgpu 上傳用的塊，其他的是誰的沒有查。
   - 畫布自己用的圖片（`GpuCanvases`）沒有人要了，還是等下一批或分頁藏起來才放掉。
   - 藏起來時 commit 在等圖片解碼的話不等它，那一次還是兩張。
-- **Linux 和 macOS 要再量一次**第 4 項，而且要量每格都畫的、剛開瀏覽器就量的：之前在 Linux 上只量畫好就不動的，那種在 Windows 上修之前也是好的（341 MiB），所以看不出來。macOS 的紀錄沒有說是不是每格都畫，量的時候也還沒有這五個修正。
+- **Linux 要再量一次**第 4 項，而且要量每格都畫的、剛開瀏覽器就量的：之前在 Linux 上只量畫好就不動的，那種在 Windows 上修之前也是好的（341 MiB），所以看不出來。macOS 已經這樣再量過，見下面。
+
+**4d，macOS 再驗證一次**（2027-01-02，同一台 MacBook Air，插著電，branch 在 `cc7864089`，有 Windows 上修好的五個；沒有視窗）：
+
+- **測試**：上面第 1 項的 6,746 個都過，clippy（`compositor`、`raster`、`renderer`、`viz`、`shell`）沒有警告。平常略過的 `canvases_are_drawn_with_the_gpus_videos_where_they_are` 手動跑也過。
+- **看不到的分頁**：過了。剛開的瀏覽器，8 個 3840×2160 的畫布每格都畫，切走 6.5 到 8 秒後 GPU process 的 `footprint`，12 次都是 362 到 390 MiB；空的時候是 117，所以每個畫布約一張。五個修正之前的版本照樣量，12 次裡有 2 次多留（615 和 739 MiB），其他 10 次是 362 到 390 MiB。切回來到拿到截圖約 0.12 秒。
+- **畫得對不對**：上次自動比的三種（48 張畫布的一頁、六種縮放、畫布的四邊）再跑一次，結果一樣，沒有讀回來過。
+- **速度**：沒有變。`chart`、`fills`、`lighter`、`canvas`、`texture`、`worker` 各量一輪，由 GPU 畫的每格 CPU 時間是 5.2 到 8.2 ms，都有 59 到 60 fps。
+- **找到並修好一個：關掉分頁之後，有時約 250 MiB（8 張圖）沒有馬上還**。修之前 62 次裡有 14 次，其他的 8 秒內都回到 91 到 223 MiB。留著的至少 25 秒不會自己還，同一個瀏覽器再開關一次分頁後大多就還了，不會一直長。Windows 上修好的五個之前的版本也會（4 次裡有 1 次）。
+  - 原因：wgpu 只在有東西 submit 或 `poll` 時才看 GPU 做完了沒有，做完才放掉貼圖。關掉分頁之後沒有東西再畫，最後一個 frame 用過的圖就一直等著。影片的圖也有這個問題，已經用 `GpuContext::drop_once_read` 處理：還有在等的就每 20 ms 看一次。
+  - 改法：`WgpuRenderer::draw` 畫完一個 frame 之後也呼叫 `drop_once_read(())`，三個平台都走這裡。修好之後照樣關 27 次，都還了（84 到 117 MiB）。
+  - 代價量不出來：修之前和之後輪流各 5 次，一張每格都畫的圖表，所有 process 的 CPU 時間中位數是每格 4.75 和 4.70 ms，喚醒 CPU 都是每格 1.8 次；網頁不動時每秒 0.4 ms、約 2 次，也一樣。沒有用電池量瓦數。
+  - 測試：`viz` 的 `the_gpu_is_looked_at_till_it_has_drawn_a_frame`（讓 GPU 停著，所以不靠時間差）。`a_decoder_has_its_textures_again_once_the_gpu_has_read_them` 裡「畫完之後沒有東西在等」那一句拿掉了，因為現在 frame 本身就在等。mutation test（`mutants-drawn.toml`）4 個都抓到；第一輪漏掉「在畫之前就呼叫」，因為第一次畫之前還有沒送出的上傳，改成測第二次畫的。
+  - 改完再跑：`viz` 574 個、`shell` 1,590 個，都過。`a_signal_ends_machopo_as_closing_it_does` 失敗過一次，是因為放在 shell 的背景工作裡跑（背景工作忽略 SIGINT），在前景跑 25 次都過。Linux 和 Windows 上還沒跑過。
+- 沒有看的：真的視窗（使用者是在這五個修正之前看的）、切分頁時有沒有一格是白的。
