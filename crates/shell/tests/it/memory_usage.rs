@@ -202,7 +202,7 @@ fn little_is_nobodys() {
             document.querySelector('table').insertAdjacentHTML('beforeend', \
                 `<tr><td>${i}<td>Sphinx of <b>black quartz</b>, judge my vow<td>${i * i}`);\
         read.getContext('2d', { willReadFrequently: true }).fillRect(10, 10, 500, 500);\
-        flat.getContext('2d').fillRect(10, 10, 300, 100);\
+        setInterval(() => flat.getContext('2d').fillRect(10, 10, 300, 100), 100);\
         localStorage.a = 'x'.repeat(100000);\
         </script>";
     let server = server(&[
@@ -230,8 +230,10 @@ fn little_is_nobodys() {
         ("GPU", "IPC", 1_000_000),
         ("GPU", "Raster", 500_000),
         ("GPU", "Viz", 150_000),
-        // What it draws the one of them with that isn't read.
-        ("GPU", "Canvas", 40_000),
+        // What it draws the one of them with that isn't read. That is drawn to again and
+        // again: what was drawn before the GPU process said that it does isn't its, and what
+        // comes to it later takes a quarter of what it else would.
+        ("GPU", "Canvas", 12_000),
         ("renderer", "Layout", 5_000_000),
         ("renderer", "Style", 3_000_000),
         ("renderer", "Style sheets", 1_500_000),
@@ -283,7 +285,8 @@ fn the_gpus_and_shared_memory_are_of_kinds() {
         <canvas id=flat width=500 height=200></canvas>\
         <canvas id=webgl width=400 height=300></canvas><img src=/image.png>\
         <video preload=auto src=/video.mp4></video><script>\
-        flat.getContext('2d').fillRect(10, 10, 300, 100);\
+        const draw = () => flat.getContext('2d').fillRect(10, 10, 300, 100);\
+        draw();\
         const gl = webgl.getContext('webgl', { antialias: false });\
         gl.clearColor(1, 0, 0, 1);\
         gl.clear(gl.COLOR_BUFFER_BIT);\
@@ -324,6 +327,9 @@ fn the_gpus_and_shared_memory_are_of_kinds() {
     ];
     let start = Instant::now();
     loop {
+        // A canvas that was drawn before the GPU process said that it draws them goes there
+        // the next time it is.
+        script(&mut browser, &session, "draw()", json!([])).unwrap();
         let read = browser.call(None, "Machopo.getMemory", json!({})).unwrap();
         let processes = read["processes"].as_array().unwrap();
         let of = |is: &dyn Fn(&Value) -> bool| {
