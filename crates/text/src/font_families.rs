@@ -215,14 +215,16 @@ impl FontFallbackMap {
     }
 
     /// Looks `families` up directly without web CSS alias expansion or a
-    /// trailing standard font (for browser UI text such as `system-ui`).
+    /// trailing standard font (for browser UI text such as `system-ui`). Each
+    /// once, as in [`Self::resolve`]: macOS's `system-ui` is one family by two
+    /// names.
     pub fn resolve_direct(fonts: &mut impl FamilyLookup, families: &[FontFamily]) -> Vec<FamilyId> {
         let mut ids = Vec::new();
         for family in families {
             match family {
-                FontFamily::Named(name) => ids.extend(fonts.named(name)),
+                FontFamily::Named(name) => push_new(&mut ids, fonts.named(name).as_slice()),
                 FontFamily::Generic(generic) => {
-                    ids.extend(fonts.generic(generic_to_fontique(*generic)))
+                    push_new(&mut ids, &fonts.generic(generic_to_fontique(*generic)));
                 }
             }
         }
@@ -338,6 +340,33 @@ mod tests {
                 FamilyName::Generic(generic) => format!("<{generic:?}>"),
             })
             .collect()
+    }
+
+    /// A system where `system-ui` is one family by two names and another
+    /// one, and every name is that other.
+    struct TwoNames(FamilyId, FamilyId);
+
+    impl FamilyLookup for TwoNames {
+        fn named(&mut self, _: &str) -> Option<FamilyId> {
+            Some(self.1)
+        }
+
+        fn generic(&mut self, _: fontique::GenericFamily) -> Vec<FamilyId> {
+            vec![self.0, self.0, self.1]
+        }
+    }
+
+    #[test]
+    fn a_family_by_two_names_is_looked_up_once() {
+        let (one, other) = (FamilyId::new(), FamilyId::new());
+        let mut fonts = TwoNames(one, other);
+        let system_ui = FontFamily::Generic(GenericFamily::SystemUi);
+        let named = FontFamily::Named("other".into());
+        let mut ids =
+            |families: &[FontFamily]| FontFallbackMap::resolve_direct(&mut fonts, families);
+        assert_eq!(ids(&[system_ui.clone(), named.clone()]), [one, other]);
+        assert_eq!(ids(&[named.clone(), system_ui]), [other, one]);
+        assert_eq!(ids(&[named.clone(), named]), [other]);
     }
 
     const LINUX_END: [&str; 5] = [
