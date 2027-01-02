@@ -183,6 +183,7 @@ Metal 怎麼算 `IOSurface`（小程式，10 張 2048 × 2048 的 NV12，各 6 M
 - mimalloc 空著的頁沒有歸還：YouTube 的 renderer 握著 138 MB，在用 74 MB；browser process 握著 49 MB，在用 6.5 MB（上面的「瀏覽器裡的原型」）。
 - brotli 的解壓縮一次用到兩塊 16 MB 的緩衝區（`net` 的 `content_encoding`）。
 - CNN 首頁的影片：解碼器在顯示卡上留著 39 MB 的畫面（1080p 一張 3 MB）。
+- Linux 上用 CPU 解 H.264 時，解碼器自己留著的畫面比交出來的還多：CNN 首頁的幾部影片，OpenH264 留 162 MB、交出來的 52 MB（`progress.md` 的「2 和 3，Linux 和 Windows」）。
 - Vello 替每個在顯示卡上畫的 renderer 各留 8 到 13 MB，不會縮小：字的圖集一頁就是 4 MB，上傳用的緩衝區 0.5 到 3.5 MB。
 - texture 的池子沒有閒置逾時，七頁各留 5 到 20 MB（`docs/limitations.md` 的「Viz、GPU 和記憶體」）。
 - V8 的 heap 在 YouTube 上要的是用的兩倍多。

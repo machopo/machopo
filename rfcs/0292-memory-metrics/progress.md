@@ -373,3 +373,59 @@ branch 重寫過歷史，本機有舊的要 `git fetch` 之後 `git reset --hard
    - Linux：AMD 的驅動說不出在用多少，所以沒有「Other」，只看每一種合不合理，和 macOS 的差在哪裡。有別的顯示卡能說時，和 Windows 一樣看。
    - 兩台都看「Raster」：它是 `vello` 自己說的，每頁應該和 macOS 的差不多（8 到 13 MB）。
 5. **真的視窗**：`python3 scripts/bench.py memory --watch about:memory`，開一個網站，改視窗的大小，回來重新整理。「Window」要跟著變，大約是視窗的像素 × 4 bytes × 張數；關掉分頁之後，「Tiles」和「Raster」要降下來。
+
+**Linux**（2027-01-02，Fedora 45，kernel 7.3.9-300.fc45，Ryzen AI 9 HX 370 的 Radeon 890M，Mesa 26.3.2；錄檔用這台 2026-12-29 自己錄的那一份，不是 macOS 的）。第 1 到 4 步做完了，第 5 步要人操作視窗，還沒做。
+
+- **先修的那一個**：照 Mesa 的原始碼確認了，推論是對的。llvmpipe 的 `VK_EXT_memory_budget` 說的「在用」，26.2 以前是整台電腦用了多少（總量減掉 `MemAvailable`；CI 的是 25.2.8），26.3 起改成這個 process 的整個 C heap（`mallinfo2`）加上它自己拿來當顯示記憶體的檔案，和「C 的 `malloc`」重複。兩種都不是顯示卡的，所以照建議的修法，在 CPU 上畫的 adapter 回 `None`。原本的測試只看有沒有增加，改成也確認這種 adapter 說不出來。
+- **第 1 步**：clippy 沒有警告，平台的程式不用改就編得過。
+- **第 2 步**：`cargo test --workspace` 第一次 12,953 個過、1 個失敗、14 個略過，失敗的是 `the_gpus_and_shared_memory_are_of_kinds`，見下面「找到的 bug」。修好之後 `memory_usage` 的三個連跑 12 次都過，門檻不用改。打開總帳的 `allocator` 都過。
+- **第 3 步**：YouTube（20 秒），每一秒、每個 process 的「其他」都不到一成：
+
+| | Rust 在用（MB） | 其他 |
+| --- | --- | --- |
+| browser | 5.4 | 0.0% |
+| GPU | 2.3 | 0.0% |
+| youtube.com 的 renderer | 78.6 | 1.7% |
+| google.com 的 renderer | 1.9 | 4.7% |
+
+  其他六頁也都不到一成，最多的是 CNN 的 renderer 6.7%（116.7 MB 裡 7.8），沒有查是誰的。
+
+- **第 4 步**，`perf` profile，headless，打開總帳，10 秒，每頁一次。單位 MB，格式和 `details.md` 的「錄好的七頁」一樣：
+
+| | Hacker News | GitHub | MDN | Wikipedia | YouTube | Stripe | CNN |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| process 有幾個 | 3 | 3 | 4 | 3 | 4 | 4 | 28 |
+| 總量 | 115 | 310 | 318 | 233 | 544 | 433 | 1,496 |
+| Rust | 68／14 | 203／66 | 210／64 | 157／43 | 274／88 | 231／66 | 597／190 |
+| V8 | 5／3 | 44／23 | 35／22 | 20／13 | 125／82 | 80／62 | 332／168 |
+| C 的 `malloc` | 21／13 | 38／21 | 38／23 | 33／20 | 109／38 | 63／29 | 348／295 |
+| 程式自己的 | 24 | 24 | 32 | 24 | 32 | 32 | 214 |
+| `ArrayBuffer` | 0 | 1／0 | 1／0 | 1／0 | 1／0 | 21／10 | 6／0 |
+| DOM 的 heap | 4／0 | 7／2 | 14／6 | 6／3 | 13／5 | 11／2 | 98／5 |
+
+顯示卡在用的，各種類（驅動說不出總共多少，所以沒有「其他」；不在總量裡）：
+
+| | 空白頁 | Hacker News | GitHub | MDN | Wikipedia | YouTube | Stripe | CNN |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| tile | 0.8 | 4.5 | 5.7 | 9.8 | 8.2 | 10.2 | 13.4 | 6.6 |
+| canvas | 0 | 0 | 0 | 0 | 0 | 0 | 8.9 | 0.1 |
+| 畫它們用的（Vello 的） | 0 | 6.2 | 10.6 | 9.0 | 8.0 | 11.0 | 11.5 | 11.9 |
+| 留著再用的 texture | 0.8 | 4.2 | 4.1 | 11.0 | 11.7 | 7.5 | 10.7 | 15.2 |
+| 圖片 | 0 | 0 | 0.1 | 0 | 0.2 | 0.6 | 9.9 | 0 |
+| render pass | 0 | 0 | 1.9 | 0 | 0 | 0 | 6.7 | 0 |
+| 視窗（headless 只有一張） | 1.8 | 1.8 | 1.8 | 1.8 | 1.8 | 1.8 | 1.8 | 1.8 |
+| 影片 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 40.4 |
+| WebGL | 0 | 0 | 0 | 0 | 0 | 0 | 8.6 | 1.9 |
+| 加起來 | 3.4 | 16.7 | 24.1 | 31.5 | 29.9 | 31.0 | 71.7 | 77.9 |
+
+  - 每一種都和 macOS 的差不多。「Raster」6.2 到 11.9，Hacker News、GitHub 和 MDN 比 macOS 少約 1.5，其他四頁差不到 0.5。Stripe 的 WebGL 少 3.3，沒有查。
+  - **CNN 的 C 的 `malloc` 在用 295 MB，macOS 是 68**。多的在 cnn.com 的 renderer（233 MB），是它的幾部 H.264 影片：這台用 CPU 解，Fedora 的 `libavcodec` 交給 OpenH264。用一個記下每一塊的呼叫堆疊的小工具看（關掉 sandbox 跑一次，沒有留下），那時還在的 222 MB 裡，OpenH264 自己的有 162（6 個解碼的 context，各留著自己的畫面），`libavcodec` 交出來的畫面 52。macOS 由系統在 GPU process 裡解，所以沒有。離開那一頁就放掉。
+  - CNN 的直接通道 map 了 304 MB（兩端各算一次），比 macOS 的多：cnn.com 的 renderer 是 52 MB，其他 25 個各 4 MB。多的 48 MB 應該是 CPU 解出來的畫面送去 GPU process 用的【推論，沒有逐塊看】。
+  - CNN 有 25 個小的 renderer「沒算到的」超過一成，都是負的 3 到 6 MB，看起來和第 1 段時 google.com 的那一個同一個原因。
+- **問一次要多久**：七頁的中位數 6 到 12 ms，最慢的一次是 CNN 的 203 ms，每一次都有回答。
+- **mutation test**：`python3 scripts/test.py mutate rfcs/0292-memory-metrics/mutants-3-linux.toml`，6 個都抓到。dmabuf 的視窗「有幾張」原本沒有測試，補在 `a_gpu_processs_buffers_are_taken_by_the_compositor`。
+- **找到的 bug**，修好了：
+  - **驅動說不出用了多少時，「GPU」整列都不見，底下的種類也跟著不見**，所以第 3 段做的在 AMD 的 Linux 上一個都看不到。種類本來就有回報，是 `about:memory`、`Machopo.getMemory` 和 `bench.py memory` 各自看到總數沒有就略過。改成照樣列出來，總數是「–」，沒有「Other」。
+  - `browser` 的 `the_kinds_are_under_the_gpus_and_shared_memory` 只適合 macOS：它找的那一列，在 Linux 上寫的是「GPU (not in the total)」。頁面是對的，只改了測試。CI 上和先修的那一個一起失敗，上面沒有寫到。
+- **改完之後**：`browser`、`viz`、`viz_platform` 和 `shell` 3,327 個過、1 個失敗、12 個略過；clippy、`cargo fmt --check`、八項 `sanity.py`、`protocol_overview.py --check` 和 `memory_test.py` 都過。失敗的是 `shell` 的 `frame_ancestors_violation_replays_on_late_log_enable_and_clears`，和這份無關，第一次整套跑時是過的，之後連跑 60 次也都過：browser 印「[console] …」分三次寫進 stderr（`web_contents.rs` 的 `eprintln!`），GPU process 的一行 log 剛好插在文字和換行中間。沒有修。
+- **沒有驗證的**：驅動說得出用了多少的 Linux 顯示卡（Intel、NVIDIA）。

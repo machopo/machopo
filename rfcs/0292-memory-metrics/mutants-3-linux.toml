@@ -1,5 +1,6 @@
-# What the GPU's memory is for where its driver doesn't say how much it has: on
-# Linux, with the GPU of an AMD, and without one.
+# What is Linux's alone: the kinds where the GPU's driver doesn't say how much it
+# has (an AMD's, or one on the CPU), a window's buffers, and its regions.
+# Needs a Wayland compositor.
 test = ["cargo", "test", "-q", "--offline", "-p", "browser", "--lib", "about_memory"]
 timeout = 900
 
@@ -24,3 +25,24 @@ from = '''
         || properties.device_type == vk::PhysicalDeviceType::CPU'''
 to = ''''''
 test = ["cargo", "test", "-q", "--offline", "-p", "viz_platform", "--lib", "what_is_made"]
+
+[[mutant]]
+name = "a window of the GPU process has one buffer"
+file = "crates/viz_platform/src/linux/dmabuf.rs"
+from = '''u32::try_from(self.buffers.len()).unwrap_or(u32::MAX)'''
+to = '''1'''
+test = ["cargo", "test", "-q", "--offline", "-p", "viz_platform", "--lib", "buffers_are_taken"]
+
+[[mutant]]
+name = "every region is of messages"
+file = "crates/ipc/src/platform/linux/memory.rs"
+from = '''counted: Counted::new(kind, len as u64),'''
+to = '''counted: Counted::new({ let _ = kind; Kind::Messages }, len as u64),'''
+test = ["cargo", "test", "-q", "--offline", "-p", "ipc", "--test", "it", "--", "a_host_and_a_child_talk", "direct_between"]
+
+[[mutant]]
+name = "a region stays of the kind that it was made as"
+file = "crates/ipc/src/platform/linux/memory.rs"
+from = '''self.counted.is_now(kind);'''
+to = '''let _ = (kind, &self.counted);'''
+test = ["cargo", "test", "-q", "--offline", "-p", "ipc", "--test", "it", "--", "a_host_and_a_child_talk", "direct_between"]
